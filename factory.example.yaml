@@ -1,0 +1,146 @@
+# ============================================================
+# Software Factory — Global Manifest Template
+# ============================================================
+# Copy this file to `factory.yaml` (gitignored) and customize
+# it for your local workspace:
+#   cp factory.example.yaml factory.yaml
+#
+# All `sf` CLI commands and the Web Dashboard read from
+# `factory.yaml` as the single source of truth.
+# ============================================================
+
+factory:
+  name: "SoftwareFactory"
+  version: "1.0.0"
+  root: "."
+  owner: "your-username"
+  created: "2026-01-01"
+
+# ── Project Categories ──────────────────────────────────────
+categories:
+  learning:
+    description: "Learning, research, and study projects"
+    color: "#4CAF50"
+  automation:
+    description: "Bots, automation, and scraping pipelines"
+    color: "#FF9800"
+  ai:
+    description: "AI/ML experiments and agent systems"
+    color: "#9C27B0"
+  tools:
+    description: "Internal tools & developer utilities"
+    color: "#2196F3"
+  products:
+    description: "Production & shipped products"
+    color: "#F44336"
+
+# ── Project Registry ────────────────────────────────────────
+# Status: active | paused | archived | sandbox
+# All projects stay in their canonical `projects/<category>/<name>` directory;
+# active/paused state is tracked via `status` below (no symlink directories).
+projects:
+  example-web-app:
+    category: products
+    status: active
+    path: projects/products/example-web-app
+    tech: [nextjs, typescript, postgresql]
+    description: "Example flagship web product"
+    repo: "https://github.com/your-org/example-web-app"
+    created: "2026-01"
+
+  example-bot:
+    category: automation
+    status: paused
+    path: projects/automation/example-bot
+    tech: [python, playwright]
+    description: "Example browser automation workflow"
+    repo: ""
+    created: "2026-01"
+
+# ── Shared Resources ───────────────────────────────────────
+shared:
+  chrome_profiles:
+    path: shared/chrome-profiles
+    profiles:
+      default:
+        description: "Primary authenticated profile (gitignored locally)"
+        sessions: []
+      testing:
+        description: "Clean profile for automated & manual testing"
+        extensions: []
+      automation:
+        description: "Headless-compatible profile for bots & scrapers"
+        headless: true
+
+  agent_config:
+    base_template: shared/agent-config/base-project-os
+    skills_library: shared/agent-config/skills
+    prompts_library: shared/agent-config/prompts
+
+  templates:
+    path: shared/templates
+    available:
+      - chrome-extension
+      - cloudflare-worker
+      - python-automation
+      - nextjs-app
+      - tg-bot
+
+# ── Quality Gates ──────────────────────────────────────────
+quality:
+  gates:
+    g0_init:
+      name: "Project Init"
+      checks:
+        - has_project_os
+        - has_feature_map
+        - has_readme
+        - has_architecture_md
+        - naming_convention
+    g1_dev:
+      name: "Development"
+      checks:
+        - has_tests
+        - has_linting
+        - has_gitignore
+    g2_review:
+      name: "Code Review"
+      checks:
+        - code_review_checklist
+        - no_secrets_committed
+    g3_deploy:
+      name: "Deploy Ready"
+      checks:
+        - deploy_checklist
+        - staging_tested
+    g4_postdeploy:
+      name: "Post Deploy"
+      checks:
+        - monitoring_setup
+        - rollback_plan
+
+# ── Dashboard ──────────────────────────────────────────────
+dashboard:
+  port: 3456
+  auto_scan_interval: "daily"
+  metrics:
+    - project_count
+    - active_count
+    - total_disk_usage
+    - last_deploy_time
+    - dependency_age
+
+# ── Cleanup Rules ──────────────────────────────────────────
+cleanup:
+  sandbox_ttl_days: 30
+  archive_node_modules: true
+  deduplicate_dependencies: true
+
+# ── Optional Storage Guard (External SSD Policy) ───────────
+storage:
+  policy: "external_volume_only"
+  volume_root: "/Volumes/EXTERNAL_SSD"
+  filesystem: "APFS (Case-sensitive)"
+  thresholds:
+    internal_min_free_gb: 20
+    external_min_free_gb: 200

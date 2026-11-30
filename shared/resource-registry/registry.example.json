@@ -1,0 +1,21 @@
+{
+  "version": "1.0",
+  "last_updated": "2026-01-01",
+  "rating_dimensions": {
+    "effectiveness": "Giải quyết đúng vấn đề? Kết quả thực tế?",
+    "ease_of_setup": "Dễ cài đặt và bắt đầu sử dụng?",
+    "documentation": "Docs đầy đủ, rõ ràng, cập nhật?",
+    "maintenance": "Repo active? Community support?",
+    "compatibility": "Tương thích với stack hiện tại?",
+    "reusability": "Dùng lại được ở nhiều project?"
+  },
+  "outcome_labels": {
+    "essential": "⭐ Không thể thiếu — sẽ dùng lại",
+    "effective": "✅ Hoạt động tốt — khuyến nghị",
+    "partial": "🔶 Có giá trị nhưng hạn chế",
+    "ineffective": "❌ Không hiệu quả / không đáng",
+    "replaced": "🔄 Đã tìm thấy giải pháp tốt hơn",
+    "not_tested": "⏳ Chưa test thực tế"
+  },
+  "resources": []
+}

@@ -1,0 +1,106 @@
+# ============================================================
+# SoftwareFactory — Git Ignore Rules (Structure-Only Public Repo)
+# ============================================================
+# This repository tracks the SoftwareFactory architecture,
+# standards, CLI, dashboard, templates, and knowledge base —
+# NEVER individual project repos, live credentials, browser
+# profiles, backups, or runtime caches.
+# ============================================================
+
+# ── Projects (keep canonical category structure only) ────────
+projects/*
+!projects/README.md
+!projects/ai/
+!projects/automation/
+!projects/learning/
+!projects/products/
+!projects/tools/
+projects/ai/*
+projects/automation/*
+projects/learning/*
+projects/products/*
+projects/tools/*
+!projects/ai/.gitkeep
+!projects/automation/.gitkeep
+!projects/learning/.gitkeep
+!projects/products/.gitkeep
+!projects/tools/.gitkeep
+
+# ── Local Factory Manifest & Project-Specific Scripts ────────
+# Copy factory.example.yaml -> factory.yaml locally
+factory.yaml
+scripts/track-agent-skill-usage.py
+
+# ── Releases, Archives, Assessments, Sandbox, Backups ────────
+releases/*
+!releases/.gitkeep
+
+archive/*
+!archive/.gitkeep
+
+assessments/*
+!assessments/.gitkeep
+
+sandbox/*
+!sandbox/.gitkeep
+
+Backups/
+public/
+
+# ── Shared Sensitive & Runtime Data ──────────────────────────
+# Chrome profiles contain live cookies & login sessions — NEVER commit
+shared/chrome-profiles/*
+!shared/chrome-profiles/.gitkeep
+!shared/chrome-profiles/README.md
+
+# Credentials — NEVER commit
+shared/credentials/*
+!shared/credentials/.gitkeep
+
+# Resource registry runtime state & downloaded 3rd-party sources
+shared/resource-registry/registry.json
+shared/resource-registry/evaluations/*
+!shared/resource-registry/evaluations/README.md
+
+# ── Dashboard Auto-Generated Runtime Data ────────────────────
+dashboard/data/*
+!dashboard/data/.gitkeep
+
+# ── Secrets & Environment Files ──────────────────────────────
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.key
+*.p12
+*.p8
+*.secret
+credentials.json
+rclone.conf
+
+# ── OS & Editor Artifacts ────────────────────────────────────
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# ── Python / Node / Build Artifacts ──────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+node_modules/
+.next/
+.turbo/
+.plasmo/
+dist/
+build/
+coverage/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

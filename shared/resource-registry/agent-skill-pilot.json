@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "scope": "Unused agent-skill repositories; structural checks do not establish effectiveness",
+  "comparison_scope": {
+    "source": "user-selected GitHub list from 2026-11-29 image",
+    "repository_bundles": [
+      "addyosmani-agent-skills",
+      "anthropics-skills",
+      "mattpocock-skills",
+      "leonxlnx-taste-skill",
+      "sickn33-agentic-awesome-skills"
+    ]
+  },
+  "evaluation_unit": {
+    "decision_unit": "repository_bundle",
+    "test_unit": "purpose_slice_within_repository_bundle",
+    "rule": "Compare two or more repository bundles that offer the same purpose. Use a skill path only to define the comparable slice and attribute evidence.",
+    "promotion": "Promote the repository bundle with the best repeated same-purpose result; retain the tested path and commit as evidence."
+  },
+  "competitor_groups": {
+    "frontend-implementation": {
+      "purpose": "Build an accessible responsive product UI from a fixed brief",
+      "baseline": "no-skill",
+      "repository_bundles": ["anthropics-skills", "sickn33-agentic-awesome-skills"],
+      "test_slices": {
+        "anthropics-skills": "skills/frontend-design/SKILL.md",
+        "sickn33-agentic-awesome-skills": "skills/frontend-design/SKILL.md"
+      },
+      "exclude_repository_bundles": ["leonxlnx-taste-skill"],
+      "exclude_reason": "Taste is optimized for marketing websites and requires a different benchmark contract"
+    },
+    "marketing-website": {
+      "purpose": "Design and implement a product marketing website",
+      "baseline": "no-skill",
+      "repository_bundles": ["leonxlnx-taste-skill", "anthropics-skills", "sickn33-agentic-awesome-skills"],
+      "test_slices": {
+        "leonxlnx-taste-skill": "skills/taste-skill/SKILL.md",
+        "anthropics-skills": "skills/frontend-design/SKILL.md",
+        "sickn33-agentic-awesome-skills": "skills/frontend-design/SKILL.md"
+      },
+      "status": "infrastructure_error",
+      "run": "sandbox/resource-benchmark/runs/20261129-154020",
+      "winner": null,
+      "note": "The baseline trial completed agent setup without producing a page; the grader timed out. Candidate bundles were not scored."
+    },
+    "test-driven-development": {
+      "purpose": "Fix a selection function test-first",
+      "baseline": "no-skill",
+      "repository_bundles": ["mattpocock-skills", "addyosmani-agent-skills"],
+      "test_slices": {
+        "mattpocock-skills": "skills/engineering/tdd/SKILL.md",
+        "addyosmani-agent-skills": "skills/test-driven-development/SKILL.md"
+      },
+      "status": "benchmark_complete_no_winner",
+      "note": "The two same-purpose bundles completed the available valid trials; no bundle beat the no-skill baseline on the fixed task"
+    },
+    "code-quality-cleanup": {
+      "purpose": "Audit code structure, apply safe cleanup/refactoring, and leave lint/type/test checks passing",
+      "baseline": "no-skill",
+      "repository_bundles": ["addyosmani-agent-skills", "mattpocock-skills", "sickn33-agentic-awesome-skills"],
+      "test_slices": {
+        "addyosmani-agent-skills": [
+          "skills/code-review-and-quality/SKILL.md",
+          "skills/code-simplification/SKILL.md"
+        ],
+        "mattpocock-skills": [
+          "skills/engineering/code-review/SKILL.md",
+          "skills/engineering/improve-codebase-architecture/SKILL.md"
+        ],
+        "sickn33-agentic-awesome-skills": [
+          "skills/cc-skill-coding-standards/SKILL.md",
+          "skills/code-refactoring-refactor-clean/SKILL.md",
+          "skills/lint-and-validate/SKILL.md",
+          "skills/code-review-and-quality/SKILL.md"
+        ]
+      },
+      "status": "candidate_group_defined",
+      "note": "Compare repository bundles on the same intentionally flawed fixture; lint and typecheck must be executable checks, while cleanup quality is graded independently"
+    }
+  },
+  "resources": {
+    "anthropics-skills": {
+      "purpose": "frontend-implementation",
+      "skill_paths": ["skills/frontend-design/SKILL.md"]
+    },
+    "leonxlnx-taste-skill": {
+      "purpose": "frontend-implementation",
+      "skill_paths": ["skills/taste-skill/SKILL.md"]
+    },
+    "mattpocock-skills": {
+      "purpose": "test-driven-development",
+      "skill_paths": [
+        "skills/engineering/tdd/SKILL.md",
+        "skills/engineering/code-review/SKILL.md",
+        "skills/engineering/improve-codebase-architecture/SKILL.md"
+      ]
+    },
+    "sickn33-agentic-awesome-skills": {
+      "purpose": "frontend-implementation",
+      "skill_paths": ["skills/frontend-design/SKILL.md"]
+    }
+  },
+  "behavioral_trials": {
+    "frontend-implementation": {
+      "task": "Build a responsive, accessible resource shortlist page from identical fixtures",
+      "required_checks": ["320px and 1440px without overflow", "keyboard-only filtering", "empty results state", "no external network dependencies"],
+      "comparison": "Same agent, model, prompt, fixture, time budget; separate clean sessions; baseline without skill",
+      "status": "infrastructure_error",
+      "run": "sandbox/resource-benchmark/runs/20261129-152820",
+      "valid_repeats": {
+        "anthropics-skills": 0,
+        "sickn33-agentic-awesome-skills": 0
+      },
+      "winner": null,
+      "note": "All trials stopped before functional edits; 10/16 is the unchanged starter score and is not a candidate score"
+    },
+    "test-driven-development": {
+      "task": "Fix unused-resource selection with manual-only usage, null metrics and unknown IDs",
+      "required_checks": ["test demonstrates failure before patch", "manual usage excluded", "null metrics handled", "unknown IDs rejected", "registry not mutated"],
+      "comparison": "Same agent and fixture; baseline without skill; frontend skills are not competitors",
+      "status": "completed",
+      "run": "sandbox/resource-benchmark/runs/20261129-103453",
+      "supplemental_runs": ["sandbox/resource-benchmark/runs/20261129-111821"],
+      "repository_bundles": ["mattpocock-skills", "addyosmani-agent-skills"],
+      "valid_repeats": {
+        "mattpocock-skills": 3,
+        "addyosmani-agent-skills": 1
+      },
+      "winner": null,
+      "failure_policy": "runner_error is infrastructure_error unless the independent grader proves a candidate failure"
+    }
+  }
+}

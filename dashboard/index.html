@@ -1,0 +1,1470 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🏭 Software Factory</title>
+<style>
+:root{--bg:#0d1117;--bg2:#161b22;--bg3:#1c2129;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922;--red:#f85149;--purple:#bc8cff;--cyan:#39d2c0;--orange:#f0883e;--radius:8px}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+
+/* Layout */
+.app{display:flex;min-height:100vh}
+.sidebar{width:240px;background:var(--bg2);border-right:1px solid var(--border);padding:16px 0;position:fixed;height:100vh;overflow-y:auto;z-index:10}
+.main{margin-left:240px;flex:1;padding:24px 32px;max-width:1280px}
+
+/* Sidebar */
+.sidebar-header{padding:12px 20px;margin-bottom:8px}
+.sidebar-header h1{font-size:18px;display:flex;align-items:center;gap:8px}
+.sidebar-header .sub{font-size:11px;color:var(--muted);margin-top:4px}
+.nav-group{margin-bottom:4px}
+.nav-group-title{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;padding:8px 20px 4px;font-weight:600}
+.nav-item{display:flex;align-items:center;gap:10px;padding:8px 20px;cursor:pointer;font-size:14px;color:var(--muted);transition:all .15s}
+.nav-item:hover{background:rgba(88,166,255,.08);color:var(--text)}
+.nav-item.active{background:rgba(88,166,255,.12);color:var(--accent);border-right:2px solid var(--accent)}
+.nav-item .icon{font-size:16px;width:20px;text-align:center}
+.nav-item .badge{margin-left:auto;font-size:11px;background:var(--bg3);padding:1px 7px;border-radius:10px;color:var(--muted)}
+
+/* Page header */
+.page-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:12px}
+.page-header h2{font-size:22px;font-weight:600}
+.page-header .actions{display:flex;gap:8px;flex-wrap:wrap}
+
+/* Cards */
+.grid{display:grid;gap:16px;margin-bottom:20px}
+.grid-4{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+.grid-3{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+.grid-2{grid-template-columns:repeat(auto-fit,minmax(400px,1fr))}
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:20px}
+.card h3{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:12px}
+.card .big{font-size:30px;font-weight:700}
+.card .label{font-size:12px;color:var(--muted);margin-top:4px}
+
+/* Status banner */
+.status-banner{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:10px 16px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted)}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:6px;box-shadow:0 0 6px var(--green)}
+
+/* Table */
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;padding:10px 12px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg2);white-space:nowrap}
+td{padding:11px 12px;border-bottom:1px solid var(--border);font-size:13px;vertical-align:middle}
+tr:hover td{background:rgba(88,166,255,.04)}
+tr.clickable{cursor:pointer}
+.win-cell{background:rgba(63,185,80,.12)!important;color:var(--green);font-weight:700}
+
+/* Badges & Tags */
+.badge{display:inline-block;padding:2px 9px;border-radius:12px;font-size:11px;font-weight:600;white-space:nowrap}
+.badge-active{background:rgba(63,185,80,.15);color:var(--green)}
+.badge-paused{background:rgba(210,153,34,.15);color:var(--yellow)}
+.badge-archived{background:rgba(188,140,255,.15);color:var(--purple)}
+.badge-danger{background:rgba(248,81,73,.15);color:var(--red)}
+.badge-cyan{background:rgba(57,210,192,.15);color:var(--cyan)}
+.tag{display:inline-block;padding:2px 7px;margin:1px;border-radius:4px;font-size:11px;background:rgba(88,166,255,.1);color:var(--accent);white-space:nowrap}
+.tag-muted{background:var(--bg3);color:var(--muted)}
+
+/* Buttons */
+.btn{padding:7px 14px;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;border:1px solid var(--border);background:var(--bg3);color:var(--text);transition:all .15s;display:inline-flex;align-items:center;gap:6px}
+.btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--accent);color:#000;border-color:var(--accent)}
+.btn-primary:hover:not(:disabled){opacity:.9;color:#000}
+.btn-sm{padding:4px 10px;font-size:12px}
+.btn-xs{padding:2px 8px;font-size:11px}
+
+/* Controls */
+.controls-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.input-dark{padding:7px 11px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px}
+.input-dark:focus{outline:none;border-color:var(--accent)}
+
+/* Health checks */
+.check-item{display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border)}
+.check-item:last-child{border:none}
+.check-pass{color:var(--green)}
+.check-fail{color:var(--red)}
+
+/* Progress bars */
+.bar-container{margin:7px 0}
+.bar-label{display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px}
+.bar{height:6px;border-radius:3px;background:var(--border);overflow:hidden}
+.bar-lg{height:10px;border-radius:5px;background:var(--border);overflow:hidden}
+.bar-fill{height:100%;border-radius:inherit;transition:width .4s}
+.mono{font-family:'SF Mono',Monaco,Menlo,monospace;font-size:11.5px;color:var(--muted)}
+.path-cell{max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.storage-strip{padding:14px 18px;margin-bottom:20px;display:flex;align-items:center;gap:20px;flex-wrap:wrap;cursor:pointer;transition:border-color .15s}
+.storage-strip:hover{border-color:var(--accent)}
+.storage-strip-col{flex:1;min-width:210px}
+
+/* Modal */
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;z-index:100}
+.modal-overlay.show{display:flex}
+.modal{background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:24px;width:520px;max-width:92vw;max-height:90vh;overflow-y:auto}
+.modal h3{font-size:17px;margin-bottom:14px}
+.form-group{margin-bottom:14px}
+.form-group label{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
+.form-group input,.form-group select{width:100%;padding:8px 11px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px}
+.form-group input:focus,.form-group select:focus{outline:none;border-color:var(--accent)}
+.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
+
+/* KB cards */
+.kb-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;cursor:pointer;transition:all .15s}
+.kb-card:hover{border-color:var(--accent)}
+.kb-card h4{font-size:14px;margin-bottom:6px}
+.kb-card .preview{font-size:12px;color:var(--muted);line-height:1.5;max-height:60px;overflow:hidden}
+
+/* Doc viewer */
+.doc-viewer{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin-top:16px;white-space:pre-wrap;font-family:'SF Mono',Monaco,monospace;font-size:13px;line-height:1.6;max-height:72vh;overflow-y:auto}
+
+/* Timeline */
+.release-item{display:flex;align-items:flex-start;gap:12px;padding:10px 0;border-bottom:1px solid var(--border)}
+.release-item:last-child{border-bottom:none}
+.release-dot{width:9px;height:9px;border-radius:50%;background:var(--green);margin-top:5px;flex-shrink:0}
+.release-info{flex:1}
+.release-date{font-size:11px;color:var(--muted)}
+.release-desc{font-size:13px;margin-top:2px}
+
+/* Stat pills */
+.meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin:10px 0}
+.meta-box{background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px 10px}
+.meta-box .k{font-size:10px;color:var(--muted);text-transform:uppercase}
+.meta-box .v{font-size:14px;font-weight:600;margin-top:2px}
+
+/* Loading & Toast */
+.loading{text-align:center;padding:36px;color:var(--muted)}
+.spinner{display:inline-block;width:18px;height:18px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .6s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.toast{position:fixed;bottom:24px;right:24px;background:var(--bg2);border:1px solid var(--green);border-radius:8px;padding:12px 18px;font-size:13px;z-index:200;display:none;max-width:440px;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+.toast.show{display:block}
+.section{display:none}.section.active{display:block}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Sidebar -->
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <h1>🏭 Factory</h1>
+      <div class="sub">Software Factory Dashboard</div>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">Overview</div>
+      <div class="nav-item active" data-page="dashboard"><span class="icon">📊</span>Dashboard</div>
+      <div class="nav-item" data-page="projects"><span class="icon">📁</span>Projects<span class="badge" id="nav-proj-count">—</span></div>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">Intelligence</div>
+      <div class="nav-item" data-page="resources"><span class="icon">📦</span>Resources<span class="badge" id="nav-res-count">—</span></div>
+      <div class="nav-item" data-page="knowledge"><span class="icon">📚</span>Knowledge Base<span class="badge" id="nav-kb-count">—</span></div>
+      <div class="nav-item" data-page="chrome"><span class="icon">🌐</span>Chrome Profiles</div>
+      <div class="nav-item" data-page="releases"><span class="icon">🚀</span>Releases</div>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-title">Quality</div>
+      <div class="nav-item" data-page="storage"><span class="icon">💾</span>Storage Guard<span class="badge" id="nav-storage-badge">—</span></div>
+      <div class="nav-item" data-page="health"><span class="icon">🩺</span>Health Check</div>
+      <div class="nav-item" data-page="standards"><span class="icon">📐</span>Standards</div>
+    </div>
+  </div>
+
+  <!-- Main Content -->
+  <div class="main">
+
+    <!-- Dashboard Page -->
+    <div class="section active" id="page-dashboard">
+      <div class="page-header">
+        <h2>Dashboard</h2>
+        <div class="actions">
+          <button class="btn" onclick="refreshAll()">↻ Refresh</button>
+          <button class="btn btn-primary" onclick="showNewProject()">+ New Project</button>
+        </div>
+      </div>
+      <div class="grid grid-4" id="summary-cards"></div>
+      <div class="card storage-strip" id="dash-storage-strip" onclick="navigateTo('storage')" style="display:none"></div>
+      <div class="grid grid-2">
+        <div class="card"><h3>Tech Stack Usage</h3><div id="tech-chart"></div></div>
+        <div class="card"><h3>Project Status</h3><div id="status-chart"></div></div>
+      </div>
+      <div class="card" style="margin-bottom:20px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+          <h3 style="margin:0">🏆 Top Auto-Ranked Resources (Non-Library)</h3>
+          <button class="btn btn-xs" onclick="navigateTo('resources')">Open Resource Registry →</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Resource</th><th>Type</th><th style="text-align:center">🎯 Score</th><th style="text-align:center">⚡ Auto</th><th style="text-align:center">🔬 Usage</th><th>Projects</th><th>Verdict</th></tr></thead>
+            <tbody id="top-resources-table"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Active Projects</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Project</th><th>Category</th><th>Size</th><th>Last Modified</th><th>Quality</th></tr></thead>
+            <tbody id="active-table"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Projects Page -->
+    <div class="section" id="page-projects">
+      <div class="page-header"><h2>All Projects</h2><div class="actions"><button class="btn btn-primary" onclick="showNewProject()">+ New Project</button></div></div>
+      <div style="margin-bottom:16px;display:flex;gap:8px;flex-wrap:wrap" id="filter-buttons"></div>
+      <div class="card"><div class="table-wrap"><table><thead><tr><th>Project</th><th>Category</th><th>Status</th><th>Size</th><th>project-os</th><th>Last Modified</th></tr></thead><tbody id="projects-table"></tbody></table></div></div>
+    </div>
+
+    <!-- Resources Page -->
+    <div class="section" id="page-resources">
+      <div class="page-header">
+        <div>
+          <h2>📦 Resource Intelligence</h2>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">Agent Skills · Tools · Frameworks · Cloud Services · GitHub Reference Repos (tự động đo, không chứa library rác)</div>
+        </div>
+        <div class="actions">
+          <button class="btn" onclick="triggerRescan()" id="rescan-btn">🔄 Re-scan Projects</button>
+          <button class="btn" onclick="triggerEnrich()" id="enrich-btn">⚡ Enrich GitHub/npm</button>
+          <button class="btn btn-primary" onclick="showAddResource()">+ Add Resource</button>
+        </div>
+      </div>
+
+      <div class="status-banner" id="res-watcher-bar">Loading auto-tracker status...</div>
+      <div class="grid grid-4" id="res-summary"></div>
+
+      <div id="res-controls">
+        <div class="controls-row">
+          <input type="text" id="res-search" class="input-dark" placeholder="🔍 Tìm tên, tag, project..." style="width:240px" oninput="onSearchInput(this.value)">
+          <select id="res-sort" class="input-dark" onchange="onSortChange(this.value)">
+            <option value="score">Sort: 🎯 Combined Score</option>
+            <option value="auto_exp">Sort: 🔬 Auto-Experience</option>
+            <option value="auto">Sort: ⚡ Auto Metrics</option>
+            <option value="spread">Sort: 📁 Projects Used</option>
+            <option value="stars">Sort: ⭐ GitHub Stars</option>
+            <option value="name">Sort: 🔤 Name</option>
+          </select>
+          <div id="res-presets" style="display:flex;gap:6px;flex-wrap:wrap;margin-left:auto"></div>
+        </div>
+        <div style="margin-bottom:14px;display:flex;gap:6px;flex-wrap:wrap;align-items:center" id="res-filters"></div>
+      </div>
+
+      <div id="res-list"></div>
+      <div id="res-detail" style="display:none"></div>
+      <div id="res-compare" style="display:none"></div>
+    </div>
+
+    <!-- Knowledge Base Page -->
+    <div class="section" id="page-knowledge">
+      <div class="page-header"><h2>Knowledge Base</h2></div>
+      <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
+        <button class="btn btn-sm btn-primary" onclick="filterKB('all',this)">All</button>
+        <button class="btn btn-sm" onclick="filterKB('lessons',this)">💡 Lessons</button>
+        <button class="btn btn-sm" onclick="filterKB('patterns',this)">🔧 Patterns</button>
+        <button class="btn btn-sm" onclick="filterKB('tech_radar',this)">🗺️ Tech Radar</button>
+        <button class="btn btn-sm" onclick="filterKB('postmortems',this)">🔥 Postmortems</button>
+      </div>
+      <div class="grid grid-3" id="kb-grid"></div>
+      <div id="doc-viewer-container" style="display:none">
+        <button class="btn btn-sm" onclick="closeDocViewer()" style="margin-bottom:8px">← Back</button>
+        <div class="doc-viewer" id="doc-viewer"></div>
+      </div>
+    </div>
+
+    <!-- Chrome Profiles Page -->
+    <div class="section" id="page-chrome">
+      <div class="page-header"><h2>Chrome Profiles</h2></div>
+      <div class="grid grid-3" id="chrome-grid"></div>
+    </div>
+
+    <!-- Releases Page -->
+    <div class="section" id="page-releases">
+      <div class="page-header"><h2>Releases</h2></div>
+      <div id="releases-container"></div>
+    </div>
+
+    <!-- Storage Guard Page -->
+    <div class="section" id="page-storage">
+      <div class="page-header">
+        <div>
+          <h2>💾 Storage & Resource Guard</h2>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">WD_BLACK Only Policy · APFS (Case-sensitive) · Theo dõi ổ trong, symlinks & rò rỉ thư viện</div>
+        </div>
+        <div class="actions">
+          <button class="btn btn-sm" onclick="viewStorageDoc('standard')">📐 Storage Standard</button>
+          <button class="btn btn-sm" onclick="viewStorageDoc('rules')">🤖 Agent Rules</button>
+          <button class="btn btn-primary" id="storage-refresh-btn" onclick="loadStorage(true)">↻ Refresh Scan</button>
+        </div>
+      </div>
+
+      <div id="storage-doc-container" style="display:none;margin-bottom:20px">
+        <button class="btn btn-sm" onclick="closeStorageDoc()" style="margin-bottom:8px">← Back to Storage Guard</button>
+        <div class="doc-viewer" id="storage-doc-viewer"></div>
+      </div>
+
+      <div id="storage-main">
+        <div class="status-banner" id="storage-banner">Loading storage guard...</div>
+        <div class="grid grid-2" id="storage-volumes"></div>
+
+        <div class="grid grid-2">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <h3 style="margin:0">🛡️ Guarded Toolchains & Symlinks</h3>
+              <div style="display:flex;gap:4px;flex-wrap:wrap" id="storage-guard-filters"></div>
+            </div>
+            <div class="table-wrap" style="max-height:430px;overflow-y:auto">
+              <table>
+                <thead><tr><th>Resource</th><th>Status</th><th>Target / Path</th></tr></thead>
+                <tbody id="storage-guard-table"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <h3 style="margin:0">📦 WD_BLACK Allocation</h3>
+              <div style="display:flex;gap:4px" id="storage-wd-tabs">
+                <button class="btn btn-xs btn-primary" onclick="setWdTab('zones',this)">Top Zones</button>
+                <button class="btn btn-xs" onclick="setWdTab('details',this)">Caches & Envs</button>
+              </div>
+            </div>
+            <div id="storage-wd-bars" style="max-height:430px;overflow-y:auto;padding-right:4px"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:20px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <h3 style="margin:0">👀 Internal SSD Watchlist (&gt; 150 MiB còn trên ổ trong — không tính symlink)</h3>
+            <span style="font-size:11px;color:var(--muted)" id="storage-watchlist-total"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Folder</th><th>Category</th><th style="width:160px">Size</th><th>Path</th><th>Notes</th></tr></thead>
+              <tbody id="storage-heavy-table"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>📈 Storage Tracking History</h3>
+          <div id="storage-history"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Health Page -->
+    <div class="section" id="page-health">
+      <div class="page-header"><h2>Factory Health</h2><div class="actions"><button class="btn" onclick="loadHealth()">↻ Run Check</button></div></div>
+      <div class="grid grid-3" id="health-summary"></div>
+      <div class="card"><h3>Checks</h3><div id="health-checks"></div></div>
+    </div>
+
+    <!-- Standards Page -->
+    <div class="section" id="page-standards">
+      <div class="page-header"><h2>Standards & Docs</h2></div>
+      <div class="grid grid-3" id="standards-grid"></div>
+      <div id="std-doc-container" style="display:none">
+        <button class="btn btn-sm" onclick="closeStdDoc()" style="margin-bottom:8px">← Back</button>
+        <div class="doc-viewer" id="std-doc-viewer"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- New Project Modal -->
+<div class="modal-overlay" id="new-project-modal">
+  <div class="modal">
+    <h3>🆕 New Project</h3>
+    <div class="form-group"><label>Project Name (kebab-case)</label><input id="np-name" placeholder="my-awesome-project"></div>
+    <div class="form-group"><label>Category</label><select id="np-category"><option value="learning">📗 Learning</option><option value="automation">🤖 Automation</option><option value="ai">🧠 AI</option><option value="tools" selected>🔧 Tools</option><option value="products">🚀 Products</option></select></div>
+    <div class="form-group"><label>Template (optional)</label><select id="np-template"><option value="">— None —</option><option value="chrome-extension">Chrome Extension</option><option value="cloudflare-worker">Cloudflare Worker</option><option value="python-automation">Python Automation</option><option value="nextjs-app">Next.js App</option><option value="tg-bot">Telegram Bot</option></select></div>
+    <div class="modal-actions"><button class="btn" onclick="hideNewProject()">Cancel</button><button class="btn btn-primary" onclick="createProject()">Create</button></div>
+  </div>
+</div>
+
+<!-- Add Resource Modal -->
+<div class="modal-overlay" id="add-resource-modal">
+  <div class="modal" style="width:560px">
+    <h3>📦 Add Resource (Auto-Enriched)</h3>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="form-group"><label>Name *</label><input id="ar-name" placeholder="e.g. Superpowers Skills"></div>
+      <div class="form-group"><label>Type</label>
+        <select id="ar-type">
+          <option value="agent-skill">🤖 Agent Skill</option>
+          <option value="tool" selected>🔧 Tool</option>
+          <option value="framework">🏗️ Framework</option>
+          <option value="service">☁️ Cloud Service</option>
+          <option value="reference">📖 Reference Repo</option>
+          <option value="template">📋 Template</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-group"><label>GitHub / Official URL *</label><input id="ar-url" placeholder="https://github.com/owner/repo"></div>
+    <div class="form-group"><label>Description (optional — tự lấy từ GitHub nếu để trống)</label><input id="ar-desc" placeholder="What does it do?"></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="form-group"><label>Tags (comma-separated)</label><input id="ar-tags" placeholder="agent-skills, qa, browser"></div>
+      <div class="form-group"><label>Install Method</label><input id="ar-install" placeholder="git clone / plugin install..."></div>
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--cyan);cursor:pointer;margin-top:4px">
+      <input type="checkbox" id="ar-auto-enrich" checked> ⚡ Tự động fetch GitHub Stars, Contributors, Freshness & tính Auto Score ngay
+    </label>
+    <div class="modal-actions"><button class="btn" onclick="hideAddResource()">Cancel</button><button class="btn btn-primary" id="ar-submit-btn" onclick="addResource()">Add & Enrich</button></div>
+  </div>
+</div>
+
+<!-- Manual Evidence Modal (Optional supplement) -->
+<div class="modal-overlay" id="rate-resource-modal">
+  <div class="modal" style="width:580px">
+    <h3>🧪 Optional Manual Evidence: <span id="rr-name"></span></h3>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:14px">Auto-Experience đã đo tự động từ projects. Chỉ nhập thêm ở đây nếu bạn muốn bổ sung bằng chứng thực tế (Setup Time, LOC, Bugs).</p>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="form-group"><label>⏱️ Setup Time (phút)</label><input type="number" id="rr-setup" placeholder="Từ cài đặt đến chạy được"></div>
+      <div class="form-group"><label>📏 Integration LOC</label><input type="number" id="rr-loc" placeholder="Số dòng wrapper/config"></div>
+      <div class="form-group"><label>🐛 Bugs Hit (count)</label><input type="number" id="rr-bugs" placeholder="Số bugs/workaround gặp"></div>
+      <div class="form-group"><label>📖 Docs Lookup Ratio (0-1)</label><input type="number" step="0.1" min="0" max="1" id="rr-docs" placeholder="0=chỉ docs, 1=toàn Google"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="form-group"><label>✅ Would Use Again?</label><select id="rr-reuse"><option value="">— Chưa quyết —</option><option value="true">Có — sẽ dùng lại</option><option value="false">Không — tìm alternative</option></select></div>
+      <div class="form-group"><label>Verdict (override)</label><select id="rr-verdict"><option value="not_tested">⏳ Not tested</option><option value="essential">⭐ Essential</option><option value="effective">✅ Effective</option><option value="partial">🔶 Partial</option><option value="ineffective">❌ Ineffective</option><option value="replaced">🔄 Replaced</option></select></div>
+    </div>
+    <div class="form-group"><label>📝 Evidence Notes</label><input id="rr-notes" placeholder="Mô tả cụ thể trải nghiệm"></div>
+    <div class="form-group"><label>💡 Lessons Learned</label><input id="rr-lessons" placeholder="Key takeaway cho lần sau"></div>
+    <input type="hidden" id="rr-id">
+    <div class="modal-actions"><button class="btn" onclick="hideRateResource()">Cancel</button><button class="btn btn-primary" onclick="submitRating()">💾 Save Evidence</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+// ── Global State ──────────────────────────────────────────
+let projects=[],healthData=null,kbData=null,currentKBFilter='all';
+let storageData=null,storageGuardFilter='all',storageWdTab='zones';
+let resData=null,resFilter='all',resSearchQ='',resSort='score',compareList=[];
+let searchTimer=null;
+
+const TYPE_ICONS={'agent-skill':'🤖',framework:'🏗️',tool:'🔧',service:'☁️',template:'📋',reference:'📖'};
+const VERDICT_ICONS={essential:'⭐',effective:'✅',partial:'🔶',ineffective:'❌',replaced:'🔄',not_tested:'⏳'};
+const AUTO_LABELS={stars:'GitHub Stars',downloads:'npm Downloads/wk',freshness:'Freshness (Last Commit)',issues_health:'Issue Ratio Health',contributors:'Contributors',typescript:'Language / Typing',license:'License',release_frequency:'Release Frequency'};
+const AE_LABELS={usage_spread:'Projects Spread',import_depth:'Usage / Import Depth',longevity:'Git Longevity',stability:'Stability (No Churn/Fixes)',build_health:'Project Build Health',production_role:'Production Role'};
+
+const api=async(url,opts)=>{const r=await fetch(url,opts);return r.json()};
+const escapeHtml=s=>String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const fmtNum=n=>{if(n==null)return'—';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'K';return String(n)};
+const scoreColor=v=>v==null?'var(--muted)':v>=8?'var(--green)':v>=6?'var(--cyan)':v>=4?'var(--yellow)':'var(--red)';
+function toast(msg,color){const t=document.getElementById('toast');t.textContent=msg;t.style.borderColor=color||'var(--green)';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3800)}
+
+// ── Navigation ────────────────────────────────────────────
+function navigateTo(page){
+  document.querySelectorAll('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.page===page));
+  document.querySelectorAll('.section').forEach(s=>s.classList.toggle('active',s.id==='page-'+page));
+  if(page==='health'&&!healthData)loadHealth();
+  if(page==='storage')loadStorage(false);
+  if(page==='knowledge'&&!kbData)loadKB();
+  if(page==='chrome')loadChrome();
+  if(page==='resources')loadResources();
+  if(page==='releases')loadReleases();
+  if(page==='standards')loadStandards();
+}
+document.querySelectorAll('.nav-item[data-page]').forEach(el=>el.addEventListener('click',()=>navigateTo(el.dataset.page)));
+
+// ── Score Helper (strict 2-layer rules) ───────────────────
+function getScore(r){
+  const auto=r.auto_metrics&&r.auto_metrics.auto_score;
+  const ae=r.auto_experience&&r.auto_experience.experience_score;
+  const exp=r.experience&&r.experience.experience_score;
+  const hasExp=(ae!=null||exp!=null);
+  if(r.combined_score!=null&&auto!=null&&hasExp) return {val:r.combined_score,label:'Combined',icon:'🎯',autoOnly:false};
+  if(hasExp){
+    const val=r.combined_score!=null?r.combined_score:(ae!=null?ae:exp);
+    return {val,label:exp!=null?'Evidence':'Auto-Exp',icon:'🔬',autoOnly:false};
+  }
+  if(auto!=null) return {val:auto,label:'Auto only',icon:'⚡',autoOnly:true};
+  return {val:null,label:'Unscored',icon:'—',autoOnly:false};
+}
+
+function verdictBadgeClass(v){
+  if(v==='essential'||v==='effective')return'badge-active';
+  if(v==='partial')return'badge-paused';
+  if(v==='ineffective')return'badge-danger';
+  return'badge-archived';
+}
+
+// ── Dashboard ─────────────────────────────────────────────
+async function loadDashboard(){
+  const [projList, resResp, stSummary]=await Promise.all([
+    api('/api/projects'),
+    api('/api/resources?significant=all'),
+    api('/api/storage/summary').catch(()=>null)
+  ]);
+  projects=projList;
+  resData=resResp;
+  document.getElementById('nav-proj-count').textContent=projects.length;
+  document.getElementById('nav-res-count').textContent=resResp.meta.total;
+  if(stSummary) renderStorageBadgeAndStrip(stSummary);
+
+  const active=projects.filter(p=>p.status==='active');
+  const paused=projects.filter(p=>p.status==='paused');
+  const archived=projects.filter(p=>p.status==='archived');
+  const m=resResp.meta;
+  const w=m.watcher||{};
+
+  document.getElementById('summary-cards').innerHTML=`
+    <div class="card"><h3>Projects</h3><div class="big">${projects.length}</div><div class="label">${active.length} active · ${paused.length} paused · ${archived.length} archived</div></div>
+    <div class="card"><h3>Tracked Resources</h3><div class="big" style="color:var(--accent)">${m.total}</div><div class="label">${m.has_auto_experience||0} auto-measured · ${m.has_auto_score||0} GitHub enriched</div></div>
+    <div class="card"><h3>Essential / Effective</h3><div class="big" style="color:var(--green)">${(m.verdicts.essential||0)+(m.verdicts.effective||0)}</div><div class="label">⭐ ${m.verdicts.essential||0} essential · ✅ ${m.verdicts.effective||0} effective</div></div>
+    <div class="card"><h3>Auto-Watcher</h3><div class="big" style="color:${w.running?'var(--green)':'var(--yellow)'};font-size:24px;padding-top:4px">${w.running?'🟢 Live':'⏸ Off'}</div><div class="label">Auto-scans on change (every ${w.interval_seconds||60}s)</div></div>
+  `;
+
+  // Tech Stack Usage (REAL data from factory.yaml + scanned projects)
+  const techCount={};
+  projects.forEach(p=>(p.tech||[]).forEach(t=>{techCount[t]=(techCount[t]||0)+1}));
+  const maxTech=Math.max(1,...Object.values(techCount));
+  document.getElementById('tech-chart').innerHTML=Object.entries(techCount).sort((a,b)=>b[1]-a[1]).slice(0,9).map(([t,c])=>{
+    const pct=Math.round(c/maxTech*100);
+    return`<div class="bar-container"><div class="bar-label"><span>${escapeHtml(t)}</span><span style="color:var(--muted)">${c} project${c>1?'s':''}</span></div><div class="bar"><div class="bar-fill" style="width:${pct}%;background:var(--accent)"></div></div></div>`;
+  }).join('')||'<div style="color:var(--muted);font-size:13px">No tech stack data</div>';
+
+  // Status chart
+  const statusData=[
+    {label:'Active',count:active.length,color:'var(--green)'},
+    {label:'Paused',count:paused.length,color:'var(--yellow)'},
+    {label:'Archived',count:archived.length,color:'var(--purple)'}
+  ];
+  document.getElementById('status-chart').innerHTML=statusData.map(s=>{
+    const pct=Math.round(s.count/Math.max(1,projects.length)*100);
+    return`<div class="bar-container"><div class="bar-label"><span>${s.label}</span><span style="color:var(--muted)">${s.count} (${pct}%)</span></div><div class="bar"><div class="bar-fill" style="width:${pct}%;background:${s.color}"></div></div></div>`;
+  }).join('');
+
+  // Top Auto-Ranked Resources widget
+  const top8=resResp.resources.slice(0,8);
+  document.getElementById('top-resources-table').innerHTML=top8.map(res=>{
+    const sc=getScore(res);
+    const auto=res.auto_metrics&&res.auto_metrics.auto_score;
+    const ae=res.auto_experience||{};
+    const projs=(ae.projects_list||[]).slice(0,3).join(', ');
+    return`<tr class="clickable" onclick="openResourceFromDash('${res.id}')">
+      <td><strong>${escapeHtml(res.name)}</strong></td>
+      <td><span class="tag">${TYPE_ICONS[res.type]||''} ${res.type}</span></td>
+      <td style="text-align:center;font-weight:700;color:${scoreColor(sc.val)}">${sc.val!=null?sc.val+'/10':'—'} <span style="font-size:10px;font-weight:400;color:var(--muted)">${sc.label}</span></td>
+      <td style="text-align:center;color:${scoreColor(auto)}">${auto!=null?auto:'—'}</td>
+      <td style="text-align:center;color:${scoreColor(ae.experience_score)}">${ae.experience_score!=null?ae.experience_score:'—'}</td>
+      <td style="font-size:12px;color:var(--muted)">${projs||'—'}</td>
+      <td><span class="badge ${verdictBadgeClass(res.verdict)}">${VERDICT_ICONS[res.verdict]||''} ${res.verdict}</span></td>
+    </tr>`;
+  }).join('');
+
+  // Active table
+  document.getElementById('active-table').innerHTML=active.map(p=>`
+    <tr><td><strong>${escapeHtml(p.name)}</strong><br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
+    <td><span class="tag">${p.category||''}</span></td>
+    <td>${p.size||'?'}</td><td>${p.last_modified||'?'}</td>
+    <td>${p.has_project_os?'<span class="check-pass">✓ POS</span>':'<span class="check-fail">✗</span>'} ${p.has_git?'<span class="check-pass">✓ Git</span>':''} ${p.has_tests?'<span class="check-pass">✓ Tests</span>':''}</td></tr>
+  `).join('');
+
+  renderProjectsTable();
+}
+
+function openResourceFromDash(id){
+  navigateTo('resources');
+  setTimeout(()=>showResDetail(id),150);
+}
+
+function renderProjectsTable(filter='all'){
+  const filtered=filter==='all'?projects:projects.filter(p=>p.status===filter||p.category===filter);
+  const categories=[...new Set(projects.map(p=>p.category).filter(Boolean))];
+  document.getElementById('filter-buttons').innerHTML=`
+    <button class="btn btn-sm ${filter==='all'?'btn-primary':''}" onclick="renderProjectsTable('all')">All (${projects.length})</button>
+    <button class="btn btn-sm ${filter==='active'?'btn-primary':''}" onclick="renderProjectsTable('active')">🟢 Active</button>
+    <button class="btn btn-sm ${filter==='paused'?'btn-primary':''}" onclick="renderProjectsTable('paused')">🟡 Paused</button>
+    <button class="btn btn-sm ${filter==='archived'?'btn-primary':''}" onclick="renderProjectsTable('archived')">🟣 Archived</button>
+    ${categories.map(c=>`<button class="btn btn-sm ${filter===c?'btn-primary':''}" onclick="renderProjectsTable('${c}')">${c}</button>`).join('')}
+  `;
+  document.getElementById('projects-table').innerHTML=filtered.map(p=>`
+    <tr><td><strong>${escapeHtml(p.name)}</strong><br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
+    <td><span class="tag">${p.category||'—'}</span></td>
+    <td><span class="badge badge-${p.status}">${p.status}</span></td>
+    <td>${p.size||'?'}</td>
+    <td>${p.has_project_os?'<span class="check-pass">✓</span>':'<span class="check-fail">✗</span>'}</td>
+    <td style="color:var(--muted);font-size:12px">${p.last_modified||'?'}</td></tr>
+  `).join('');
+}
+
+// ── Resources ─────────────────────────────────────────────
+async function loadResources(){
+  const q=resSearchQ?'&q='+encodeURIComponent(resSearchQ):'';
+  resData=await api('/api/resources?significant=all&sort='+encodeURIComponent(resSort)+q);
+  document.getElementById('nav-res-count').textContent=resData.meta.total;
+  renderResources();
+}
+
+function onSearchInput(val){
+  resSearchQ=val;
+  clearTimeout(searchTimer);
+  searchTimer=setTimeout(loadResources,180);
+}
+function onSortChange(val){resSort=val;loadResources()}
+
+async function triggerRescan(){
+  const btn=document.getElementById('rescan-btn');
+  btn.disabled=true;btn.textContent='⏳ Scanning...';
+  try{
+    const result=await api('/api/resources/rescan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'full'})});
+    if(result.ok){
+      const si=result.scan_info||{};
+      toast(`✅ Full scan xong! ${si.projects_scanned||0} projects · ${si.deps_found||0} active resources`);
+      await loadResources();
+    } else toast('❌ Scan failed: '+(result.error||''),'var(--red)');
+  }catch(e){toast('❌ '+e,'var(--red)');}
+  finally{btn.disabled=false;btn.textContent='🔄 Re-scan Projects';}
+}
+
+async function triggerEnrich(singleId=''){
+  const btn=singleId?document.getElementById('detail-enrich-btn'):document.getElementById('enrich-btn');
+  const origText=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='⏳ Fetching GitHub/npm...';}
+  try{
+    const result=await api('/api/resources/enrich',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(singleId?{id:singleId}:{all:true})});
+    if(result.ok){
+      toast(singleId?`✅ Refreshed GitHub/npm metrics for ${singleId}`:'✅ All GitHub/npm/PyPI metrics enriched!');
+      await loadResources();
+      if(singleId)showResDetail(singleId);
+    } else toast('❌ Enrich failed: '+(result.error||''),'var(--red)');
+  }catch(e){toast('❌ '+e,'var(--red)');}
+  finally{if(btn){btn.disabled=false;btn.textContent=origText;}}
+}
+
+function renderResources(){
+  if(!resData)return;
+  const m=resData.meta;
+  const r=resData.resources;
+  const w=m.watcher||{};
+  const scan=m.last_scan||{};
+
+  // Watcher banner
+  document.getElementById('res-watcher-bar').innerHTML=`
+    <div><span class="live-dot" style="background:${w.running?'var(--green)':'var(--yellow)'}"></span>
+      <strong>Auto-Tracker ${w.running?'Active':'Inactive'}</strong> · tự động quét khi manifest/git thay đổi (read-only mỗi ${w.interval_seconds||60}s)
+      ${w.auto_scans_count?` · ${w.auto_scans_count} auto-runs`:''}
+    </div>
+    <div>
+      📡 Last scan: <strong>${scan.date||'—'}</strong> (${scan.projects_scanned||0} projects, ${scan.mode||'full'})
+      &nbsp;·&nbsp; ⚡ Last enrich: <strong>${m.last_enriched||'—'}</strong>
+    </div>
+  `;
+
+  // Summary cards
+  const scored=r.filter(x=>getScore(x).val!=null);
+  const avgScore=scored.length?(scored.reduce((s,x)=>s+getScore(x).val,0)/scored.length).toFixed(1):'—';
+  document.getElementById('res-summary').innerHTML=`
+    <div class="card"><h3>📦 Total Resources</h3><div class="big">${m.total}</div><div class="label">Skills · Tools · Frameworks · Services · Refs</div></div>
+    <div class="card"><h3>🔬 Auto-Tracked</h3><div class="big" style="color:var(--cyan)">${m.has_auto_experience||0}</div><div class="label">Measured from real projects & plugins</div></div>
+    <div class="card"><h3>⚡ GitHub/npm Enriched</h3><div class="big" style="color:var(--accent)">${m.has_auto_score||0}</div><div class="label">Live stars, freshness, releases</div></div>
+    <div class="card"><h3>🎯 Avg Score</h3><div class="big" style="color:${scoreColor(parseFloat(avgScore))}">${avgScore}</div><div class="label">${scored.length}/${m.filtered} shown have scores</div></div>
+  `;
+
+  // Quick-compare presets
+  const presets=resData.presets||[];
+  document.getElementById('res-presets').innerHTML=presets.length?
+    `<span style="font-size:11px;color:var(--muted);align-self:center">⚔️ Quick Compare:</span>`+
+    presets.map(p=>`<button class="btn btn-xs" onclick="quickCompare(${JSON.stringify(p.ids).replace(/"/g,'&quot;')})">${p.label}</button>`).join(''):'';
+
+  // Type + Verdict filter pills (accurate counts from current view!)
+  let fh=`<button class="btn btn-sm ${resFilter==='all'?'btn-primary':''}" onclick="filterRes('all')">All (${m.filtered})</button>`;
+  for(const[t,c]of Object.entries(m.types||{}).sort((a,b)=>b[1]-a[1])){
+    fh+=`<button class="btn btn-sm ${resFilter===t?'btn-primary':''}" onclick="filterRes('${t}')">${TYPE_ICONS[t]||''} ${t} (${c})</button>`;
+  }
+  fh+=`<span style="border-left:1px solid var(--border);height:20px;margin:0 4px"></span>`;
+  for(const[v,c]of Object.entries(m.verdicts||{}).sort((a,b)=>b[1]-a[1])){
+    if(c>0) fh+=`<button class="btn btn-sm ${resFilter===v?'btn-primary':''}" onclick="filterRes('${v}')">${VERDICT_ICONS[v]||''} ${v} (${c})</button>`;
+  }
+  if(compareList.length>0){
+    fh+=`<span style="border-left:1px solid var(--border);height:20px;margin:0 4px"></span>`;
+    fh+=`<button class="btn btn-sm btn-primary" onclick="showComparison()">⚔️ Compare (${compareList.length})</button>`;
+    fh+=`<button class="btn btn-sm" onclick="clearCompare()">✕ Clear</button>`;
+  }
+  document.getElementById('res-filters').innerHTML=fh;
+
+  const filtered=resFilter==='all'?r:r.filter(res=>res.type===resFilter||res.verdict===resFilter);
+
+  document.getElementById('res-list').innerHTML=`<div class="card"><div class="table-wrap"><table><thead><tr>
+    <th style="width:28px">☐</th>
+    <th>Resource</th>
+    <th>Type</th>
+    <th style="text-align:center">🎯 Score</th>
+    <th style="text-align:center">⚡ Auto (40%)</th>
+    <th style="text-align:center">🔬 Usage (60%)</th>
+    <th>Projects</th>
+    <th>Verdict</th>
+    <th></th>
+  </tr></thead><tbody>${filtered.map(res=>{
+    const sc=getScore(res);
+    const auto=res.auto_metrics&&res.auto_metrics.auto_score;
+    const amData=(res.auto_metrics&&res.auto_metrics.data)||{};
+    const ae=res.auto_experience||{};
+    const aeScore=ae.experience_score;
+    const spread=ae.usage_spread||0;
+    const projs=(ae.projects_list||[]).slice(0,2);
+    const moreProjs=spread>2?` +${spread-2}`:'';
+    const checked=compareList.includes(res.id)?'checked':'';
+    const starsStr=amData.stars?`⭐ ${fmtNum(amData.stars)}`:'';
+    const dlStr=amData.npm_weekly_downloads?`📥 ${fmtNum(amData.npm_weekly_downloads)}/wk`:'';
+    const subMeta=[starsStr,dlStr].filter(Boolean).join(' · ');
+
+    return`<tr>
+      <td><input type="checkbox" ${checked} onchange="toggleCompare('${res.id}',this.checked)"></td>
+      <td class="clickable" onclick="showResDetail('${res.id}')">
+        <strong>${escapeHtml(res.name)}</strong>
+        ${subMeta?`<span style="margin-left:6px;font-size:11px;color:var(--muted)">${subMeta}</span>`:''}
+        <br><span style="color:var(--muted);font-size:12px">${escapeHtml(res.description||'').slice(0,78)}</span>
+      </td>
+      <td><span class="tag">${TYPE_ICONS[res.type]||''} ${res.type}</span></td>
+      <td style="text-align:center">
+        <span style="font-size:15px;font-weight:700;color:${scoreColor(sc.val)}">${sc.val!=null?sc.val:'—'}</span><br>
+        <span style="font-size:10px;color:${sc.autoOnly?'var(--yellow)':'var(--muted)'}">${sc.icon} ${sc.label}</span>
+      </td>
+      <td style="text-align:center;font-weight:600;color:${scoreColor(auto)}">${auto!=null?auto+'/10':'—'}</td>
+      <td style="text-align:center;font-weight:600;color:${scoreColor(aeScore)}">
+        ${aeScore!=null?aeScore+'/10':'—'}
+        ${ae.total_imports?`<br><span style="font-size:10px;font-weight:400;color:var(--muted)">${ae.total_imports} refs/imp</span>`:''}
+      </td>
+      <td style="font-size:12px">
+        ${spread?projs.map(p=>`<span class="tag tag-muted">${escapeHtml(p)}</span>`).join('')+(moreProjs?`<span style="font-size:10px;color:var(--muted)">${moreProjs}</span>`:''):'<span style="color:var(--muted)">Chưa dùng</span>'}
+      </td>
+      <td>
+        <span class="badge ${verdictBadgeClass(res.verdict)}">${VERDICT_ICONS[res.verdict]||''} ${res.verdict}</span>
+        ${res.verdict_source==='trial'?'<div style="font-size:9px;color:var(--cyan);margin-top:2px">⚔️ trial</div>':''}
+      </td>
+      <td><button class="btn btn-xs" onclick="showResDetail('${res.id}')">Chi tiết</button></td>
+    </tr>`;
+  }).join('')||'<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px">Không tìm thấy resource phù hợp</td></tr>'}</tbody></table></div></div>`;
+}
+
+function filterRes(f){resFilter=f;renderResources()}
+function toggleCompare(id,checked){
+  if(checked&&!compareList.includes(id))compareList.push(id);
+  else compareList=compareList.filter(x=>x!==id);
+  renderResources();
+}
+function clearCompare(){compareList=[];renderResources()}
+function quickCompare(ids){compareList=[...ids];showComparison()}
+
+function setResViewMode(mode){
+  document.getElementById('res-list').style.display=mode==='list'?'':'none';
+  document.getElementById('res-summary').style.display=mode==='list'?'':'none';
+  document.getElementById('res-controls').style.display=mode==='list'?'':'none';
+  document.getElementById('res-detail').style.display=mode==='detail'?'':'none';
+  document.getElementById('res-compare').style.display=mode==='compare'?'':'none';
+}
+
+// ── Detail View ───────────────────────────────────────────
+function showResDetail(id){
+  const res=(resData&&resData.resources||[]).find(r=>r.id===id);
+  if(!res)return;
+  const sc=getScore(res);
+  const auto=res.auto_metrics||{};
+  const amData=auto.data||{};
+  const amBreak=auto.score_breakdown||{};
+  const ae=res.auto_experience||{};
+  const aeBreak=ae.score_breakdown||{};
+  const exp=res.experience||{};
+
+  const validAlts=(res.alternatives||[]).filter(aid=>resData.resources.some(x=>x.id===aid));
+
+  const usageHtml=(res.usage||[]).map(u=>`
+    <div class="release-item">
+      <div class="release-dot" style="background:${u.outcome==='essential'?'var(--green)':u.outcome==='effective'?'var(--accent)':'var(--yellow)'}"></div>
+      <div class="release-info">
+        <div class="release-date">${u.date||'—'} — <strong>${escapeHtml(u.project)}</strong></div>
+        <div class="release-desc">${escapeHtml(u.purpose||'')}</div>
+        ${u.notes?`<div style="font-size:12px;margin-top:3px;color:var(--muted)">📝 ${escapeHtml(u.notes)}</div>`:''}
+      </div>
+    </div>
+  `).join('')||'<div style="color:var(--muted);font-size:13px;padding:8px">Chưa phát hiện sử dụng trong project nào.</div>';
+
+  setResViewMode('detail');
+
+  document.getElementById('res-detail').innerHTML=`
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
+      <button class="btn btn-sm" onclick="setResViewMode('list')">← Back to Registry</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-sm" id="detail-enrich-btn" onclick="triggerEnrich('${res.id}')">⚡ Refresh GitHub/npm</button>
+        ${validAlts.length?`<button class="btn btn-sm btn-primary" onclick="quickCompare(['${res.id}',${validAlts.map(a=>"'"+a+"'").join(',')}])">⚔️ Compare with Alternatives (${validAlts.length})</button>`:''}
+        <button class="btn btn-sm" onclick="showRateResource('${res.id}')">🧪 Add Manual Evidence</button>
+      </div>
+    </div>
+
+    <div class="grid grid-2">
+      <!-- Left: Info + Combined Score -->
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
+            <div>
+              <span class="tag">${TYPE_ICONS[res.type]||''} ${res.type}</span>
+              <span class="badge ${verdictBadgeClass(res.verdict)}" style="margin-left:6px">${VERDICT_ICONS[res.verdict]||''} ${res.verdict}</span>
+              <h2 style="font-size:20px;margin-top:8px">${escapeHtml(res.name)}</h2>
+            </div>
+            <div style="text-align:right;flex-shrink:0">
+              <div style="font-size:32px;font-weight:700;color:${scoreColor(sc.val)};line-height:1">${sc.val!=null?sc.val:'—'}<span style="font-size:14px;color:var(--muted)">/10</span></div>
+              <div style="font-size:11px;color:${sc.autoOnly?'var(--yellow)':'var(--muted)'};margin-top:4px">${sc.icon} ${sc.label}</div>
+            </div>
+          </div>
+          <div style="margin:12px 0;font-size:13px;line-height:1.5;color:var(--text)">${escapeHtml(res.description||'')}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:4px;margin:8px 0">${(res.tags||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
+          <div style="font-size:12px;margin-top:12px;display:flex;flex-direction:column;gap:5px;color:var(--muted)">
+            <div>📎 <a href="${escapeHtml(res.url)}" target="_blank">${escapeHtml(res.url||'—')}</a></div>
+            <div>👤 Author: <strong style="color:var(--text)">${escapeHtml(res.author||'—')}</strong> · 💻 ${escapeHtml(res.language||'—')}</div>
+            <div>📥 Install: <code style="background:var(--bg);padding:2px 6px;border-radius:4px;color:var(--text)">${escapeHtml(res.install_method||'—')}</code></div>
+            ${validAlts.length?`<div>🔄 Alternatives: ${validAlts.map(a=>`<span class="tag">${a}</span>`).join(' ')}</div>`:''}
+          </div>
+          ${res.lessons?`<div style="margin-top:12px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--accent);border-radius:4px;font-size:12px"><strong>💡 Lessons:</strong> ${escapeHtml(res.lessons)}</div>`:''}
+          ${sc.autoOnly?`<div style="margin-top:12px;padding:10px 12px;background:rgba(210,153,34,.1);border:1px solid var(--yellow);border-radius:6px;font-size:12px;color:var(--yellow)">⚡ <strong>Auto only</strong> — Chưa phát hiện dùng thực tế trong project nào. Hệ thống không bao giờ bịa điểm Experience.</div>`:''}
+        </div>
+
+        <!-- Layer 2: Auto Experience -->
+        <div class="card">
+          <h3>🔬 Layer 2: Auto-Experience (60%) — ${ae.experience_score!=null?ae.experience_score+'/10':'Chưa có dữ liệu dùng'}</h3>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${ae.scanned_at?'Auto-scanned: '+ae.scanned_at:'Sẽ tự động cập nhật khi bạn cài/dùng trong bất kỳ project nào'}</div>
+          ${ae.experience_score!=null?`
+            <div class="meta-grid">
+              <div class="meta-box"><div class="k">Projects</div><div class="v">${ae.usage_spread||0}</div></div>
+              <div class="meta-box"><div class="k">Imports / Depth</div><div class="v">${ae.total_imports||0}</div></div>
+              <div class="meta-box"><div class="k">Longevity</div><div class="v">${ae.max_age_days?ae.max_age_days+'d':'—'}</div></div>
+              <div class="meta-box"><div class="k">Fix Commits</div><div class="v" style="color:${(ae.fix_commits||0)>3?'var(--yellow)':'var(--green)'}">${ae.fix_commits||0}</div></div>
+              <div class="meta-box"><div class="k">Build Health</div><div class="v">${Math.round((ae.build_health_rate||0)*100)}%</div></div>
+            </div>
+            ${(ae.removed_from||[]).length?`<div style="margin:8px 0;padding:8px;background:rgba(248,81,73,.12);border:1px solid var(--red);border-radius:6px;font-size:12px;color:var(--red)">⚠️ Đã từng bị gỡ bỏ khỏi: ${ae.removed_from.join(', ')}</div>`:''}
+            ${Object.entries(aeBreak).map(([k,v])=>`
+              <div class="bar-container">
+                <div class="bar-label"><span>${AE_LABELS[k]||k}</span><span style="color:var(--muted)">${v}/10</span></div>
+                <div class="bar"><div class="bar-fill" style="width:${Math.min(100,v*10)}%;background:${scoreColor(v)}"></div></div>
+              </div>
+            `).join('')}
+            <div style="margin-top:10px;font-size:12px">
+              <div style="margin-bottom:4px">📁 Projects: ${(ae.projects_list||[]).map(p=>`<span class="tag">${escapeHtml(p)}</span>`).join(' ')||'—'}</div>
+              <div style="color:var(--muted)">🏷️ Versions: ${(ae.versions_used||[]).join(', ')||'—'}</div>
+            </div>
+          `:'<div style="color:var(--muted);font-size:12px">Chưa phát hiện trong 15 projects hoặc plugins.</div>'}
+        </div>
+      </div>
+
+      <!-- Right: Layer 1 Auto Metrics + Manual Evidence -->
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <h3>⚡ Layer 1: Auto Metrics (40%) — ${auto.auto_score!=null?auto.auto_score+'/10':'Chưa fetch'}</h3>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${auto.fetched_at?'Fetched from GitHub/npm/PyPI: '+auto.fetched_at:'Click "⚡ Refresh GitHub/npm" ở góc trên để lấy dữ liệu'}</div>
+          ${amData.archived?`<div style="margin-bottom:10px;padding:8px;background:rgba(248,81,73,.12);border:1px solid var(--red);border-radius:6px;font-size:12px;color:var(--red)">⚠️ Repo đã bị ARCHIVED trên GitHub!</div>`:''}
+          ${auto.auto_score!=null?`
+            <div class="meta-grid">
+              <div class="meta-box"><div class="k">Stars</div><div class="v">⭐ ${fmtNum(amData.stars)}</div></div>
+              <div class="meta-box"><div class="k">Forks</div><div class="v">🍴 ${fmtNum(amData.forks)}</div></div>
+              <div class="meta-box"><div class="k">Contributors</div><div class="v">👥 ${fmtNum(amData.contributors)}</div></div>
+              <div class="meta-box"><div class="k">Last Commit</div><div class="v">${amData.last_commit?amData.last_commit.slice(0,10):'—'}</div></div>
+              <div class="meta-box"><div class="k">Releases/yr</div><div class="v">${amData.releases_per_year!=null?amData.releases_per_year:'—'}</div></div>
+              <div class="meta-box"><div class="k">npm / week</div><div class="v">${fmtNum(amData.npm_weekly_downloads)}</div></div>
+              <div class="meta-box"><div class="k">License</div><div class="v">${amData.license||'—'}</div></div>
+            </div>
+            ${Object.entries(amBreak).map(([k,v])=>`
+              <div class="bar-container">
+                <div class="bar-label"><span>${AUTO_LABELS[k]||k}</span><span style="color:var(--muted)">${v}/10</span></div>
+                <div class="bar"><div class="bar-fill" style="width:${Math.min(100,v*10)}%;background:${scoreColor(v)}"></div></div>
+              </div>
+            `).join('')}
+          `:'<div style="color:var(--muted);font-size:12px">Chưa có dữ liệu GitHub/npm (click "⚡ Refresh GitHub/npm" phía trên).</div>'}
+        </div>
+
+        <div class="card">
+          <h3>🧪 Optional Manual Evidence — ${exp.experience_score!=null?exp.experience_score+'/10':'None'}</h3>
+          ${exp.experience_score!=null?`
+            <div class="meta-grid">
+              <div class="meta-box"><div class="k">Setup Time</div><div class="v">${exp.setup_time_minutes!=null?exp.setup_time_minutes+'m':'—'}</div></div>
+              <div class="meta-box"><div class="k">Integration LOC</div><div class="v">${exp.integration_loc!=null?exp.integration_loc:'—'}</div></div>
+              <div class="meta-box"><div class="k">Bugs Hit</div><div class="v">${exp.bugs_hit!=null?exp.bugs_hit:'—'}</div></div>
+              <div class="meta-box"><div class="k">Docs Ratio</div><div class="v">${exp.docs_lookup_ratio!=null?exp.docs_lookup_ratio:'—'}</div></div>
+              <div class="meta-box"><div class="k">Reuse?</div><div class="v">${exp.would_use_again===true?'✅ Yes':exp.would_use_again===false?'❌ No':'—'}</div></div>
+            </div>
+            ${exp.evidence_notes?`<div style="margin-top:8px;padding:8px;background:var(--bg);border-radius:4px;font-size:12px">📝 ${escapeHtml(exp.evidence_notes)}</div>`:''}
+          `:`<div style="color:var(--muted);font-size:12px">Không bắt buộc — hệ thống đã chấm tự động. Dùng nút "🧪 Add Manual Evidence" nếu muốn bổ sung số đo thực tế.</div>`}
+        </div>
+      </div>
+    </div>
+
+    <div class="card"><h3>📊 Usage & Footprint History (${(res.usage||[]).length})</h3>${usageHtml}</div>
+  `;
+}
+
+// ── Head-to-Head Comparison View ──────────────────────────
+async function showComparison(){
+  if(compareList.length<2){toast('Chọn ít nhất 2 resources để so sánh','var(--yellow)');return;}
+  const data=await api('/api/resources/compare?ids='+encodeURIComponent(compareList.join(',')));
+  const resources=data.resources||[];
+  const trials=data.trials||[];
+  if(resources.length<2){toast('Cần ít nhất 2 resources tồn tại để so sánh','var(--yellow)');return;}
+
+  setResViewMode('compare');
+
+  // Helper to highlight winning cells per row
+  const rowSpec=[
+    {label:'🎯 Combined / Best Score', higher:true, val:r=>getScore(r).val, fmt:(v,r)=>v!=null?`${v}/10 (${getScore(r).label})`:'—'},
+    {label:'⚡ Layer 1: Auto Score', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.auto_score, fmt:v=>v!=null?v+'/10':'—'},
+    {label:'⭐ GitHub Stars', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.stars, fmt:v=>v!=null?fmtNum(v):'—'},
+    {label:'👥 Contributors', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.contributors, fmt:v=>v!=null?fmtNum(v):'—'},
+    {label:'📦 Releases / yr', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.releases_per_year, fmt:v=>v!=null?v:'—'},
+    {label:'📥 npm Downloads / wk', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.npm_weekly_downloads, fmt:v=>v!=null?fmtNum(v):'—'},
+    {label:'🔬 Layer 2: Auto-Experience', higher:true, val:r=>r.auto_experience&&r.auto_experience.experience_score, fmt:v=>v!=null?v+'/10':'—'},
+    {label:'📁 Projects Used', higher:true, val:r=>r.auto_experience&&r.auto_experience.usage_spread, fmt:v=>v!=null?v:'0'},
+    {label:'📥 Imports / Usage Depth', higher:true, val:r=>r.auto_experience&&r.auto_experience.total_imports, fmt:v=>v!=null?v:'0'},
+    {label:'⏳ Longevity (days)', higher:true, val:r=>r.auto_experience&&r.auto_experience.max_age_days||null, fmt:v=>v!=null?v+'d':'—'},
+    {label:'🐛 Fix Commits (lower=better)', higher:false, val:r=>r.auto_experience&&r.auto_experience.usage_spread?r.auto_experience.fix_commits:null, fmt:v=>v!=null?v:'—'},
+    {label:'🏗️ Build Health', higher:true, val:r=>r.auto_experience&&r.auto_experience.usage_spread?Math.round((r.auto_experience.build_health_rate||0)*100):null, fmt:v=>v!=null?v+'%':'—'},
+  ];
+
+  const winCounts={};
+  resources.forEach(r=>winCounts[r.id]=0);
+
+  const rowsHtml=rowSpec.map(row=>{
+    const vals=resources.map(r=>row.val(r));
+    const nums=vals.filter(v=>v!=null&&!isNaN(v));
+    const best=nums.length>=2?(row.higher?Math.max(...nums):Math.min(...nums)):null;
+    const allEqual=nums.length>=2&&nums.every(v=>v===best);
+    return`<tr>
+      <td><strong>${row.label}</strong></td>
+      ${resources.map((r,idx)=>{
+        const v=vals[idx];
+        const isWin=(best!=null&&!allEqual&&v===best);
+        if(isWin)winCounts[r.id]++;
+        return`<td style="text-align:center" class="${isWin?'win-cell':''}">${row.fmt(v,r)}${isWin?' ✓':''}</td>`;
+      }).join('')}
+    </tr>`;
+  }).join('');
+
+  // Recommendation banner based on Decision Framework
+  const ranked=resources.slice().sort((a,b)=>(winCounts[b.id]-winCounts[a.id])||((getScore(b).val||0)-(getScore(a).val||0)));
+  const top=ranked[0], second=ranked[1];
+  const anyUntested=resources.some(r=>!(r.auto_experience&&r.auto_experience.usage_spread));
+  const gap=winCounts[top.id]-winCounts[second.id];
+  const recText=gap>=3&&!anyUntested
+    ? `🏆 <strong>Clear Winner: ${escapeHtml(top.name)}</strong> (thắng ${winCounts[top.id]} chỉ số vs ${winCounts[second.id]} của ${escapeHtml(second.name)}).`
+    : anyUntested
+      ? `🧪 <strong>Cần chạy Trial Protocol:</strong> Một số lựa chọn mới chỉ có ⚡ Auto Metrics (chưa dùng trong project nào). Hãy test cùng 1 task chuẩn rồi lưu Winner bên dưới.`
+      : `⚖️ <strong>Sát nút (${winCounts[top.id]} vs ${winCounts[second.id]}):</strong> Chạy Trial Protocol đo Setup Time, Task LOC, Issues Hit và Build Time để chốt Winner.`;
+
+  document.getElementById('res-compare').innerHTML=`
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <button class="btn btn-sm" onclick="setResViewMode('list')">← Back to Registry</button>
+      <button class="btn btn-sm" onclick="clearCompare();setResViewMode('list')">✕ Clear Selection</button>
+    </div>
+
+    <div class="status-banner" style="border-color:var(--accent);color:var(--text);margin-bottom:16px">
+      <div>${recText}</div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <h3>⚔️ Head-to-Head Matrix (${resources.length} contenders)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Metric</th>
+            ${resources.map(r=>`<th style="text-align:center">${escapeHtml(r.name)}<br><span style="font-weight:400;color:var(--cyan)">${winCounts[r.id]} wins</span></th>`).join('')}
+          </tr></thead>
+          <tbody>
+            <tr>
+              <td><strong>Verdict</strong></td>
+              ${resources.map(r=>`<td style="text-align:center"><span class="badge ${verdictBadgeClass(r.verdict)}">${VERDICT_ICONS[r.verdict]||''} ${r.verdict}</span></td>`).join('')}
+            </tr>
+            <tr>
+              <td><strong>📅 Last Commit</strong></td>
+              ${resources.map(r=>`<td style="text-align:center;font-size:12px">${r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.last_commit?r.auto_metrics.data.last_commit.slice(0,10):'—'}</td>`).join('')}
+            </tr>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    ${trials.length?`<div class="card" style="margin-bottom:16px"><h3>📋 Past Head-to-Head Trials (${trials.length})</h3>${trials.map(t=>`
+      <div class="release-item"><div class="release-dot" style="background:var(--accent)"></div><div class="release-info">
+        <div class="release-date">${t.date} — <strong>${escapeHtml(t.task)}</strong></div>
+        <div class="release-desc">🏆 Winner: <strong style="color:var(--green)">${escapeHtml(t.winner_id||'—')}</strong> ${t.notes?'· '+escapeHtml(t.notes):''}</div>
+      </div></div>
+    `).join('')}</div>`:''}
+
+    <div class="card">
+      <h3>🏆 Record Trial Protocol Result (auto-sets Winner → ⭐ Essential, Losers → 🔄 Replaced)</h3>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+        <div class="form-group"><label>Standard Task / Scenario *</label><input id="trial-task" placeholder="VD: Tạo popup extension / Crawl Cloudflare site / Review PR"></div>
+        <div class="form-group"><label>Winner *</label><select id="trial-winner"><option value="">— Chọn Winner —</option>${resources.map(r=>`<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('')}</select></div>
+      </div>
+      <div class="form-group"><label>Evidence Notes (Setup min · Task LOC · Issues · Build sec)</label><input id="trial-notes" placeholder="VD: Winner setup 3m, 45 LOC, 0 bugs vs đối thủ 12m, 2 bugs"></div>
+      <div style="text-align:right"><button class="btn btn-primary" onclick="submitTrial()">💾 Save Trial & Update Verdicts</button></div>
+    </div>
+  `;
+}
+
+async function submitTrial(){
+  const task=document.getElementById('trial-task').value.trim();
+  const winner=document.getElementById('trial-winner').value;
+  const notes=document.getElementById('trial-notes').value.trim();
+  if(!task||!winner){toast('Nhập Task và chọn Winner','var(--red)');return;}
+  const contenders=compareList.map(id=>({id}));
+  const data=await api('/api/resources/trial',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task,contenders,winner_id:winner,notes})});
+  if(data.ok){
+    toast('✅ Trial saved! Winner → ⭐ essential, losers → 🔄 replaced');
+    await loadResources();
+    showComparison();
+  } else toast('❌ '+data.error,'var(--red)');
+}
+
+// ── Add / Rate Modals ─────────────────────────────────────
+function showAddResource(){document.getElementById('add-resource-modal').classList.add('show')}
+function hideAddResource(){document.getElementById('add-resource-modal').classList.remove('show')}
+async function addResource(){
+  const name=document.getElementById('ar-name').value.trim();
+  const url=document.getElementById('ar-url').value.trim();
+  if(!name||!url){toast('Name and URL are required','var(--red)');return}
+  const btn=document.getElementById('ar-submit-btn');
+  btn.disabled=true;btn.textContent='⏳ Adding & Enriching...';
+  try{
+    const tags=document.getElementById('ar-tags').value.split(',').map(t=>t.trim()).filter(Boolean);
+    const data=await api('/api/resources/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      name,url,
+      type:document.getElementById('ar-type').value,
+      description:document.getElementById('ar-desc').value.trim(),
+      tags,
+      install_method:document.getElementById('ar-install').value.trim(),
+      auto_enrich:document.getElementById('ar-auto-enrich').checked,
+    })});
+    if(data.ok){
+      const sc=data.resource&&data.resource.auto_metrics&&data.resource.auto_metrics.auto_score;
+      toast(`✅ Added ${name}`+(sc!=null?` (⚡ Auto Score: ${sc}/10)`:''));
+      hideAddResource();
+      document.getElementById('ar-name').value='';document.getElementById('ar-url').value='';document.getElementById('ar-desc').value='';
+      await loadResources();
+    } else toast('❌ '+data.error,'var(--red)');
+  }finally{btn.disabled=false;btn.textContent='Add & Enrich';}
+}
+
+function showRateResource(id){
+  const res=(resData&&resData.resources||[]).find(r=>r.id===id);
+  if(!res)return;
+  document.getElementById('rr-name').textContent=res.name;
+  document.getElementById('rr-id').value=id;
+  const exp=res.experience||{};
+  document.getElementById('rr-setup').value=exp.setup_time_minutes??'';
+  document.getElementById('rr-loc').value=exp.integration_loc??'';
+  document.getElementById('rr-bugs').value=exp.bugs_hit??'';
+  document.getElementById('rr-docs').value=exp.docs_lookup_ratio??'';
+  document.getElementById('rr-reuse').value=exp.would_use_again!=null?String(exp.would_use_again):'';
+  document.getElementById('rr-verdict').value=res.verdict||'not_tested';
+  document.getElementById('rr-notes').value=exp.evidence_notes||'';
+  document.getElementById('rr-lessons').value=res.lessons||'';
+  document.getElementById('rate-resource-modal').classList.add('show');
+}
+function hideRateResource(){document.getElementById('rate-resource-modal').classList.remove('show')}
+async function submitRating(){
+  const id=document.getElementById('rr-id').value;
+  const setup=document.getElementById('rr-setup').value;
+  const loc=document.getElementById('rr-loc').value;
+  const bugs=document.getElementById('rr-bugs').value;
+  const docs=document.getElementById('rr-docs').value;
+  const reuse=document.getElementById('rr-reuse').value;
+  const data=await api('/api/resources/rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    id,
+    experience:{
+      setup_time_minutes:setup!==''?parseInt(setup):null,
+      integration_loc:loc!==''?parseInt(loc):null,
+      bugs_hit:bugs!==''?parseInt(bugs):null,
+      docs_lookup_ratio:docs!==''?parseFloat(docs):null,
+      would_use_again:reuse?reuse==='true':null,
+      evidence_notes:document.getElementById('rr-notes').value.trim(),
+    },
+    verdict:document.getElementById('rr-verdict').value,
+    lessons:document.getElementById('rr-lessons').value.trim(),
+  })});
+  if(data.ok){
+    toast('✅ Saved evidence!');
+    hideRateResource();
+    await loadResources();
+    showResDetail(id);
+  } else toast('❌ '+data.error,'var(--red)');
+}
+
+// ── Storage Guard ─────────────────────────────────────────
+function volColor(status){
+  return status==='critical'?'var(--red)':status==='warn'?'var(--yellow)':'var(--green)';
+}
+function fmtGbOrTb(gb){
+  if(gb==null)return'—';
+  return gb>=1000?(gb/1024).toFixed(2)+' TiB':gb+' GiB';
+}
+
+function renderStorageBadgeAndStrip(summary){
+  const vols=summary.volumes||{};
+  const intV=vols.internal||{};
+  const wdV=vols.wd_black||{};
+  const gs=(summary.guard&&summary.guard.summary)||{};
+  const badge=document.getElementById('nav-storage-badge');
+  if(badge){
+    if(gs.leaks_count>0){
+      badge.textContent=`🚨 ${gs.leaks_count}`;
+      badge.style.background='rgba(248,81,73,.2)';
+      badge.style.color='var(--red)';
+    } else if(!wdV.mounted){
+      badge.textContent='UNMOUNT';
+      badge.style.background='rgba(248,81,73,.2)';
+      badge.style.color='var(--red)';
+    } else {
+      badge.textContent=`${Math.round(intV.avail_gb||0)}G`;
+      badge.style.background='rgba(63,185,80,.15)';
+      badge.style.color=volColor(intV.status);
+    }
+  }
+
+  const strip=document.getElementById('dash-storage-strip');
+  if(!strip)return;
+  strip.style.display='flex';
+  const guardBadge=gs.leaks_count>0
+    ?`<span class="badge badge-danger">🚨 ${gs.leaks_count} leak${gs.leaks_count>1?'s':''}</span>`
+    :`<span class="badge badge-active">🛡️ 0 leaks · ${gs.passed||0}/${gs.total||0}</span>`;
+  strip.innerHTML=`
+    <div style="min-width:170px">
+      <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;font-weight:600">💾 Storage Guard</div>
+      <div style="margin-top:6px">${guardBadge}</div>
+    </div>
+    <div class="storage-strip-col">
+      <div class="bar-label"><span><strong>Internal SSD</strong> (/)</span><span style="color:${volColor(intV.status)};font-weight:600">${intV.avail_gb??'—'} GiB trống / ${intV.total_gb??'—'} GiB</span></div>
+      <div class="bar"><div class="bar-fill" style="width:${Math.min(100,intV.used_pct||0)}%;background:${volColor(intV.status)}"></div></div>
+    </div>
+    <div class="storage-strip-col">
+      <div class="bar-label"><span><strong>WD_BLACK</strong> ${wdV.mounted?'(APFS Case-sensitive)':'(NOT MOUNTED)'}</span><span style="color:${volColor(wdV.status)};font-weight:600">${fmtGbOrTb(wdV.avail_gb)} trống / ${fmtGbOrTb(wdV.total_gb)}</span></div>
+      <div class="bar"><div class="bar-fill" style="width:${Math.min(100,wdV.used_pct||0)}%;background:var(--accent)"></div></div>
+    </div>
+    <div><button class="btn btn-xs" onclick="event.stopPropagation();navigateTo('storage')">Details →</button></div>
+  `;
+}
+
+async function loadStorage(forceRefresh=false){
+  const btn=document.getElementById('storage-refresh-btn');
+  if(btn){btn.disabled=true;btn.textContent='⏳ Scanning...';}
+  if(!storageData){
+    document.getElementById('storage-banner').innerHTML='<div style="display:flex;align-items:center;gap:8px"><span class="spinner"></span> Đang quét dung lượng ổ đĩa, symlinks và package managers...</div>';
+  }
+  try{
+    storageData=forceRefresh
+      ?await api('/api/storage/refresh',{method:'POST'})
+      :await api('/api/storage');
+    renderStorageBadgeAndStrip(storageData);
+    renderStoragePage();
+    if(forceRefresh)toast('✅ Storage Guard scan updated!');
+  }catch(e){
+    toast('❌ Storage scan failed: '+e,'var(--red)');
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='↻ Refresh Scan';}
+  }
+}
+
+function setStorageGuardFilter(f){storageGuardFilter=f;renderStorageGuardTable()}
+function setWdTab(tab,btn){
+  storageWdTab=tab;
+  document.querySelectorAll('#storage-wd-tabs .btn-xs').forEach(b=>b.classList.remove('btn-primary'));
+  if(btn)btn.classList.add('btn-primary');
+  renderWdAllocation();
+}
+
+function renderStoragePage(){
+  if(!storageData)return;
+  const vols=storageData.volumes||{};
+  const intV=vols.internal||{};
+  const wdV=vols.wd_black||{};
+  const gs=(storageData.guard&&storageData.guard.summary)||{};
+  const exc=storageData.internal_exception||{};
+
+  const overallColor=gs.leaks_count>0?'var(--red)':gs.warnings>0?'var(--yellow)':'var(--green)';
+  const overallText=gs.leaks_count>0
+    ?`🚨 ${gs.leaks_count} rò rỉ phát hiện trên ổ trong!`
+    :`🛡️ WD_BLACK Guard Active — 0 rò rỉ (${gs.passed}/${gs.total} passed)`;
+
+  document.getElementById('storage-banner').innerHTML=`
+    <div>
+      <span class="live-dot" style="background:${overallColor};box-shadow:0 0 6px ${overallColor}"></span>
+      <strong style="color:var(--text)">${overallText}</strong>
+      &nbsp;·&nbsp; Ngoại lệ duy nhất ổ trong: <code class="mono">${escapeHtml(exc.path||'~/System')}</code> (${escapeHtml(exc.size_human||'—')}, launchd)
+    </div>
+    <div>
+      📡 Scanned: <strong>${storageData.scanned_at||'—'}</strong> ${storageData.cached?'<span class="tag tag-muted">cached</span>':'<span class="badge badge-active">live</span>'}
+    </div>
+  `;
+
+  // Volume cards
+  document.getElementById('storage-volumes').innerHTML=`
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
+        <div>
+          <h3 style="margin-bottom:4px">💻 Internal SSD (/)</h3>
+          <div style="font-size:11px;color:var(--muted)">${escapeHtml(intV.device||'')} · ${escapeHtml(intV.filesystem||'APFS')} · Ngưỡng cảnh báo &lt; ${intV.threshold_gb||20} GiB</div>
+        </div>
+        <span class="badge ${intV.status==='ok'?'badge-active':intV.status==='warn'?'badge-paused':'badge-danger'}">${intV.status==='ok'?'Healthy':intV.status==='warn'?'Watch':'CRITICAL'}</span>
+      </div>
+      <div style="display:flex;align-items:baseline;gap:10px;margin:8px 0">
+        <div class="big" style="color:${volColor(intV.status)}">${intV.avail_gb??'—'} GiB</div>
+        <div style="font-size:13px;color:var(--muted)">trống / ${intV.total_gb??'—'} GiB tổng</div>
+      </div>
+      <div class="bar-lg"><div class="bar-fill" style="width:${Math.min(100,intV.used_pct||0)}%;background:${volColor(intV.status)}"></div></div>
+      <div class="bar-label" style="margin-top:6px;margin-bottom:0">
+        <span>Đã dùng ~${intV.used_gb??'—'} GiB (${intV.used_pct??0}%)</span>
+        <span style="color:var(--muted)">Bảo vệ chặt: không cài thư viện vào đây</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
+        <div>
+          <h3 style="margin-bottom:4px">⚡ WD_BLACK External SSD (/Volumes/WD_BLACK)</h3>
+          <div style="font-size:11px;color:var(--muted)">${escapeHtml(wdV.device||'')} · <strong style="color:var(--cyan)">${escapeHtml(wdV.filesystem||'APFS (Case-sensitive)')}</strong> · Ngưỡng &lt; ${wdV.threshold_gb||200} GiB</div>
+        </div>
+        <span class="badge ${wdV.mounted?(wdV.status==='ok'?'badge-active':'badge-paused'):'badge-danger'}">${wdV.mounted?'Mounted':'NOT MOUNTED'}</span>
+      </div>
+      <div style="display:flex;align-items:baseline;gap:10px;margin:8px 0">
+        <div class="big" style="color:var(--accent)">${fmtGbOrTb(wdV.avail_gb)}</div>
+        <div style="font-size:13px;color:var(--muted)">trống / ${fmtGbOrTb(wdV.total_gb)} tổng</div>
+      </div>
+      <div class="bar-lg"><div class="bar-fill" style="width:${Math.min(100,wdV.used_pct||0)}%;background:var(--accent)"></div></div>
+      <div class="bar-label" style="margin-top:6px;margin-bottom:0">
+        <span>Đã dùng ${wdV.used_gb??'—'} GiB (${wdV.used_pct??0}%)</span>
+        <span style="color:var(--cyan)">Đích duy nhất cho mọi dự án, cache & libs</span>
+      </div>
+    </div>
+  `;
+
+  renderStorageGuardTable();
+  renderWdAllocation();
+  renderInternalHeavy();
+  renderStorageHistory();
+}
+
+function renderStorageGuardTable(){
+  const guard=(storageData&&storageData.guard)||{};
+  const tools=(guard.tools||[]).map(t=>({...t,kind:'tool',target:t.value}));
+  const links=(guard.symlinks||[]).map(s=>({...s,kind:'symlink'}));
+  const all=[...tools,...links];
+  const issues=all.filter(x=>x.status==='leak'||x.status==='warn');
+
+  document.getElementById('storage-guard-filters').innerHTML=`
+    <button class="btn btn-xs ${storageGuardFilter==='all'?'btn-primary':''}" onclick="setStorageGuardFilter('all')">All (${all.length})</button>
+    <button class="btn btn-xs ${storageGuardFilter==='tool'?'btn-primary':''}" onclick="setStorageGuardFilter('tool')">🔧 Tools (${tools.length})</button>
+    <button class="btn btn-xs ${storageGuardFilter==='symlink'?'btn-primary':''}" onclick="setStorageGuardFilter('symlink')">🔗 Symlinks (${links.length})</button>
+    <button class="btn btn-xs ${storageGuardFilter==='issues'?'btn-primary':''}" onclick="setStorageGuardFilter('issues')">${issues.length?'🚨':'✓'} Issues (${issues.length})</button>
+  `;
+
+  const shown=storageGuardFilter==='all'?all
+    :storageGuardFilter==='issues'?issues
+    :all.filter(x=>x.kind===storageGuardFilter);
+
+  document.getElementById('storage-guard-table').innerHTML=shown.map(item=>{
+    const stBadge=item.status==='ok'
+      ?'<span class="badge badge-active">✓ WD_BLACK</span>'
+      :item.status==='warn'
+        ?'<span class="badge badge-paused">⚠ Legacy case</span>'
+        :item.status==='missing'
+          ?'<span class="badge badge-archived">○ Unused</span>'
+          :`<span class="badge badge-danger">🚨 LEAK${item.size_human?' ('+item.size_human+')':''}</span>`;
+    return`<tr>
+      <td><strong>${escapeHtml(item.name)}</strong><br><span class="mono" style="font-size:10.5px">${escapeHtml(item.kind==='tool'?(item.source||''):(item.path||''))}</span></td>
+      <td>${stBadge}</td>
+      <td class="path-cell mono" title="${escapeHtml(item.target||'')}">${escapeHtml(item.target||'—')}</td>
+    </tr>`;
+  }).join('')||'<tr><td colspan="3" style="text-align:center;color:var(--muted);padding:20px">Không có mục nào trong bộ lọc này</td></tr>';
+}
+
+function renderWdAllocation(){
+  const bd=(storageData&&storageData.wd_black_breakdown)||{};
+  const items=storageWdTab==='zones'?(bd.zones||[]):(bd.details||[]);
+  const maxKb=Math.max(1,...items.map(x=>x.size_kb||0));
+  const colorMap={workspace:'var(--accent)',offloaded:'var(--purple)',cache:'var(--cyan)',env:'var(--green)',pkg:'var(--orange)',browser:'var(--yellow)',docker:'var(--accent)',Cache:'var(--cyan)',Env:'var(--green)'};
+  document.getElementById('storage-wd-bars').innerHTML=items.map(it=>{
+    const pct=Math.max(2,Math.round((it.size_kb||0)/maxKb*100));
+    const col=colorMap[it.category||it.group]||'var(--accent)';
+    const badge=it.group?`<span class="tag tag-muted" style="margin-right:6px">${it.group}</span>`:'';
+    return`<div class="bar-container" title="${escapeHtml(it.path||'')}">
+      <div class="bar-label"><span>${badge}<strong>${escapeHtml(it.name)}</strong></span><span class="mono" style="color:var(--text)">${escapeHtml(it.size_human)}</span></div>
+      <div class="bar"><div class="bar-fill" style="width:${pct}%;background:${col}"></div></div>
+    </div>`;
+  }).join('')||'<div style="color:var(--muted);font-size:13px">No WD_BLACK data</div>';
+}
+
+function renderInternalHeavy(){
+  const items=(storageData&&storageData.internal_heavy)||[];
+  const totalKb=items.reduce((s,x)=>s+(x.size_kb||0),0);
+  const maxKb=Math.max(1,...items.map(x=>x.size_kb||0));
+  document.getElementById('storage-watchlist-total').textContent=`${items.length} mục lớn · tổng ~${(totalKb/1024/1024).toFixed(1)} GiB (chủ yếu app desktop & Xcode)`;
+
+  document.getElementById('storage-heavy-table').innerHTML=items.map(it=>{
+    const pct=Math.max(4,Math.round((it.size_kb||0)/maxKb*100));
+    const barCol=it.size_kb>=5*1024*1024?'var(--red)':it.size_kb>=1.5*1024*1024?'var(--yellow)':'var(--accent)';
+    return`<tr>
+      <td><strong>${escapeHtml(it.name)}</strong></td>
+      <td><span class="tag tag-muted">${escapeHtml(it.category)}</span></td>
+      <td>
+        <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px"><strong style="color:${barCol}">${escapeHtml(it.size_human)}</strong></div>
+        <div class="bar"><div class="bar-fill" style="width:${pct}%;background:${barCol}"></div></div>
+      </td>
+      <td class="path-cell mono" title="${escapeHtml(it.path)}">${escapeHtml(it.path)}</td>
+      <td style="font-size:12px;color:var(--muted)">${escapeHtml(it.note||'—')}</td>
+    </tr>`;
+  }).join('')||'<tr><td colspan="5" style="text-align:center;color:var(--green);padding:20px">✓ Không có thư mục nào > 150 MiB trên ổ trong</td></tr>';
+}
+
+function renderStorageHistory(){
+  const hist=(storageData&&storageData.history)||[];
+  if(!hist.length){
+    document.getElementById('storage-history').innerHTML='<div style="color:var(--muted);font-size:13px">Chưa có lịch sử ghi nhận.</div>';
+    return;
+  }
+  const recent=hist.slice().reverse().slice(0,12);
+  document.getElementById('storage-history').innerHTML=`
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Timestamp</th><th>Internal SSD Free</th><th>Internal Used %</th><th>WD_BLACK Used</th><th>WD_BLACK Free</th><th>Guard Score</th><th>Leaks</th></tr></thead>
+        <tbody>${recent.map(h=>`<tr>
+          <td class="mono">${escapeHtml(h.timestamp)}</td>
+          <td style="font-weight:600;color:${h.internal_avail_gb<20?'var(--red)':h.internal_avail_gb<50?'var(--yellow)':'var(--green)'}">${h.internal_avail_gb} GiB</td>
+          <td>${h.internal_used_pct}%</td>
+          <td>${h.wd_used_gb} GiB</td>
+          <td style="color:var(--accent)">${fmtGbOrTb(h.wd_avail_gb)}</td>
+          <td>${h.passed}/${h.total}</td>
+          <td>${h.leaks_count===0?'<span class="badge badge-active">0</span>':`<span class="badge badge-danger">${h.leaks_count}</span>`}</td>
+        </tr>`).join('')}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function viewStorageDoc(which){
+  const path=which==='rules'
+    ?(storageData&&storageData.agent_rules_doc)||'/Volumes/WD_BLACK/Documents/SoftwareFactory/AGENTS.md'
+    :(storageData&&storageData.standard_doc)||'/Volumes/WD_BLACK/Documents/SoftwareFactory/standards/storage-and-resources.md';
+  document.getElementById('storage-main').style.display='none';
+  document.getElementById('storage-doc-container').style.display='';
+  document.getElementById('storage-doc-viewer').textContent='Loading...';
+  const data=await api('/api/read-file?path='+encodeURIComponent(path));
+  document.getElementById('storage-doc-viewer').textContent=data.ok?data.content:'Error: '+data.error;
+}
+function closeStorageDoc(){
+  document.getElementById('storage-doc-container').style.display='none';
+  document.getElementById('storage-main').style.display='';
+}
+
+// ── Health, KB, Chrome, Releases, Standards, New Project ──
+async function loadHealth(){
+  document.getElementById('health-checks').innerHTML='<div class="loading"><div class="spinner"></div> Running checks...</div>';
+  healthData=await api('/api/health');
+  document.getElementById('health-summary').innerHTML=`
+    <div class="card"><h3>Score</h3><div class="big" style="color:${healthData.passed===healthData.total?'var(--green)':'var(--yellow)'}">${healthData.passed}/${healthData.total}</div><div class="label">Checks passed</div></div>
+    <div class="card"><h3>Disk</h3><div class="big">${healthData.disk_total}</div><div class="label">Total factory size</div></div>
+    <div class="card"><h3>.env Files</h3><div class="big" style="color:${healthData.env_files>5?'var(--yellow)':'var(--text)'}">${healthData.env_files}</div><div class="label">Check for committed secrets</div></div>
+  `;
+  document.getElementById('health-checks').innerHTML=healthData.checks.map(c=>`
+    <div class="check-item"><span class="${c.pass?'check-pass':'check-fail'}">${c.pass?'✅':'❌'}</span><span>${escapeHtml(c.name)}</span></div>
+  `).join('');
+}
+
+async function loadKB(){
+  kbData=await api('/api/knowledge');
+  const total=Object.values(kbData).reduce((s,a)=>s+a.length,0);
+  document.getElementById('nav-kb-count').textContent=total;
+  renderKB();
+}
+function filterKB(cat,btn){
+  currentKBFilter=cat;
+  document.querySelectorAll('#page-knowledge .btn-sm').forEach(b=>b.classList.remove('btn-primary'));
+  if(btn)btn.classList.add('btn-primary');
+  document.getElementById('doc-viewer-container').style.display='none';
+  document.getElementById('kb-grid').style.display='';
+  renderKB();
+}
+function renderKB(){
+  if(!kbData)return;
+  const icons={lessons:'💡',patterns:'🔧',tech_radar:'🗺️',postmortems:'🔥'};
+  const labels={lessons:'Lesson',patterns:'Pattern',tech_radar:'Tech Radar',postmortems:'Postmortem'};
+  let items=[];
+  for(const[cat,entries]of Object.entries(kbData)){
+    if(currentKBFilter!=='all'&&currentKBFilter!==cat)continue;
+    entries.forEach(e=>items.push({...e,category:cat}));
+  }
+  document.getElementById('kb-grid').innerHTML=items.map(e=>`
+    <div class="kb-card" onclick="viewDoc('${escapeHtml(e.path)}')">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <span class="tag">${icons[e.category]||''} ${labels[e.category]||e.category}</span>
+        <span style="font-size:11px;color:var(--muted)">${escapeHtml(e.file)}</span>
+      </div>
+      <h4>${escapeHtml(e.title)}</h4>
+      <div class="preview">${escapeHtml(e.preview||'').slice(0,200)}</div>
+    </div>
+  `).join('');
+}
+async function viewDoc(path){
+  document.getElementById('kb-grid').style.display='none';
+  document.getElementById('doc-viewer-container').style.display='';
+  document.getElementById('doc-viewer').textContent='Loading...';
+  const data=await api('/api/read-file?path='+encodeURIComponent(path));
+  document.getElementById('doc-viewer').textContent=data.ok?data.content:'Error: '+data.error;
+}
+function closeDocViewer(){document.getElementById('doc-viewer-container').style.display='none';document.getElementById('kb-grid').style.display=''}
+
+async function loadChrome(){
+  const profiles=await api('/api/chrome-profiles');
+  const descriptions={default:'Main profile — đã login Google, GitHub, Cloudflare',testing:'Profile sạch cho testing',automation:'Profile cho bot/automation — headless compatible'};
+  document.getElementById('chrome-grid').innerHTML=profiles.map(p=>`
+    <div class="card"><h3>🌐 ${escapeHtml(p.name)}</h3><div class="label" style="margin:8px 0">${descriptions[p.name]||''}</div>
+    <div style="display:flex;gap:16px;font-size:13px;color:var(--muted)"><span>📦 ${p.size}</span><span>📄 ${p.files} files</span></div></div>
+  `).join('');
+}
+
+async function loadReleases(){
+  const data=await api('/api/releases');
+  let html='';
+  for(const[project,manifest]of Object.entries(data)){
+    const releases=(manifest.releases||[]).slice().reverse();
+    html+=`<div class="card" style="margin-bottom:16px"><h3>📦 ${escapeHtml(project)} <span class="badge badge-active">${releases.length} releases</span></h3>
+      ${releases.map(r=>`<div class="release-item"><div class="release-dot"></div><div class="release-info"><div class="release-date">${r.date}</div><div class="release-desc"><strong>${escapeHtml(r.version)}</strong> — ${escapeHtml(r.description||'')}</div></div></div>`).join('')}
+    </div>`;
+  }
+  document.getElementById('releases-container').innerHTML=html||'<div class="card"><div class="loading">No releases found</div></div>';
+}
+
+async function loadStandards(){
+  const data=await api('/api/standards');
+  document.getElementById('standards-grid').innerHTML=data.map(s=>`
+    <div class="kb-card" onclick="viewStdDoc('${escapeHtml(s.path)}')">
+      <h4>📐 ${escapeHtml(s.title)}</h4>
+      <div class="preview">${escapeHtml(s.preview||'').slice(0,150)}</div>
+    </div>
+  `).join('');
+}
+async function viewStdDoc(path){
+  document.getElementById('standards-grid').style.display='none';
+  document.getElementById('std-doc-container').style.display='';
+  const data=await api('/api/read-file?path='+encodeURIComponent(path));
+  document.getElementById('std-doc-viewer').textContent=data.ok?data.content:'Error: '+data.error;
+}
+function closeStdDoc(){document.getElementById('std-doc-container').style.display='none';document.getElementById('standards-grid').style.display=''}
+
+function showNewProject(){document.getElementById('new-project-modal').classList.add('show')}
+function hideNewProject(){document.getElementById('new-project-modal').classList.remove('show')}
+async function createProject(){
+  const name=document.getElementById('np-name').value.trim();
+  const category=document.getElementById('np-category').value;
+  const template=document.getElementById('np-template').value;
+  if(!name){toast('Please enter a project name','var(--red)');return}
+  const data=await api('/api/projects/new',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,category,template})});
+  if(data.ok){toast('✅ Project created: '+data.name);hideNewProject();refreshAll();}
+  else toast('❌ '+data.error,'var(--red)');
+}
+
+async function refreshAll(){await loadDashboard();toast('✅ Refreshed')}
+
+// ── Init ──────────────────────────────────────────────────
+loadDashboard();
+</script>
+</body>
+</html>

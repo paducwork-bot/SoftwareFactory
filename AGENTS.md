@@ -1,0 +1,65 @@
+# SoftwareFactory — Mandatory Agent & Resource Rules (WD_BLACK Only)
+
+These rules apply to **every AI agent, script, and developer** operating inside `/Volumes/WD_BLACK/Documents/SoftwareFactory` and on this Mac mini M4 host.
+
+## 1. Strict Storage Policy — WD_BLACK Only
+
+The internal SSD is small (256GB / ~228Gi usable) and **MUST NOT** store project libraries, package caches, browser binaries, ML models, virtual environments, datasets, or build artifacts.
+
+- **Single source of truth for environment variables**:
+  ```bash
+  source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+  ```
+- **Mount check**: Before installing any library, runtime, model, or browser, verify `/Volumes/WD_BLACK/System` is mounted. If not mounted, **STOP** — never fall back to `/Users/sever`.
+- **Case-sensitive filesystem**: `/Volumes/WD_BLACK` is **APFS (Case-sensitive)**. Always use exact casing:
+  - `/Volumes/WD_BLACK` (NEVER `WD_Black`)
+  - `/Volumes/WD_BLACK/System` (NEVER `system`)
+  - `/Volumes/WD_BLACK/Memorry` (existing runbook folder)
+  - `/Volumes/WD_BLACK/Documents/SoftwareFactory`
+
+## 2. Mandatory Install & Cache Destinations
+
+Every tool MUST write exclusively to `/Volumes/WD_BLACK`:
+
+| Tool / Resource | Required Location on WD_BLACK |
+|---|---|
+| `npm` global packages | `/Volumes/WD_BLACK/System/Environments/npm-global` (`NPM_CONFIG_PREFIX`) |
+| `npm` cache | `/Volumes/WD_BLACK/System/Caches/npm_cache` (`NPM_CONFIG_CACHE`) |
+| `pnpm` store / cache / global | `/Volumes/WD_BLACK/.pnpm-store`, `/Volumes/WD_BLACK/System/Caches/pnpm`, `/Volumes/WD_BLACK/System/Environments/pnpm` |
+| `bun` global / cache | `/Volumes/WD_BLACK/System/Environments/bun`, `/Volumes/WD_BLACK/System/Caches/bun` |
+| `yarn` / `corepack` cache | `/Volumes/WD_BLACK/System/Caches/yarn`, `/Volumes/WD_BLACK/System/Caches/corepack` |
+| `pip` / `uv` / `pipx` | `/Volumes/WD_BLACK/System/Caches/{pip_cache,uv}`, `/Volumes/WD_BLACK/System/Environments/{pipx,uv-python,uv-tools}` |
+| Python virtualenvs (`.venv`) | Inside the project directory on `WD_BLACK` or `/Volumes/WD_BLACK/System/Environments/` |
+| `Homebrew` cache / logs / temp | `/Volumes/WD_BLACK/System/Caches/Homebrew`, `/Volumes/WD_BLACK/System/Logs/Homebrew`, `/Volumes/WD_BLACK/System/Temp/homebrew` |
+| `Playwright` / `Puppeteer` / `Cypress` | `/Volumes/WD_BLACK/System/Caches/{playwright,puppeteer,cypress}` |
+| ML models (`HuggingFace`, `PyTorch`, `Ollama`) | `/Volumes/WD_BLACK/System/Caches/{huggingface,torch,ollama}` |
+| `node-gyp` / `TypeScript` / `Expo` / `CloakBrowser` | `/Volumes/WD_BLACK/System/Caches/{node-gyp,typescript,expo,cloakbrowser}` |
+| `Cargo` / `Rustup` / `Go` / `Gradle` / `Android` | `/Volumes/WD_BLACK/System/Environments/{cargo,rustup,go}`, `/Volumes/WD_BLACK/System/Caches/{go-mod,go-build,gradle,android}` |
+| Temporary files (`TMPDIR`) | `/Volumes/WD_BLACK/System/Temp` |
+| Docker data | `/Volumes/WD_BLACK/DockerData` |
+| Chrome automation profiles | `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles` or `/Volumes/WD_BLACK/System/Chrome_Profiles` |
+| Job logs / PM2 / Wrangler | `/Volumes/WD_BLACK/System/Logs/` |
+
+## 3. Prohibited Actions on Internal SSD
+
+NEVER do any of the following on `/Users/sever` or `/opt/homebrew`:
+- NEVER install global npm packages into `/opt/homebrew` (verify `npm prefix -g` points to `/Volumes/WD_BLACK/System/Environments/npm-global`).
+- NEVER run `pip install --user` (writes to `~/.local`) or create project `.venv` under `/Users/sever`.
+- NEVER download Playwright/Chromium/CloakBrowser binaries, HuggingFace/Ollama models, datasets, media outputs, or archives onto the internal SSD.
+- NEVER create duplicate folders by mistyping case on `WD_BLACK`.
+
+## 4. Only Approved Internal SSD Exception
+
+Per `/Volumes/WD_BLACK/Memorry/prefect.md`, ONLY the lightweight **Prefect `launchd` control-plane** remains on internal SSD because macOS `launchd` rejects `/Volumes/WD_BLACK` with `Operation not permitted`:
+- `/Users/sever/System/Environments/prefect_env`
+- `/Users/sever/System/Temp/prefect_home`
+- `/Users/sever/System/Logs/prefect`
+- `/Users/sever/System/Scripts`
+- `/Users/sever/System/Prefect/flows/<small_runtime_copy>`
+
+## 5. Verification & Hardware Guardrails
+
+- **Audit leaks anytime**: Run `sf storage` or `/Volumes/WD_BLACK/System/Scripts/audit_storage_guard.sh`.
+- **Alert thresholds**: Internal SSD free `< 20GB` or `WD_BLACK` free `< 200GB`.
+- **RAM ceiling**: 24GB unified memory — avoid running heavy Chrome automation, video rendering, and Docker builds concurrently (see `/Volumes/WD_BLACK/Memorry/mac4infor.md`).
+- **Full standard**: See `standards/storage-and-resources.md`.

@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""
+Resource Auto-Tracker v3 (Focused Non-Library Edition)
+======================================================
+Scans ALL canonical Software Factory projects (read-only) to automatically
+discover, track, and score high-leverage NON-LIBRARY resources:
+  - agent-skill : Installed AI agent skill repos & plugins (~/.gemini/config/plugins, .claude/skills, .agents)
+  - tool        : Workflow, browser, build, testing, deploy tools (gstack, cloakbrowser, patchright, playwright, wrangler, turborepo, biomejs, vitest, dyad...)
+  - framework   : Core architectural frameworks (plasmo, nextjs, hono, fastapi, expo, tailwindcss)
+  - service     : Cloud & platform services (cloudflare-d1, supabase)
+  - reference   : Third-party GitHub repos cloned into projects / referral dirs (auto-discovered via .git/config)
+  - template    : Reusable project starters
+
+Generic npm/pip libraries (lodash, zod, axios, clsx, etc.) are intentionally EXCLUDED —
+AI coding agents already know and recommend standard libraries natively.
+
+Usage:
+  python3 scripts/scan-resources.py           # Full scan (~3-5s)
+  python3 scripts/scan-resources.py --quick   # Skip git & import deep scan
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
+REGISTRY = SF_ROOT / "shared/resource-registry/registry.json"
+
+# User's own GitHub org/username(s) — comma-separated via SF_OWN_GITHUB_OWNERS env var
+# Excluded from third-party reference auto-discovery
+OWN_GITHUB_OWNERS = {
+    owner.strip()
+    for owner in os.environ.get("SF_OWN_GITHUB_OWNERS", "").split(",")
+    if owner.strip()
+}
+
+# Allowed resource types (libraries intentionally excluded!)
+ALLOWED_TYPES = {"agent-skill", "framework", "tool", "service", "template", "reference"}
+
+# Directories to NEVER descend into for dependency/import scanning
+SKIP_DIRS = {
+    "node_modules", ".venv", "venv", "env", "__pycache__", ".git", ".next",
+    "dist", "build", ".turbo", ".plasmo", ".expo", ".cache", "coverage",
+    "out", ".output", "releases", "referral-source-code", "referral",
+    "chrome-profiles", ".chrome-profile", "backups", "admin-data", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", "site-packages", "eggs", ".eggs",
+}
+
+# Only track these curated high-leverage packages from manifests/imports (NO generic libraries!)
+TRACKED_PACKAGES = {
+    # Frameworks
+    "plasmo": "plasmo-framework",
+    "@plasmo/storage": "plasmo-framework",
+    "next": "nextjs",
+    "hono": "hono-framework",
+    "fastapi": "fastapi",
+    "uvicorn": "fastapi",
+    "expo": "expo",
+    "tailwindcss": "tailwindcss",
+    # Tools
+    "playwright": "playwright",
+    "@playwright/test": "playwright",
+    "playwright-core": "playwright",
+    "cloakbrowser": "cloakbrowser",
+    "patchright": "patchright",
+    "wrangler": "wrangler",
+    "turbo": "turborepo",
+    "@biomejs/biome": "biomejs",
+    "vitest": "vitest",
+    # Services
+    "@supabase/supabase-js": "supabase",
+    "@supabase/ssr": "supabase",
+}
+
+# Seed metadata for tracked non-library resources that may be auto-discovered
+AUTO_SEED_META = {
+    "nextjs": {
+        "name": "Next.js",
+        "type": "framework",
+        "source": "github",
+        "url": "https://github.com/vercel/next.js",
+        "author": "vercel",
+        "language": "TypeScript",
+        "description": "Fullstack React framework for web applications (App Router, SSR, API routes)",
+        "tags": ["framework", "react", "fullstack", "web"],
+        "install_method": "npx create-next-app@latest",
+        "alternatives": ["hono-framework", "fastapi"],
+    },
+    "dyad": {
+        "name": "Dyad (AI App Builder)",
+        "type": "tool",
+        "source": "github",
+        "url": "https://github.com/dyad-sh/dyad",
+        "author": "dyad-sh",
+        "language": "TypeScript",
+        "description": "Local, open-source AI app builder (Electron + React + AI SDK)",
+        "tags": ["ai-builder", "tool", "electron", "local-ai"],
+        "install_method": "git clone https://github.com/dyad-sh/dyad",
+        "alternatives": ["gstack"],
+    },
+    "cloudflare-skills": {
+        "name": "Cloudflare Official Agent Skills",
+        "type": "agent-skill",
+        "source": "github",
+        "url": "https://github.com/cloudflare/skills",
+        "author": "cloudflare",
+        "language": "Markdown",
+        "description": "Official Cloudflare AI agent skills plugin (Workers, Durable Objects, D1, R2, Agents SDK, Wrangler, Turnstile)",
+        "tags": ["agent-skills", "cloudflare", "workers", "antigravity", "installed"],
+        "install_method": "Antigravity Plugin: cloudflare",
+        "alternatives": ["addyosmani-agent-skills", "anthropics-skills", "mattpocock-skills"],
+    },
+}
+
+# Known third-party git repos that map to a specific tool ID rather than generic 'reference'
+REPO_TO_TOOL_ID = {
+    "cloakhq/cloakbrowser": "cloakbrowser",
+    "dyad-sh/dyad": "dyad",
+    "garrytan/gstack": "gstack",
+    "kaliiiiiiiiii-vinyzu/patchright": "patchright",
+    "addyosmani/agent-skills": "addyosmani-agent-skills",
+    "anthropics/skills": "anthropics-skills",
+    "mattpocock/skills": "mattpocock-skills",
+    "leonxlnx/taste-skill": "leonxlnx-taste-skill",
+    "sickn33/agentic-awesome-skills": "sickn33-agentic-awesome-skills",
+    "shilpgohil/brain-dmit-analysis": "brain-dmit-analysis",
+}
+
+# CLI/config/plugin/reference resources where 0 code imports is completely normal
+NON_IMPORT_RESOURCES = {
+    "turborepo", "wrangler", "biomejs", "tailwindcss", "vitest", "playwright",
+    "gstack", "cloudflare-d1", "plasmo-framework", "expo", "nextjs", "dyad",
+    "addyosmani-agent-skills", "cloudflare-skills", "anthropics-skills",
+    "mattpocock-skills", "leonxlnx-taste-skill", "sickn33-agentic-awesome-skills",
+}
+
+# Fixes for earlier hand-curated typos
+CURATED_FIXES = {
+    "plasmo-framework": {
+        "url": "https://github.com/PlasmoHQ/plasmo",
+        "author": "PlasmoHQ",
+    },
+    "patchright": {
+        "url": "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright",
+        "author": "Kaliiiiiiiiii-Vinyzu",
+    },
+    "gstack": {
+        "name": "gstack (Garry Tan)",
+        "url": "https://github.com/garrytan/gstack",
+        "source": "github",
+        "author": "garrytan",
+        "description": "Garry Tan's Claude Code workflow suite — headless browser QA, benchmark/security audits, dev notes (.gstack directory)",
+        "tags": ["devtools", "claude-code", "browse", "qa", "ai-agent"],
+    },
+}
+
+DEFAULT_ALTERNATIVES = {
+    "addyosmani-agent-skills": ["cloudflare-skills", "anthropics-skills", "mattpocock-skills", "leonxlnx-taste-skill", "sickn33-agentic-awesome-skills"],
+    "cloudflare-skills": ["addyosmani-agent-skills", "anthropics-skills"],
+    "anthropics-skills": ["addyosmani-agent-skills", "mattpocock-skills", "leonxlnx-taste-skill"],
+    "mattpocock-skills": ["addyosmani-agent-skills", "anthropics-skills", "leonxlnx-taste-skill"],
+    "leonxlnx-taste-skill": ["addyosmani-agent-skills", "anthropics-skills", "mattpocock-skills"],
+    "sickn33-agentic-awesome-skills": ["addyosmani-agent-skills", "anthropics-skills", "mattpocock-skills"],
+    "playwright": ["cloakbrowser", "patchright"],
+    "cloakbrowser": ["patchright", "playwright"],
+    "patchright": ["cloakbrowser", "playwright"],
+    "hono-framework": ["fastapi", "nextjs"],
+    "fastapi": ["hono-framework"],
+    "nextjs": ["hono-framework", "expo"],
+    "cloudflare-d1": ["supabase"],
+    "supabase": ["cloudflare-d1"],
+    "gstack": ["dyad"],
+    "ref-kiss-translator": ["ref-ext-saladict", "ref-easysubs"],
+    "ref-ext-saladict": ["ref-kiss-translator", "ref-easysubs"],
+    "ref-easysubs": ["ref-kiss-translator", "ref-ext-saladict"],
+    "ref-ecdict": ["ref-english-wordnet", "ref-wordfreq"],
+    "ref-english-wordnet": ["ref-ecdict", "ref-wordfreq"],
+    "ref-douyin-tiktok-download-api": ["ref-youtube-dl"],
+    "ref-youtube-dl": ["ref-douyin-tiktok-download-api"],
+}
+
+
+def parse_github_remote(remote: str) -> tuple[str | None, str | None]:
+    cleaned = remote.replace("git+", "").replace("git://", "https://").strip().rstrip("/")
+    m = re.search(r"github\.com[:/]([^/\s]+)/([^/\s#?]+)", cleaned)
+    if not m:
+        return None, None
+    owner, repo = m.group(1), m.group(2)
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    return owner, repo
+
+
+def _parse_factory_statuses() -> dict[str, str]:
+    """Read project status (active|paused|archived) from factory.yaml without pyyaml."""
+    fy = SF_ROOT / "factory.yaml"
+    statuses: dict[str, str] = {}
+    if not fy.exists():
+        return statuses
+    in_projects = False
+    cur = None
+    for line in fy.read_text(errors="ignore").splitlines():
+        if line.startswith("projects:"):
+            in_projects = True
+            continue
+        if in_projects and line and not line.startswith(" ") and not line.startswith("#"):
+            in_projects = False
+            continue
+        if not in_projects:
+            continue
+        m_proj = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", line)
+        if m_proj:
+            cur = m_proj.group(1)
+            continue
+        if cur:
+            m_st = re.match(r"^\s+status:\s*(.+)", line)
+            if m_st:
+                statuses[cur] = m_st.group(1).strip().strip('"\'')
+    return statuses
+
+
+def find_canonical_projects() -> list[dict]:
+    """Canonical non-overlapping projects from projects/*/* and archive/*/* (status via factory.yaml)."""
+    by_real_path = {}
+    yaml_statuses = _parse_factory_statuses()
+
+    def register(name: str, path: Path, status: str, category: str):
+        try:
+            real = path.resolve()
+        except Exception:
+            return
+        if not real.is_dir():
+            return
+        key = str(real)
+        priority = {"active": 3, "paused": 2, "archived": 1}
+        if key not in by_real_path or priority.get(status, 0) > priority.get(by_real_path[key]["status"], 0):
+            by_real_path[key] = {"name": name, "path": real, "status": status, "category": category}
+
+    projects_dir = SF_ROOT / "projects"
+    if projects_dir.exists():
+        for cat in sorted(projects_dir.iterdir()):
+            if not cat.is_dir() or cat.name.startswith("."):
+                continue
+            for d in sorted(cat.iterdir()):
+                if d.is_dir() and not d.name.startswith("."):
+                    st = yaml_statuses.get(d.name, "paused")
+                    register(d.name, d, st, cat.name)
+
+    archive_dir = SF_ROOT / "archive"
+    if archive_dir.exists():
+        for q in sorted(archive_dir.iterdir()):
+            if not q.is_dir() or q.name.startswith("."):
+                continue
+            for d in sorted(q.iterdir()):
+                if d.is_dir() and not d.name.startswith("."):
+                    register(d.name, d, "archived", "archive")
+
+    projects = sorted(by_real_path.values(), key=lambda x: len(str(x["path"])))
+    non_nested = []
+    for p in projects:
+        p_str = str(p["path"])
+        if any(p_str.startswith(str(parent["path"]) + os.sep) for parent in non_nested):
+            continue
+        non_nested.append(p)
+    return sorted(non_nested, key=lambda x: x["name"])
+
+
+def scan_cloned_third_party_repos(project_path: Path) -> list[dict]:
+    """Find any third-party GitHub repos cloned inside a project (including referral dirs)."""
+    found = []
+    walk_skip = {
+        "node_modules", ".venv", "venv", "env", "__pycache__", ".next",
+        "dist", "build", ".turbo", "releases", "chrome-profiles",
+    }
+    for dp, dirnames, _ in os.walk(project_path):
+        p = Path(dp)
+        if p != project_path and ".git" in dirnames:
+            cfg = p / ".git" / "config"
+            if cfg.is_file():
+                m = re.search(r"url\s*=\s*(.+)", cfg.read_text(errors="ignore"))
+                if m:
+                    owner, repo = parse_github_remote(m.group(1))
+                    if owner and repo and owner.lower() not in OWN_GITHUB_OWNERS:
+                        slug = f"{owner.lower()}/{repo.lower()}"
+                        rel = str(p.relative_to(project_path))
+                        is_referral = "referral" in rel.lower()
+                        if slug in REPO_TO_TOOL_ID:
+                            rid = REPO_TO_TOOL_ID[slug]
+                            rtype = "reference" if rid == "brain-dmit-analysis" else "tool"
+                        else:
+                            rid = "ref-" + re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
+                            rtype = "reference"
+                        found.append({
+                            "id": rid,
+                            "type": rtype,
+                            "name": repo,
+                            "owner": owner,
+                            "url": f"https://github.com/{owner}/{repo}",
+                            "rel_path": rel,
+                            "is_referral": is_referral,
+                        })
+            dirnames[:] = []  # don't descend inside a nested git repo
+            continue
+        dirnames[:] = [d for d in dirnames if d not in walk_skip and d != ".git"]
+    return found
+
+
+def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
+    """
+    Scan a single canonical project for:
+      - tracked frameworks / tools / services in manifests
+      - real file imports for tracked tools / frameworks / services
+      - tool config footprints (.gstack, wrangler/D1, turbo, biome)
+      - cloned third-party GitHub repos (tools & references)
+    """
+    detected = {}        # rid -> {version, dev_only, found_in, purpose, notes}
+    import_files = Counter()
+
+    js_import_re = re.compile(
+        r"""(?:from\s+['"]([^'"./][^'"]*)['"]|require\(\s*['"]([^'"./][^'"]*)['"]\s*\)|import\(\s*['"]([^'"./][^'"]*)['"]\s*\)|import\s+['"]([^'"./][^'"]*)['"])"""
+    )
+    py_import_re = re.compile(r"""^\s*(?:import|from)\s+([a-zA-Z_][a-zA-Z0-9_]*)""", re.MULTILINE)
+    js_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+    py_exts = {".py"}
+
+    # 1. Discover cloned third-party GitHub repos (including inside referral dirs!)
+    cloned_repos = scan_cloned_third_party_repos(project_path)
+    for cr in cloned_repos:
+        detected[cr["id"]] = {
+            "version": "cloned repo",
+            "dev_only": False,
+            "found_in": cr["rel_path"],
+            "purpose": f"{'Reference repo' if cr['is_referral'] else 'Cloned repo'}: {cr['rel_path']}",
+            "notes": f"GitHub: {cr['url']}",
+            "depth": 8 if not cr["is_referral"] else 5,
+            "repo_meta": cr,
+        }
+
+    # 2. Pruned walk for manifests, footprints, and source imports (skips referral dirs!)
+    for dp, dirnames, filenames in os.walk(project_path):
+        p = Path(dp)
+
+        if ".gstack" in dirnames:
+            gd = p / ".gstack"
+            artifacts = [x.name for x in gd.iterdir() if not x.name.startswith(".")]
+            detected["gstack"] = {
+                "version": f"{len(artifacts)} artifacts",
+                "dev_only": False,
+                "found_in": str(gd.relative_to(project_path)),
+                "purpose": f".gstack workspace ({len(artifacts)} audit/report artifacts)",
+                "notes": ", ".join(sorted(artifacts)[:6]),
+                "depth": max(3, len(artifacts) * 3),
+            }
+
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".next")]
+
+        for fname in filenames:
+            fpath = p / fname
+            rel_file = str(fpath.relative_to(project_path))
+
+            if fname == "package.json":
+                try:
+                    pkg_data = json.loads(fpath.read_text(errors="ignore"))
+                    for section in ("dependencies", "devDependencies"):
+                        is_dev = section == "devDependencies"
+                        for raw_name, ver in pkg_data.get(section, {}).items():
+                            cid = TRACKED_PACKAGES.get(raw_name)
+                            if not cid and raw_name.startswith("expo-"):
+                                cid = "expo"
+                            if not cid and raw_name.startswith("@tailwindcss/"):
+                                cid = "tailwindcss"
+                            if not cid and raw_name.startswith("@hono/"):
+                                cid = "hono-framework"
+                            if not cid and raw_name.startswith("@plasmo/"):
+                                cid = "plasmo-framework"
+                            if not cid and raw_name.startswith("@playwright/"):
+                                cid = "playwright"
+                            if not cid and raw_name.startswith("@vitest/"):
+                                cid = "vitest"
+                            if not cid:
+                                continue
+                            if cid not in detected:
+                                detected[cid] = {
+                                    "version": str(ver),
+                                    "dev_only": is_dev,
+                                    "found_in": rel_file,
+                                    "purpose": f"Used in {rel_file}",
+                                    "notes": f"Version: {ver}",
+                                }
+                            elif not is_dev:
+                                detected[cid]["dev_only"] = False
+                except Exception:
+                    pass
+
+            elif fname.startswith("requirements") and fname.endswith(".txt"):
+                try:
+                    for line in fpath.read_text(errors="ignore").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("#") or line.startswith("-"):
+                            continue
+                        raw = re.split(r"[>=<!\[;\s]", line)[0].strip().lower()
+                        cid = TRACKED_PACKAGES.get(raw)
+                        if cid and cid not in detected:
+                            detected[cid] = {
+                                "version": line,
+                                "dev_only": False,
+                                "found_in": rel_file,
+                                "purpose": f"Used in {rel_file}",
+                                "notes": line,
+                            }
+                except Exception:
+                    pass
+
+            elif fname == "pyproject.toml":
+                try:
+                    content = fpath.read_text(errors="ignore")
+                    for raw_pkg, cid in TRACKED_PACKAGES.items():
+                        if re.search(rf'["\']{re.escape(raw_pkg)}(?:[>=<!\[;\s"\'])', content, re.IGNORECASE):
+                            if cid not in detected:
+                                detected[cid] = {
+                                    "version": "pyproject.toml",
+                                    "dev_only": False,
+                                    "found_in": rel_file,
+                                    "purpose": f"Used in {rel_file}",
+                                    "notes": "pyproject.toml",
+                                }
+                except Exception:
+                    pass
+
+            elif fname in ("wrangler.toml", "wrangler.jsonc", "wrangler.json"):
+                detected["wrangler"] = {
+                    "version": "configured",
+                    "dev_only": False,
+                    "found_in": rel_file,
+                    "purpose": f"Cloudflare Workers config ({rel_file})",
+                    "notes": "Wrangler deployment config",
+                    "depth": 8,
+                }
+                try:
+                    txt = fpath.read_text(errors="ignore")
+                    if "d1_databases" in txt:
+                        detected["cloudflare-d1"] = {
+                            "version": "D1 binding",
+                            "dev_only": False,
+                            "found_in": rel_file,
+                            "purpose": f"Cloudflare D1 database in {rel_file}",
+                            "notes": "d1_databases binding active",
+                            "depth": 10,
+                        }
+                except Exception:
+                    pass
+
+            elif fname == "turbo.json":
+                detected["turborepo"] = {
+                    "version": "configured",
+                    "dev_only": False,
+                    "found_in": rel_file,
+                    "purpose": f"Monorepo pipeline ({rel_file})",
+                    "notes": "turbo.json",
+                    "depth": 8,
+                }
+
+            elif fname in ("biome.json", "biome.jsonc"):
+                detected["biomejs"] = {
+                    "version": "configured",
+                    "dev_only": False,
+                    "found_in": rel_file,
+                    "purpose": f"Biome config ({rel_file})",
+                    "notes": "biome.json",
+                    "depth": 8,
+                }
+
+            # Single-pass import counting ONLY for tracked non-library tools/frameworks/services
+            if not quick:
+                ext = fpath.suffix.lower()
+                if ext in js_exts or ext in py_exts:
+                    try:
+                        if fpath.stat().st_size > 512_000:
+                            continue
+                        text = fpath.read_text(errors="ignore")
+                    except Exception:
+                        continue
+
+                    seen = set()
+                    if ext in js_exts:
+                        for m in js_import_re.finditer(text):
+                            spec = next((g for g in m.groups() if g), None)
+                            if not spec:
+                                continue
+                            parts = spec.split("/")
+                            pkg = f"{parts[0]}/{parts[1]}" if spec.startswith("@") and len(parts) >= 2 else parts[0]
+                            cid = TRACKED_PACKAGES.get(pkg)
+                            if not cid and pkg.startswith("expo-"):
+                                cid = "expo"
+                            if not cid and pkg.startswith("@plasmo/"):
+                                cid = "plasmo-framework"
+                            if cid:
+                                seen.add(cid)
+                    else:
+                        for m in py_import_re.finditer(text):
+                            mod = m.group(1).lower()
+                            cid = TRACKED_PACKAGES.get(mod)
+                            if cid:
+                                seen.add(cid)
+                                if cid not in detected:
+                                    detected[cid] = {
+                                        "version": "imported",
+                                        "dev_only": False,
+                                        "found_in": rel_file,
+                                        "purpose": f"Imported in {rel_file}",
+                                        "notes": "Direct Python import",
+                                    }
+                    for cid in seen:
+                        import_files[cid] += 1
+
+    return {"detected": detected, "imports": import_files}
+
+
+def analyze_project_git(project_path: Path, tracked_ids: set[str]) -> dict:
+    """Fast single-pass git longevity, fix commits, and removed-dep churn detection."""
+    res = {"repo_age_days": 0, "dep_ages": {}, "fix_commits": Counter(), "removed_deps": set()}
+    git_roots = []
+    if (project_path / ".git").exists():
+        git_roots.append(project_path)
+    else:
+        for child in project_path.iterdir():
+            if child.is_dir() and child.name not in SKIP_DIRS and (child / ".git").exists():
+                git_roots.append(child)
+    if not git_roots:
+        return res
+
+    now = datetime.now(timezone.utc)
+    fix_kw = ("fix", "bug", "broken", "workaround", "revert", "patch", "hotfix", "crash")
+
+    for gr in git_roots[:2]:
+        try:
+            proc = subprocess.run(
+                ["git", "log", "--format=%aI\t%s", "-n", "500"],
+                cwd=str(gr), capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                lines = proc.stdout.strip().splitlines()
+                oldest_ts = lines[-1].split("\t")[0]
+                try:
+                    dt = datetime.fromisoformat(oldest_ts.replace("Z", "+00:00"))
+                    res["repo_age_days"] = max(res["repo_age_days"], max(1, (now - dt).days))
+                except Exception:
+                    pass
+                for line in lines:
+                    parts = line.split("\t", 1)
+                    if len(parts) < 2:
+                        continue
+                    subj = parts[1].lower()
+                    if not any(k in subj for k in fix_kw):
+                        continue
+                    for tid in tracked_ids:
+                        tok = tid.replace("-framework", "").replace("ref-", "")
+                        if len(tok) >= 4 and re.search(rf"\b{re.escape(tok)}\b", subj):
+                            res["fix_commits"][tid] += 1
+        except Exception:
+            pass
+
+        try:
+            proc = subprocess.run(
+                ["git", "log", "--format=COMMIT_DATE:%aI", "-p", "-n", "60", "--", "*package.json", "*requirements*.txt"],
+                cwd=str(gr), capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                cur_dt = None
+                pkg_re = re.compile(r'^[+-]\s*"([^"]+)"\s*:\s*"[\^~0-9*]')
+                seen_added, seen_removed = {}, set()
+                for line in proc.stdout.splitlines():
+                    if line.startswith("COMMIT_DATE:"):
+                        try:
+                            cur_dt = datetime.fromisoformat(line[12:].strip().replace("Z", "+00:00"))
+                        except Exception:
+                            cur_dt = None
+                        continue
+                    if not cur_dt:
+                        continue
+                    m = pkg_re.match(line)
+                    if not m:
+                        continue
+                    cid = TRACKED_PACKAGES.get(m.group(1))
+                    if not cid:
+                        continue
+                    if line.startswith("+"):
+                        if cid not in seen_added or cur_dt < seen_added[cid]:
+                            seen_added[cid] = cur_dt
+                    elif line.startswith("-"):
+                        seen_removed.add(cid)
+                for cid, dt in seen_added.items():
+                    res["dep_ages"][cid] = max(res["dep_ages"].get(cid, 0), max(1, (now - dt).days))
+                for cid in seen_removed:
+                    if cid not in tracked_ids:
+                        res["removed_deps"].add(cid)
+        except Exception:
+            pass
+
+    return res
+
+
+def check_build_health(project_path: Path) -> bool:
+    for f in ("pnpm-lock.yaml", "package-lock.json", "yarn.lock", "uv.lock"):
+        if (project_path / f).exists() or (project_path / "app" / f).exists():
+            return True
+    for d in (".venv", "venv", "node_modules", "app/node_modules", "dist", "build", ".next", ".git"):
+        if (project_path / d).exists():
+            return True
+    return False
+
+
+def scan_installed_agent_skills() -> dict:
+    """Detect locally installed AI agent skill plugins across Antigravity / Claude / Cursor."""
+    detected = {}
+    plugin_roots = [
+        Path.home() / ".gemini" / "config" / "plugins",
+        Path.home() / ".claude" / "skills",
+        Path.home() / ".agents" / "skills",
+    ]
+    for root in plugin_roots:
+        if not root.exists():
+            continue
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            git_cfg = entry / ".git" / "config"
+            remote = ""
+            if git_cfg.is_file():
+                m = re.search(r"url\s*=\s*(.+)", git_cfg.read_text(errors="ignore"))
+                if m:
+                    remote = m.group(1).strip().lower()
+            skills_dir = entry / "skills"
+            skill_count = len([x for x in skills_dir.iterdir() if x.is_dir()]) if skills_dir.is_dir() else 0
+            if skill_count == 0 and not remote:
+                continue
+
+            rid = None
+            if "addyosmani/agent-skills" in remote or entry.name == "agent-skills":
+                rid = "addyosmani-agent-skills"
+            elif "cloudflare" in entry.name.lower() or "cloudflare/skills" in remote:
+                rid = "cloudflare-skills"
+            elif "anthropics/skills" in remote:
+                rid = "anthropics-skills"
+            elif "mattpocock/skills" in remote:
+                rid = "mattpocock-skills"
+            elif "taste-skill" in remote:
+                rid = "leonxlnx-taste-skill"
+            elif "agentic-awesome-skills" in remote:
+                rid = "sickn33-agentic-awesome-skills"
+
+            if rid:
+                detected[rid] = {
+                    "project": "antigravity-global",
+                    "version": f"{skill_count} skills installed",
+                    "found_in": str(entry),
+                    "purpose": f"Active Antigravity plugin ({skill_count} skills)",
+                    "notes": f"Installed at {entry}",
+                    "depth": max(5, skill_count * 2),
+                }
+    return detected
+
+
+def calc_experience_from_signals(dep_id: str, rtype: str, signals: dict) -> tuple[float | None, dict]:
+    """Calculate Auto-Experience Score (0-10) with transparent weighted breakdown."""
+    spread = signals.get("usage_spread", 0)
+    removed_count = len(signals.get("removed_from", []))
+    if spread == 0 and removed_count == 0:
+        return None, {}
+
+    breakdown = {}
+    weights = {}
+
+    # 1. Usage spread (25%)
+    if spread >= 4: s_spread = 10.0
+    elif spread == 3: s_spread = 8.8
+    elif spread == 2: s_spread = 7.5
+    elif spread == 1: s_spread = 6.0 if rtype in ("agent-skill", "reference") else 5.5
+    else: s_spread = 2.0
+    breakdown["usage_spread"] = s_spread
+    weights["usage_spread"] = 0.25
+
+    # 2. Usage / Import depth (25%)
+    total_imports = signals.get("total_imports", 0)
+    is_non_import = dep_id in NON_IMPORT_RESOURCES or rtype in ("agent-skill", "reference", "template") or signals.get("always_dev_dep", False)
+    if total_imports >= 40: s_imp = 10.0
+    elif total_imports >= 15: s_imp = 9.0
+    elif total_imports >= 5: s_imp = 7.8
+    elif total_imports >= 1: s_imp = 6.2
+    else: s_imp = 7.0 if is_non_import else 4.0
+    breakdown["import_depth"] = s_imp
+    weights["import_depth"] = 0.25
+
+    # 3. Longevity (15% — only if git age measured)
+    max_age = signals.get("max_age_days", 0)
+    if max_age > 0:
+        if max_age >= 180: s_age = 10.0
+        elif max_age >= 90: s_age = 9.0
+        elif max_age >= 30: s_age = 7.5
+        elif max_age >= 7: s_age = 6.0
+        else: s_age = 5.0
+        breakdown["longevity"] = s_age
+        weights["longevity"] = 0.15
+
+    # 4. Stability (15%)
+    bug_density = signals.get("bug_density", 0.0)
+    s_stab = round(max(1.0, 10.0 - min(5.0, bug_density * 2.0) - min(6.0, removed_count * 3.0)), 1)
+    breakdown["stability"] = s_stab
+    weights["stability"] = 0.15
+
+    # 5. Build health (10%)
+    health_rate = signals.get("build_health_rate", 0.0)
+    breakdown["build_health"] = round(3.0 + 7.0 * health_rate, 1)
+    weights["build_health"] = 0.10
+
+    # 6. Production role (10%)
+    breakdown["production_role"] = 7.0 if signals.get("always_dev_dep", False) else 9.0
+    weights["production_role"] = 0.10
+
+    total_w = sum(weights.values())
+    score = sum(breakdown[k] * weights[k] for k in weights) / total_w
+    return round(score, 1), breakdown
+
+
+def compute_combined_score(r: dict) -> float | None:
+    auto_score = r.get("auto_metrics", {}).get("auto_score")
+    ae_score = r.get("auto_experience", {}).get("experience_score")
+    man_score = r.get("experience", {}).get("experience_score")
+
+    if man_score is not None and ae_score is not None:
+        exp_layer = round(man_score * 0.55 + ae_score * 0.45, 1)
+    elif man_score is not None:
+        exp_layer = man_score
+    elif ae_score is not None:
+        exp_layer = ae_score
+    else:
+        exp_layer = None
+
+    if auto_score is not None and exp_layer is not None:
+        return round(auto_score * 0.4 + exp_layer * 0.6, 1)
+    if exp_layer is not None:
+        return round(exp_layer, 1)
+    return None
+
+
+def scan_all(quick: bool = False) -> tuple[dict, list[dict]]:
+    print("🔍 Scanning canonical projects for non-library resources (skills, tools, frameworks, services, refs)...\n")
+    projects = find_canonical_projects()
+    print(f"   Found {len(projects)} canonical non-overlapping projects\n")
+
+    all_res = defaultdict(lambda: {
+        "projects": [],
+        "project_names": set(),
+        "total_imports": 0,
+        "total_fix_commits": 0,
+        "max_age_days": 0,
+        "removed_from": set(),
+        "build_healthy_count": 0,
+        "build_total_count": 0,
+        "always_dev_dep": True,
+        "versions": set(),
+        "repo_meta": None,
+    })
+
+    for proj in projects:
+        pname = proj["name"]
+        ppath = proj["path"]
+        scanned = scan_project_non_library(ppath, quick=quick)
+        detected = scanned["detected"]
+        imports = scanned["imports"]
+        healthy = check_build_health(ppath)
+
+        git_info = {"repo_age_days": 0, "dep_ages": {}, "fix_commits": Counter(), "removed_deps": set()}
+        if not quick and detected:
+            git_info = analyze_project_git(ppath, set(detected.keys()))
+
+        for cid, info in detected.items():
+            d = all_res[cid]
+            if pname not in d["project_names"]:
+                d["project_names"].add(pname)
+                d["projects"].append({
+                    "project": pname,
+                    "path": str(ppath),
+                    "version": info["version"],
+                    "dev_only": info["dev_only"],
+                    "found_in": info["found_in"],
+                    "purpose": info.get("purpose", f"Auto-detected: {info['found_in']}"),
+                    "notes": info.get("notes", ""),
+                })
+                d["build_total_count"] += 1
+                if healthy:
+                    d["build_healthy_count"] += 1
+            d["versions"].add(info["version"])
+            if not info["dev_only"]:
+                d["always_dev_dep"] = False
+            if info.get("repo_meta") and not d["repo_meta"]:
+                d["repo_meta"] = info["repo_meta"]
+            d["total_imports"] += imports.get(cid, 0) + info.get("depth", 0)
+            dep_age = git_info["dep_ages"].get(cid, git_info["repo_age_days"])
+            d["max_age_days"] = max(d["max_age_days"], dep_age)
+            d["total_fix_commits"] += git_info["fix_commits"].get(cid, 0)
+
+        for rem_cid in git_info["removed_deps"]:
+            all_res[rem_cid]["removed_from"].add(pname)
+
+        print(f"  📁 {pname:22s} [{proj['status']:8s}] → {len(detected)} tracked resources")
+
+    # Installed AI Agent Skills plugins
+    skills = scan_installed_agent_skills()
+    for cid, sinfo in skills.items():
+        d = all_res[cid]
+        if sinfo["project"] not in d["project_names"]:
+            d["project_names"].add(sinfo["project"])
+            d["projects"].append({
+                "project": sinfo["project"],
+                "path": sinfo["found_in"],
+                "version": sinfo["version"],
+                "dev_only": False,
+                "found_in": sinfo["found_in"],
+                "purpose": sinfo["purpose"],
+                "notes": sinfo["notes"],
+            })
+            d["build_total_count"] += 1
+            d["build_healthy_count"] += 1
+        d["always_dev_dep"] = False
+        d["total_imports"] += sinfo["depth"]
+        d["versions"].add(sinfo["version"])
+
+    print(f"\n📊 Discovered {len(all_res)} active non-library resources across {len(projects)} projects + plugins")
+    return dict(all_res), projects
+
+
+def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
+    if not REGISTRY.exists():
+        print("❌ Registry not found")
+        return
+
+    data = json.loads(REGISTRY.read_text())
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    kept = []
+    existing_by_id = {}
+    removed_libraries = 0
+
+    for r in data.get("resources", []):
+        # Drop ALL libraries and unwanted auto-discovered clutter!
+        if r.get("type") not in ALLOWED_TYPES:
+            removed_libraries += 1
+            continue
+        if "auto-discovered" in r.get("tags", []) and not r.get("curated") and r["id"] not in all_res:
+            removed_libraries += 1
+            continue
+        # Only keep auto-discovered tools if they are in our focused tracked set or cloned repos
+        if "auto-discovered" in r.get("tags", []) and r["id"] not in all_res and r["id"] not in AUTO_SEED_META:
+            removed_libraries += 1
+            continue
+
+        if "auto-discovered" not in r.get("tags", []):
+            r["curated"] = True
+
+        if r["id"] in CURATED_FIXES:
+            for k, v in CURATED_FIXES[r["id"]].items():
+                r[k] = v
+
+        if r["id"] in DEFAULT_ALTERNATIVES and not r.get("alternatives"):
+            r["alternatives"] = DEFAULT_ALTERNATIVES[r["id"]]
+
+        # Clean old auto-generated usage lines before refreshing
+        r["usage"] = [
+            u for u in r.get("usage", [])
+            if not str(u.get("purpose", "")).startswith(("Auto-detected:", "Used in ", "Reference repo:", "Cloned repo:", ".gstack workspace", "Active Antigravity plugin", "Cloudflare ", "Monorepo pipeline", "Biome config", "Imported in "))
+        ]
+        if r["id"] not in all_res and r.get("auto_experience"):
+            r["auto_experience"] = {}
+            r["combined_score"] = compute_combined_score(r)
+
+        kept.append(r)
+        existing_by_id[r["id"]] = r
+
+    updated = 0
+    added = 0
+
+    for cid, sig in all_res.items():
+        usage_spread = len(sig["projects"])
+        removed_list = sorted(sig["removed_from"])
+        if usage_spread == 0 and cid not in existing_by_id:
+            continue
+
+        # Determine resource type for scoring
+        if cid in existing_by_id:
+            rtype = existing_by_id[cid].get("type", "tool")
+        elif cid in AUTO_SEED_META:
+            rtype = AUTO_SEED_META[cid]["type"]
+        elif sig.get("repo_meta"):
+            rtype = sig["repo_meta"]["type"]
+        else:
+            rtype = "tool"
+
+        bug_density = round(sig["total_fix_commits"] / max(usage_spread, 1), 2)
+        health_rate = round(sig["build_healthy_count"] / max(sig["build_total_count"], 1), 2) if sig["build_total_count"] else 0.0
+
+        auto_experience = {
+            "usage_spread": usage_spread,
+            "total_imports": sig["total_imports"],
+            "max_age_days": sig["max_age_days"],
+            "bug_density": bug_density,
+            "fix_commits": sig["total_fix_commits"],
+            "removed_from": removed_list,
+            "build_health_rate": health_rate,
+            "always_dev_dep": sig["always_dev_dep"],
+            "projects_list": sorted(p["project"] for p in sig["projects"]),
+            "versions_used": sorted(sig["versions"])[:6],
+        }
+        exp_score, exp_breakdown = calc_experience_from_signals(cid, rtype, auto_experience)
+        auto_experience["experience_score"] = exp_score
+        auto_experience["score_breakdown"] = exp_breakdown
+        auto_experience["scanned_at"] = now_str
+
+        if cid in existing_by_id:
+            r = existing_by_id[cid]
+            r["auto_experience"] = auto_experience
+            existing_projects = {u["project"] for u in r.get("usage", [])}
+            for p in sig["projects"]:
+                if p["project"] not in existing_projects:
+                    r.setdefault("usage", []).append({
+                        "project": p["project"],
+                        "date": today_str,
+                        "purpose": p["purpose"],
+                        "outcome": "effective",
+                        "notes": p["notes"],
+                    })
+
+            if r.get("verdict_source") not in ("manual", "trial"):
+                if removed_list and usage_spread == 0:
+                    r["verdict"] = "replaced"
+                elif exp_score is not None:
+                    if exp_score >= 7.8 and (usage_spread >= 2 or rtype == "agent-skill"):
+                        r["verdict"] = "essential"
+                    elif exp_score >= 5.8:
+                        r["verdict"] = "effective"
+                    elif exp_score >= 4.0:
+                        r["verdict"] = "partial"
+                    else:
+                        r["verdict"] = "ineffective"
+                r["verdict_source"] = "auto"
+
+            r["combined_score"] = compute_combined_score(r)
+            updated += 1
+        else:
+            # Create brand-new focused non-library resource
+            if cid in AUTO_SEED_META:
+                m = AUTO_SEED_META[cid]
+                name = m["name"]
+                url = m["url"]
+                author = m["author"]
+                desc = m["description"]
+                lang = m["language"]
+                tags = list(m["tags"])
+                install = m["install_method"]
+                alts = list(m.get("alternatives", []))
+                curated = True
+            elif sig.get("repo_meta"):
+                rm = sig["repo_meta"]
+                name = f"{rm['owner']}/{rm['name']}"
+                url = rm["url"]
+                author = rm["owner"]
+                desc = f"Reference GitHub repo used in {', '.join(auto_experience['projects_list'])}"
+                lang = ""
+                tags = ["github-ref", "auto-discovered"]
+                install = f"git clone {rm['url']}"
+                alts = DEFAULT_ALTERNATIVES.get(cid, [])
+                curated = True
+            else:
+                continue
+
+            verdict = "not_tested"
+            if exp_score is not None:
+                if exp_score >= 7.8 and (usage_spread >= 2 or rtype == "agent-skill"):
+                    verdict = "essential"
+                elif exp_score >= 5.8:
+                    verdict = "effective"
+                elif exp_score >= 4.0:
+                    verdict = "partial"
+                else:
+                    verdict = "ineffective"
+
+            new_r = {
+                "id": cid,
+                "type": rtype,
+                "source": "github",
+                "url": url,
+                "name": name,
+                "author": author,
+                "description": desc,
+                "stars": 0,
+                "language": lang,
+                "tags": tags,
+                "added_date": today_str,
+                "last_checked": today_str,
+                "install_method": install,
+                "usage": [{
+                    "project": p["project"],
+                    "date": today_str,
+                    "purpose": p["purpose"],
+                    "outcome": "effective",
+                    "notes": p["notes"],
+                } for p in sig["projects"]],
+                "recommended_for": [],
+                "verdict": verdict,
+                "verdict_source": "auto",
+                "alternatives": alts,
+                "lessons": "",
+                "curated": curated,
+                "auto_metrics": {"fetched_at": None, "data": {}, "auto_score": None, "score_breakdown": {}},
+                "experience": {},
+                "auto_experience": auto_experience,
+                "combined_score": exp_score,
+            }
+            kept.append(new_r)
+            existing_by_id[cid] = new_r
+            added += 1
+
+    data["resources"] = kept
+    data["last_scan"] = {
+        "date": now_str,
+        "projects_scanned": len(projects),
+        "project_names": [p["name"] for p in projects],
+        "deps_found": len(all_res),
+        "updated": updated,
+        "added": added,
+        "pruned_libraries": removed_libraries,
+        "mode": "quick" if quick else "full",
+    }
+    data["last_updated"] = today_str
+    REGISTRY.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+    by_type = Counter(r["type"] for r in kept)
+    print(f"\n✅ Focused Registry updated (libraries excluded!):")
+    print(f"   Removed libraries/noise : {removed_libraries}")
+    print(f"   Updated                 : {updated}")
+    print(f"   Added (skills/refs/etc) : {added}")
+    print(f"   Total high-signal items : {len(kept)}  {dict(by_type)}")
+
+
+def main():
+    quick = "--quick" in sys.argv
+    print("🏭 Resource Auto-Tracker v3 (Non-Library Focused)")
+    print(f"   Mode    : {'Quick' if quick else 'Full (manifests + imports + git + cloned repos + plugins)'}")
+    print(f"   Registry: {REGISTRY}\n")
+
+    all_res, projects = scan_all(quick=quick)
+    update_registry(all_res, projects, quick=quick)
+
+
+if __name__ == "__main__":
+    main()
