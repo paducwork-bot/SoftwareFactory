@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""
+Tests for SoftwareFactory Embedded Workspace Browser Preview Engine & Server Routes.
+Covers:
+  - Port & URL scheme validation (SSRF / scheme guards)
+  - Injected Visual Inspector Bridge JS syntax verification (node --check)
+  - Same-origin reverse proxy (header stripping, Set-Cookie isolation, redirect rewriting,
+    HTML inspector injection, loop detection, Referer-aware static/API subrequests)
+  - Project Chrome Extension discovery & path-traversal protection
+  - WD_BLACK-only Chrome profile directory enforcement
+  - RFC 6455 stdlib WebSocket client framing roundtrip
+  - Auth & CSRF protection on /api/preview/* endpoints
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+SF_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SF_ROOT / "dashboard"))
+sys.path.insert(0, str(SF_ROOT / "scripts"))
+
+import preview_browser  # noqa: E402
+import server as dash_server  # noqa: E402
+
+
+def _dispatch_handler(
+    handler_cls,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes = b"",
+    client_ip: str = "127.0.0.1",
+) -> tuple[int, dict[str, str], bytes]:
+    h = handler_cls.__new__(handler_cls)
+    h.client_address = (client_ip, 54321)
+    h.command = method
+    h.path = path
+    h.request_version = "HTTP/1.1"
+    msg = Message()
+    for k, v in (headers or {}).items():
+        msg[k] = v
+    if body and "Content-Length" not in msg:
+        msg["Content-Length"] = str(len(body))
+    h.headers = msg
+    h.rfile = io.BytesIO(body)
+    buf = io.BytesIO()
+    h.wfile = buf
+    status_holder = [200]
+    resp_headers: dict[str, str] = {}
+
+    def send_response(code, message=None):
+        status_holder[0] = int(code)
+
+    def send_header(k, v):
+        resp_headers[k] = v
+
+    def end_headers():
+        pass
+
+    h.send_response = send_response
+    h.send_header = send_header
+    h.end_headers = end_headers
+    h.send_error = lambda code, message=None: status_holder.__setitem__(0, int(code))
+    getattr(h, f"do_{method}")()
+    return status_holder[0], resp_headers, buf.getvalue()
+
+
+class _DemoLocalAppHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            body = b"<!doctype html><html><head><title>Demo App</title></head><body><button id='cta'>Click</button></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+            self.send_header("Set-Cookie", "sf_session=evil_override; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/dashboard?tab=1")
+            self.end_headers()
+        elif self.path == "/_next/static/chunk.js":
+            body = b"console.log('local-chunk');"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b""
+        resp = json.dumps({"echo": raw.decode("utf-8", errors="ignore"), "path": self.path}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class TestPreviewBrowserUnit(unittest.TestCase):
+    def test_port_and_url_validation(self):
+        self.assertEqual(preview_browser.validate_local_port(3000), 3000)
+        self.assertEqual(preview_browser.validate_local_port("5173"), 5173)
+        for bad in (0, 22, 80, 443, 1023, 65536, -1, "abc", None):
+            with self.assertRaises(ValueError):
+                preview_browser.validate_local_port(bad)
+
+        self.assertEqual(preview_browser.validate_preview_url("localhost:3000"), "http://localhost:3000")
+        self.assertEqual(preview_browser.validate_preview_url(":5173/app"), "http://127.0.0.1:5173/app")
+        self.assertEqual(preview_browser.validate_preview_url("example.com"), "https://example.com")
+        self.assertEqual(
+            preview_browser.validate_preview_url("chrome-extension://abcdef/popup.html"),
+            "chrome-extension://abcdef/popup.html",
+        )
+        for bad_url in ("file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "chrome://settings"):
+            with self.assertRaises(ValueError):
+                preview_browser.validate_preview_url(bad_url)
+
+    def test_inspector_bridge_js_syntax(self):
+        script_tag = preview_browser.build_inspector_bridge_script(3000, "http://127.0.0.1:3000")
+        m = re.search(r"<script[^>]*>([\s\S]*)</script>", script_tag)
+        self.assertIsNotNone(m)
+        js_body = m.group(1)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(js_body)
+            tmp_path = tf.name
+        try:
+            proc = subprocess.run(["node", "--check", tmp_path], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"Inspector JS syntax error:\n{proc.stderr}")
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extension_discovery_and_path_traversal(self):
+        with tempfile.TemporaryDirectory(prefix="sf_ext_test_") as td:
+            root = Path(td)
+            # Raw source manifest
+            src_ext = root / "src"
+            src_ext.mkdir()
+            (src_ext / "manifest.json").write_text(json.dumps({
+                "manifest_version": 3,
+                "name": "My Ext Src",
+                "version": "0.1.0",
+                "action": {"default_popup": "popup.html"},
+            }), encoding="utf-8")
+            # Built manifest (should rank first!)
+            built_ext = root / "dist" / "chrome-mv3"
+            built_ext.mkdir(parents=True)
+            (built_ext / "manifest.json").write_text(json.dumps({
+                "manifest_version": 3,
+                "name": "My Ext Built",
+                "version": "0.1.0",
+                "action": {"default_popup": "popup.html"},
+            }), encoding="utf-8")
+            # Ignored node_modules manifest
+            nm_ext = root / "node_modules" / "pkg"
+            nm_ext.mkdir(parents=True)
+            (nm_ext / "manifest.json").write_text(json.dumps({
+                "manifest_version": 3,
+                "name": "Should Ignore",
+            }), encoding="utf-8")
+
+            exts = preview_browser.discover_project_extensions(root)
+            self.assertEqual(len(exts), 2)
+            self.assertEqual(exts[0]["path"], "dist/chrome-mv3")
+            self.assertTrue(exts[0]["is_built"])
+            self.assertEqual(exts[0]["default_popup"], "popup.html")
+
+            # Safe resolution vs traversal
+            resolved = preview_browser.resolve_safe_extension_dir(root, "dist/chrome-mv3")
+            self.assertEqual(resolved, built_ext.resolve())
+            with self.assertRaises(ValueError):
+                preview_browser.resolve_safe_extension_dir(root, "../../etc")
+            with self.assertRaises(ValueError):
+                preview_browser.resolve_safe_extension_dir(root, "missing_dir")
+
+    def test_wd_black_temp_dir_policy_enforced(self):
+        with mock.patch.object(preview_browser, "WD_BLACK_SYSTEM", Path("/nonexistent_wd_black_test_dir")):
+            with self.assertRaises(RuntimeError):
+                preview_browser._ensure_wd_black_temp_dir()
+
+    def test_simple_ws_client_roundtrip(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _ws_echo_server():
+            conn, _ = srv.accept()
+            try:
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    req += conn.recv(4096)
+                m = re.search(rb"Sec-WebSocket-Key:\s*([^\r\n]+)", req, re.IGNORECASE)
+                key = m.group(1).strip()
+                accept = base64.b64encode(
+                    hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+                ).decode("ascii")
+                conn.sendall(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode("ascii")
+                )
+                # Read masked client frame
+                hdr = conn.recv(2)
+                length = hdr[1] & 0x7F
+                mask = conn.recv(4)
+                payload = conn.recv(length)
+                unmasked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                # Send unmasked server echo frame
+                resp_hdr = bytes([0x81, len(unmasked)])
+                conn.sendall(resp_hdr + unmasked)
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=_ws_echo_server, daemon=True)
+        t.start()
+
+        ws = preview_browser._SimpleWSClient(f"ws://127.0.0.1:{port}/devtools/page/1", timeout=3.0)
+        try:
+            ws.send_text('{"id":1,"method":"Ping"}')
+            echoed = ws.recv_text()
+            self.assertEqual(echoed, '{"id":1,"method":"Ping"}')
+        finally:
+            ws.close()
+            t.join(timeout=2.0)
+
+
+class TestPreviewProxyServerRoutes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.demo_server = ThreadingHTTPServer(("127.0.0.1", 0), _DemoLocalAppHandler)
+        cls.demo_port = cls.demo_server.server_address[1]
+        cls.demo_thread = threading.Thread(target=cls.demo_server.serve_forever, daemon=True)
+        cls.demo_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.demo_server.shutdown()
+        cls.demo_server.server_close()
+
+    def test_proxy_html_injection_header_stripping_and_redirect(self):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+            st, hdrs, body = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                f"/api/preview-proxy/{self.demo_port}/",
+                headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st, 200)
+            low_hdrs = {k.lower(): v for k, v in hdrs.items()}
+            self.assertNotIn("x-frame-options", low_hdrs)
+            self.assertNotIn("set-cookie", low_hdrs)
+            self.assertNotIn("frame-ancestors", low_hdrs.get("content-security-policy", "").lower())
+            self.assertIn(b'data-sf-inspector="1"', body)
+            self.assertIn(b"<button id='cta'>Click</button>", body)
+
+            # Redirect stays inside /api/preview-proxy/<port>
+            st2, hdrs2, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                f"/api/preview-proxy/{self.demo_port}/redirect",
+                headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st2, 302)
+            self.assertEqual(hdrs2.get("Location"), f"/api/preview-proxy/{self.demo_port}/dashboard?tab=1")
+
+            # Loop protection
+            st_loop, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                f"/api/preview-proxy/{self.demo_port}/",
+                headers={"Host": "127.0.0.1:3456", "X-SF-Preview-Proxy": "1"},
+            )
+            self.assertEqual(st_loop, 508)
+
+    def test_referer_subrequest_proxy_and_sf_routes_not_hijacked(self):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+            ref = f"http://127.0.0.1:3456/api/preview-proxy/{self.demo_port}/"
+            # Asset requested by proxied HTML via Referer
+            st, _, body = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                "/_next/static/chunk.js",
+                headers={"Host": "127.0.0.1:3456", "Referer": ref},
+            )
+            self.assertEqual(st, 200)
+            self.assertIn(b"local-chunk", body)
+
+            # POST inside proxied app works without X-SF-Requested-With header (same-origin)
+            st_p, _, body_p = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/submit-form",
+                headers={"Host": "127.0.0.1:3456", "Referer": ref, "Content-Type": "text/plain"},
+                body=b"hello=world",
+            )
+            self.assertEqual(st_p, 200)
+            self.assertEqual(json.loads(body_p.decode("utf-8")), {"echo": "hello=world", "path": "/submit-form"})
+
+            # SoftwareFactory /api/preview/ports is NEVER hijacked by Referer
+            st_sf, _, body_sf = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                "/api/preview/ports",
+                headers={"Host": "127.0.0.1:3456", "Referer": ref},
+            )
+            self.assertEqual(st_sf, 200)
+            data_sf = json.loads(body_sf.decode("utf-8"))
+            self.assertTrue(data_sf.get("ok"))
+            self.assertIn("ports", data_sf)
+
+    def test_auth_and_csrf_enforced_on_preview_endpoints(self):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("secretpw", "secretkey")):
+            st, _, _ = _dispatch_handler(dash_server.DashboardHandler, "GET", "/api/preview/ports")
+            self.assertEqual(st, 401)
+            st2, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler, "GET", f"/api/preview-proxy/{self.demo_port}/"
+            )
+            self.assertEqual(st2, 401)
+            st3, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/start",
+                body=b'{"url":"http://127.0.0.1:3000"}',
+            )
+            self.assertEqual(st3, 401)
+
+        # Authenticated but missing CSRF custom header on /api/preview/cdp/stop
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+            st_csrf, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/stop",
+                headers={"Host": "127.0.0.1:3456"},
+                body=b"{}",
+            )
+            self.assertEqual(st_csrf, 403)
+
+            st_ok, _, body_ok = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/stop",
+                headers={"Host": "127.0.0.1:3456", "X-SF-Requested-With": "SoftwareFactory"},
+                body=b"{}",
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(json.loads(body_ok.decode("utf-8")).get("ok"))
+
+            # CSRF enforced on new extension endpoints
+            for ep in (
+                "/api/preview/cdp/extensions/load",
+                "/api/preview/cdp/extensions/unload",
+                "/api/preview/cdp/extensions/reload",
+                "/api/preview/cdp/extensions/action",
+                "/api/preview/cdp/extensions/view/close",
+            ):
+                st_ec, _, _ = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    ep,
+                    headers={"Host": "127.0.0.1:3456"},
+                    body=b"{}",
+                )
+                self.assertEqual(st_ec, 403, f"Expected CSRF 403 on {ep}")
+
+            # Workspace extensions returned in /api/preview/ports
+            st_p, _, body_p = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                "/api/preview/ports?project=language-extension",
+                headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st_p, 200)
+            data_p = json.loads(body_p.decode("utf-8"))
+            self.assertIn("workspace_extensions", data_p)
+            self.assertIsInstance(data_p["workspace_extensions"], list)
+
+    def test_unpacked_extension_resolution_and_i18n(self):
+        with tempfile.TemporaryDirectory(prefix="sf_unpacked_test_") as td:
+            sf_root = Path(td)
+            proj = sf_root / "projects" / "learning" / "demo-ext"
+            built = proj / "dist" / "chrome-mv3"
+            (built / "_locales" / "en").mkdir(parents=True)
+            (built / "_locales" / "en" / "messages.json").write_text(
+                json.dumps({"app_name": {"message": "Demo Dictionary"}}), encoding="utf-8"
+            )
+            (built / "manifest.json").write_text(
+                json.dumps({
+                    "manifest_version": 3,
+                    "name": "__MSG_app_name__",
+                    "version": "1.2.0",
+                    "side_panel": {"default_path": "sidepanel.html"},
+                    "content_scripts": [{"matches": ["<all_urls>"], "js": ["content.js"]}],
+                }),
+                encoding="utf-8",
+            )
+
+            all_exts = preview_browser.discover_workspace_extensions(sf_root, current_project="demo-ext")
+            self.assertEqual(len(all_exts), 1)
+            self.assertEqual(all_exts[0]["name"], "Demo Dictionary")
+            self.assertTrue(all_exts[0]["from_current_project"])
+            self.assertTrue(all_exts[0]["has_content_scripts"])
+            self.assertEqual(all_exts[0]["side_panel"], "sidepanel.html")
+
+            resolved, meta = preview_browser.resolve_safe_unpacked_extension_dir(
+                sf_root, project_dir=proj, project_slug="demo-ext", ext_path="dist/chrome-mv3"
+            )
+            self.assertEqual(resolved, built.resolve())
+            self.assertEqual(meta["name"], "Demo Dictionary")
+
+            # Reject external path outside WD_BLACK / sf_root
+            with self.assertRaises(ValueError):
+                preview_browser.resolve_safe_unpacked_extension_dir(
+                    sf_root, project_dir=proj, ext_path="/etc"
+                )
+            with self.assertRaises(ValueError):
+                preview_browser.resolve_safe_unpacked_extension_dir(
+                    sf_root, project_dir=proj, ext_path="../../etc"
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

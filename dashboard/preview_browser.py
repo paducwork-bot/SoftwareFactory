@@ -1,0 +1,2556 @@
+#!/usr/bin/env python3
+"""
+SoftwareFactory — Embedded Workspace Browser Preview Engine
+===========================================================
+Zero-external-pip-dependency backend powering the Antigravity/Codex-style
+embedded visual preview + Select & Comment inspector inside `/workspace`.
+
+Provides two seamless preview engines:
+  1. Fast Preview Proxy (127.0.0.1:<port> only, SSRF-hardened):
+     - Proxies local dev servers same-origin so HTTPS remote dashboards
+       (e.g. https://softwarefactory.mexxai.com/workspace) can embed localhost apps
+       without Mixed Content errors.
+     - Strips frame-blocking headers (`X-Frame-Options`, CSP `frame-ancestors`).
+     - Injects the lightweight same-origin Visual Inspector Bridge into HTML responses.
+  2. Real Chrome CDP Controller (on-demand, max 1 session, WD_BLACK-only temp dir):
+     - Pure Python stdlib RFC 6455 WebSocket client + Chrome DevTools Protocol.
+     - Works with external URLs, iframe-blocked sites, Next.js/SPA native paths,
+       and Chrome Extensions (`Extensions.loadUnpacked` via `--enable-unsafe-extension-debugging`).
+     - Supports live viewport frames, mouse/wheel/keyboard forwarding, DOM hit-testing
+       for Select & Comment, and PIL cropped element screenshots.
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+try:
+    from PIL import Image  # type: ignore
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+WD_BLACK_ROOT = Path("/Volumes/WD_BLACK")
+WD_BLACK_SYSTEM = Path("/Volumes/WD_BLACK/System")
+WD_BLACK_TEMP = Path("/Volumes/WD_BLACK/System/Temp")
+WD_BLACK_PROFILES = Path("/Volumes/WD_BLACK/System/Chrome_Profiles")
+
+DEFAULT_DEV_PORTS = (
+    3000, 3001, 3002, 3003,
+    4000, 4173, 4200, 4321,
+    5000, 5173, 5174, 5175, 5500,
+    8000, 8080, 8081, 8787, 8788, 8888,
+    19006,
+)
+
+CHROME_CANDIDATES = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
+
+HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+})
+
+STRIP_FRAME_HEADERS = frozenset({
+    "x-frame-options",
+    "content-security-policy-report-only",
+})
+
+EXTENSION_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".next", ".venv", "venv", "__pycache__",
+    ".turbo", ".cache", ".wrangler", "coverage", "vendor", "Backups",
+    "admin-data", "credentials", ".svn", ".hg",
+})
+
+BUILT_DIR_HINTS = ("build", "dist", "out", ".output", "chrome-mv3", "release")
+
+# ── Shared Element Extraction JS (used by both Same-Origin Bridge & CDP Mode) ──
+
+ELEMENT_EXTRACT_JS_FN = r"""
+function __sfExtractElementInfo(el) {
+  if (!el || el.nodeType !== 1) return null;
+  if (el.closest && el.closest('[data-sf-ui="1"]')) return null;
+
+  var tag = (el.tagName || '').toLowerCase();
+  var id = typeof el.id === 'string' ? el.id.trim() : '';
+  var rawCls = typeof el.className === 'string'
+    ? el.className
+    : (el.className && typeof el.className.baseVal === 'string' ? el.className.baseVal : '');
+  var classes = rawCls.split(/\s+/).filter(Boolean).filter(function(c) { return c.length <= 64; }).slice(0, 8);
+
+  function cssEscape(str) {
+    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(str);
+    return String(str).replace(/([^\w-])/g, '\\$1');
+  }
+
+  function buildUniqueSelector(node) {
+    if (!node || node.nodeType !== 1) return '';
+    if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) {
+      var idSel = '#' + cssEscape(node.id);
+      try { if (document.querySelectorAll(idSel).length === 1) return idSel; } catch (_) {}
+    }
+    var tid = node.getAttribute && (node.getAttribute('data-testid') || node.getAttribute('data-test-id') || node.getAttribute('data-cy'));
+    if (tid && tid.length <= 80) {
+      var tidSel = '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
+      try { if (document.querySelectorAll(tidSel).length === 1) return tidSel; } catch (_) {}
+    }
+    var parts = [];
+    var cur = node;
+    var depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {
+      var t = (cur.tagName || '').toLowerCase();
+      if (!t || t === 'html') break;
+      if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {
+        parts.unshift('#' + cssEscape(cur.id));
+        break;
+      }
+      var part = t;
+      var clsList = (typeof cur.className === 'string' ? cur.className : '')
+        .split(/\s+/)
+        .filter(function(c) { return c && c.length <= 36 && !c.startsWith('sf-') && !/[:/\[\]]/.test(c); })
+        .slice(0, 2);
+      if (clsList.length) {
+        part += '.' + clsList.map(cssEscape).join('.');
+      }
+      var parent = cur.parentElement;
+      if (parent) {
+        var siblings = Array.prototype.filter.call(parent.children, function(ch) {
+          return ch.tagName === cur.tagName;
+        });
+        if (siblings.length > 1) {
+          var idx = siblings.indexOf(cur) + 1;
+          part += ':nth-of-type(' + idx + ')';
+        }
+      }
+      parts.unshift(part);
+      var candidate = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(candidate).length === 1) return candidate;
+      } catch (_) {}
+      cur = parent;
+      depth += 1;
+    }
+    return parts.join(' > ') || tag;
+  }
+
+  function buildDomPath(node) {
+    var segs = [];
+    var cur = node;
+    var guard = 0;
+    while (cur && cur.nodeType === 1 && guard < 5) {
+      var t = (cur.tagName || '').toLowerCase();
+      if (t === 'html' || t === 'body') break;
+      var s = t;
+      if (cur.id) s += '#' + cur.id;
+      else {
+        var c0 = (typeof cur.className === 'string' ? cur.className : '').trim().split(/\s+/).filter(Boolean)[0];
+        if (c0 && c0.length <= 32) s += '.' + c0;
+      }
+      segs.unshift(s);
+      cur = cur.parentElement;
+      guard += 1;
+    }
+    return segs.join(' > ') || tag;
+  }
+
+  function detectFrameworkComponent(node) {
+    try {
+      var keys = Object.keys(node);
+      var fiberKey = keys.find(function(k) {
+        return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0;
+      });
+      if (fiberKey) {
+        var fiber = node[fiberKey];
+        var hops = 0;
+        var compName = '';
+        var fileName = '';
+        var lineNumber = 0;
+        while (fiber && hops < 24) {
+          if (!fileName && fiber._debugSource && fiber._debugSource.fileName) {
+            fileName = String(fiber._debugSource.fileName);
+            lineNumber = Number(fiber._debugSource.lineNumber || 0);
+          }
+          var fType = fiber.type;
+          if (!compName && fType && (typeof fType === 'function' || typeof fType === 'object')) {
+            var nm = fType.displayName || fType.name || (fType.render && (fType.render.displayName || fType.render.name)) || '';
+            if (nm && !/^(Fragment|Suspense|Provider|Consumer|Context|ForwardRef|Memo)$/i.test(nm)) {
+              compName = String(nm);
+            }
+          }
+          if (compName && fileName) break;
+          fiber = fiber._debugOwner || fiber.return;
+          hops += 1;
+        }
+        if (compName || fileName) {
+          return { framework: 'react', name: compName, fileName: fileName, lineNumber: lineNumber };
+        }
+      }
+      if (node.__vueParentComponent) {
+        var vc = node.__vueParentComponent;
+        var vt = vc.type || {};
+        var vn = vt.__name || vt.name || '';
+        var vf = vt.__file || '';
+        if (vn || vf) return { framework: 'vue', name: String(vn), fileName: String(vf), lineNumber: 0 };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  var r = el.getBoundingClientRect();
+  var cs = window.getComputedStyle(el);
+  var rawText = (el.innerText || el.textContent || el.value || el.getAttribute('placeholder') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+  var outerSnippet = '';
+  try {
+    var clone = el.cloneNode(false);
+    outerSnippet = String(clone.outerHTML || '').slice(0, 320);
+  } catch (_) {}
+
+  return {
+    tag: tag,
+    id: id,
+    classes: classes,
+    selector: buildUniqueSelector(el),
+    domPath: buildDomPath(el),
+    text: rawText.slice(0, 180),
+    ariaLabel: (el.getAttribute('aria-label') || '').slice(0, 120),
+    role: (el.getAttribute('role') || '').slice(0, 48),
+    testId: (el.getAttribute('data-testid') || el.getAttribute('data-test-id') || '').slice(0, 80),
+    href: tag === 'a' ? String(el.getAttribute('href') || '').slice(0, 200) : '',
+    src: (tag === 'img' || tag === 'video' || tag === 'iframe') ? String(el.getAttribute('src') || '').slice(0, 200) : '',
+    rect: {
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height)
+    },
+    pageRect: {
+      x: Math.round(r.left + (window.scrollX || 0)),
+      y: Math.round(r.top + (window.scrollY || 0)),
+      width: Math.round(r.width),
+      height: Math.round(r.height)
+    },
+    scroll: { x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0) },
+    viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+    styles: {
+      display: cs.display,
+      position: cs.position,
+      color: cs.color,
+      backgroundColor: cs.backgroundColor,
+      fontSize: cs.fontSize,
+      fontWeight: cs.fontWeight,
+      fontFamily: String(cs.fontFamily || '').split(',')[0].replace(/['"]/g, '').trim(),
+      padding: cs.padding,
+      margin: cs.margin,
+      gap: cs.gap,
+      borderRadius: cs.borderRadius
+    },
+    component: detectFrameworkComponent(el),
+    outerHTML: outerSnippet,
+    url: window.location.href,
+    pageTitle: document.title || ''
+  };
+}
+"""
+
+
+def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
+    """Return the <script> tag injected into proxied local HTML documents."""
+    cfg_json = json.dumps({
+        "port": proxy_port,
+        "prefix": f"/api/preview-proxy/{proxy_port}",
+        "origin": original_origin,
+    })
+    return (
+        '<script data-sf-inspector="1">\n'
+        "(function(){\n"
+        "  if (window.__SF_INSPECTOR_INSTALLED__) return;\n"
+        "  window.__SF_INSPECTOR_INSTALLED__ = true;\n"
+        f"  var CFG = {cfg_json};\n"
+        f"{ELEMENT_EXTRACT_JS_FN}\n"
+        "  var selectMode = false;\n"
+        "  var pins = [];\n"
+        "  var activeHighlightSel = '';\n"
+        "  var lastHovered = null;\n"
+        "  var overlay = null;\n"
+        "  var hoverBox = null;\n"
+        "  var hoverBadge = null;\n"
+        "  var pinLayer = null;\n"
+        "  var styleEl = null;\n"
+        "\n"
+        "  function post(type, payload) {\n"
+        "    try {\n"
+        "      window.parent.postMessage({ source: 'sf-preview-inspector', type: type, payload: payload || {} }, window.location.origin);\n"
+        "    } catch (_) {}\n"
+        "  }\n"
+        "\n"
+        "  function cleanUrlForDisplay(href) {\n"
+        "    try {\n"
+        "      var u = new URL(href, window.location.href);\n"
+        "      if (u.pathname.indexOf(CFG.prefix) === 0) {\n"
+        "        var rest = u.pathname.slice(CFG.prefix.length) || '/';\n"
+        "        return CFG.origin + rest + u.search + u.hash;\n"
+        "      }\n"
+        "      return CFG.origin + u.pathname + u.search + u.hash;\n"
+        "    } catch (_) {\n"
+        "      return CFG.origin + '/';\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function ensureOverlay() {\n"
+        "    if (overlay && overlay.isConnected) return;\n"
+        "    if (!styleEl || !styleEl.isConnected) {\n"
+        "      styleEl = document.createElement('style');\n"
+        "      styleEl.setAttribute('data-sf-ui', '1');\n"
+        "      styleEl.textContent = [\n"
+        "        '.sf-insp-root{position:fixed;inset:0;pointer-events:none;z-index:2147483646;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif}',\n"
+        "        '.sf-insp-box{position:fixed;display:none;border:2px solid #0969da;background:rgba(9,105,218,0.12);border-radius:3px;box-sizing:border-box;pointer-events:none;transition:all 45ms ease-out;box-shadow:0 0 0 1px rgba(255,255,255,0.65) inset}',\n"
+        "        '.sf-insp-badge{position:fixed;display:none;background:#0969da;color:#fff;font-size:11px;font-weight:600;line-height:1.25;padding:3px 7px;border-radius:4px;white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 12px rgba(0,0,0,0.28);pointer-events:none}',\n"
+        "        '.sf-insp-pin{position:fixed;width:22px;height:22px;border-radius:999px;background:#0969da;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.32);cursor:pointer;pointer-events:auto;transform:translate(-50%,-50%);transition:transform .12s ease,background .12s ease}',\n"
+        "        '.sf-insp-pin:hover,.sf-insp-pin.active{transform:translate(-50%,-50%) scale(1.18);background:#f97316}',\n"
+        "        'html.sf-select-active,html.sf-select-active *{cursor:crosshair !important}'\n"
+        "      ].join('');\n"
+        "      (document.head || document.documentElement).appendChild(styleEl);\n"
+        "    }\n"
+        "    overlay = document.createElement('div');\n"
+        "    overlay.className = 'sf-insp-root';\n"
+        "    overlay.setAttribute('data-sf-ui', '1');\n"
+        "    hoverBox = document.createElement('div');\n"
+        "    hoverBox.className = 'sf-insp-box';\n"
+        "    hoverBox.setAttribute('data-sf-ui', '1');\n"
+        "    hoverBadge = document.createElement('div');\n"
+        "    hoverBadge.className = 'sf-insp-badge';\n"
+        "    hoverBadge.setAttribute('data-sf-ui', '1');\n"
+        "    pinLayer = document.createElement('div');\n"
+        "    pinLayer.setAttribute('data-sf-ui', '1');\n"
+        "    overlay.appendChild(hoverBox);\n"
+        "    overlay.appendChild(hoverBadge);\n"
+        "    overlay.appendChild(pinLayer);\n"
+        "    (document.body || document.documentElement).appendChild(overlay);\n"
+        "  }\n"
+        "\n"
+        "  function hideHover() {\n"
+        "    if (hoverBox) hoverBox.style.display = 'none';\n"
+        "    if (hoverBadge) hoverBadge.style.display = 'none';\n"
+        "  }\n"
+        "\n"
+        "  function showBoxForEl(el, accentColor) {\n"
+        "    if (!el || el.nodeType !== 1) { hideHover(); return; }\n"
+        "    ensureOverlay();\n"
+        "    var r = el.getBoundingClientRect();\n"
+        "    if (r.width <= 0 && r.height <= 0) { hideHover(); return; }\n"
+        "    hoverBox.style.display = 'block';\n"
+        "    hoverBox.style.left = r.left + 'px';\n"
+        "    hoverBox.style.top = r.top + 'px';\n"
+        "    hoverBox.style.width = r.width + 'px';\n"
+        "    hoverBox.style.height = r.height + 'px';\n"
+        "    hoverBox.style.borderColor = accentColor || '#0969da';\n"
+        "    hoverBox.style.background = accentColor ? 'rgba(249,115,22,0.14)' : 'rgba(9,105,218,0.12)';\n"
+        "\n"
+        "    var tag = (el.tagName || '').toLowerCase();\n"
+        "    var lbl = '<' + tag + (el.id ? '#' + el.id : '') + '>';\n"
+        "    var cls0 = (typeof el.className === 'string' ? el.className : '').trim().split(/\\s+/).filter(Boolean)[0];\n"
+        "    if (!el.id && cls0 && cls0.length <= 28) lbl = '<' + tag + '.' + cls0 + '>';\n"
+        "    lbl += '  ' + Math.round(r.width) + '×' + Math.round(r.height);\n"
+        "    hoverBadge.textContent = lbl;\n"
+        "    hoverBadge.style.display = 'block';\n"
+        "    hoverBadge.style.background = accentColor || '#0969da';\n"
+        "    var topPos = r.top >= 26 ? (r.top - 24) : Math.min(window.innerHeight - 24, r.bottom + 4);\n"
+        "    hoverBadge.style.left = Math.max(4, Math.min(window.innerWidth - 220, r.left)) + 'px';\n"
+        "    hoverBadge.style.top = Math.max(4, topPos) + 'px';\n"
+        "  }\n"
+        "\n"
+        "  function renderPins() {\n"
+        "    ensureOverlay();\n"
+        "    pinLayer.innerHTML = '';\n"
+        "    for (var i = 0; i < pins.length; i++) {\n"
+        "      (function(pin) {\n"
+        "        var target = null;\n"
+        "        try { if (pin.selector) target = document.querySelector(pin.selector); } catch (_) {}\n"
+        "        var x = 0, y = 0;\n"
+        "        if (target) {\n"
+        "          var r = target.getBoundingClientRect();\n"
+        "          if (r.width === 0 && r.height === 0) return;\n"
+        "          x = r.right - 2;\n"
+        "          y = r.top + 2;\n"
+        "        } else if (pin.pageRect) {\n"
+        "          x = (pin.pageRect.x + pin.pageRect.width) - (window.scrollX || 0);\n"
+        "          y = pin.pageRect.y - (window.scrollY || 0);\n"
+        "        } else {\n"
+        "          return;\n"
+        "        }\n"
+        "        if (x < -20 || y < -20 || x > window.innerWidth + 20 || y > window.innerHeight + 20) return;\n"
+        "        var dot = document.createElement('div');\n"
+        "        dot.className = 'sf-insp-pin' + (pin.id === activeHighlightSel ? ' active' : '');\n"
+        "        dot.setAttribute('data-sf-ui', '1');\n"
+        "        dot.textContent = String(pin.index);\n"
+        "        dot.title = '#' + pin.index + ' ' + (pin.comment || pin.selector || '');\n"
+        "        dot.style.left = Math.max(12, Math.min(window.innerWidth - 12, x)) + 'px';\n"
+        "        dot.style.top = Math.max(12, Math.min(window.innerHeight - 12, y)) + 'px';\n"
+        "        dot.addEventListener('click', function(ev) {\n"
+        "          ev.preventDefault();\n"
+        "          ev.stopPropagation();\n"
+        "          post('pin-clicked', { id: pin.id });\n"
+        "        }, true);\n"
+        "        pinLayer.appendChild(dot);\n"
+        "      })(pins[i]);\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  var moveRaf = 0;\n"
+        "  var moveX = 0, moveY = 0;\n"
+        "  var scrollRaf = 0;\n"
+        "  function onPointerMove(e) {\n"
+        "    if (!selectMode) return;\n"
+        "    moveX = e.clientX; moveY = e.clientY;\n"
+        "    if (moveRaf) return;\n"
+        "    moveRaf = requestAnimationFrame(function() {\n"
+        "      moveRaf = 0;\n"
+        "      if (!selectMode) return;\n"
+        "      var el = document.elementFromPoint(moveX, moveY);\n"
+        "      if (!el || (el.closest && el.closest('[data-sf-ui=\"1\"]'))) return;\n"
+        "      if (el !== lastHovered) {\n"
+        "        lastHovered = el;\n"
+        "        showBoxForEl(el, '');\n"
+        "      }\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function onClickCapture(e) {\n"
+        "    if (!selectMode) return;\n"
+        "    if (e.target && e.target.closest && e.target.closest('[data-sf-ui=\"1\"]')) return;\n"
+        "    e.preventDefault();\n"
+        "    e.stopPropagation();\n"
+        "    if (e.stopImmediatePropagation) e.stopImmediatePropagation();\n"
+        "    var el = document.elementFromPoint(e.clientX, e.clientY) || e.target;\n"
+        "    var info = __sfExtractElementInfo(el);\n"
+        "    if (!info) return;\n"
+        "    info.url = cleanUrlForDisplay(window.location.href);\n"
+        "    showBoxForEl(el, '#f97316');\n"
+        "    post('element-picked', { element: info, clientX: e.clientX, clientY: e.clientY });\n"
+        "  }\n"
+        "\n"
+        "  function onMouseDownCapture(e) {\n"
+        "    if (!selectMode) return;\n"
+        "    if (e.target && e.target.closest && e.target.closest('[data-sf-ui=\"1\"]')) return;\n"
+        "    e.preventDefault();\n"
+        "    e.stopPropagation();\n"
+        "  }\n"
+        "\n"
+        "  function onKeyDown(e) {\n"
+        "    if (selectMode && e.key === 'Escape') {\n"
+        "      selectMode = false;\n"
+        "      document.documentElement.classList.remove('sf-select-active');\n"
+        "      hideHover();\n"
+        "      post('mode-changed', { selectMode: false });\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  window.addEventListener('mousemove', onPointerMove, true);\n"
+        "  window.addEventListener('mousedown', onMouseDownCapture, true);\n"
+        "  window.addEventListener('click', onClickCapture, true);\n"
+        "  window.addEventListener('keydown', onKeyDown, true);\n"
+        "  window.addEventListener('scroll', function() {\n"
+        "    if (!pins.length || scrollRaf) return;\n"
+        "    scrollRaf = requestAnimationFrame(function() { scrollRaf = 0; renderPins(); });\n"
+        "  }, true);\n"
+        "  window.addEventListener('resize', function() { if (pins.length) renderPins(); });\n"
+        "\n"
+        "  // Forward runtime console errors to Workspace Preview toolbar\n"
+        "  var origErr = console.error;\n"
+        "  console.error = function() {\n"
+        "    try {\n"
+        "      var msg = Array.prototype.map.call(arguments, function(a) {\n"
+        "        if (a && a.stack) return String(a.stack).slice(0, 400);\n"
+        "        if (typeof a === 'object') { try { return JSON.stringify(a).slice(0, 300); } catch (_) { return String(a); } }\n"
+        "        return String(a);\n"
+        "      }).join(' ');\n"
+        "      post('console-error', { level: 'error', message: msg.slice(0, 600), url: cleanUrlForDisplay(window.location.href), ts: Date.now() });\n"
+        "    } catch (_) {}\n"
+        "    return origErr.apply(console, arguments);\n"
+        "  };\n"
+        "  window.addEventListener('error', function(ev) {\n"
+        "    post('console-error', {\n"
+        "      level: 'error',\n"
+        "      message: String(ev.message || 'Uncaught Error') + (ev.filename ? ' (' + ev.filename + ':' + ev.lineno + ')' : ''),\n"
+        "      url: cleanUrlForDisplay(window.location.href),\n"
+        "      ts: Date.now()\n"
+        "    });\n"
+        "  });\n"
+        "  window.addEventListener('unhandledrejection', function(ev) {\n"
+        "    var reason = ev.reason && (ev.reason.stack || ev.reason.message || String(ev.reason)) || 'Unhandled Promise Rejection';\n"
+        "    post('console-error', { level: 'error', message: String(reason).slice(0, 600), url: cleanUrlForDisplay(window.location.href), ts: Date.now() });\n"
+        "  });\n"
+        "\n"
+        "  window.addEventListener('message', function(e) {\n"
+        "    if (e.origin !== window.location.origin) return;\n"
+        "    var msg = e.data;\n"
+        "    if (!msg || msg.target !== 'sf-preview-inspector') return;\n"
+        "    if (msg.type === 'set-mode') {\n"
+        "      selectMode = Boolean(msg.payload && msg.payload.selectMode);\n"
+        "      document.documentElement.classList.toggle('sf-select-active', selectMode);\n"
+        "      if (!selectMode) { lastHovered = null; hideHover(); }\n"
+        "      else { ensureOverlay(); }\n"
+        "    } else if (msg.type === 'render-pins') {\n"
+        "      pins = Array.isArray(msg.payload && msg.payload.pins) ? msg.payload.pins : [];\n"
+        "      activeHighlightSel = (msg.payload && msg.payload.activeId) || '';\n"
+        "      renderPins();\n"
+        "    } else if (msg.type === 'highlight-selector') {\n"
+        "      var sel = msg.payload && msg.payload.selector;\n"
+        "      if (!sel) { hideHover(); return; }\n"
+        "      try {\n"
+        "        var node = document.querySelector(sel);\n"
+        "        if (node) {\n"
+        "          if (msg.payload.scroll) node.scrollIntoView({ behavior: 'smooth', block: 'center' });\n"
+        "          setTimeout(function() { showBoxForEl(node, '#f97316'); renderPins(); }, msg.payload.scroll ? 260 : 0);\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "    } else if (msg.type === 'clear-highlight') {\n"
+        "      if (!selectMode) hideHover();\n"
+        "    } else if (msg.type === 'ping') {\n"
+        "      post('ready', { url: cleanUrlForDisplay(window.location.href), title: document.title || '' });\n"
+        "    }\n"
+        "  });\n"
+        "\n"
+        "  function notifyReady() {\n"
+        "    ensureOverlay();\n"
+        "    post('ready', { url: cleanUrlForDisplay(window.location.href), title: document.title || '' });\n"
+        "  }\n"
+        "  if (document.readyState === 'loading') {\n"
+        "    document.addEventListener('DOMContentLoaded', notifyReady, { once: true });\n"
+        "  } else {\n"
+        "    notifyReady();\n"
+        "  }\n"
+        "})();\n"
+        "</script>"
+    )
+
+
+# ── Local Port & Project Extension Discovery ───────────────────────────────────
+
+def validate_local_port(port: Any) -> int:
+    try:
+        p = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid local port") from exc
+    if p < 1024 or p > 65535:
+        raise ValueError(f"Port {p} out of allowed local dev range (1024..65535)")
+    return p
+
+
+def _extract_project_port_hints(project_dir: Path | None) -> list[int]:
+    if not project_dir or not project_dir.is_dir():
+        return []
+    found: list[int] = []
+    pkg = project_dir / "package.json"
+    if pkg.is_file():
+        try:
+            text = pkg.read_text(encoding="utf-8", errors="ignore")[:32000]
+            data = json.loads(text)
+            scripts = data.get("scripts") if isinstance(data, dict) else {}
+            if isinstance(scripts, dict):
+                blob = " ".join(str(v) for v in scripts.values())
+                for m in re.findall(r"(?:--port|-p|PORT=)\s*=?\s*(\d{4,5})", blob):
+                    p = int(m)
+                    if 1024 <= p <= 65535 and p not in found:
+                        found.append(p)
+        except Exception:
+            pass
+    for wf in ("wrangler.toml", "wrangler.jsonc", "wrangler.json"):
+        wp = project_dir / wf
+        if wp.is_file():
+            try:
+                wtext = wp.read_text(encoding="utf-8", errors="ignore")[:16000]
+                for m in re.findall(r"\bport\s*[:=]\s*(\d{4,5})", wtext):
+                    p = int(m)
+                    if 1024 <= p <= 65535 and p not in found:
+                        found.append(p)
+            except Exception:
+                pass
+    return found[:8]
+
+
+def _probe_single_port(port: int, project_hints: set[int]) -> dict[str, Any] | None:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.14):
+            pass
+    except OSError:
+        return None
+
+    title = ""
+    is_http = False
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.35)
+        conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}", "Accept": "text/html,*/*"})
+        resp = conn.getresponse()
+        is_http = True
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        chunk = resp.read(6144)
+        conn.close()
+        if "html" in ctype or b"<title" in chunk.lower():
+            m = re.search(rb"<title[^>]*>(.*?)</title>", chunk, flags=re.IGNORECASE | re.DOTALL)
+            if m:
+                title = re.sub(r"\s+", " ", m.group(1).decode("utf-8", errors="ignore")).strip()[:80]
+    except Exception:
+        pass
+
+    return {
+        "port": port,
+        "url": f"http://127.0.0.1:{port}/",
+        "title": title or (f"Local Server :{port}" if is_http else f"TCP :{port}"),
+        "is_http": is_http,
+        "from_project": port in project_hints,
+    }
+
+
+def discover_local_dev_ports(
+    project_dir: Path | None = None,
+    *,
+    exclude_ports: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    excl = exclude_ports or set()
+    hints = _extract_project_port_hints(project_dir)
+    hint_set = set(hints)
+    ordered_ports: list[int] = []
+    for p in list(hints) + list(DEFAULT_DEV_PORTS):
+        if p not in excl and p not in ordered_ports:
+            ordered_ports.append(p)
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [pool.submit(_probe_single_port, p, hint_set) for p in ordered_ports]
+        for fut in futs:
+            item = fut.result()
+            if item:
+                results.append(item)
+
+    results.sort(key=lambda r: (not r["from_project"], not r["is_http"], r["port"]))
+    return results
+
+
+def _resolve_manifest_msg(ext_dir: Path, raw: str) -> str:
+    """Resolve Chrome i18n placeholder like __MSG_app_name__ from _locales if present."""
+    text = str(raw or "").strip()
+    m = re.fullmatch(r"__MSG_([A-Za-z0-9_@]+)__", text)
+    if not m:
+        return text
+    key = m.group(1)
+    for loc in ("en", "en_US", "vi", "zh_CN"):
+        loc_file = ext_dir / "_locales" / loc / "messages.json"
+        if loc_file.is_file():
+            try:
+                loc_data = json.loads(loc_file.read_text(encoding="utf-8", errors="ignore")[:128000])
+                entry = loc_data.get(key) or loc_data.get(key.lower())
+                if isinstance(entry, dict) and entry.get("message"):
+                    return str(entry["message"]).strip()
+            except Exception:
+                pass
+    return text
+
+
+def read_extension_manifest(
+    ext_dir: Path,
+    *,
+    rel_path: str = "",
+    project_slug: str = "",
+    category: str = "",
+) -> dict[str, Any] | None:
+    """Parse manifest.json in ext_dir and return structured extension metadata, or None if invalid."""
+    mfile = ext_dir / "manifest.json"
+    if not ext_dir.is_dir() or not mfile.is_file():
+        return None
+    try:
+        data = json.loads(mfile.read_text(encoding="utf-8", errors="ignore")[:64000])
+    except Exception:
+        return None
+    if not isinstance(data, dict) or "manifest_version" not in data:
+        return None
+    mv = data.get("manifest_version")
+    if mv not in (2, 3):
+        return None
+
+    abs_dir = ext_dir.resolve()
+    path_label = rel_path if rel_path else str(abs_dir)
+    path_low = path_label.lower()
+    is_built = any(tok in path_low for tok in BUILT_DIR_HINTS)
+
+    action = data.get("action") or data.get("browser_action") or data.get("page_action") or {}
+    has_action = bool("action" in data or "browser_action" in data or "page_action" in data)
+    default_popup = str(action.get("default_popup") or "").lstrip("/") if isinstance(action, dict) else ""
+    side_panel = data.get("side_panel") if isinstance(data.get("side_panel"), dict) else {}
+    default_sidepanel = str(side_panel.get("default_path") or "").lstrip("/")
+    options_page = str(data.get("options_page") or "").lstrip("/")
+    if not options_page and isinstance(data.get("options_ui"), dict):
+        options_page = str(data["options_ui"].get("page") or "").lstrip("/")
+
+    raw_name = str(data.get("name") or abs_dir.name)
+    resolved_name = _resolve_manifest_msg(abs_dir, raw_name) or abs_dir.name
+    raw_desc = str(data.get("description") or "")
+    resolved_desc = _resolve_manifest_msg(abs_dir, raw_desc) if raw_desc else ""
+
+    return {
+        "path": path_label,
+        "abs_path": str(abs_dir),
+        "project": project_slug,
+        "category": category,
+        "name": resolved_name[:80],
+        "description": resolved_desc[:160],
+        "version": str(data.get("version") or ""),
+        "manifest_version": mv,
+        "default_popup": default_popup,
+        "side_panel": default_sidepanel,
+        "options_page": options_page,
+        "has_action": has_action,
+        "has_content_scripts": bool(data.get("content_scripts")),
+        "is_built": is_built,
+    }
+
+
+def discover_project_extensions(
+    project_dir: Path | None,
+    *,
+    project_slug: str = "",
+    category: str = "",
+) -> list[dict[str, Any]]:
+    """Find unpacked Chrome Extension directories (containing manifest.json) inside a project."""
+    if not project_dir or not project_dir.is_dir():
+        return []
+    base = project_dir.resolve()
+    found: list[dict[str, Any]] = []
+
+    for dp, dnames, fnames in os.walk(base):
+        cur_path = Path(dp)
+        try:
+            rel_parts = cur_path.relative_to(base).parts
+        except ValueError:
+            dnames[:] = []
+            continue
+        if len(rel_parts) > 5:
+            dnames[:] = []
+            continue
+        dnames[:] = sorted(
+            d for d in dnames
+            if d not in EXTENSION_SKIP_DIRS and not d.startswith(".chrome-")
+        )
+        if "manifest.json" not in fnames:
+            continue
+        rel_dir = cur_path.relative_to(base).as_posix()
+        meta = read_extension_manifest(
+            cur_path,
+            rel_path="." if rel_dir == "." else rel_dir,
+            project_slug=project_slug,
+            category=category,
+        )
+        if not meta:
+            continue
+        found.append(meta)
+        if len(found) >= 12:
+            break
+
+    found.sort(key=lambda x: (not x["is_built"], len(x["path"]), x["path"]))
+    return found
+
+
+def discover_workspace_extensions(sf_root: Path, current_project: str = "") -> list[dict[str, Any]]:
+    """Discover unpacked Chrome Extensions across all SoftwareFactory projects."""
+    projects_dir = sf_root / "projects"
+    if not projects_dir.is_dir():
+        return []
+    found: list[dict[str, Any]] = []
+    seen_abs: set[str] = set()
+    try:
+        cat_dirs = sorted(p for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        return []
+
+    for cat in cat_dirs:
+        try:
+            proj_dirs = sorted(p for p in cat.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            continue
+        for proj in proj_dirs:
+            exts = discover_project_extensions(proj, project_slug=proj.name, category=cat.name)
+            for ext in exts:
+                ap = ext.get("abs_path") or ""
+                if ap and ap in seen_abs:
+                    continue
+                if ap:
+                    seen_abs.add(ap)
+                ext["from_current_project"] = bool(current_project and proj.name == current_project)
+                found.append(ext)
+                if len(found) >= 40:
+                    break
+            if len(found) >= 40:
+                break
+        if len(found) >= 40:
+            break
+
+    found.sort(
+        key=lambda x: (
+            not x.get("from_current_project", False),
+            not x.get("is_built", False),
+            x.get("project", ""),
+            len(x.get("path", "")),
+            x.get("path", ""),
+        )
+    )
+    return found
+
+
+def resolve_safe_extension_dir(project_dir: Path, rel_path: str) -> Path:
+    """Validate that rel_path stays inside project_dir and contains a valid manifest.json."""
+    base = project_dir.resolve()
+    clean = (rel_path or ".").strip().lstrip("/")
+    if ".." in clean.split("/") or "\x00" in clean:
+        raise ValueError("Invalid extension path")
+    target = (base / clean).resolve() if clean and clean != "." else base
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("Extension path escapes project root") from exc
+    manifest = target / "manifest.json"
+    if not target.is_dir() or not manifest.is_file():
+        raise ValueError(f"manifest.json not found in {rel_path}")
+    return target
+
+
+def resolve_safe_unpacked_extension_dir(
+    sf_root: Path,
+    *,
+    project_dir: Path | None = None,
+    project_slug: str = "",
+    ext_path: str = "",
+) -> tuple[Path, dict[str, Any]]:
+    """Resolve either a project-relative extension folder OR an absolute unpacked folder under WD_BLACK."""
+    raw = (ext_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("Extension path is required")
+    if ".." in Path(raw).parts:
+        raise ValueError("Invalid extension path (parent traversal not allowed)")
+
+    if raw.startswith("/"):
+        allowed_roots = [sf_root.resolve()]
+        if WD_BLACK_ROOT.is_dir():
+            allowed_roots.append(WD_BLACK_ROOT.resolve())
+        target = Path(raw).resolve()
+        in_allowed = False
+        for ar in allowed_roots:
+            try:
+                target.relative_to(ar)
+                in_allowed = True
+                break
+            except ValueError:
+                continue
+        if not in_allowed:
+            raise ValueError("Custom extension path must be inside /Volumes/WD_BLACK or SoftwareFactory")
+        if not target.is_dir() or not (target / "manifest.json").is_file():
+            raise ValueError(f"manifest.json not found in {raw}")
+
+        rel_display = str(target)
+        inferred_project = project_slug
+        inferred_category = ""
+        try:
+            rel_sf = target.relative_to((sf_root / "projects").resolve()).parts
+            if len(rel_sf) >= 2:
+                inferred_category = rel_sf[0]
+                inferred_project = rel_sf[1]
+                rel_display = "/".join(rel_sf[2:]) or "."
+        except ValueError:
+            pass
+        meta = read_extension_manifest(
+            target,
+            rel_path=rel_display,
+            project_slug=inferred_project,
+            category=inferred_category,
+        )
+        if not meta:
+            raise ValueError(f"Invalid Chrome extension manifest.json in {raw}")
+        return target, meta
+
+    # Relative path inside project_dir (or sf_root when no project specified)
+    base_dir = project_dir if project_dir is not None else sf_root
+    target = resolve_safe_extension_dir(base_dir, raw)
+    meta = read_extension_manifest(target, rel_path=raw, project_slug=project_slug)
+    if not meta:
+        raise ValueError(f"Invalid Chrome extension manifest.json in {raw}")
+    return target, meta
+
+
+# ── Safe Localhost HTTP Reverse Proxy (Fast Preview Mode) ──────────────────────
+
+def _strip_csp_frame_ancestors(csp_value: str) -> str:
+    directives = [d.strip() for d in csp_value.split(";") if d.strip()]
+    kept = [d for d in directives if not d.lower().startswith("frame-ancestors")]
+    return "; ".join(kept)
+
+
+def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int) -> bytes:
+    script_tag = build_inspector_bridge_script(proxy_port, f"http://127.0.0.1:{proxy_port}").encode("utf-8")
+    lower = html_bytes.lower()
+    idx = lower.rfind(b"</body>")
+    if idx != -1:
+        return html_bytes[:idx] + script_tag + html_bytes[idx:]
+    idx_head = lower.rfind(b"</head>")
+    if idx_head != -1:
+        return html_bytes[:idx_head] + script_tag + html_bytes[idx_head:]
+    return html_bytes + script_tag
+
+
+def _rewrite_proxy_location(loc: str, port: int) -> str:
+    prefix = f"/api/preview-proxy/{port}"
+    if not loc:
+        return loc
+    if loc.startswith(prefix):
+        return loc
+    if loc.startswith("/"):
+        return prefix + loc
+    try:
+        u = urlparse(loc)
+        if u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost") and (u.port == port):
+            rest = u.path or "/"
+            if u.query:
+                rest += "?" + u.query
+            if u.fragment:
+                rest += "#" + u.fragment
+            return prefix + rest
+    except Exception:
+        pass
+    return loc
+
+
+def proxy_local_http(
+    port: int,
+    method: str,
+    target_path: str,
+    req_headers: dict[str, str],
+    req_body: bytes | None = None,
+    *,
+    inject_inspector: bool = True,
+    timeout: float = 15.0,
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    """
+    Forward an HTTP request strictly to 127.0.0.1:<port>.
+    Returns (status_code, response_headers, response_body).
+    """
+    valid_port = validate_local_port(port)
+    clean_method = (method or "GET").upper()
+    if clean_method not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+        raise ValueError(f"Unsupported HTTP method: {clean_method}")
+
+    path = target_path if target_path.startswith("/") else "/" + target_path
+    out_headers: dict[str, str] = {
+        "Host": f"127.0.0.1:{valid_port}",
+        "Accept-Encoding": "identity",
+        "X-SF-Preview-Proxy": "1",
+    }
+    for k, v in req_headers.items():
+        kl = k.lower()
+        if kl in HOP_BY_HOP_HEADERS or kl in (
+            "host", "accept-encoding", "content-length", "cookie", "origin", "referer",
+            "x-sf-requested-with", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+        ):
+            continue
+        out_headers[k] = v
+
+    if req_body is not None:
+        out_headers["Content-Length"] = str(len(req_body))
+
+    conn = http.client.HTTPConnection("127.0.0.1", valid_port, timeout=timeout)
+    try:
+        conn.request(clean_method, path, body=req_body, headers=out_headers)
+        resp = conn.getresponse()
+        raw_body = b"" if clean_method == "HEAD" else resp.read(16 * 1024 * 1024)
+        status = resp.status
+        raw_headers = resp.getheaders()
+    except (OSError, http.client.HTTPException) as exc:
+        err_html = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><style>"
+            "body{font-family:-apple-system,sans-serif;background:#181818;color:#d4d4d4;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}"
+            ".card{max-width:480px;background:#222;border:1px solid #333;border-radius:10px;padding:20px 24px}"
+            "h3{margin:0 0 8px;color:#fff;font-size:15px}p{margin:6px 0;font-size:13px;color:#aaa;line-height:1.5}"
+            "code{background:#111;padding:2px 6px;border-radius:4px;color:#79c0ff}"
+            "</style></head><body><div class='card'>"
+            f"<h3>Không thể kết nối tới <code>127.0.0.1:{valid_port}</code></h3>"
+            f"<p>{str(exc)}</p>"
+            "<p>Hãy chắc chắn dev server đang chạy trên cổng này (ví dụ mở Terminal bên dưới chạy <code>npm run dev</code>), rồi bấm Reload.</p>"
+            "</div></body></html>"
+        ).encode("utf-8")
+        return 502, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")], err_html
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    ctype = ""
+    out_resp_headers: list[tuple[str, str]] = []
+    for k, v in raw_headers:
+        kl = k.lower()
+        if kl in HOP_BY_HOP_HEADERS or kl in STRIP_FRAME_HEADERS or kl in ("content-length", "content-encoding"):
+            continue
+        if kl == "content-security-policy":
+            cleaned_csp = _strip_csp_frame_ancestors(v)
+            if cleaned_csp:
+                out_resp_headers.append((k, cleaned_csp))
+            continue
+        if kl == "location" and status in (301, 302, 303, 307, 308):
+            out_resp_headers.append((k, _rewrite_proxy_location(v, valid_port)))
+            continue
+        if kl == "set-cookie":
+            # Never let a previewed localhost app overwrite dashboard session cookies
+            continue
+        if kl == "content-type":
+            ctype = v.lower()
+        out_resp_headers.append((k, v))
+
+    final_body = raw_body
+    if inject_inspector and clean_method != "HEAD" and "text/html" in ctype:
+        final_body = _inject_inspector_into_html(raw_body, valid_port)
+        out_resp_headers.append(("Cache-Control", "no-store"))
+
+    return status, out_resp_headers, final_body
+
+
+# ── Minimal Pure-Stdlib RFC 6455 WebSocket Client (for Chrome DevTools Protocol) ──
+
+class _SimpleWSClient:
+    """Thread-safe minimal RFC 6455 client for local Chrome CDP JSON-RPC over loopback."""
+
+    def __init__(self, ws_url: str, timeout: float = 10.0):
+        u = urlparse(ws_url)
+        if u.scheme != "ws" or u.hostname not in ("127.0.0.1", "localhost"):
+            raise ValueError(f"Only loopback ws:// URLs are allowed (got {ws_url})")
+        self.host = "127.0.0.1"
+        self.port = u.port or 80
+        self.path = u.path + (f"?{u.query}" if u.query else "")
+        self._sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        self._sock.settimeout(None)
+        self._send_lock = threading.Lock()
+        self._closed = False
+        self._handshake()
+
+    def _handshake(self) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed unexpectedly")
+            buf += chunk
+            if len(buf) > 65536:
+                raise ConnectionError("WebSocket handshake header too large")
+        head, leftover = buf.split(b"\r\n\r\n", 1)
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+        if " 101 " not in status_line:
+            raise ConnectionError(f"WebSocket handshake rejected: {status_line}")
+        self._rx_buf = bytearray(leftover)
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._rx_buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._rx_buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket closed")
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        length = len(payload)
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        with self._send_lock:
+            if self._closed:
+                raise ConnectionError("WebSocket already closed")
+            self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str | None:
+        chunks: list[bytes] = []
+        while True:
+            b1, b2 = self._recv_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                self.close()
+                return None
+            if opcode == 0x9:  # Ping -> Pong
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class _CDPConnection:
+    """Thread-safe JSON-RPC wrapper around _SimpleWSClient with event dispatching."""
+
+    def __init__(self, ws_url: str, on_event=None):
+        self._ws = _SimpleWSClient(ws_url)
+        self._on_event = on_event
+        self._lock = threading.Lock()
+        self._next_id = 1
+        self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
+        self._alive = True
+        self._reader = threading.Thread(target=self._read_loop, daemon=True, name="CDPReader")
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        try:
+            while self._alive:
+                raw = self._ws.recv_text()
+                if raw is None:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if "id" in msg:
+                    mid = int(msg["id"])
+                    with self._lock:
+                        slot = self._pending.pop(mid, None)
+                    if slot is not None:
+                        ev, box = slot
+                        box["msg"] = msg
+                        ev.set()
+                elif "method" in msg and self._on_event:
+                    try:
+                        self._on_event(str(msg["method"]), msg.get("params") or {})
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        finally:
+            self._alive = False
+            with self._lock:
+                for ev, box in self._pending.values():
+                    box["error"] = "CDP connection closed"
+                    ev.set()
+                self._pending.clear()
+
+    def send_async(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Fire-and-forget CDP command (used for screencast ACK & low-latency input events)."""
+        if not self._alive:
+            return
+        with self._lock:
+            mid = self._next_id
+            self._next_id += 1
+        payload: dict[str, Any] = {"id": mid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        try:
+            self._ws.send_text(json.dumps(payload))
+        except Exception:
+            pass
+
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 12.0) -> dict[str, Any]:
+        if not self._alive:
+            raise RuntimeError("CDP connection is closed")
+        ev = threading.Event()
+        box: dict[str, Any] = {}
+        with self._lock:
+            mid = self._next_id
+            self._next_id += 1
+            self._pending[mid] = (ev, box)
+        payload = {"id": mid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._ws.send_text(json.dumps(payload))
+        if not ev.wait(timeout):
+            with self._lock:
+                self._pending.pop(mid, None)
+            raise TimeoutError(f"CDP command timed out: {method}")
+        if "error" in box:
+            raise RuntimeError(box["error"])
+        msg = box.get("msg") or {}
+        if "error" in msg:
+            err = msg["error"]
+            raise RuntimeError(err.get("message") if isinstance(err, dict) else str(err))
+        return msg.get("result") or {}
+
+    def close(self) -> None:
+        self._alive = False
+        self._ws.close()
+
+
+# ── Real Chrome CDP Session Manager (Max 1 Session, WD_BLACK-only) ─────────────
+
+ALLOWED_URL_SCHEMES = ("http", "https", "chrome-extension", "about")
+
+
+def validate_preview_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        return "about:blank"
+    if re.match(r"^:\d{1,5}(?:/.*)?$", url):
+        url = f"http://127.0.0.1{url}"
+    elif re.match(r"^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:/.*)?$", url, flags=re.IGNORECASE):
+        url = f"http://{url}"
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
+        url = f"https://{url}"
+    u = urlparse(url)
+    if u.scheme.lower() not in ALLOWED_URL_SCHEMES:
+        raise ValueError(f"Unsupported URL scheme: {u.scheme}")
+    return url
+
+
+def find_chrome_binary() -> str | None:
+    override = os.environ.get("SF_CHROME_BIN", "").strip()
+    if override and Path(override).is_file():
+        return override
+    for cand in CHROME_CANDIDATES:
+        if Path(cand).is_file():
+            return cand
+    return None
+
+
+def _ensure_wd_black_temp_dir() -> Path:
+    """Enforce GEMINI.md strict WD_BLACK-only storage policy — NEVER fall back to /Users/sever."""
+    if not WD_BLACK_SYSTEM.is_dir():
+        raise RuntimeError(
+            "WD_BLACK is not mounted (/Volumes/WD_BLACK/System missing). "
+            "Refusing to launch Chrome on internal SSD."
+        )
+    WD_BLACK_TEMP.mkdir(parents=True, exist_ok=True)
+    prof_dir = WD_BLACK_TEMP / f"sf-preview-chrome-{uuid.uuid4().hex[:10]}"
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    return prof_dir
+
+
+def _ensure_wd_black_profile_dir(persistent_key: str = "") -> tuple[Path, bool]:
+    """Return (profile_dir, is_persistent). Always confined to /Volumes/WD_BLACK."""
+    clean_key = re.sub(r"[^A-Za-z0-9_-]+", "-", (persistent_key or "").strip()).strip("-")[:48]
+    if clean_key:
+        if not WD_BLACK_SYSTEM.is_dir():
+            raise RuntimeError(
+                "WD_BLACK is not mounted (/Volumes/WD_BLACK/System missing). "
+                "Refusing to launch Chrome on internal SSD."
+            )
+        WD_BLACK_PROFILES.mkdir(parents=True, exist_ok=True)
+        prof_dir = WD_BLACK_PROFILES / f"sf-preview-{clean_key}"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        return prof_dir, True
+    return _ensure_wd_black_temp_dir(), False
+
+
+def _dispatch_cdp_input(
+    cdp: _CDPConnection,
+    payload: dict[str, Any],
+    default_w: int,
+    default_h: int,
+) -> None:
+    """Forward mouse (click, drag-select, hover, right-click), wheel, and keyboard events via CDP."""
+    kind = str(payload.get("kind") or "")
+    modifiers = int(payload.get("modifiers") or 0)
+
+    if kind == "click":
+        x = float(payload.get("x") or 0)
+        y = float(payload.get("y") or 0)
+        btn = str(payload.get("button") or "left")
+        clicks = int(payload.get("clickCount") or 1)
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers,
+        })
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": btn,
+            "clickCount": clicks, "modifiers": modifiers,
+        })
+        cdp.call("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": btn,
+            "clickCount": clicks, "modifiers": modifiers,
+        }, timeout=4.0)
+    elif kind == "mousedown":
+        x = float(payload.get("x") or 0)
+        y = float(payload.get("y") or 0)
+        btn = str(payload.get("button") or "left")
+        clicks = int(payload.get("clickCount") or 1)
+        buttons = int(payload.get("buttons") if payload.get("buttons") is not None else (2 if btn == "right" else 1))
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers,
+        })
+        cdp.call("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": btn,
+            "buttons": buttons, "clickCount": clicks, "modifiers": modifiers,
+        }, timeout=4.0)
+    elif kind in ("mousemove", "move"):
+        x = float(payload.get("x") or 0)
+        y = float(payload.get("y") or 0)
+        buttons = int(payload.get("buttons") or 0)
+        ev: dict[str, Any] = {
+            "type": "mouseMoved", "x": x, "y": y, "buttons": buttons, "modifiers": modifiers,
+        }
+        if buttons & 1:
+            ev["button"] = "left"
+        elif buttons & 2:
+            ev["button"] = "right"
+        cdp.send_async("Input.dispatchMouseEvent", ev)
+    elif kind == "mouseup":
+        x = float(payload.get("x") or 0)
+        y = float(payload.get("y") or 0)
+        btn = str(payload.get("button") or "left")
+        clicks = int(payload.get("clickCount") or 1)
+        cdp.call("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": btn,
+            "buttons": 0, "clickCount": clicks, "modifiers": modifiers,
+        }, timeout=4.0)
+    elif kind == "contextmenu":
+        x = float(payload.get("x") or 0)
+        y = float(payload.get("y") or 0)
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers,
+        })
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": "right",
+            "buttons": 2, "clickCount": 1, "modifiers": modifiers,
+        })
+        cdp.call("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": "right",
+            "buttons": 0, "clickCount": 1, "modifiers": modifiers,
+        }, timeout=4.0)
+    elif kind == "wheel":
+        x = float(payload.get("x") or default_w / 2)
+        y = float(payload.get("y") or default_h / 2)
+        dx = float(payload.get("deltaX") or 0)
+        dy = float(payload.get("deltaY") or 0)
+        cdp.send_async("Input.dispatchMouseEvent", {
+            "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers,
+        })
+    elif kind == "text":
+        text = str(payload.get("text") or "")
+        if text:
+            cdp.send_async("Input.insertText", {"text": text})
+    elif kind == "key":
+        key = str(payload.get("key") or "")
+        code = str(payload.get("code") or "")
+        vk = int(payload.get("keyCode") or 0)
+        cdp.send_async("Input.dispatchKeyEvent", {
+            "type": "rawKeyDown",
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": modifiers,
+        })
+        if len(key) == 1 and not (modifiers & (1 | 2 | 4)):
+            cdp.send_async("Input.dispatchKeyEvent", {
+                "type": "char", "text": key, "modifiers": modifiers,
+            })
+        cdp.send_async("Input.dispatchKeyEvent", {
+            "type": "keyUp",
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": modifiers,
+        })
+
+
+class _ExtViewPanel:
+    """Live interactive CDP controller for a docked Extension Side Panel / Popup / Options target."""
+
+    def __init__(
+        self,
+        *,
+        debug_port: int,
+        target_id: str,
+        url: str,
+        extension_id: str,
+        extension_name: str,
+        kind: str = "sidepanel",
+        width: int = 380,
+        height: int = 720,
+        created_by_us: bool = False,
+        on_console_error: Any = None,
+    ):
+        self.view_id = f"ev_{uuid.uuid4().hex[:10]}"
+        self.target_id = target_id
+        self.url = url
+        self.title = extension_name or "Extension"
+        self.extension_id = extension_id
+        self.extension_name = extension_name
+        self.kind = kind
+        self.width = max(260, min(960, int(width)))
+        self.height = max(260, min(1440, int(height)))
+        self.created_by_us = created_by_us
+        self._on_console_error = on_console_error
+        self._lock = threading.Lock()
+        self._frame_cond = threading.Condition()
+        self._frame_seq = 0
+        self._latest_frame: bytes = b""
+        self._closed = False
+
+        ws_url = f"ws://127.0.0.1:{debug_port}/devtools/page/{target_id}"
+        self._cdp = _CDPConnection(ws_url, on_event=self._handle_cdp_event)
+        try:
+            self._cdp.call("Page.enable", timeout=5.0)
+            self._cdp.call("Runtime.enable", timeout=5.0)
+            self._cdp.call("Log.enable", timeout=5.0)
+            self._apply_viewport_locked()
+            self._start_screencast_locked()
+        except Exception:
+            self.close()
+            raise
+
+    def _handle_cdp_event(self, method: str, params: dict[str, Any]) -> None:
+        if method == "Page.screencastFrame":
+            sid = params.get("sessionId")
+            data_b64 = params.get("data") or ""
+            if sid is not None and self._cdp and self._cdp._alive:
+                self._cdp.send_async("Page.screencastFrameAck", {"sessionId": sid})
+            if data_b64:
+                try:
+                    raw = base64.b64decode(data_b64)
+                except Exception:
+                    return
+                with self._frame_cond:
+                    self._latest_frame = raw
+                    self._frame_seq += 1
+                    self._frame_cond.notify_all()
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId") and frame.get("url"):
+                self.url = str(frame["url"])
+        elif method == "Runtime.consoleAPICalled":
+            ctype = str(params.get("type") or "")
+            if ctype in ("error", "assert") and callable(self._on_console_error):
+                args = params.get("args") or []
+                parts = [str(a["value"]) if "value" in a else str(a.get("description") or "") for a in args[:6]]
+                msg = f"[Ext: {self.extension_name}] " + (" ".join(parts).strip()[:520] or "console.error")
+                self._on_console_error(msg, self.url)
+        elif method == "Runtime.exceptionThrown" and callable(self._on_console_error):
+            det = params.get("exceptionDetails") or {}
+            exc_obj = det.get("exception") or {}
+            msg = f"[Ext: {self.extension_name}] " + str(exc_obj.get("description") or det.get("text") or "Uncaught Exception")[:520]
+            self._on_console_error(msg, str(det.get("url") or self.url))
+
+    def _apply_viewport_locked(self) -> None:
+        if not self._cdp or not self._cdp._alive:
+            return
+        self._cdp.call("Emulation.setDeviceMetricsOverride", {
+            "width": self.width,
+            "height": self.height,
+            "deviceScaleFactor": 1,
+            "mobile": False,
+        }, timeout=4.0)
+
+    def _start_screencast_locked(self) -> None:
+        if not self._cdp or not self._cdp._alive:
+            return
+        try:
+            self._cdp.call("Page.startScreencast", {
+                "format": "jpeg",
+                "quality": 72,
+                "maxWidth": self.width,
+                "maxHeight": self.height,
+                "everyNthFrame": 1,
+            }, timeout=5.0)
+        except Exception:
+            pass
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._cdp is not None and self._cdp._alive
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "view_id": self.view_id,
+            "target_id": self.target_id,
+            "extension_id": self.extension_id,
+            "extension_name": self.extension_name,
+            "kind": self.kind,
+            "url": self.url,
+            "title": self.title,
+            "width": self.width,
+            "height": self.height,
+            "alive": self.is_alive(),
+        }
+
+    def set_viewport(self, width: int, height: int) -> dict[str, Any]:
+        with self._lock:
+            self.width = max(260, min(960, int(width)))
+            self.height = max(260, min(1440, int(height)))
+            if self.is_alive():
+                try:
+                    self._cdp.call("Page.stopScreencast", timeout=3.0)
+                except Exception:
+                    pass
+                self._apply_viewport_locked()
+                self._start_screencast_locked()
+        return self.status_dict()
+
+    def reload(self) -> dict[str, Any]:
+        if not self.is_alive():
+            raise RuntimeError("Extension view closed")
+        self._cdp.call("Page.reload", {"ignoreCache": False}, timeout=5.0)
+        return self.status_dict()
+
+    def dispatch_input(self, payload: dict[str, Any]) -> None:
+        if not self.is_alive():
+            raise RuntimeError("Extension view closed")
+        _dispatch_cdp_input(self._cdp, payload, self.width, self.height)
+
+    def wait_for_frame(self, last_seq: int, timeout: float = 15.0) -> tuple[int, bytes]:
+        with self._frame_cond:
+            if self._frame_seq > last_seq and self._latest_frame:
+                return self._frame_seq, self._latest_frame
+            if last_seq == 0 and not self._latest_frame and self.is_alive():
+                self._frame_cond.wait(timeout=0.45)
+                if self._frame_seq > 0 and self._latest_frame:
+                    return self._frame_seq, self._latest_frame
+
+        if last_seq == 0 and not self._latest_frame and self.is_alive():
+            try:
+                res = self._cdp.call("Page.captureScreenshot", {"format": "jpeg", "quality": 72}, timeout=6.0)
+                raw = base64.b64decode(res.get("data") or "")
+                if raw:
+                    with self._frame_cond:
+                        if not self._latest_frame:
+                            self._latest_frame = raw
+                            self._frame_seq += 1
+                        return self._frame_seq, self._latest_frame
+            except Exception:
+                pass
+
+        with self._frame_cond:
+            if self._frame_seq <= last_seq and self.is_alive():
+                self._frame_cond.wait(timeout=timeout)
+            return self._frame_seq, self._latest_frame
+
+    def close(self, browser_cdp: _CDPConnection | None = None) -> None:
+        self._closed = True
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+        try:
+            if self._cdp:
+                self._cdp.close()
+        except Exception:
+            pass
+        if self.created_by_us and browser_cdp and browser_cdp._alive:
+            try:
+                browser_cdp.call("Target.closeTarget", {"targetId": self.target_id}, timeout=2.5)
+            except Exception:
+                pass
+
+
+class CDPBrowserSession:
+    def __init__(
+        self,
+        *,
+        url: str,
+        width: int = 1280,
+        height: int = 800,
+        extension_dir: Path | None = None,
+        extension_meta: dict[str, Any] | None = None,
+        extension_dirs: list[tuple[Path, dict[str, Any]]] | None = None,
+        persistent_profile_key: str = "",
+    ):
+        self.session_id = f"cdp_{uuid.uuid4().hex[:10]}"
+        self.width = max(320, min(1920, int(width)))
+        self.height = max(240, min(1440, int(height)))
+        self.current_url = validate_preview_url(url)
+        self.title = ""
+        self.console_errors: list[dict[str, Any]] = []
+        self.loaded_extensions: list[dict[str, Any]] = []
+        self.extension_id = ""
+        self.extension_name = (extension_meta or {}).get("name", "")
+        self.extension_popup_url = ""
+        self.extension_warning = ""
+        self._ext_view: _ExtViewPanel | None = None
+        self.main_page_target_id = ""
+        self.last_activity = time.monotonic()
+        self._lock = threading.Lock()
+        self._frame_cond = threading.Condition()
+        self._frame_seq = 0
+        self._latest_frame: bytes = b""
+        self._last_png: bytes = b""
+        self._closed = False
+
+        chrome_bin = find_chrome_binary()
+        if not chrome_bin:
+            raise RuntimeError("Google Chrome / Chromium binary not found on host.")
+
+        self.profile_dir, self.is_persistent_profile = _ensure_wd_black_profile_dir(persistent_profile_key)
+        args = [
+            chrome_bin,
+            "--headless=new",
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={self.profile_dir}",
+            f"--window-size={self.width},{self.height}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--enable-unsafe-extension-debugging",
+            "about:blank",
+        ]
+        self._proc = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+        self._page_cdp: _CDPConnection | None = None
+        self._browser_cdp: _CDPConnection | None = None
+
+        try:
+            self.debug_port, browser_ws_path = self._wait_for_devtools_port(timeout=10.0)
+            browser_ws_url = f"ws://127.0.0.1:{self.debug_port}{browser_ws_path}"
+            self._browser_cdp = _CDPConnection(browser_ws_url)
+
+            init_exts: list[tuple[Path, dict[str, Any]]] = []
+            if extension_dirs:
+                init_exts.extend(extension_dirs)
+            elif extension_dir is not None:
+                init_exts.append((extension_dir, extension_meta or {}))
+
+            for edir, emeta in init_exts:
+                self._load_unpacked_extension(edir, emeta)
+
+            page_ws_url, page_tid = self._discover_page_ws_url(timeout=6.0)
+            self.main_page_target_id = page_tid
+            self._page_cdp = _CDPConnection(page_ws_url, on_event=self._handle_cdp_event)
+            self._page_cdp.call("Page.enable")
+            self._page_cdp.call("Runtime.enable")
+            self._page_cdp.call("Log.enable")
+            self._apply_viewport_locked()
+            self._start_screencast_locked()
+
+            if self.current_url and self.current_url != "about:blank":
+                self._page_cdp.call("Page.navigate", {"url": self.current_url})
+        except Exception:
+            self.close()
+            raise
+
+    def _wait_for_devtools_port(self, timeout: float = 10.0) -> tuple[int, str]:
+        port_file = self.profile_dir / "DevToolsActivePort"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                stderr_out = ""
+                try:
+                    stderr_out = (self._proc.stderr.read() or b"").decode("utf-8", errors="ignore")[:400]
+                except Exception:
+                    pass
+                raise RuntimeError(f"Chrome exited unexpectedly (code {self._proc.returncode}): {stderr_out}")
+            if port_file.is_file():
+                lines = [ln.strip() for ln in port_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                if len(lines) >= 2 and lines[0].isdigit():
+                    return int(lines[0]), lines[1]
+            time.sleep(0.08)
+        raise TimeoutError("Timed out waiting for Chrome DevToolsActivePort")
+
+    def _discover_page_ws_url(self, timeout: float = 6.0) -> tuple[str, str]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", self.debug_port, timeout=2.0)
+                conn.request("GET", "/json/list")
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                conn.close()
+                for t in data:
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        return str(t["webSocketDebuggerUrl"]), str(t.get("id") or "")
+            except Exception:
+                pass
+            time.sleep(0.1)
+        raise TimeoutError("Timed out waiting for Chrome page target")
+
+    def _sync_primary_ext_fields(self) -> None:
+        if self.loaded_extensions:
+            primary = self.loaded_extensions[-1]
+            self.extension_id = str(primary.get("id") or "")
+            self.extension_name = str(primary.get("name") or "")
+            self.extension_popup_url = str(
+                primary.get("popup_url") or primary.get("sidepanel_url") or primary.get("options_url") or ""
+            )
+        else:
+            self.extension_id = ""
+            self.extension_name = ""
+            self.extension_popup_url = ""
+
+    def _append_console_error(self, msg: str, url: str) -> None:
+        self.console_errors.append({
+            "level": "error",
+            "message": msg[:600],
+            "url": url,
+            "ts": int(time.time() * 1000),
+        })
+        if len(self.console_errors) > 50:
+            del self.console_errors[: len(self.console_errors) - 40]
+
+    def _load_unpacked_extension(self, ext_dir: Path, meta: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if not self._browser_cdp or not self._browser_cdp._alive:
+            raise RuntimeError("Chrome browser CDP not connected")
+        resolved_dir = ext_dir.resolve()
+        parsed_meta = read_extension_manifest(
+            resolved_dir,
+            rel_path=str((meta or {}).get("path") or ""),
+            project_slug=str((meta or {}).get("project") or ""),
+            category=str((meta or {}).get("category") or ""),
+        )
+        eff = {**(parsed_meta or {}), **(meta or {})}
+        try:
+            # If the same directory is already loaded, uninstall first so fresh code takes effect
+            for existing in list(self.loaded_extensions):
+                if existing.get("abs_path") == str(resolved_dir):
+                    try:
+                        self._browser_cdp.call("Extensions.uninstall", {"id": existing["id"]}, timeout=5.0)
+                    except Exception:
+                        pass
+                    self.loaded_extensions = [e for e in self.loaded_extensions if e.get("id") != existing["id"]]
+
+            res = self._browser_cdp.call("Extensions.loadUnpacked", {"path": str(resolved_dir)}, timeout=8.0)
+            ext_id = str(res.get("id") or "").strip()
+            if not ext_id:
+                raise RuntimeError("Chrome did not return an extension ID")
+
+            default_popup = str(eff.get("default_popup") or "").lstrip("/")
+            side_panel = str(eff.get("side_panel") or "").lstrip("/")
+            options_page = str(eff.get("options_page") or "").lstrip("/")
+            entry = {
+                "id": ext_id,
+                "name": str(eff.get("name") or resolved_dir.name)[:80],
+                "version": str(eff.get("version") or ""),
+                "manifest_version": int(eff.get("manifest_version") or 3),
+                "path": str(eff.get("path") or str(resolved_dir)),
+                "abs_path": str(resolved_dir),
+                "project": str(eff.get("project") or ""),
+                "default_popup": default_popup,
+                "side_panel": side_panel,
+                "options_page": options_page,
+                "has_action": bool(eff.get("has_action", True)),
+                "has_content_scripts": bool(eff.get("has_content_scripts", False)),
+                "popup_url": f"chrome-extension://{ext_id}/{default_popup}" if default_popup else "",
+                "sidepanel_url": f"chrome-extension://{ext_id}/{side_panel}" if side_panel else "",
+                "options_url": f"chrome-extension://{ext_id}/{options_page}" if options_page else "",
+            }
+            self.loaded_extensions = [e for e in self.loaded_extensions if e.get("id") != ext_id]
+            self.loaded_extensions.append(entry)
+            self.extension_warning = ""
+            self._sync_primary_ext_fields()
+            return entry
+        except Exception as exc:
+            self.extension_warning = f"Extension load warning: {exc}"
+            return None
+
+    def load_extension(
+        self,
+        ext_dir: Path,
+        meta: dict[str, Any] | None = None,
+        *,
+        reload_page: bool = True,
+    ) -> dict[str, Any]:
+        """Dynamically load an unpacked Chrome extension into the active session without losing the webpage."""
+        self._touch()
+        with self._lock:
+            entry = self._load_unpacked_extension(ext_dir, meta)
+            if not entry:
+                raise RuntimeError(self.extension_warning or "Failed to load extension")
+            if reload_page and self._page_cdp and self._page_cdp._alive and self.current_url != "about:blank":
+                try:
+                    self._page_cdp.call("Page.reload", {"ignoreCache": False}, timeout=5.0)
+                except Exception:
+                    pass
+        return {"extension": entry, **self.status_dict()}
+
+    def unload_extension(self, ext_id: str, *, reload_page: bool = False) -> dict[str, Any]:
+        """Uninstall a loaded extension from the active Chrome session."""
+        self._touch()
+        eid = (ext_id or "").strip()
+        if not eid:
+            raise ValueError("Extension id is required")
+        with self._lock:
+            if self._ext_view and self._ext_view.extension_id == eid:
+                self._ext_view.close(self._browser_cdp)
+                self._ext_view = None
+            if self._browser_cdp and self._browser_cdp._alive:
+                try:
+                    self._browser_cdp.call("Extensions.uninstall", {"id": eid}, timeout=5.0)
+                except Exception as exc:
+                    raise RuntimeError(f"Failed to uninstall extension {eid}: {exc}") from exc
+            self.loaded_extensions = [e for e in self.loaded_extensions if e.get("id") != eid]
+            self._sync_primary_ext_fields()
+            if reload_page and self._page_cdp and self._page_cdp._alive and self.current_url != "about:blank":
+                try:
+                    self._page_cdp.call("Page.reload", {"ignoreCache": False}, timeout=5.0)
+                except Exception:
+                    pass
+        return self.status_dict()
+
+    def reload_extension(self, ext_id: str, *, reload_page: bool = True) -> dict[str, Any]:
+        """Reload an unpacked extension from disk (e.g. after rebuild) and optionally refresh the active page."""
+        self._touch()
+        eid = (ext_id or "").strip()
+        existing = next((e for e in self.loaded_extensions if e.get("id") == eid), None)
+        if not existing:
+            raise ValueError(f"Extension not loaded: {eid}")
+        ext_dir = Path(existing["abs_path"])
+        if not ext_dir.is_dir():
+            raise ValueError(f"Extension directory no longer exists: {ext_dir}")
+        reopen_kind = ""
+        if self._ext_view and self._ext_view.extension_id == eid and self._ext_view.is_alive():
+            reopen_kind = self._ext_view.kind
+            self._ext_view.close(self._browser_cdp)
+            self._ext_view = None
+        result = self.load_extension(
+            ext_dir,
+            {"path": existing.get("path"), "project": existing.get("project")},
+            reload_page=reload_page,
+        )
+        if reopen_kind and result.get("extension", {}).get("id"):
+            try:
+                time.sleep(0.35)
+                self.trigger_extension_action(result["extension"]["id"], mode=reopen_kind)
+            except Exception:
+                pass
+        return {**result, **self.status_dict()}
+
+    def _get_active_tab_target_id(self) -> str | None:
+        if not self._browser_cdp or not self._browser_cdp._alive:
+            return None
+        res = self._browser_cdp.call(
+            "Target.getTargets",
+            {"filter": [{"type": "tab", "exclude": False}]},
+            timeout=5.0,
+        )
+        tabs = [t for t in (res.get("targetInfos") or []) if t.get("type") == "tab"]
+        for t in tabs:
+            emb = t.get("embedderData") or {}
+            if emb.get("tabActive"):
+                return str(t["targetId"])
+        return str(tabs[0]["targetId"]) if tabs else None
+
+    def _list_extension_page_targets(self, ext_id: str) -> list[dict[str, Any]]:
+        if not self._browser_cdp or not self._browser_cdp._alive:
+            return []
+        res = self._browser_cdp.call(
+            "Target.getTargets",
+            {"filter": [{"type": "page", "exclude": False}]},
+            timeout=4.0,
+        )
+        prefix = f"chrome-extension://{ext_id}/"
+        return [
+            t for t in (res.get("targetInfos") or [])
+            if t.get("type") == "page" and str(t.get("url") or "").startswith(prefix)
+        ]
+
+    def trigger_extension_action(
+        self,
+        ext_id: str,
+        *,
+        mode: str = "action",
+        width: int = 380,
+        height: int = 720,
+    ) -> dict[str, Any]:
+        """
+        Click the extension's Chrome toolbar action on the REAL active webpage tab (keeping the webpage live),
+        and attach a side-by-side live view if a Side Panel / Popup / Options target opens.
+        """
+        self._touch()
+        if not self._browser_cdp or not self._browser_cdp._alive:
+            raise RuntimeError("Chrome session not active")
+        eid = (ext_id or "").strip()
+        entry = next((e for e in self.loaded_extensions if e.get("id") == eid), None)
+        if not entry:
+            raise ValueError(f"Extension not loaded: {eid}")
+
+        req_mode = (mode or "action").strip().lower()
+        if req_mode not in ("action", "popup", "sidepanel", "options"):
+            req_mode = "action"
+
+        with self._lock:
+            if self._ext_view:
+                self._ext_view.close(self._browser_cdp)
+                self._ext_view = None
+
+            # Options page: always open as a background extension target so the real webpage stays active
+            if req_mode == "options":
+                opt_url = entry.get("options_url")
+                if not opt_url:
+                    raise ValueError(f"Extension {entry['name']} has no options page")
+                created = self._browser_cdp.call(
+                    "Target.createTarget",
+                    {"url": opt_url, "background": True},
+                    timeout=5.0,
+                )
+                tid = str(created.get("targetId") or "")
+                if not tid:
+                    raise RuntimeError("Failed to create options target")
+                self._ext_view = _ExtViewPanel(
+                    debug_port=self.debug_port,
+                    target_id=tid,
+                    url=opt_url,
+                    extension_id=eid,
+                    extension_name=entry["name"],
+                    kind="options",
+                    width=max(width, 460),
+                    height=height,
+                    created_by_us=True,
+                    on_console_error=self._append_console_error,
+                )
+                return {"triggered": True, "view_opened": True, **self.status_dict()}
+
+            # Native Chrome toolbar click via Extensions.triggerAction on the REAL active webpage tab
+            before_targets = self._list_extension_page_targets(eid)
+            before_ids = {t["targetId"] for t in before_targets}
+            tab_id = self._get_active_tab_target_id()
+            triggered = False
+
+            should_trigger = (
+                req_mode == "action"
+                or (req_mode == "sidepanel" and bool(entry.get("side_panel")))
+                or (req_mode == "popup" and bool(entry.get("default_popup")))
+            )
+            if should_trigger and tab_id:
+                try:
+                    self._browser_cdp.call(
+                        "Extensions.triggerAction",
+                        {"id": eid, "targetId": tab_id},
+                        timeout=5.0,
+                    )
+                    triggered = True
+                except Exception as exc:
+                    if req_mode == "action" and not (entry.get("popup_url") or entry.get("sidepanel_url")):
+                        raise RuntimeError(f"triggerAction failed: {exc}") from exc
+
+            # Wait up to ~1.4s for Chrome to spawn the native popup / sidepanel target
+            chosen_target: dict[str, Any] | None = None
+            if triggered:
+                deadline = time.monotonic() + 1.4
+                while time.monotonic() < deadline:
+                    cur_targets = self._list_extension_page_targets(eid)
+                    new_targets = [t for t in cur_targets if t["targetId"] not in before_ids]
+                    if new_targets:
+                        chosen_target = new_targets[0]
+                        break
+                    if cur_targets and req_mode == "sidepanel":
+                        chosen_target = cur_targets[0]
+                    time.sleep(0.1)
+
+                # Side panel toggle recovery: if triggerAction toggled an existing side panel closed, trigger once more
+                if chosen_target is None and before_ids and (req_mode == "sidepanel" or entry.get("side_panel")):
+                    cur_after = self._list_extension_page_targets(eid)
+                    if not cur_after and tab_id:
+                        try:
+                            self._browser_cdp.call(
+                                "Extensions.triggerAction",
+                                {"id": eid, "targetId": tab_id},
+                                timeout=5.0,
+                            )
+                            deadline2 = time.monotonic() + 1.2
+                            while time.monotonic() < deadline2:
+                                cur2 = self._list_extension_page_targets(eid)
+                                if cur2:
+                                    chosen_target = cur2[0]
+                                    break
+                                time.sleep(0.1)
+                        except Exception:
+                            pass
+
+            if chosen_target:
+                t_url = str(chosen_target.get("url") or "")
+                kind = "sidepanel" if (entry.get("side_panel") and entry["side_panel"] in t_url) else "popup"
+                self._ext_view = _ExtViewPanel(
+                    debug_port=self.debug_port,
+                    target_id=str(chosen_target["targetId"]),
+                    url=t_url,
+                    extension_id=eid,
+                    extension_name=entry["name"],
+                    kind=kind,
+                    width=width,
+                    height=height,
+                    created_by_us=False,
+                    on_console_error=self._append_console_error,
+                )
+                return {"triggered": True, "view_opened": True, **self.status_dict()}
+
+            # Fallback for explicit popup/sidepanel request if triggerAction didn't spawn a target
+            fallback_url = ""
+            fallback_kind = req_mode
+            if req_mode == "popup" and entry.get("popup_url"):
+                fallback_url = entry["popup_url"]
+            elif req_mode == "sidepanel" and entry.get("sidepanel_url"):
+                fallback_url = entry["sidepanel_url"]
+            elif req_mode == "action" and not triggered:
+                fallback_url = entry.get("sidepanel_url") or entry.get("popup_url") or ""
+                fallback_kind = "sidepanel" if entry.get("sidepanel_url") else "popup"
+
+            if fallback_url:
+                created = self._browser_cdp.call(
+                    "Target.createTarget",
+                    {"url": fallback_url, "background": True},
+                    timeout=5.0,
+                )
+                tid = str(created.get("targetId") or "")
+                if tid:
+                    self._ext_view = _ExtViewPanel(
+                        debug_port=self.debug_port,
+                        target_id=tid,
+                        url=fallback_url,
+                        extension_id=eid,
+                        extension_name=entry["name"],
+                        kind=fallback_kind,
+                        width=width,
+                        height=height,
+                        created_by_us=True,
+                        on_console_error=self._append_console_error,
+                    )
+                    return {"triggered": triggered, "view_opened": True, **self.status_dict()}
+
+            return {"triggered": triggered, "view_opened": False, **self.status_dict()}
+
+    def get_extension_view(self) -> _ExtViewPanel | None:
+        v = self._ext_view
+        if v is not None and not v.is_alive():
+            self._ext_view = None
+            return None
+        return v
+
+    def close_extension_view(self) -> dict[str, Any]:
+        self._touch()
+        with self._lock:
+            if self._ext_view:
+                self._ext_view.close(self._browser_cdp)
+                self._ext_view = None
+        return self.status_dict()
+
+    def _handle_cdp_event(self, method: str, params: dict[str, Any]) -> None:
+        if method == "Page.screencastFrame":
+            sid = params.get("sessionId")
+            data_b64 = params.get("data") or ""
+            if sid is not None and self._page_cdp:
+                self._page_cdp.send_async("Page.screencastFrameAck", {"sessionId": sid})
+            if data_b64:
+                try:
+                    raw = base64.b64decode(data_b64)
+                except Exception:
+                    return
+                with self._frame_cond:
+                    self._latest_frame = raw
+                    self._frame_seq += 1
+                    self._frame_cond.notify_all()
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId") and frame.get("url"):
+                self.current_url = str(frame["url"])
+                threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+        elif method == "Page.navigatedWithinDocument":
+            if params.get("url"):
+                self.current_url = str(params["url"])
+                threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+        elif method == "Page.loadEventFired":
+            threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+        elif method == "Runtime.consoleAPICalled":
+            ctype = str(params.get("type") or "")
+            if ctype in ("error", "assert"):
+                args = params.get("args") or []
+                parts = []
+                for a in args[:6]:
+                    if "value" in a:
+                        parts.append(str(a["value"]))
+                    elif "description" in a:
+                        parts.append(str(a["description"]))
+                msg = " ".join(parts).strip()[:600] or "console.error"
+                self.console_errors.append({
+                    "level": "error",
+                    "message": msg,
+                    "url": self.current_url,
+                    "ts": int(time.time() * 1000),
+                })
+                if len(self.console_errors) > 50:
+                    del self.console_errors[: len(self.console_errors) - 40]
+        elif method == "Runtime.exceptionThrown":
+            det = params.get("exceptionDetails") or {}
+            exc_obj = det.get("exception") or {}
+            msg = str(exc_obj.get("description") or det.get("text") or "Uncaught Exception")[:600]
+            self.console_errors.append({
+                "level": "error",
+                "message": msg,
+                "url": str(det.get("url") or self.current_url),
+                "ts": int(time.time() * 1000),
+            })
+            if len(self.console_errors) > 50:
+                del self.console_errors[: len(self.console_errors) - 40]
+
+    def _refresh_title_bg(self) -> None:
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            return
+        try:
+            meta = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "({url: location.href, title: document.title})", "returnByValue": True},
+                timeout=2.0,
+            )
+            val = (meta.get("result") or {}).get("value")
+            if isinstance(val, dict):
+                if val.get("url"):
+                    self.current_url = str(val["url"])
+                if "title" in val:
+                    self.title = str(val["title"] or "")
+        except Exception:
+            pass
+
+    def _apply_viewport_locked(self) -> None:
+        if not self._page_cdp:
+            return
+        self._page_cdp.call("Emulation.setDeviceMetricsOverride", {
+            "width": self.width,
+            "height": self.height,
+            "deviceScaleFactor": 1,
+            "mobile": self.width <= 480,
+        })
+
+    def _start_screencast_locked(self) -> None:
+        if not self._page_cdp:
+            return
+        try:
+            self._page_cdp.call("Page.startScreencast", {
+                "format": "jpeg",
+                "quality": 68,
+                "maxWidth": self.width,
+                "maxHeight": self.height,
+                "everyNthFrame": 1,
+            }, timeout=5.0)
+        except Exception:
+            pass
+
+    def _touch(self) -> None:
+        self.last_activity = time.monotonic()
+
+    def status_dict(self) -> dict[str, Any]:
+        ev = self.get_extension_view()
+        return {
+            "running": self.is_alive(),
+            "session_id": self.session_id,
+            "url": self.current_url,
+            "title": self.title,
+            "width": self.width,
+            "height": self.height,
+            "extension_id": self.extension_id,
+            "extension_name": self.extension_name,
+            "extension_popup_url": self.extension_popup_url,
+            "extension_warning": self.extension_warning,
+            "extensions": list(self.loaded_extensions),
+            "ext_view": ev.status_dict() if ev else None,
+            "persistent_profile": self.is_persistent_profile,
+            "console_errors": self.console_errors[-25:],
+        }
+
+    def is_alive(self) -> bool:
+        return self._proc.poll() is None and self._page_cdp is not None and self._page_cdp._alive
+
+    def navigate(self, url: str) -> dict[str, Any]:
+        valid = validate_preview_url(url)
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        cdp.call("Page.navigate", {"url": valid})
+        self.current_url = valid
+        return self.status_dict()
+
+    def history_step(self, delta: int) -> dict[str, Any]:
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        hist = cdp.call("Page.getNavigationHistory")
+        idx = int(hist.get("currentIndex") or 0)
+        entries = hist.get("entries") or []
+        target = idx + (1 if delta > 0 else -1)
+        if 0 <= target < len(entries):
+            entry = entries[target]
+            cdp.call("Page.navigateToHistoryEntry", {"entryId": entry["id"]})
+            self.current_url = str(entry.get("url") or self.current_url)
+        return self.status_dict()
+
+    def reload(self) -> dict[str, Any]:
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        cdp.call("Page.reload", {"ignoreCache": False})
+        return self.status_dict()
+
+    def set_viewport(self, width: int, height: int) -> dict[str, Any]:
+        with self._lock:
+            self._touch()
+            self.width = max(240, min(2560, int(width)))
+            self.height = max(240, min(2400, int(height)))
+            if self._page_cdp:
+                try:
+                    self._page_cdp.call("Page.stopScreencast", timeout=3.0)
+                except Exception:
+                    pass
+                self._apply_viewport_locked()
+                self._start_screencast_locked()
+        return self.status_dict()
+
+    def dispatch_input(self, payload: dict[str, Any]) -> None:
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        _dispatch_cdp_input(cdp, payload, self.width, self.height)
+
+    def wait_for_frame(self, last_seq: int, timeout: float = 15.0) -> tuple[int, bytes]:
+        """Block until a newer screencast JPEG frame arrives (push-based, zero polling)."""
+        self._touch()
+        with self._frame_cond:
+            if self._frame_seq > last_seq and self._latest_frame:
+                return self._frame_seq, self._latest_frame
+            if last_seq == 0 and not self._latest_frame and not self._closed:
+                # Wait briefly for Chrome's initial screencast frame before falling back once
+                self._frame_cond.wait(timeout=0.45)
+                if self._frame_seq > 0 and self._latest_frame:
+                    return self._frame_seq, self._latest_frame
+
+        if last_seq == 0 and not self._latest_frame and self.is_alive():
+            try:
+                raw, _ = self.capture_frame_jpeg(quality=68, force_capture=True)
+                if raw:
+                    with self._frame_cond:
+                        if not self._latest_frame:
+                            self._latest_frame = raw
+                            self._frame_seq += 1
+                        return self._frame_seq, self._latest_frame
+            except Exception:
+                pass
+
+        with self._frame_cond:
+            if self._frame_seq <= last_seq and not self._closed and self.is_alive():
+                self._frame_cond.wait(timeout=timeout)
+            return self._frame_seq, self._latest_frame
+
+    def capture_frame_jpeg(self, quality: int = 72, *, force_capture: bool = False) -> tuple[bytes, dict[str, Any]]:
+        self._touch()
+        if not force_capture:
+            with self._frame_cond:
+                if self._latest_frame:
+                    return self._latest_frame, self.status_dict()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        res = cdp.call(
+            "Page.captureScreenshot",
+            {"format": "jpeg", "quality": max(35, min(95, int(quality)))},
+            timeout=8.0,
+        )
+        data_b64 = res.get("data") or ""
+        raw = base64.b64decode(data_b64) if data_b64 else b""
+        if raw:
+            with self._frame_cond:
+                self._latest_frame = raw
+                self._frame_seq += 1
+                self._frame_cond.notify_all()
+        return raw, self.status_dict()
+
+    def capture_screenshot_png(self, rect: dict[str, Any] | None = None) -> bytes:
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        res = cdp.call("Page.captureScreenshot", {"format": "png"}, timeout=10.0)
+        png_bytes = base64.b64decode(res.get("data") or "")
+        self._last_png = png_bytes
+        if rect and HAS_PIL and png_bytes:
+            try:
+                img = Image.open(io.BytesIO(png_bytes))
+                iw, ih = img.size
+                pad = 16
+                x1 = max(0, int(rect.get("x", 0)) - pad)
+                y1 = max(0, int(rect.get("y", 0)) - pad)
+                x2 = min(iw, int(rect.get("x", 0)) + max(16, int(rect.get("width", 100))) + pad)
+                y2 = min(ih, int(rect.get("y", 0)) + max(16, int(rect.get("height", 40))) + pad)
+                if x2 > x1 + 4 and y2 > y1 + 4:
+                    cropped = img.crop((x1, y1, x2, y2))
+                    buf = io.BytesIO()
+                    cropped.save(buf, format="PNG")
+                    return buf.getvalue()
+            except Exception:
+                pass
+        return png_bytes
+
+    def inspect_point(self, x: float, y: float, *, light: bool = False) -> dict[str, Any] | None:
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        if light:
+            # Ultra-fast <0.5ms hover hit-test (skips computedStyle, cloneNode, querySelectorAll, fiber walk)
+            expr = (
+                "(function(px, py){\n"
+                "  var el = document.elementFromPoint(px, py);\n"
+                "  if (!el || el.nodeType !== 1) return null;\n"
+                "  var r = el.getBoundingClientRect();\n"
+                "  var rawCls = typeof el.className === 'string' ? el.className : '';\n"
+                "  var c0 = rawCls.trim().split(/\\s+/).filter(Boolean)[0] || '';\n"
+                "  return {\n"
+                "    tag: (el.tagName || '').toLowerCase(),\n"
+                "    id: typeof el.id === 'string' ? el.id.trim() : '',\n"
+                "    classes: c0 ? [c0] : [],\n"
+                "    rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }\n"
+                "  };\n"
+                f"}})({float(x)}, {float(y)})"
+            )
+            res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=2.0)
+        else:
+            expr = (
+                "(function(px, py){\n"
+                f"{ELEMENT_EXTRACT_JS_FN}\n"
+                "  var el = document.elementFromPoint(px, py);\n"
+                "  return __sfExtractElementInfo(el);\n"
+                f"}})({float(x)}, {float(y)})"
+            )
+            res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=4.0)
+        val = (res.get("result") or {}).get("value")
+        return val if isinstance(val, dict) else None
+
+    def query_pin_rects(self, selectors: list[str]) -> dict[str, dict[str, int] | None]:
+        if not selectors:
+            return {}
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            return {}
+        expr = (
+            "(function(sels){\n"
+            "  var out = {};\n"
+            "  for (var i = 0; i < sels.length; i++) {\n"
+            "    var s = sels[i];\n"
+            "    try {\n"
+            "      var el = document.querySelector(s);\n"
+            "      if (el) {\n"
+            "        var r = el.getBoundingClientRect();\n"
+            "        out[s] = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };\n"
+            "      } else { out[s] = null; }\n"
+            "    } catch (_) { out[s] = null; }\n"
+            "  }\n"
+            "  return out;\n"
+            f"}})({json.dumps(selectors[:30])})"
+        )
+        res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.0)
+        val = (res.get("result") or {}).get("value")
+        return val if isinstance(val, dict) else {}
+
+    def close(self) -> None:
+        self._closed = True
+        with self._frame_cond:
+            self._frame_cond.notify_all()
+        try:
+            if self._ext_view:
+                self._ext_view.close(self._browser_cdp)
+                self._ext_view = None
+        except Exception:
+            pass
+        try:
+            if self._page_cdp:
+                self._page_cdp.close()
+        except Exception:
+            pass
+        try:
+            if self._browser_cdp:
+                self._browser_cdp.close()
+        except Exception:
+            pass
+        self._page_cdp = None
+        self._browser_cdp = None
+        try:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+        except Exception:
+            pass
+        try:
+            if (
+                not self.is_persistent_profile
+                and self.profile_dir.exists()
+                and str(self.profile_dir).startswith(str(WD_BLACK_TEMP))
+            ):
+                shutil.rmtree(self.profile_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+class CDPBrowserManager:
+    """Global singleton capping Real Chrome preview to 1 active session (24GB RAM guardrail)."""
+
+    IDLE_TIMEOUT_SECONDS = 900.0  # 15 minutes
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._session: CDPBrowserSession | None = None
+        self._reaper = threading.Thread(target=self._reaper_loop, daemon=True, name="PreviewCDPReaper")
+        self._reaper.start()
+        atexit.register(self.stop_session)
+
+    def _reaper_loop(self) -> None:
+        while True:
+            time.sleep(30.0)
+            with self._lock:
+                sess = self._session
+                if sess is not None and (
+                    not sess.is_alive() or (time.monotonic() - sess.last_activity) > self.IDLE_TIMEOUT_SECONDS
+                ):
+                    self._session = None
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+
+    def start_session(
+        self,
+        *,
+        url: str,
+        width: int = 1280,
+        height: int = 800,
+        extension_dir: Path | None = None,
+        extension_meta: dict[str, Any] | None = None,
+        extension_dirs: list[tuple[Path, dict[str, Any]]] | None = None,
+        persistent_profile_key: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            old = self._session
+            self._session = None
+        if old is not None:
+            old.close()
+        sess = CDPBrowserSession(
+            url=url,
+            width=width,
+            height=height,
+            extension_dir=extension_dir,
+            extension_meta=extension_meta,
+            extension_dirs=extension_dirs,
+            persistent_profile_key=persistent_profile_key,
+        )
+        with self._lock:
+            self._session = sess
+        return sess.status_dict()
+
+    def get_session(self) -> CDPBrowserSession | None:
+        with self._lock:
+            if self._session is not None and not self._session.is_alive():
+                old = self._session
+                self._session = None
+                old.close()
+            return self._session
+
+    def status(self) -> dict[str, Any]:
+        sess = self.get_session()
+        chrome_bin = find_chrome_binary()
+        if not sess:
+            return {
+                "ok": True,
+                "running": False,
+                "chrome_available": bool(chrome_bin),
+                "has_pil": HAS_PIL,
+            }
+        return {
+            "ok": True,
+            "chrome_available": bool(chrome_bin),
+            "has_pil": HAS_PIL,
+            **sess.status_dict(),
+        }
+
+    def stop_session(self) -> dict[str, Any]:
+        with self._lock:
+            old = self._session
+            self._session = None
+        if old is not None:
+            old.close()
+        return {"ok": True, "running": False}
+
+
+_CDP_MANAGER = CDPBrowserManager()
+
+
+def get_cdp_manager() -> CDPBrowserManager:
+    return _CDP_MANAGER

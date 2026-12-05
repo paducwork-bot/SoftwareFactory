@@ -1,0 +1,1751 @@
+"""SQLite WAL Control Plane persistence engine (v4.0.1).
+
+Features:
+  - Strict WD_BLACK Volume Identity Guard BEFORE opening any SQLite handle
+  - PRAGMA foreign_keys = ON, journal_mode = WAL, synchronous = FULL, busy_timeout = 5000
+  - Progressive idempotent schema migrations (migrations/001_phase1_foundation.sql)
+  - Atomic BEGIN IMMEDIATE transactions with lock retry for multi-thread safety
+  - Feature-level execution_locks (shared_read + exclusive_write + lease reclamation)
+  - Safe online backups via sqlite3.Connection.backup() API
+  - Manifest sync reusing scripts/factory_health.parse_factory_manifest()
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from .contracts import (
+    DiskHeadroomMode,
+    ExecutionStatus,
+    InvalidStateTransitionError,
+    LockConflictError,
+    LockMode,
+    TERMINAL_EXECUTION_STATUSES,
+    VALID_EXECUTION_TRANSITIONS,
+    WorkItemStatus,
+    new_id,
+    utc_now_iso,
+)
+from .storage_guard import StorageGuard
+
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+_MIGRATION_RE = re.compile(r"^(\d+)_(.+)\.sql$")
+
+
+def _add_seconds_iso(seconds: int) -> str:
+    dt = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class ControlPlaneDB:
+    """Thread-safe SQLite WAL store for SoftwareFactory Execution Control Plane."""
+
+    def __init__(
+        self,
+        storage_guard: StorageGuard | None = None,
+        *,
+        db_path: Path | str | None = None,
+        migrations_dir: Path | None = None,
+    ) -> None:
+        self.guard = storage_guard or StorageGuard()
+        self.db_path = Path(db_path) if db_path is not None else self.guard.config.db_path
+        self.migrations_dir = migrations_dir or MIGRATIONS_DIR
+        self._init_lock = threading.Lock()
+        self._migrated = False
+        self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._pooled_conns: set[sqlite3.Connection] = set()
+        self._conn_locks: dict[int, threading.Lock] = {}
+
+    def _get_conn_lock(self, conn: sqlite3.Connection) -> threading.Lock:
+        cid = id(conn)
+        with self._pool_lock:
+            lk = self._conn_locks.get(cid)
+            if lk is None:
+                lk = threading.Lock()
+                self._conn_locks[cid] = lk
+            return lk
+
+    def _get_pooled_conn(self) -> sqlite3.Connection:
+        """Return a thread-local persistent SQLite WAL connection (PRAGMAs run once per thread)."""
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        conn_path: str | None = getattr(self._local, "db_path", None)
+        target_str = str(self.db_path)
+        if conn is not None and conn_path == target_str:
+            try:
+                conn.execute("SELECT 1;")
+                return conn
+            except sqlite3.Error:
+                self._discard_local_conn()
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            target_str,
+            timeout=10.0,
+            isolation_level=None,  # Explicit BEGIN IMMEDIATE transactions
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = FULL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        self._local.conn = conn
+        self._local.db_path = target_str
+        with self._pool_lock:
+            self._pooled_conns.add(conn)
+            self._conn_locks[id(conn)] = threading.Lock()
+        return conn
+
+    def _discard_local_conn(self) -> None:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.db_path = None
+        if conn is not None:
+            with self._pool_lock:
+                self._pooled_conns.discard(conn)
+                lk = self._conn_locks.pop(id(conn), None)
+            try:
+                if lk is not None:
+                    with lk:
+                        conn.close()
+                else:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close_all_connections(self) -> None:
+        with self._pool_lock:
+            conns = [(c, self._conn_locks.pop(id(c), None)) for c in list(self._pooled_conns)]
+            self._pooled_conns.clear()
+        for c, lk in conns:
+            try:
+                if lk is not None:
+                    with lk:
+                        c.close()
+                else:
+                    c.close()
+            except sqlite3.Error:
+                pass
+        self._local.conn = None
+        self._local.db_path = None
+
+    def _connect(self, *, check_headroom: DiskHeadroomMode | None = None) -> sqlite3.Connection:
+        if check_headroom is not None:
+            # assert_disk_headroom already verifies volume identity once (avoids double check!)
+            self.guard.assert_disk_headroom(check_headroom, target_path=self.db_path)
+        else:
+            self.guard.assert_volume_identity(self.db_path, require_writable=False)
+        return self._get_pooled_conn()
+
+    @contextmanager
+    def connection(
+        self,
+        *,
+        check_headroom: DiskHeadroomMode | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        conn = self._connect(check_headroom=check_headroom)
+        lk = self._get_conn_lock(conn)
+        with lk:
+            yield conn
+
+    @contextmanager
+    def transaction(
+        self,
+        *,
+        check_headroom: DiskHeadroomMode | None = DiskHeadroomMode.FINALIZE_OR_CLEANUP,
+        max_busy_retries: int = 8,
+    ) -> Iterator[sqlite3.Connection]:
+        """Execute an atomic BEGIN IMMEDIATE transaction with bounded retry on SQLITE_BUSY."""
+        conn = self._connect(check_headroom=check_headroom)
+        lk = self._get_conn_lock(conn)
+        if not lk.acquire(blocking=False):
+            # Nested transaction on same thread or rare contention -> open dedicated transient connection
+            tconn = sqlite3.connect(
+                str(self.db_path),
+                timeout=10.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            tconn.row_factory = sqlite3.Row
+            tconn.execute("PRAGMA foreign_keys = ON;")
+            tconn.execute("PRAGMA busy_timeout = 5000;")
+            attempt = 0
+            while True:
+                try:
+                    tconn.execute("BEGIN IMMEDIATE;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        attempt += 1
+                        if attempt > max_busy_retries:
+                            tconn.close()
+                            raise
+                        time.sleep(0.02 * attempt)
+                    else:
+                        tconn.close()
+                        raise
+            try:
+                yield tconn
+                tconn.execute("COMMIT;")
+            except Exception:
+                try:
+                    tconn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                tconn.close()
+            return
+        try:
+            attempt = 0
+            while True:
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "locked" in msg or "busy" in msg:
+                        attempt += 1
+                        if attempt > max_busy_retries:
+                            raise
+                        time.sleep(0.02 * attempt)
+                    elif "within a transaction" in msg:
+                        # Nested transaction on same thread -> open a dedicated transient connection
+                        tconn = sqlite3.connect(
+                            str(self.db_path),
+                            timeout=10.0,
+                            isolation_level=None,
+                            check_same_thread=False,
+                        )
+                        tconn.row_factory = sqlite3.Row
+                        tconn.execute("PRAGMA foreign_keys = ON;")
+                        tconn.execute("PRAGMA busy_timeout = 5000;")
+                        tconn.execute("BEGIN IMMEDIATE;")
+                        try:
+                            yield tconn
+                            tconn.execute("COMMIT;")
+                        except Exception:
+                            try:
+                                tconn.execute("ROLLBACK;")
+                            except sqlite3.Error:
+                                pass
+                            raise
+                        finally:
+                            tconn.close()
+                        return
+                    else:
+                        raise
+            try:
+                yield conn
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+        finally:
+            lk.release()
+
+    def initialize(self, *, max_version: int | None = None) -> list[int]:
+        """Verify WD_BLACK volume, create canonical dirs & sentinel, and apply pending migrations."""
+        with self._init_lock:
+            self.guard.ensure_runtime_dirs()
+            applied = self.migrate(max_version=max_version)
+            self._migrated = True
+            return applied
+
+    def migrate(self, *, max_version: int | None = None) -> list[int]:
+        """Apply numbered SQL migrations idempotently in ascending order."""
+        files: list[tuple[int, str, Path]] = []
+        if self.migrations_dir.is_dir():
+            for p in sorted(self.migrations_dir.glob("*.sql")):
+                m = _MIGRATION_RE.match(p.name)
+                if m:
+                    ver = int(m.group(1))
+                    if max_version is not None and ver > max_version:
+                        continue
+                    files.append((ver, m.group(2), p))
+        files.sort(key=lambda t: t[0])
+
+        newly_applied: list[int] = []
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version    INTEGER PRIMARY KEY,
+                    name       TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            existing = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            for ver, name, sql_path in files:
+                if ver in existing:
+                    continue
+                sql_text = sql_path.read_text(encoding="utf-8")
+                # Execute statements individually so we stay inside the BEGIN IMMEDIATE txn
+                # (sqlite3.executescript implicitly commits before running).
+                for stmt in _split_sql_statements(sql_text):
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                    (ver, name, utc_now_iso()),
+                )
+                newly_applied.append(ver)
+        return newly_applied
+
+    def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        mode_clean = mode.upper()
+        if mode_clean not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
+        with self.connection(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode_clean});").fetchone()
+            return (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
+
+    def backup_to(self, dest_path: Path | str) -> Path:
+        """Create a consistent online backup using SQLite Backup API (atomic rename)."""
+        dest = Path(dest_path)
+        self.guard.assert_volume_identity(dest, require_writable=True)
+        self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP, target_path=dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.with_suffix(dest.suffix + f".tmp.{os.getpid()}.{int(time.time() * 1000)}")
+
+        with self.connection() as src_conn:
+            dst_conn = sqlite3.connect(str(tmp_dest), timeout=10.0)
+            try:
+                src_conn.backup(dst_conn, pages=64, sleep=0.01)
+                dst_conn.commit()
+            finally:
+                dst_conn.close()
+
+        os.replace(tmp_dest, dest)
+        return dest
+
+    # ── Projects Reference Sync (Reuses scripts/factory_health.py) ───────────
+
+    def sync_projects_from_manifest(self, sf_root: Path) -> list[dict[str, Any]]:
+        """Sync stable projects_ref rows from factory.yaml without duplicating Feature Map."""
+        scripts_dir = str(sf_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import factory_health  # type: ignore
+
+        manifest = factory_health.parse_factory_manifest(sf_root)
+        projects = manifest.get("projects") or {}
+        now = utc_now_iso()
+        factory_slug = "factory"
+        factory_root_path = str(sf_root.resolve())
+        seen_slugs: set[str] = {factory_slug}
+
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            existing_by_slug = {
+                row["slug"]: dict(row)
+                for row in conn.execute("SELECT * FROM projects_ref").fetchall()
+            }
+            # Built-in pinned SoftwareFactory root project (always active & never soft-archived)
+            if factory_slug in existing_by_slug:
+                conn.execute(
+                    """
+                    UPDATE projects_ref
+                       SET display_name = ?, canonical_path = ?, status = 'active',
+                           archived_at = NULL, updated_at = ?
+                     WHERE slug = ?
+                    """,
+                    ("SoftwareFactory", factory_root_path, now, factory_slug),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, archived_at, updated_at)
+                    VALUES ('proj_factory', ?, 'SoftwareFactory', ?, 'active', NULL, ?)
+                    """,
+                    (factory_slug, factory_root_path, now),
+                )
+
+            for slug, meta in sorted(projects.items()):
+                if slug == factory_slug:
+                    continue
+                seen_slugs.add(slug)
+                rel_path = str(meta.get("path") or "").strip()
+                canonical_path = str((sf_root / rel_path).resolve()) if rel_path else ""
+                status = str(meta.get("status") or "paused").strip()
+                display_name = slug
+
+                if slug in existing_by_slug:
+                    # Preserve stable immutable project_id
+                    conn.execute(
+                        """
+                        UPDATE projects_ref
+                           SET display_name = ?, canonical_path = ?, status = ?,
+                               archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, ?) ELSE NULL END,
+                               updated_at = ?
+                         WHERE slug = ?
+                        """,
+                        (display_name, canonical_path, status, status, now, now, slug),
+                    )
+                else:
+                    safe_slug = re.sub(r"[^a-zA-Z0-9]+", "_", slug).strip("_").lower()
+                    project_id = f"proj_{safe_slug}"
+                    archived_at = now if status == "archived" else None
+                    conn.execute(
+                        """
+                        INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, archived_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (project_id, slug, display_name, canonical_path, status, archived_at, now),
+                    )
+
+            # Soft-archive projects removed from factory.yaml (never hard-delete audit FKs)
+            for slug in existing_by_slug:
+                if slug not in seen_slugs:
+                    conn.execute(
+                        """
+                        UPDATE projects_ref
+                           SET status = 'archived',
+                               archived_at = COALESCE(archived_at, ?),
+                               updated_at = ?
+                         WHERE slug = ?
+                        """,
+                        (now, now, slug),
+                    )
+
+            rows = conn.execute("SELECT * FROM projects_ref ORDER BY slug ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_project_by_slug(self, slug: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM projects_ref WHERE slug = ?", (slug,)).fetchone()
+            return dict(row) if row else None
+
+    def get_project_by_id(self, project_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects_ref WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    # ── Adapter Capabilities & History ───────────────────────────────────────
+
+    def upsert_adapter_capability(
+        self,
+        adapter_id: str,
+        *,
+        cli_version: str = "",
+        binary_path: str = "",
+        supports_streaming: bool = False,
+        supports_cancellation: bool = False,
+        supports_native_resume: bool = False,
+        supports_readonly: bool = False,
+        supports_structured_out: bool = False,
+        supports_usage_metrics: bool = False,
+        verification_status: str = "unverified",
+        production_enabled: bool = False,
+        verification_report: dict[str, Any] | None = None,
+        config: dict[str, Any] | None = None,
+        record_history: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        verified_at = now if verification_status in ("verified", "failed") else None
+        report_json = json.dumps(verification_report or {}, ensure_ascii=False)
+        config_json = json.dumps(config or {}, ensure_ascii=False)
+        caps_obj = {
+            "supports_streaming": bool(supports_streaming),
+            "supports_cancellation": bool(supports_cancellation),
+            "supports_native_resume": bool(supports_native_resume),
+            "supports_readonly": bool(supports_readonly),
+            "supports_structured_out": bool(supports_structured_out),
+            "supports_usage_metrics": bool(supports_usage_metrics),
+        }
+
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                INSERT INTO adapter_capabilities(
+                    adapter_id, cli_version, binary_path,
+                    supports_streaming, supports_cancellation, supports_native_resume,
+                    supports_readonly, supports_structured_out, supports_usage_metrics,
+                    verification_status, production_enabled, verified_at,
+                    verification_report_json, config_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(adapter_id) DO UPDATE SET
+                    cli_version = excluded.cli_version,
+                    binary_path = excluded.binary_path,
+                    supports_streaming = excluded.supports_streaming,
+                    supports_cancellation = excluded.supports_cancellation,
+                    supports_native_resume = excluded.supports_native_resume,
+                    supports_readonly = excluded.supports_readonly,
+                    supports_structured_out = excluded.supports_structured_out,
+                    supports_usage_metrics = excluded.supports_usage_metrics,
+                    verification_status = excluded.verification_status,
+                    production_enabled = excluded.production_enabled,
+                    verified_at = COALESCE(excluded.verified_at, adapter_capabilities.verified_at),
+                    verification_report_json = excluded.verification_report_json,
+                    config_json = CASE WHEN excluded.config_json != '{}' THEN excluded.config_json ELSE adapter_capabilities.config_json END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    adapter_id,
+                    cli_version,
+                    binary_path,
+                    int(supports_streaming),
+                    int(supports_cancellation),
+                    int(supports_native_resume),
+                    int(supports_readonly),
+                    int(supports_structured_out),
+                    int(supports_usage_metrics),
+                    verification_status,
+                    int(production_enabled and verification_status == "verified"),
+                    verified_at,
+                    report_json,
+                    config_json,
+                    now,
+                ),
+            )
+            if record_history and verification_status in ("verified", "failed"):
+                conn.execute(
+                    """
+                    INSERT INTO adapter_capability_history(
+                        id, adapter_id, cli_version, binary_path,
+                        capabilities_json, verification_status, report_json, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("caphist"),
+                        adapter_id,
+                        cli_version or "unknown",
+                        binary_path,
+                        json.dumps(caps_obj, ensure_ascii=False),
+                        verification_status,
+                        report_json,
+                        now,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM adapter_capabilities WHERE adapter_id = ?", (adapter_id,)
+            ).fetchone()
+            return dict(row)
+
+    def list_adapter_capabilities(self) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM adapter_capabilities ORDER BY production_enabled DESC, adapter_id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_adapter_capability_history(self, adapter_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM adapter_capability_history
+                 WHERE adapter_id = ?
+                 ORDER BY verified_at DESC
+                 LIMIT ?
+                """,
+                (adapter_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Work Items & Runs ────────────────────────────────────────────────────
+
+    def create_work_item(
+        self,
+        *,
+        project_id: str,
+        feature_id: str | None,
+        execution_profile: str,
+        title: str,
+        origin_surface: str = "feature",
+        risk_level: str = "medium",
+        max_attempts: int = 3,
+        delivery_id: str | None = None,
+        finding_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        wid = new_id("wi")
+        integration_status = (
+            "not_applicable" if execution_profile in ("review", "investigate") else "not_started"
+        )
+        with self.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+            cols = [
+                "id", "project_id", "feature_id", "execution_profile", "origin_surface",
+                "title", "status", "integration_status", "risk_level",
+                "max_attempts", "attempt_count", "human_interventions_count",
+                "created_at", "updated_at",
+            ]
+            vals: list[Any] = [
+                wid, project_id, feature_id, execution_profile, origin_surface,
+                title, "todo", integration_status, risk_level,
+                max_attempts, 0, 0,
+                now, now,
+            ]
+            if delivery_id is not None or finding_id is not None or conversation_id is not None:
+                existing_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(work_items)").fetchall()
+                }
+                if delivery_id is not None and "delivery_id" in existing_cols:
+                    cols.append("delivery_id")
+                    vals.append(delivery_id)
+                if finding_id is not None and "finding_id" in existing_cols:
+                    cols.append("finding_id")
+                    vals.append(finding_id)
+                if conversation_id is not None and "conversation_id" in existing_cols:
+                    cols.append("conversation_id")
+                    vals.append(conversation_id)
+            placeholders = ", ".join("?" for _ in cols)
+            conn.execute(
+                f"INSERT INTO work_items({', '.join(cols)}) VALUES ({placeholders})",
+                vals,
+            )
+            row = conn.execute("SELECT * FROM work_items WHERE id = ?", (wid,)).fetchone()
+            return dict(row)
+
+    def create_run(
+        self,
+        *,
+        work_item_id: str,
+        project_id: str,
+        feature_id: str | None,
+        execution_profile: str,
+        adapter_id: str,
+        repo_root: str,
+        execution_cwd: str,
+        log_dir: str,
+        model: str = "",
+        base_git_commit: str = "",
+        timeout_seconds: int = 180,
+        resumed_from_run_id: str | None = None,
+        worktree_path: str | None = None,
+        worktree_branch: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        rid = new_id("run")
+        with self.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+            wi = conn.execute(
+                "SELECT id, attempt_count, active_run_id FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if not wi:
+                raise ValueError(f"Unknown work_item_id: {work_item_id}")
+            if wi["active_run_id"]:
+                active = conn.execute(
+                    "SELECT execution_status FROM runs WHERE id = ?", (wi["active_run_id"],)
+                ).fetchone()
+                if active and active["execution_status"] not in TERMINAL_EXECUTION_STATUSES:
+                    raise LockConflictError(
+                        f"Work item {work_item_id} already has active run {wi['active_run_id']}"
+                    )
+            attempt_num = int(wi["attempt_count"]) + 1
+            conn.execute(
+                """
+                INSERT INTO runs(
+                    id, work_item_id, project_id, feature_id, execution_profile,
+                    attempt_number, adapter_id, model, resumed_from_run_id,
+                    execution_status, verification_status, approval_status,
+                    repo_root, execution_cwd, base_git_commit,
+                    worktree_path, worktree_branch, log_dir, timeout_seconds,
+                    created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    'queued', 'not_run', 'not_required',
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?
+                )
+                """,
+                (
+                    rid,
+                    work_item_id,
+                    project_id,
+                    feature_id,
+                    execution_profile,
+                    attempt_num,
+                    adapter_id,
+                    model,
+                    resumed_from_run_id,
+                    repo_root,
+                    execution_cwd,
+                    base_git_commit,
+                    worktree_path,
+                    worktree_branch,
+                    log_dir,
+                    timeout_seconds,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE work_items
+                   SET active_run_id = ?, attempt_count = ?, status = 'in_progress', updated_at = ?
+                 WHERE id = ?
+                """,
+                (rid, attempt_num, now, work_item_id),
+            )
+            self._append_event_in_txn(
+                conn,
+                rid,
+                "lifecycle",
+                {"status": "queued", "work_item_id": work_item_id, "attempt": attempt_num},
+            )
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (rid,)).fetchone()
+            return dict(row)
+
+    def transition_run_execution(
+        self,
+        run_id: str,
+        new_status: str,
+        *,
+        fields: dict[str, Any] | None = None,
+        event_payload: dict[str, Any] | None = None,
+        release_locks_on_terminal: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically transition runs.execution_status respecting VALID_EXECUTION_TRANSITIONS."""
+        now = utc_now_iso()
+        extra = dict(fields or {})
+        extra["updated_at"] = now
+        if new_status == ExecutionStatus.RUNNING.value:
+            extra.setdefault("started_at", now)
+        if new_status in TERMINAL_EXECUTION_STATUSES:
+            extra.setdefault("finished_at", now)
+
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            row = conn.execute(
+                "SELECT execution_status, work_item_id FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Run not found: {run_id}")
+            cur = row["execution_status"]
+            allowed = VALID_EXECUTION_TRANSITIONS.get(cur, frozenset())
+            if new_status not in allowed:
+                raise InvalidStateTransitionError(
+                    f"Illegal run transition for {run_id}: {cur} -> {new_status}"
+                )
+
+            cols = ["execution_status = ?"]
+            vals: list[Any] = [new_status]
+            for k, v in extra.items():
+                if not re.match(r"^[a-z_]+$", k):
+                    raise ValueError(f"Invalid column name: {k}")
+                cols.append(f"{k} = ?")
+                vals.append(v)
+            vals.extend([run_id, cur])
+
+            res = conn.execute(
+                f"UPDATE runs SET {', '.join(cols)} WHERE id = ? AND execution_status = ?",
+                vals,
+            )
+            if res.rowcount != 1:
+                raise InvalidStateTransitionError(
+                    f"Concurrent state transition race on run {run_id} from {cur}"
+                )
+
+            payload = {"from": cur, "to": new_status}
+            if event_payload:
+                payload.update(event_payload)
+            self._append_event_in_txn(conn, run_id, "lifecycle", payload)
+
+            if new_status in TERMINAL_EXECUTION_STATUSES and release_locks_on_terminal:
+                conn.execute(
+                    "UPDATE execution_locks SET released_at = ? WHERE owner_run_id = ? AND released_at IS NULL",
+                    (now, run_id),
+                )
+                conn.execute(
+                    "UPDATE work_items SET active_run_id = NULL, updated_at = ? WHERE id = ? AND active_run_id = ?",
+                    (now, row["work_item_id"], run_id),
+                )
+
+            updated = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(updated)
+
+    def _append_event_in_txn(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM run_events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        next_seq = int(row["max_seq"]) + 1
+        cur = conn.execute(
+            """
+            INSERT INTO run_events(run_id, seq, event_type, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (run_id, next_seq, event_type, json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+        )
+        return int(cur.lastrowid)
+
+    def append_run_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> int:
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            return self._append_event_in_txn(conn, run_id, event_type, payload)
+
+    def list_run_events_after(self, run_id: str, after_id: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, seq, event_type, payload_json, created_at
+                  FROM run_events
+                 WHERE run_id = ? AND id > ?
+                 ORDER BY id ASC
+                 LIMIT ?
+                """,
+                (run_id, after_id, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["payload"] = json.loads(d["payload_json"])
+                except json.JSONDecodeError:
+                    d["payload"] = {}
+                out.append(d)
+            return out
+
+    # ── Feature-Level Execution Locks (P0 #2 + Condition #4) ─────────────────
+
+    def acquire_execution_lock(
+        self,
+        *,
+        project_id: str,
+        feature_id: str | None,
+        lock_mode: LockMode | str,
+        owner_run_id: str,
+        lease_seconds: int = 90,
+        owner_is_alive: Callable[[str], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically acquire a shared_read or exclusive_write lock on (project_id, feature_id).
+
+        Stale expired locks are reclaimed ONLY when owner_is_alive(owner_run_id) is False
+        (or when the owning run is already in a terminal execution_status).
+        """
+        mode_val = lock_mode.value if isinstance(lock_mode, LockMode) else str(lock_mode)
+        if mode_val not in (LockMode.SHARED_READ.value, LockMode.EXCLUSIVE_WRITE.value):
+            raise ValueError(f"Invalid lock_mode: {lock_mode!r}")
+
+        feat_key = feature_id or "__project__"
+        now = utc_now_iso()
+        lease_until = _add_seconds_iso(lease_seconds)
+        lock_id = new_id("lock")
+
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            # 1) Inspect active locks for (project_id, feat_key) plus project-wide/feature overlap
+            if feat_key == "__project__":
+                active_rows = conn.execute(
+                    """
+                    SELECT l.id, l.feature_id, l.lock_mode, l.owner_run_id, l.lease_until, r.execution_status
+                      FROM execution_locks l
+                      JOIN runs r ON r.id = l.owner_run_id
+                     WHERE l.project_id = ? AND l.released_at IS NULL
+                    """,
+                    (project_id,),
+                ).fetchall()
+            else:
+                active_rows = conn.execute(
+                    """
+                    SELECT l.id, l.feature_id, l.lock_mode, l.owner_run_id, l.lease_until, r.execution_status
+                      FROM execution_locks l
+                      JOIN runs r ON r.id = l.owner_run_id
+                     WHERE l.project_id = ? AND l.feature_id IN (?, '__project__') AND l.released_at IS NULL
+                    """,
+                    (project_id, feat_key),
+                ).fetchall()
+
+            still_active: list[dict[str, Any]] = []
+            for r in active_rows:
+                expired = str(r["lease_until"]) < now
+                terminal = r["execution_status"] in TERMINAL_EXECUTION_STATUSES
+                can_reclaim = False
+                if terminal:
+                    can_reclaim = True
+                elif expired:
+                    # Never steal an expired lease from a live supervisor!
+                    if owner_is_alive is not None:
+                        can_reclaim = not bool(owner_is_alive(r["owner_run_id"]))
+                    else:
+                        can_reclaim = False
+                if can_reclaim:
+                    conn.execute(
+                        "UPDATE execution_locks SET released_at = ? WHERE id = ?",
+                        (now, r["id"]),
+                    )
+                else:
+                    still_active.append(dict(r))
+
+            # 2) Enforce shared_read vs exclusive_write compatibility matrix
+            if mode_val == LockMode.EXCLUSIVE_WRITE.value:
+                if still_active:
+                    holders = ", ".join(
+                        f"{x['owner_run_id']}({x['lock_mode']})" for x in still_active
+                    )
+                    raise LockConflictError(
+                        f"Cannot acquire exclusive_write on ({project_id}, {feat_key}); held by: {holders}"
+                    )
+            else:  # shared_read
+                excl = [x for x in still_active if x["lock_mode"] == LockMode.EXCLUSIVE_WRITE.value]
+                if excl:
+                    raise LockConflictError(
+                        f"Cannot acquire shared_read on ({project_id}, {feat_key}); exclusive_write held by {excl[0]['owner_run_id']}"
+                    )
+
+            # 3) Insert lock row (uq_exec_locks_exclusive guards exclusive_write at DB constraint level too)
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO execution_locks(
+                        id, project_id, feature_id, lock_mode, owner_run_id,
+                        acquired_at, lease_until, released_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (lock_id, project_id, feat_key, mode_val, owner_run_id, now, lease_until),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise LockConflictError(
+                    f"Exclusive lock constraint conflict on ({project_id}, {feat_key})"
+                ) from exc
+
+            row = conn.execute("SELECT * FROM execution_locks WHERE id = ?", (lock_id,)).fetchone()
+            return dict(row)
+
+    def renew_execution_lock(self, lock_id: str, owner_run_id: str, lease_seconds: int = 90) -> bool:
+        new_lease = _add_seconds_iso(lease_seconds)
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            res = conn.execute(
+                """
+                UPDATE execution_locks
+                   SET lease_until = ?
+                 WHERE id = ? AND owner_run_id = ? AND released_at IS NULL
+                """,
+                (new_lease, lock_id, owner_run_id),
+            )
+            return res.rowcount == 1
+
+    def release_execution_lock(
+        self,
+        *,
+        lock_id: str | None = None,
+        owner_run_id: str | None = None,
+    ) -> int:
+        if not lock_id and not owner_run_id:
+            raise ValueError("Specify lock_id or owner_run_id")
+        now = utc_now_iso()
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            if lock_id:
+                res = conn.execute(
+                    "UPDATE execution_locks SET released_at = ? WHERE id = ? AND released_at IS NULL",
+                    (now, lock_id),
+                )
+            else:
+                res = conn.execute(
+                    "UPDATE execution_locks SET released_at = ? WHERE owner_run_id = ? AND released_at IS NULL",
+                    (now, owner_run_id),
+                )
+            return int(res.rowcount)
+
+    def list_active_locks(
+        self,
+        *,
+        project_id: str | None = None,
+        feature_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["released_at IS NULL"]
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if feature_id:
+            clauses.append("feature_id = ?")
+            params.append(feature_id)
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM execution_locks WHERE {' AND '.join(clauses)} ORDER BY acquired_at ASC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Replay Snapshots, Verification & Resource Telemetry ──────────────────
+
+    def save_replay_snapshot(
+        self,
+        *,
+        run_id: str,
+        rendered_prompt_redacted: str,
+        prompt_sha256: str,
+        injected_context_refs: list[dict[str, Any]],
+        command_preview_redacted: str,
+        adapter_capabilities: dict[str, Any],
+        standards_hash: str = "",
+        context_compiler_version: str = "v1-basic",
+        project_os_digest: str = "",
+        policy_snapshot: dict[str, Any] | None = None,
+        pre_snapshot_digest: str = "",
+        prompt_ttl_days: int = 30,
+    ) -> None:
+        now = utc_now_iso()
+        expires = _add_seconds_iso(prompt_ttl_days * 86400)
+        capped_prompt = rendered_prompt_redacted[: 256 * 1024]
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                INSERT INTO run_replay_snapshots(
+                    run_id, rendered_prompt_redacted, prompt_sha256, prompt_expires_at,
+                    injected_context_refs, command_preview_redacted, adapter_capabilities_json,
+                    standards_hash, context_compiler_version, project_os_digest,
+                    policy_snapshot_json, pre_snapshot_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    pre_snapshot_digest = excluded.pre_snapshot_digest
+                """,
+                (
+                    run_id,
+                    capped_prompt,
+                    prompt_sha256,
+                    expires,
+                    json.dumps(injected_context_refs, ensure_ascii=False),
+                    command_preview_redacted,
+                    json.dumps(adapter_capabilities, ensure_ascii=False),
+                    standards_hash,
+                    context_compiler_version,
+                    project_os_digest,
+                    json.dumps(policy_snapshot or {}, ensure_ascii=False),
+                    pre_snapshot_digest,
+                    now,
+                ),
+            )
+
+    def update_replay_outcome(
+        self,
+        run_id: str,
+        *,
+        changed_files: list[dict[str, Any]] | None = None,
+        parsed_output: dict[str, Any] | None = None,
+    ) -> None:
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            if changed_files is not None and parsed_output is not None:
+                conn.execute(
+                    "UPDATE run_replay_snapshots SET changed_files_json = ?, parsed_output_json = ? WHERE run_id = ?",
+                    (
+                        json.dumps(changed_files, ensure_ascii=False),
+                        json.dumps(parsed_output, ensure_ascii=False),
+                        run_id,
+                    ),
+                )
+            elif changed_files is not None:
+                conn.execute(
+                    "UPDATE run_replay_snapshots SET changed_files_json = ? WHERE run_id = ?",
+                    (json.dumps(changed_files, ensure_ascii=False), run_id),
+                )
+            elif parsed_output is not None:
+                conn.execute(
+                    "UPDATE run_replay_snapshots SET parsed_output_json = ? WHERE run_id = ?",
+                    (json.dumps(parsed_output, ensure_ascii=False), run_id),
+                )
+
+    def record_verification_result(
+        self,
+        *,
+        run_id: str,
+        h1_deterministic: bool | None,
+        h2_security: bool | None,
+        h3_source_integrity: bool | None,
+        score: float | None,
+        pillars: dict[str, Any],
+        violations: list[dict[str, Any]],
+        summary: str,
+        findings: list[dict[str, Any]],
+        verification_status: str,
+        work_item_status: str | None = None,
+        diff_hash: str | None = None,
+        test_command: str = "",
+        test_exit_code: int | None = None,
+    ) -> dict[str, Any]:
+        vid = new_id("verif")
+        now = utc_now_iso()
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            run_row = conn.execute(
+                "SELECT work_item_id FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not run_row:
+                raise ValueError(f"Run not found: {run_id}")
+
+            conn.execute(
+                """
+                INSERT INTO verification_results(
+                    id, run_id, h1_deterministic, h2_security, h3_source_integrity,
+                    score, pillars_json, violations_json, diff_hash,
+                    test_command, test_exit_code, summary, findings_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    vid,
+                    run_id,
+                    None if h1_deterministic is None else int(h1_deterministic),
+                    None if h2_security is None else int(h2_security),
+                    None if h3_source_integrity is None else int(h3_source_integrity),
+                    score,
+                    json.dumps(pillars, ensure_ascii=False),
+                    json.dumps(violations, ensure_ascii=False),
+                    diff_hash,
+                    test_command,
+                    test_exit_code,
+                    summary,
+                    json.dumps(findings, ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE runs SET verification_status = ?, updated_at = ? WHERE id = ?",
+                (verification_status, now, run_id),
+            )
+            if work_item_status:
+                completed_at = now if work_item_status == "done" else None
+                conn.execute(
+                    """
+                    UPDATE work_items
+                       SET status = ?,
+                           completed_at = COALESCE(?, completed_at),
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (work_item_status, completed_at, now, run_row["work_item_id"]),
+                )
+            self._append_event_in_txn(
+                conn,
+                run_id,
+                "verification",
+                {
+                    "verification_id": vid,
+                    "status": verification_status,
+                    "score": score,
+                    "h1": h1_deterministic,
+                    "h2": h2_security,
+                    "h3": h3_source_integrity,
+                    "violations_count": len(violations),
+                },
+            )
+            row = conn.execute("SELECT * FROM verification_results WHERE id = ?", (vid,)).fetchone()
+            return dict(row)
+
+    def record_resource_snapshot(
+        self,
+        *,
+        ram_available_mb: int | None,
+        ram_pressure_level: str,
+        swap_used_mb: int | None,
+        cpu_load_1m: float | None,
+        wd_black_free_gb: float | None,
+        active_agent_runs: int,
+        heavy_workloads: list[str],
+        admitted_concurrency: int,
+    ) -> int:
+        now = utc_now_iso()
+        day_utc = now[:10]
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO resource_snapshots(
+                    captured_at, ram_available_mb, ram_pressure_level,
+                    swap_used_mb, cpu_load_1m, wd_black_free_gb,
+                    active_agent_runs, heavy_workloads_json, admitted_concurrency
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    ram_available_mb,
+                    ram_pressure_level,
+                    swap_used_mb,
+                    cpu_load_1m,
+                    wd_black_free_gb,
+                    active_agent_runs,
+                    json.dumps(heavy_workloads, ensure_ascii=False),
+                    admitted_concurrency,
+                ),
+            )
+            # Incremental daily rollup into resource_daily_aggregates (P1 #9)
+            self._rollup_day_in_txn(conn, day_utc, now)
+            return int(cur.lastrowid)
+
+    def _rollup_day_in_txn(self, conn: sqlite3.Connection, day_utc: str, now: str) -> None:
+        day_start = f"{day_utc}T00:00:00"
+        day_end = f"{day_utc}T99:99:99"
+        agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS cnt,
+                MIN(ram_available_mb) AS ram_min,
+                CAST(ROUND(AVG(ram_available_mb)) AS INTEGER) AS ram_avg,
+                MAX(swap_used_mb) AS swap_peak,
+                MAX(cpu_load_1m) AS cpu_peak,
+                MIN(wd_black_free_gb) AS disk_min,
+                MAX(active_agent_runs) AS conc_peak,
+                SUM(CASE WHEN ram_pressure_level = 'warn' THEN 1 ELSE 0 END) AS warn_cnt,
+                SUM(CASE WHEN ram_pressure_level = 'critical' THEN 1 ELSE 0 END) AS crit_cnt
+              FROM resource_snapshots
+             WHERE captured_at >= ? AND captured_at <= ?
+            """,
+            (day_start, day_end),
+        ).fetchone()
+        if not agg or not agg["cnt"]:
+            return
+        conn.execute(
+            """
+            INSERT INTO resource_daily_aggregates(
+                day_utc, samples_count, ram_available_min_mb, ram_available_avg_mb,
+                swap_peak_mb, cpu_load_peak, wd_black_free_min_gb,
+                peak_concurrent_runs, warn_samples, critical_samples, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(day_utc) DO UPDATE SET
+                samples_count = excluded.samples_count,
+                ram_available_min_mb = excluded.ram_available_min_mb,
+                ram_available_avg_mb = excluded.ram_available_avg_mb,
+                swap_peak_mb = excluded.swap_peak_mb,
+                cpu_load_peak = excluded.cpu_load_peak,
+                wd_black_free_min_gb = excluded.wd_black_free_min_gb,
+                peak_concurrent_runs = excluded.peak_concurrent_runs,
+                warn_samples = excluded.warn_samples,
+                critical_samples = excluded.critical_samples,
+                updated_at = excluded.updated_at
+            """,
+            (
+                day_utc,
+                int(agg["cnt"]),
+                agg["ram_min"],
+                agg["ram_avg"],
+                agg["swap_peak"],
+                agg["cpu_peak"],
+                agg["disk_min"],
+                int(agg["conc_peak"] or 0),
+                int(agg["warn_cnt"] or 0),
+                int(agg["crit_cnt"] or 0),
+                now,
+            ),
+        )
+
+    # ── Queries ──────────────────────────────────────────────────────────────
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_run_detail(self, run_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not run:
+                return None
+            wi = conn.execute(
+                "SELECT * FROM work_items WHERE id = ?", (run["work_item_id"],)
+            ).fetchone()
+            replay = conn.execute(
+                "SELECT * FROM run_replay_snapshots WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            verifs = conn.execute(
+                "SELECT * FROM verification_results WHERE run_id = ? ORDER BY created_at DESC",
+                (run_id,),
+            ).fetchall()
+            events = conn.execute(
+                "SELECT * FROM run_events WHERE run_id = ? ORDER BY id ASC", (run_id,)
+            ).fetchall()
+            locks = conn.execute(
+                "SELECT * FROM execution_locks WHERE owner_run_id = ? ORDER BY acquired_at DESC",
+                (run_id,),
+            ).fetchall()
+            return {
+                "run": dict(run),
+                "work_item": dict(wi) if wi else None,
+                "replay": dict(replay) if replay else None,
+                "verifications": [dict(v) for v in verifs],
+                "events": [dict(e) for e in events],
+                "locks": [dict(l) for l in locks],
+            }
+
+    def save_run_verify_cfg(self, run_id: str, cfg: dict[str, Any]) -> None:
+        """Persist JSON-serializable verification config on `runs` so it survives server restarts."""
+        serializable = {
+            k: v
+            for k, v in cfg.items()
+            if not callable(v)
+        }
+        now = utc_now_iso()
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                "UPDATE runs SET verify_cfg_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(serializable, ensure_ascii=False), now, run_id),
+            )
+
+    def get_run_verify_cfg(self, run_id: str) -> dict[str, Any]:
+        with self.connection() as conn:
+            row = conn.execute("SELECT verify_cfg_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if not row or not row["verify_cfg_json"]:
+                return {}
+            try:
+                parsed = json.loads(row["verify_cfg_json"])
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+
+    def record_conversational_run(
+        self,
+        *,
+        project_id: str,
+        feature_id: str | None,
+        conversation_id: str | None,
+        adapter_id: str,
+        model: str,
+        run_kind: str,
+        title: str,
+        repo_root: str,
+        execution_cwd: str,
+        ok: bool,
+        cancelled: bool = False,
+        timed_out: bool = False,
+        duration_ms: int | None = None,
+        usage: dict[str, Any] | None = None,
+        session_id: str = "",
+        error_message: str = "",
+        context_tokens_est: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Record a Chat Q&A or Planning CLI turn into `runs` so KPIEngine and daily token budgets see real spend."""
+        now = utc_now_iso()
+        u = usage or {}
+        in_tok = u.get("input_tokens")
+        out_tok = u.get("output_tokens")
+        tot_tok = u.get("total_tokens")
+        if tot_tok is None and (in_tok is not None or out_tok is not None):
+            tot_tok = int(in_tok or 0) + int(out_tok or 0)
+        cache_tok = u.get("cache_read_tokens") if u.get("cache_read_tokens") is not None else u.get("cached_input_tokens")
+        think_tok = u.get("thinking_tokens")
+        cost_usd = u.get("cost_usd")
+        exec_status = (
+            ExecutionStatus.CANCELLED.value
+            if cancelled
+            else ExecutionStatus.TIMED_OUT.value
+            if timed_out
+            else ExecutionStatus.SUCCEEDED.value
+            if ok
+            else ExecutionStatus.FAILED.value
+        )
+        wi_status = WorkItemStatus.DONE.value if ok else (WorkItemStatus.CANCELLED.value if cancelled else WorkItemStatus.BLOCKED.value)
+        wi_id = new_id("wi")
+        rid = new_id("run")
+        try:
+            with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                # Ensure adapter_id exists in adapter_capabilities (FK guard)
+                has_adp = conn.execute(
+                    "SELECT 1 FROM adapter_capabilities WHERE adapter_id = ?", (adapter_id,)
+                ).fetchone()
+                if not has_adp:
+                    return None
+                conn.execute(
+                    """
+                    INSERT INTO work_items(
+                        id, project_id, feature_id, execution_profile, title,
+                        origin_surface, status, integration_status, risk_level,
+                        max_attempts, attempt_count, conversation_id,
+                        created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, 'investigate', ?, 'chat', ?, 'not_applicable', 'low', 1, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        wi_id,
+                        project_id,
+                        feature_id,
+                        (title or f"{run_kind} turn")[:120],
+                        wi_status,
+                        conversation_id,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO runs(
+                        id, work_item_id, project_id, feature_id, execution_profile,
+                        attempt_number, adapter_id, model, adapter_session_id,
+                        execution_status, verification_status, approval_status,
+                        repo_root, execution_cwd, base_git_commit, log_dir,
+                        timeout_seconds, error_message,
+                        context_tokens_est, input_tokens, output_tokens, total_tokens,
+                        cached_input_tokens, thinking_tokens, cost_usd, duration_ms,
+                        run_kind, created_at, started_at, finished_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, 'investigate',
+                        1, ?, ?, ?,
+                        ?, 'skipped', 'not_required',
+                        ?, ?, '', '',
+                        0, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        rid,
+                        wi_id,
+                        project_id,
+                        feature_id,
+                        adapter_id,
+                        model[:120],
+                        session_id[:120],
+                        exec_status,
+                        repo_root,
+                        execution_cwd,
+                        error_message[:300],
+                        context_tokens_est,
+                        int(in_tok) if in_tok is not None else None,
+                        int(out_tok) if out_tok is not None else None,
+                        int(tot_tok) if tot_tok is not None else None,
+                        int(cache_tok) if cache_tok is not None else None,
+                        int(think_tok) if think_tok is not None else None,
+                        float(cost_usd) if cost_usd is not None else None,
+                        int(duration_ms) if duration_ms is not None else None,
+                        run_kind,
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                return {"run_id": rid, "work_item_id": wi_id}
+        except Exception:
+            return None
+
+    def list_runs(
+        self,
+        *,
+        project_id: str | None = None,
+        feature_id: str | None = None,
+        execution_status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("r.project_id = ?")
+            params.append(project_id)
+        if feature_id:
+            clauses.append("r.feature_id = ?")
+            params.append(feature_id)
+        if execution_status:
+            clauses.append("r.execution_status = ?")
+            params.append(execution_status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(200, int(limit))))
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"""
+                WITH latest_verif AS (
+                    SELECT run_id, score, h1_deterministic, h2_security, h3_source_integrity,
+                           ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY created_at DESC) AS rn
+                      FROM verification_results
+                )
+                SELECT r.*,
+                       p.slug AS project_slug,
+                       p.display_name AS project_name,
+                       w.title AS work_item_title,
+                       w.status AS work_item_status,
+                       w.integration_status AS work_item_integration_status,
+                       w.conversation_id AS conversation_id,
+                       lv.score AS verification_score,
+                       lv.h1_deterministic AS h1_deterministic,
+                       lv.h2_security AS h2_security,
+                       lv.h3_source_integrity AS h3_source_integrity
+                  FROM runs r
+                  JOIN projects_ref p ON p.project_id = r.project_id
+                  JOIN work_items w ON w.id = r.work_item_id
+                  LEFT JOIN latest_verif lv ON lv.run_id = r.id AND lv.rn = 1
+                  {where}
+                 ORDER BY r.created_at DESC
+                 LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_active_runs(
+        self,
+        *,
+        project_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List all non-terminal Control Plane runs (queued/claimed/starting/running) with project & work-item context."""
+        clauses: list[str] = ["r.execution_status IN ('queued', 'claimed', 'starting', 'running')"]
+        params: list[Any] = []
+        if project_id:
+            clauses.append("r.project_id = ?")
+            params.append(project_id)
+        params.append(max(1, min(200, int(limit))))
+        where = f"WHERE {' AND '.join(clauses)}"
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT r.*,
+                       p.slug AS project_slug,
+                       p.display_name AS project_name,
+                       w.title AS work_item_title,
+                       w.status AS work_item_status,
+                       w.integration_status AS work_item_integration_status,
+                       w.conversation_id AS conversation_id
+                  FROM runs r
+                  JOIN projects_ref p ON p.project_id = r.project_id
+                  JOIN work_items w ON w.id = r.work_item_id
+                  {where}
+                 ORDER BY r.created_at DESC
+                 LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ── Minimal Chat Job Lifecycle Durability (Phase 7) ──────────────────────
+
+    def create_chat_job(
+        self,
+        *,
+        job_id: str,
+        conversation_id: str,
+        status: str = "running",
+        mode: str = "standard",
+        started_at: str | None = None,
+        queued_count: int = 0,
+        interrupted_reason: str = "",
+        state_rev: int = 0,
+    ) -> dict[str, Any]:
+        """Persist minimal chat job lifecycle metadata (never SSE stream chunks)."""
+        now = utc_now_iso()
+        started = started_at or now
+        rev_int = max(0, int(state_rev))
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_jobs(
+                    job_id, conversation_id, status, mode,
+                    started_at, finished_at, queued_count, interrupted_reason, state_rev, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    status = excluded.status,
+                    mode = excluded.mode,
+                    queued_count = excluded.queued_count,
+                    interrupted_reason = excluded.interrupted_reason,
+                    state_rev = excluded.state_rev,
+                    updated_at = excluded.updated_at
+                WHERE excluded.state_rev > chat_jobs.state_rev
+                """,
+                (
+                    job_id,
+                    conversation_id,
+                    status,
+                    mode or "standard",
+                    started,
+                    max(0, int(queued_count)),
+                    (interrupted_reason or "")[:300],
+                    rev_int,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM chat_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else {
+                "job_id": job_id,
+                "conversation_id": conversation_id,
+                "status": status,
+                "mode": mode or "standard",
+                "started_at": started,
+                "finished_at": None,
+                "queued_count": max(0, int(queued_count)),
+                "interrupted_reason": (interrupted_reason or "")[:300],
+                "state_rev": rev_int,
+                "updated_at": now,
+            }
+
+    def update_chat_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        mode: str | None = None,
+        queued_count: int | None = None,
+        finished_at: str | None = None,
+        interrupted_reason: str | None = None,
+        state_rev: int | None = None,
+        only_if_active: bool = False,
+        full_snapshot: bool = False,
+    ) -> dict[str, Any] | None:
+        """Update persisted chat job lifecycle fields without touching SSE payloads.
+
+        When `full_snapshot=True`, atomically writes all 6 lifecycle columns
+        (`status`, `mode`, `queued_count`, `finished_at`, `interrupted_reason`,
+        `state_rev`) guarded by `state_rev < ?` (and `status IN ('running', 'cancelling')`
+        when `only_if_active=True`) to prevent stale out-of-order writes and lost partial updates.
+        """
+        now = utc_now_iso()
+        if full_snapshot:
+            if status is None or state_rev is None:
+                raise ValueError("full_snapshot update_chat_job requires status and state_rev")
+            rev_int = int(state_rev)
+            params: list[Any] = [
+                status,
+                mode or "standard",
+                max(0, int(queued_count or 0)),
+                finished_at,
+                str(interrupted_reason or "")[:300],
+                rev_int,
+                now,
+                job_id,
+                rev_int,
+            ]
+            where_clause = (
+                "job_id = ? AND state_rev < ? AND status IN ('running', 'cancelling')"
+                if only_if_active
+                else "job_id = ? AND state_rev < ?"
+            )
+            sql = (
+                "UPDATE chat_jobs SET "
+                "status = ?, mode = ?, queued_count = ?, finished_at = ?, "
+                "interrupted_reason = ?, state_rev = ?, updated_at = ? "
+                f"WHERE {where_clause}"
+            )
+        else:
+            sets: list[str] = ["updated_at = ?"]
+            params = [now]
+            if status is not None:
+                sets.append("status = ?")
+                params.append(status)
+            if mode is not None:
+                sets.append("mode = ?")
+                params.append(mode)
+            if queued_count is not None:
+                sets.append("queued_count = ?")
+                params.append(max(0, int(queued_count)))
+            if finished_at is not None:
+                sets.append("finished_at = ?")
+                params.append(finished_at)
+            if interrupted_reason is not None:
+                sets.append("interrupted_reason = ?")
+                params.append(str(interrupted_reason)[:300])
+            if state_rev is not None:
+                sets.append("state_rev = ?")
+                params.append(int(state_rev))
+            params.append(job_id)
+            where_parts = ["job_id = ?"]
+            if state_rev is not None:
+                where_parts.append("state_rev < ?")
+                params.append(int(state_rev))
+            if only_if_active:
+                where_parts.append("status IN ('running', 'cancelling')")
+            sql = f"UPDATE chat_jobs SET {', '.join(sets)} WHERE {' AND '.join(where_parts)}"
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(sql, params)
+            row = conn.execute("SELECT * FROM chat_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_chat_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM chat_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_chat_jobs(
+        self,
+        *,
+        conversation_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if conversation_id:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(200, int(limit))))
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM chat_jobs {where} ORDER BY started_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reconcile_interrupted_chat_jobs(
+        self,
+        *,
+        reason: str = "Server restarted while chat job was in flight; not replayed automatically to avoid duplicate side effects.",
+    ) -> list[dict[str, Any]]:
+        """Mark all in-flight (`running`/`cancelling`) chat jobs as `interrupted` on startup.
+
+        Safety contract: NEVER replays chat jobs or CLI commands; surfaces clear status so the
+        user decides whether to resend.
+        """
+        now = utc_now_iso()
+        reconciled: list[dict[str, Any]] = []
+        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            stale = conn.execute(
+                "SELECT * FROM chat_jobs WHERE status IN ('running', 'cancelling') ORDER BY started_at ASC"
+            ).fetchall()
+            for row in stale:
+                rec = dict(row)
+                q_cnt = int(rec.get("queued_count") or 0)
+                eff_reason = reason
+                if q_cnt > 0:
+                    eff_reason = f"{reason} ({q_cnt} queued follow-up message(s) were not executed.)"
+                conn.execute(
+                    """
+                    UPDATE chat_jobs
+                       SET status = 'interrupted',
+                           finished_at = COALESCE(finished_at, ?),
+                           interrupted_reason = ?,
+                           state_rev = state_rev + 1,
+                           updated_at = ?
+                     WHERE job_id = ?
+                    """,
+                    (now, eff_reason[:300], now, rec["job_id"]),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM chat_jobs WHERE job_id = ?", (rec["job_id"],)
+                ).fetchone()
+                if updated:
+                    reconciled.append(dict(updated))
+        return reconciled
+
+
+def _split_sql_statements(sql_text: str) -> list[str]:
+    """Split SQL text into complete executable statements using sqlite3.complete_statement."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in sql_text.splitlines():
+        stripped = line.strip()
+        if not buf and (not stripped or stripped.startswith("--")):
+            continue
+        buf.append(line)
+        candidate = "\n".join(buf).strip()
+        if candidate and sqlite3.complete_statement(candidate):
+            stmts.append(candidate)
+            buf = []
+    tail = "\n".join(buf).strip()
+    if tail:
+        non_comment = [ln for ln in tail.splitlines() if ln.strip() and not ln.strip().startswith("--")]
+        if non_comment:
+            stmts.append(tail)
+    return stmts

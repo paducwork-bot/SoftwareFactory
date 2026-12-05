@@ -1,0 +1,256 @@
+"""Phase 3 Layered Storage Retention Engine (AC-19 — v4.0.1).
+
+Enforces strict separation between disposable raw execution outputs and durable audit/KPI history:
+  - Layer 1 (Raw logs on WD_BLACK/System/Logs/sf-runs/<run_id>/): deletes `stdout.log` and
+    `stderr.log` past per-project `raw_logs_days` TTL (default 21d) & caps oversized logs (>20MB)
+    on terminal runs.
+  - Layer 2 (Prompt Text TTL): sets `run_replay_snapshots.rendered_prompt_redacted = NULL`
+    past `prompt_expires_at` (default 30d), preserving `prompt_sha256`, `injected_context_refs`,
+    and all reproducibility provenance forever!
+  - Layer 3 (Resource Telemetry): ensures daily rollups exist in `resource_daily_aggregates`,
+    then prunes detailed `resource_snapshots` older than `resource_raw_days` (default 14d).
+  - Layer 4 (Orphan Worktrees): sweeps stale worktree directories not tied to active or
+    `awaiting_approval` runs when `auto_cleanup_worktree` is enabled.
+  - NEVER deletes `runs`, `run_events`, `verification_results`, `approvals`,
+    `feature_deliveries`, `conversations`, or `chat_messages`!
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .contracts import DiskHeadroomMode, TERMINAL_EXECUTION_STATUSES, utc_now_iso
+from .db import ControlPlaneDB
+from .governance_store import DEFAULT_RETENTION_POLICY, GovernanceStore
+from .storage_guard import StorageGuard
+from .worktree_manager import WorktreeManager
+
+MAX_RAW_LOG_BYTES_PER_FILE = 20 * 1024 * 1024  # 20 MiB cap per log file on terminal runs
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    s = ts.strip().replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _iso_cutoff(now_dt: datetime, days: int) -> str:
+    return (now_dt - timedelta(days=max(0, int(days)))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class RetentionManager:
+    """Executes layered retention on WD_BLACK without ever losing durable audit/KPI/chat records."""
+
+    def __init__(
+        self,
+        db: ControlPlaneDB,
+        storage_guard: StorageGuard,
+        gov_store: GovernanceStore,
+        worktree_mgr: WorktreeManager,
+    ) -> None:
+        self.db = db
+        self.guard = storage_guard
+        self.gov = gov_store
+        self.wt = worktree_mgr
+
+    def run_retention(
+        self,
+        *,
+        project_id: str | None = None,
+        now_iso: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Execute layered retention across raw logs, expired prompts, resource telemetry, and worktrees."""
+        self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
+        now_dt = _parse_iso(now_iso) or datetime.now(timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        # Load per-project retention policies
+        policies_by_proj: dict[str, dict[str, Any]] = {}
+        with self.db.connection() as conn:
+            projs = conn.execute(
+                "SELECT project_id FROM projects_ref" + (" WHERE project_id = ?" if project_id else ""),
+                (project_id,) if project_id else (),
+            ).fetchall()
+        for row in projs:
+            pid = row["project_id"]
+            pol = self.gov.get_or_create_project_policy(pid)
+            policies_by_proj[pid] = {**DEFAULT_RETENTION_POLICY, **(pol.get("retention_policy") or {})}
+
+        deleted_log_files: list[str] = []
+        truncated_log_files: list[str] = []
+        freed_bytes = 0
+
+        # ── Layer 1: Raw stdout.log / stderr.log TTL + 20MB cap on terminal runs ──
+        with self.db.connection() as conn:
+            q = "SELECT id, project_id, execution_status, log_dir, finished_at, created_at FROM runs"
+            params: list[Any] = []
+            if project_id:
+                q += " WHERE project_id = ?"
+                params.append(project_id)
+            run_rows = [dict(r) for r in conn.execute(q, params).fetchall()]
+
+        for r in run_rows:
+            if r["execution_status"] not in TERMINAL_EXECUTION_STATUSES:
+                continue
+            rpol = policies_by_proj.get(r["project_id"], DEFAULT_RETENTION_POLICY)
+            raw_days = int(rpol.get("raw_logs_days", 21))
+            cutoff = _iso_cutoff(now_dt, raw_days)
+            ts_ref = r.get("finished_at") or r.get("created_at") or ""
+            log_dir = Path(r["log_dir"])
+            if not log_dir.is_dir():
+                continue
+
+            # Ensure log_dir stays strictly on WD_BLACK before unlinking anything
+            try:
+                self.guard.assert_volume_identity(log_dir, require_writable=True)
+            except Exception:
+                continue
+
+            is_expired = bool(ts_ref and ts_ref < cutoff)
+            for fname in ("stdout.log", "stderr.log"):
+                fp = log_dir / fname
+                if not fp.is_file():
+                    continue
+                size = fp.stat().st_size
+                if is_expired:
+                    deleted_log_files.append(str(fp))
+                    freed_bytes += size
+                    if not dry_run:
+                        fp.unlink(missing_ok=True)
+                elif size > MAX_RAW_LOG_BYTES_PER_FILE:
+                    truncated_log_files.append(str(fp))
+                    freed_bytes += size - MAX_RAW_LOG_BYTES_PER_FILE
+                    if not dry_run:
+                        # Streaming tail copy + atomic replace (prevents OOM on multi-GB logs!)
+                        tmp_fp = fp.with_suffix(fp.suffix + f".trim.{os.getpid()}")
+                        try:
+                            with open(fp, "rb") as src_f, open(tmp_fp, "wb") as dst_f:
+                                src_f.seek(max(0, size - MAX_RAW_LOG_BYTES_PER_FILE))
+                                while True:
+                                    buf = src_f.read(256 * 1024)
+                                    if not buf:
+                                        break
+                                    dst_f.write(buf)
+                            os.replace(tmp_fp, fp)
+                        finally:
+                            if tmp_fp.exists():
+                                tmp_fp.unlink(missing_ok=True)
+
+        # ── Layer 2: Null expired rendered_prompt_redacted (preserve sha256 + provenance!) ──
+        expired_prompts_nulled = 0
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            if project_id:
+                rows_p = conn.execute(
+                    """
+                    SELECT s.run_id FROM run_replay_snapshots s
+                      JOIN runs r ON r.id = s.run_id
+                     WHERE r.project_id = ?
+                       AND s.rendered_prompt_redacted IS NOT NULL
+                       AND s.prompt_expires_at IS NOT NULL
+                       AND s.prompt_expires_at < ?
+                    """,
+                    (project_id, now_str),
+                ).fetchall()
+            else:
+                rows_p = conn.execute(
+                    """
+                    SELECT run_id FROM run_replay_snapshots
+                     WHERE rendered_prompt_redacted IS NOT NULL
+                       AND prompt_expires_at IS NOT NULL
+                       AND prompt_expires_at < ?
+                    """,
+                    (now_str,),
+                ).fetchall()
+            expired_prompts_nulled = len(rows_p)
+            if not dry_run and rows_p:
+                rids = [x["run_id"] for x in rows_p]
+                for i in range(0, len(rids), 400):
+                    chunk = rids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE run_replay_snapshots SET rendered_prompt_redacted = NULL WHERE run_id IN ({ph})",
+                        chunk,
+                    )
+
+        # ── Layer 3: Roll up & prune detailed resource_snapshots older than resource_raw_days ──
+        res_days = min(
+            (int(p.get("resource_raw_days", 14)) for p in policies_by_proj.values()),
+            default=14,
+        )
+        res_cutoff = _iso_cutoff(now_dt, res_days)
+        pruned_resource_snapshots = 0
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            old_days = [
+                r["day_utc"]
+                for r in conn.execute(
+                    "SELECT DISTINCT substr(captured_at, 1, 10) AS day_utc FROM resource_snapshots WHERE captured_at < ?",
+                    (res_cutoff,),
+                ).fetchall()
+            ]
+            for d_utc in old_days:
+                self.db._rollup_day_in_txn(conn, d_utc, now_str)
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM resource_snapshots WHERE captured_at < ?",
+                (res_cutoff,),
+            ).fetchone()
+            pruned_resource_snapshots = int(cnt_row["c"] or 0)
+            if not dry_run and pruned_resource_snapshots > 0:
+                conn.execute("DELETE FROM resource_snapshots WHERE captured_at < ?", (res_cutoff,))
+
+        # ── Layer 4: Sweep orphaned worktrees ──
+        cleaned_worktrees: list[str] = []
+        if not dry_run:
+            with self.db.connection() as conn:
+                active_wts = {
+                    r["worktree_path"]
+                    for r in conn.execute(
+                        """
+                        SELECT r.worktree_path
+                          FROM runs r
+                          JOIN work_items w ON w.id = r.work_item_id
+                         WHERE r.worktree_path IS NOT NULL
+                           AND (r.execution_status NOT IN ('succeeded','failed','cancelled','timed_out','interrupted')
+                                OR w.status IN ('in_progress', 'awaiting_approval'))
+                        """
+                    ).fetchall()
+                    if r["worktree_path"]
+                }
+            cleaned_worktrees = self.wt.sweep_orphan_worktrees(active_worktree_paths=active_wts)
+
+        # Collect immutable audit preservation counts for verification reporting
+        with self.db.connection() as conn:
+            preserved = {
+                "runs": conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0],
+                "run_events": conn.execute("SELECT COUNT(*) FROM run_events").fetchone()[0],
+                "verification_results": conn.execute("SELECT COUNT(*) FROM verification_results").fetchone()[0],
+                "approvals": conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0],
+                "feature_deliveries": conn.execute("SELECT COUNT(*) FROM feature_deliveries").fetchone()[0],
+                "resource_daily_aggregates": conn.execute("SELECT COUNT(*) FROM resource_daily_aggregates").fetchone()[0],
+            }
+            # Include chat counts when Migration 003 is applied
+            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "conversations" in tbls:
+                preserved["conversations"] = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+                preserved["chat_messages"] = conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0]
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "executed_at": now_str,
+            "deleted_log_files_count": len(deleted_log_files),
+            "deleted_log_files": deleted_log_files,
+            "truncated_log_files_count": len(truncated_log_files),
+            "freed_bytes": freed_bytes,
+            "expired_prompts_nulled": expired_prompts_nulled,
+            "pruned_resource_snapshots": pruned_resource_snapshots,
+            "cleaned_worktrees": cleaned_worktrees,
+            "preserved_audit_counts": preserved,
+        }

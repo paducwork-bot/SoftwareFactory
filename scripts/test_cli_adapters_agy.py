@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Regression tests for Antigravity CLI (`agy_local`) stream-json, progress, and timeouts."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SF_ROOT = Path(__file__).resolve().parent.parent
+if str(SF_ROOT / "dashboard") not in sys.path:
+    sys.path.insert(0, str(SF_ROOT / "dashboard"))
+
+import cli_adapters  # noqa: E402
+import server as dashboard_server  # noqa: E402
+from control_plane.planning_chat import (  # noqa: E402
+    build_opening_prompt,
+    build_sequential_turn_prompt,
+    build_synthesis_prompt,
+)
+
+
+class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
+    def test_01_build_command_uses_stream_json_and_headroom_timeout(self) -> None:
+        cmd = cli_adapters.build_command(
+            "agy_local",
+            "/Users/sever/.local/bin/agy",
+            "Analyze architecture",
+            model="gemini-4-carbon-medium",
+            timeout_seconds=420,
+            readonly=True,
+        )
+        self.assertIn("--output-format", cmd)
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+        self.assertIn("--print-timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "435s")
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-carbon-medium")
+
+        # Respect explicit overrides in extra_args without duplicating flags
+        cmd_override = cli_adapters.build_command(
+            "agy_local",
+            "/Users/sever/.local/bin/agy",
+            "Ping",
+            timeout_seconds=90,
+            adapter_cfg={"extra_args": "--output-format json --print-timeout 60s"},
+        )
+        self.assertEqual(cmd_override.count("--output-format"), 1)
+        self.assertEqual(cmd_override[cmd_override.index("--output-format") + 1], "json")
+        self.assertEqual(cmd_override.count("--print-timeout"), 1)
+        self.assertEqual(cmd_override[cmd_override.index("--print-timeout") + 1], "60s")
+
+    def test_02_parse_agy_stream_json_complete_trace(self) -> None:
+        lines = [
+            json.dumps({
+                "event": "init",
+                "conversation_id": "conv-123",
+                "init": {"model": "gemini-4-neon-low", "cwd": "/tmp/repo", "tools": ["read_file"]},
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {"conversation_id": "conv-123", "step_index": 0, "state": "DONE", "step_type": "user_input"},
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-123",
+                    "step_index": 1,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Let me read the file first.",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-123",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"name": "read_file", "parameters": {"Path": "/repo/app/main.py"}},
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-123",
+                    "step_index": 3,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Final ",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-123",
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "answer.",
+                    "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                },
+            }),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-123",
+                    "status": "SUCCESS",
+                    "response": "Final answer.\n",
+                    "duration_seconds": 9.5,
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 18266,
+                        "output_tokens": 215,
+                        "thinking_tokens": 94,
+                        "cache_read_tokens": 13811,
+                        "total_tokens": 18481,
+                    },
+                },
+            }),
+        ]
+        parsed = cli_adapters.parse_cli_output("agy_local", "\n".join(lines), "")
+        self.assertEqual(parsed["parsed_format"], "stream-json")
+        self.assertEqual(parsed["session_id"], "conv-123")
+        self.assertEqual(parsed["model_used"], "gemini-4-neon-low")
+        self.assertEqual(parsed["reply"], "Final answer.")
+        # Authoritative cumulative usage from result event wins over single-step usage
+        self.assertEqual(parsed["usage"]["input_tokens"], 18266)
+        self.assertEqual(parsed["usage"]["output_tokens"], 215)
+        self.assertEqual(parsed["usage"]["total_tokens"], 18481)
+        self.assertEqual(parsed["usage"]["thinking_tokens"], 94)
+        self.assertEqual(parsed["usage"]["cache_read_tokens"], 13811)
+
+    def test_03_parse_agy_stream_json_interrupted_and_legacy_json(self) -> None:
+        # Case A: Interrupted mid-response (no final result event) -> recovers streamed text_delta
+        interrupted_mid_text = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "conv-a", "init": {"model": "gemini-4-carbon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "DONE"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": "### 1. Plan\n"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": "Part 2"}}),
+        ])
+        p_mid = cli_adapters.parse_cli_output("agy_local", interrupted_mid_text, "error: interrupted\n")
+        self.assertEqual(p_mid["parsed_format"], "stream-json")
+        self.assertEqual(p_mid["session_id"], "conv-a")
+        self.assertEqual(p_mid["model_used"], "gemini-4-carbon-high")
+        self.assertEqual(p_mid["reply"], "### 1. Plan\nPart 2")
+
+        # Case B: Interrupted during tool use (no text_delta yet) -> reply stays empty, never leaks raw JSON!
+        interrupted_no_text = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "conv-b", "init": {"model": "gemini-4-carbon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "ACTIVE"}}),
+        ])
+        p_empty = cli_adapters.parse_cli_output("agy_local", interrupted_no_text, "error: interrupted\n")
+        self.assertEqual(p_empty["parsed_format"], "stream-json")
+        self.assertEqual(p_empty["reply"], "")
+
+        # Case C: Error result event
+        err_stream = "\n".join([
+            json.dumps({"event": "init", "conversation_id": "conv-c", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "result", "result": {"conversation_id": "conv-c", "status": "ERROR", "error": "quota exceeded"}}),
+        ])
+        p_err = cli_adapters.parse_cli_output("agy_local", err_stream, "")
+        self.assertEqual(p_err.get("error"), "quota exceeded")
+        self.assertEqual(p_err["reply"], "")
+
+        # Case D: Legacy single-object --output-format json remains supported
+        legacy_json = json.dumps({
+            "conversation_id": "conv-legacy",
+            "status": "SUCCESS",
+            "response": "PONG",
+            "usage": {"input_tokens": 100, "output_tokens": 2, "total_tokens": 102},
+        })
+        p_leg = cli_adapters.parse_cli_output("agy_local", legacy_json, "")
+        self.assertEqual(p_leg["parsed_format"], "json")
+        self.assertEqual(p_leg["session_id"], "conv-legacy")
+        self.assertEqual(p_leg["reply"], "PONG")
+
+    def test_04_extract_agy_progress_events(self) -> None:
+        ev_init = cli_adapters._extract_progress_event(
+            "agy_local",
+            json.dumps({"event": "init", "init": {"model": "gemini-4-carbon-high"}}),
+        )
+        assert ev_init is not None
+        self.assertIn("Đã kết nối", ev_init["stage"])
+        self.assertIn("gemini-4-carbon-high", ev_init["stage"])
+        self.assertFalse(ev_init["step"])
+
+        ev_read = cli_adapters._extract_progress_event(
+            "agy_local",
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": "/repo/feedcrawler/account_pools.py"}},
+                },
+            }),
+        )
+        assert ev_read is not None
+        self.assertIn("Đang đọc: account_pools.py", ev_read["stage"])
+        self.assertTrue(ev_read["step"])
+
+        ev_cmd = cli_adapters._extract_progress_event(
+            "agy_local",
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"parameters": {"CommandLine": "grep -n discovery src/app.ts"}},
+                },
+            }),
+        )
+        assert ev_cmd is not None
+        self.assertIn("Đang chạy lệnh: grep -n discovery", ev_cmd["stage"])
+        self.assertTrue(ev_cmd["step"])
+
+        ev_delta = cli_adapters._extract_progress_event(
+            "agy_local",
+            json.dumps({
+                "event": "step_update",
+                "step_update": {"state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hello"},
+            }),
+        )
+        assert ev_delta is not None
+        self.assertEqual(ev_delta["stage"], "Đang viết phản hồi...")
+        self.assertFalse(ev_delta["step"])
+
+        ev_res = cli_adapters._extract_progress_event(
+            "agy_local",
+            json.dumps({"event": "result", "result": {"status": "SUCCESS"}}),
+        )
+        assert ev_res is not None
+        self.assertEqual(ev_res["stage"], "Đang hoàn tất câu trả lời...")
+
+    def test_05_resolve_effective_timeout_and_failure_formatting(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_cli_cfg_") as td:
+            cfg_file = Path(td) / "ai-cli-config.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "default_adapter": "agy_local",
+                    "adapters": {
+                        "agy_local": {"timeout_seconds": 540},
+                        "codex_local": {"timeout_seconds": 90},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cli_adapters, "CONFIG_PATH", cfg_file):
+                # Higher user config wins over default
+                self.assertEqual(
+                    cli_adapters.resolve_effective_timeout("agy_local", default_seconds=420),
+                    540,
+                )
+                # Lower generic config (90s) does not undercut Planning default (420s)
+                self.assertEqual(
+                    cli_adapters.resolve_effective_timeout("codex_local", default_seconds=420),
+                    420,
+                )
+                # Unknown/unconfigured adapter falls back to default
+                self.assertEqual(
+                    cli_adapters.resolve_effective_timeout("claude_local", default_seconds=300),
+                    300,
+                )
+
+        # Timeout failure suppresses redundant `error: interrupted` stderr and keeps partial reply
+        stderr_hint, partial = dashboard_server._format_cli_failure_details({
+            "timed_out": True,
+            "raw_stderr": "error: interrupted\n",
+            "reply": "### 1. Draft plan\nPartial content here.",
+        })
+        self.assertEqual(stderr_hint, "")
+        self.assertIn("Partial content here.", partial)
+
+        # Non-timeout error preserves stderr and does not treat reply as partial draft
+        stderr_hint2, partial2 = dashboard_server._format_cli_failure_details({
+            "timed_out": False,
+            "raw_stderr": "auth failed: token expired",
+            "reply": "raw",
+        })
+        self.assertIn("auth failed", stderr_hint2)
+        self.assertEqual(partial2, "")
+
+    def test_06_planning_prompts_include_inspection_budget(self) -> None:
+        p1 = {"id": "a1", "name": "Architect", "role": "architect", "persona": "Arch", "adapter_id": "agy_local", "model": "gemini-4-carbon-medium"}
+        p2 = {"id": "a2", "name": "Critic", "role": "critic", "persona": "Crit", "adapter_id": "codex_local", "model": "gpt-6-astra"}
+        prop = build_opening_prompt(
+            project_slug="demo",
+            feature_id=None,
+            participant=p1,
+            all_participants=[p1, p2],
+            compiled_prompt_context="state",
+            user_goal="evaluate idea",
+        )
+        self.assertIn("3–5 targeted source files", prop)
+
+        crit = build_sequential_turn_prompt(
+            project_slug="demo",
+            feature_id=None,
+            participant=p2,
+            all_participants=[p1, p2],
+            round_num=1,
+            max_rounds=3,
+            compiled_prompt_context="state",
+            user_goal="evaluate idea",
+            prior_entries=[{"participant": p1, "phase": "opening", "round": 1, "content": "Prop"}],
+        )
+        self.assertIn("1–2 specific files", crit)
+
+        synth = build_synthesis_prompt(
+            project_slug="demo",
+            feature_id=None,
+            lead=p1,
+            compiled_prompt_context="state",
+            user_goal="evaluate idea",
+            all_entries=[{"participant": p1, "phase": "opening", "round": 1, "content": "Prop"}],
+        )
+        self.assertIn("avoid extra codebase scans", synth)
+
+    def test_07_execution_modes_review_auto_turbo_cli_flags(self) -> None:
+        # Antigravity CLI (`agy_local`)
+        agy_rev = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Check code", execution_mode="review")
+        self.assertIn("--disable-slash-commands", agy_rev)
+        self.assertNotIn("--dangerously-skip-permissions", agy_rev)
+        self.assertNotIn("--mode", agy_rev)
+
+        agy_auto = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Fix bug", execution_mode="auto")
+        self.assertIn("--mode", agy_auto)
+        self.assertEqual(agy_auto[agy_auto.index("--mode") + 1], "auto")
+        self.assertNotIn("--dangerously-skip-permissions", agy_auto)
+
+        agy_turbo = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Ship it", execution_mode="turbo")
+        self.assertIn("--dangerously-skip-permissions", agy_turbo)
+        self.assertNotIn("--mode", agy_turbo)
+
+        # Persistent warm pool command mirrors execution modes
+        pool = cli_adapters.PersistentAgySessionPool()
+        self.assertIn("--mode", pool.build_persistent_cmd("/usr/bin/agy", execution_mode="auto"))
+        self.assertIn("--dangerously-skip-permissions", pool.build_persistent_cmd("/usr/bin/agy", execution_mode="turbo"))
+        self.assertNotIn("--dangerously-skip-permissions", pool.build_persistent_cmd("/usr/bin/agy", execution_mode="review"))
+
+        # OpenAI Codex CLI (`codex_local`)
+        cx_rev = cli_adapters.build_command("codex_local", "/usr/bin/codex", "Audit", execution_mode="review")
+        self.assertEqual(cx_rev[cx_rev.index("--sandbox") + 1], "read-only")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cx_rev)
+
+        cx_auto = cli_adapters.build_command("codex_local", "/usr/bin/codex", "Fix", execution_mode="auto")
+        self.assertEqual(cx_auto[cx_auto.index("--sandbox") + 1], "workspace-write")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cx_auto)
+
+        cx_turbo = cli_adapters.build_command("codex_local", "/usr/bin/codex", "Refactor", execution_mode="turbo")
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", cx_turbo)
+        self.assertNotIn("--sandbox", cx_turbo)
+
+        # Claude Code (`claude_local`)
+        cc_rev = cli_adapters.build_command("claude_local", "/usr/bin/claude", "Audit", execution_mode="review")
+        self.assertEqual(cc_rev[cc_rev.index("--permission-mode") + 1], "plan")
+        cc_auto = cli_adapters.build_command("claude_local", "/usr/bin/claude", "Edit", execution_mode="auto")
+        self.assertEqual(cc_auto[cc_auto.index("--permission-mode") + 1], "acceptEdits")
+        cc_turbo = cli_adapters.build_command("claude_local", "/usr/bin/claude", "Ship", execution_mode="turbo")
+        self.assertIn("--dangerously-skip-permissions", cc_turbo)
+
+        # Gemini CLI (`gemini_local`)
+        gm_turbo = cli_adapters.build_command("gemini_local", "/usr/bin/gemini", "Run", execution_mode="turbo")
+        self.assertIn("--yolo", gm_turbo)
+        gm_rev = cli_adapters.build_command("gemini_local", "/usr/bin/gemini", "Explain", execution_mode="review")
+        self.assertNotIn("--yolo", gm_rev)
+
+    def test_08_activity_aware_timeout_bounds_and_subprocess_behavior(self) -> None:
+        # 1) Pure bounds calculation (8-hour continuous runtime ceiling for coding turns, strict for probes/<=60s)
+        self.assertEqual(cli_adapters._compute_timeout_bounds(45, probe_mode=True), (45.0, 45.0))
+        self.assertEqual(cli_adapters._compute_timeout_bounds(60, probe_mode=False), (60.0, 60.0))
+        self.assertEqual(cli_adapters._compute_timeout_bounds(300, probe_mode=False), (300.0, 28800.0))
+        self.assertEqual(cli_adapters._compute_timeout_bounds(600, probe_mode=False), (600.0, 28800.0))
+        self.assertEqual(cli_adapters._compute_timeout_bounds(3600, probe_mode=False), (3600.0, 28800.0))
+        self.assertEqual(cli_adapters._compute_timeout_bounds(600, probe_mode=False, max_wall_seconds=0), (600.0, None))
+        with mock.patch.dict("os.environ", {"SF_CLI_MAX_WALL_SECONDS": "0"}):
+            self.assertEqual(cli_adapters._compute_timeout_bounds(600, probe_mode=False), (600.0, None))
+
+        # 1b) BSD/macOS ps cputime parser
+        self.assertAlmostEqual(cli_adapters._parse_ps_cputime("0:01.25"), 1.25)
+        self.assertAlmostEqual(cli_adapters._parse_ps_cputime("12:34.50"), 754.5)
+        self.assertAlmostEqual(cli_adapters._parse_ps_cputime("2:03:04"), 7384.0)
+        self.assertAlmostEqual(cli_adapters._parse_ps_cputime("1-01:00:00"), 90000.0)
+
+        # 1c) Bounded stream capture preserves header (thread.started) + final tail under strict byte limit
+        cap = cli_adapters._BoundedStreamCapture(max_bytes=1200, keep_head_lines=2)
+        cap.append(json.dumps({"type": "thread.started", "thread_id": "tid-long-run"}) + "\n")
+        cap.append(json.dumps({"type": "turn.started"}) + "\n")
+        for i in range(100):
+            cap.append(json.dumps({"type": "item.completed", "item": {"id": f"r{i}", "type": "reasoning", "text": "x" * 120}}) + "\n")
+        cap.append(json.dumps({"type": "item.completed", "item": {"id": "final", "type": "agent_message", "text": "6-hour task complete!"}}) + "\n")
+        self.assertTrue(cap.truncated)
+        self.assertLess(len(cap.getvalue().encode("utf-8")), 2500)
+        parsed_long = cli_adapters.parse_cli_output("codex_local", cap.getvalue(), "")
+        self.assertEqual(parsed_long["session_id"], "tid-long-run")
+        self.assertEqual(parsed_long["reply"], "6-hour task complete!")
+
+        # 2) Real subprocess tests for sliding idle timeout vs CPU liveness vs stall vs hard wall-clock ceiling
+        with tempfile.TemporaryDirectory(prefix="sf_sliding_to_") as td:
+            cfg_file = Path(td) / "ai-cli-config.json"
+            runs_file = Path(td) / "ai-cli-runs.json"
+            cfg_file.write_text(json.dumps({"default_adapter": "codex_local", "adapters": {}}), encoding="utf-8")
+            runs_file.write_text("[]", encoding="utf-8")
+
+            # Fake CLI script that accepts mode in prompt: "stream" | "stall" | "spam" | "silent_work"
+            fake_cli = Path(td) / "fake_codex.py"
+            fake_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "mode = sys.argv[-1]\n"
+                "if mode == 'stream':\n"
+                "    for i in range(6):\n"
+                "        print(json.dumps({'type': 'item.completed', 'item': {'id': f'r{i}', 'type': 'reasoning', 'text': f'step {i}'}}), flush=True)\n"
+                "        time.sleep(0.15)\n"
+                "    print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'All done!'}}), flush=True)\n"
+                "elif mode == 'silent_work':\n"
+                "    print(json.dumps({'type': 'item.started', 'item': {'id': 'c1', 'type': 'command_execution', 'command': 'npm install'}}), flush=True)\n"
+                "    time.sleep(0.95)\n"
+                "    print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Silent build done!'}}), flush=True)\n"
+                "elif mode == 'stall':\n"
+                "    print(json.dumps({'type': 'item.completed', 'item': {'id': 'r0', 'type': 'reasoning', 'text': 'starting'}}), flush=True)\n"
+                "    time.sleep(5)\n"
+                "elif mode == 'spam':\n"
+                "    while True:\n"
+                "        print(json.dumps({'type': 'item.completed', 'item': {'id': 'r0', 'type': 'reasoning', 'text': 'tick'}}), flush=True)\n"
+                "        time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(0o755)
+
+            with (
+                mock.patch.object(cli_adapters, "CONFIG_PATH", cfg_file),
+                mock.patch.object(cli_adapters, "RUNS_PATH", runs_file),
+                mock.patch.object(cli_adapters, "MIN_TIMEOUT_SECONDS", 0.2),
+                mock.patch.object(cli_adapters, "_resolve_binary", return_value=str(fake_cli)),
+                mock.patch.object(
+                    cli_adapters,
+                    "build_command",
+                    side_effect=lambda _aid, bp, prompt, **_kw: [sys.executable, bp, prompt],
+                ),
+            ):
+                # A) Actively streaming process runs ~0.9s (> 0.45s idle timeout) and SUCCEEDS!
+                res_stream = cli_adapters.execute_prompt({
+                    "adapter_id": "codex_local",
+                    "prompt": "stream",
+                    "cwd": str(SF_ROOT),
+                    "timeout_seconds": 0.45,
+                    "max_wall_seconds": 3.0,
+                })
+                self.assertTrue(res_stream["ok"], res_stream)
+                self.assertFalse(res_stream["timed_out"])
+                self.assertEqual(res_stream["reply"], "All done!")
+
+                # B) Silent long-running tool whose process-group CPU advances stays alive PAST idle_timeout!
+                cpu_counter = {"v": 0.0}
+
+                def _fake_active_cpu(_pgid: int) -> tuple[int, float]:
+                    cpu_counter["v"] += 0.25
+                    return (2, cpu_counter["v"])
+
+                with mock.patch.object(cli_adapters, "_probe_process_group_liveness", side_effect=_fake_active_cpu):
+                    res_silent = cli_adapters.execute_prompt({
+                        "adapter_id": "codex_local",
+                        "prompt": "silent_work",
+                        "cwd": str(SF_ROOT),
+                        "timeout_seconds": 0.45,
+                        "max_wall_seconds": 3.0,
+                    })
+                self.assertTrue(res_silent["ok"], res_silent)
+                self.assertFalse(res_silent["timed_out"])
+                self.assertEqual(res_silent["reply"], "Silent build done!")
+
+                # C) Truly stalled process (zero stdout AND zero CPU advancement) -> killed at idle timeout
+                with mock.patch.object(cli_adapters, "_probe_process_group_liveness", return_value=(1, 0.02)):
+                    res_stall = cli_adapters.execute_prompt({
+                        "adapter_id": "codex_local",
+                        "prompt": "stall",
+                        "cwd": str(SF_ROOT),
+                        "timeout_seconds": 0.4,
+                        "max_wall_seconds": 3.0,
+                    })
+                self.assertFalse(res_stall["ok"])
+                self.assertTrue(res_stall["timed_out"])
+                self.assertIn("without output", res_stall["error"])
+
+                # D) Infinite spammer still gets terminated at hard max_wall_seconds
+                res_spam = cli_adapters.execute_prompt({
+                    "adapter_id": "codex_local",
+                    "prompt": "spam",
+                    "cwd": str(SF_ROOT),
+                    "timeout_seconds": 0.4,
+                    "max_wall_seconds": 0.9,
+                })
+                self.assertFalse(res_spam["ok"])
+                self.assertTrue(res_spam["timed_out"])
+                self.assertIn("max runtime limit", res_spam["error"])
+
+    def test_09_codex_file_change_progress_and_timeout_formatting(self) -> None:
+        # Codex file_change event produces rich tool_event progress
+        ev_fc = cli_adapters._extract_progress_event(
+            "codex_local",
+            json.dumps({
+                "type": "item.completed",
+                "item": {
+                    "id": "item_12",
+                    "type": "file_change",
+                    "changes": [
+                        {"path": "/repo/src/storage.ts", "kind": "add"},
+                        {"path": "/repo/src/store.ts", "kind": "add"},
+                    ],
+                },
+            }),
+        )
+        assert ev_fc is not None
+        self.assertIn("Đã sửa tệp: storage.ts, store.ts", ev_fc["stage"])
+        self.assertEqual(ev_fc["tool_event"]["name"], "file_change")
+        self.assertEqual(ev_fc["tool_event"]["state"], "done")
+
+        # Benign Codex stdin + rmcp AuthRequired startup stderr is suppressed on timeout
+        noisy_codex_stderr = (
+            "Reading additional input from stdin...\n"
+            "2026-12-04T12:53:12.094051Z ERROR rmcp::transport::worker: worker quit with fatal: "
+            "Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer\" })\n"
+        )
+        hint, partial = dashboard_server._format_cli_failure_details({
+            "timed_out": True,
+            "raw_stderr": noisy_codex_stderr,
+            "reply": "Partial codex draft.",
+        })
+        self.assertEqual(hint, "")
+        self.assertEqual(partial, "Partial codex draft.")
+
+        # Adapter-specific timeout suggestions do not suggest Gemini models for Codex
+        codex_sugg = dashboard_server._format_timeout_suggestion("codex_local")
+        self.assertIn("gpt-5.6-sol", codex_sugg)
+        self.assertNotIn("gemini-4-neon-medium", codex_sugg)
+        agy_sugg = dashboard_server._format_timeout_suggestion("agy_local")
+        self.assertIn("gemini-4-neon-medium", agy_sugg)
+
+        # Higher ceiling up to 1800s is respected
+        with tempfile.TemporaryDirectory(prefix="sf_cli_cfg_hi_") as td:
+            cfg_file = Path(td) / "ai-cli-config.json"
+            cfg_file.write_text(
+                json.dumps({"default_adapter": "codex_local", "adapters": {"codex_local": {"timeout_seconds": 1200}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(cli_adapters, "CONFIG_PATH", cfg_file):
+                self.assertEqual(cli_adapters.resolve_effective_timeout("codex_local", default_seconds=420), 1200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

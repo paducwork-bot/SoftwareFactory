@@ -1,0 +1,405 @@
+"""Chat & Conversation HTTP routes + Chat Job SSE streaming (extracted from dashboard/server.py)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import secrets
+import socket
+import time
+from typing import Any
+from urllib.parse import unquote
+
+from control_plane.contracts import ConcurrencyLimitError, StorageGuardError
+from control_plane.planning_chat import normalize_planning_config
+
+
+def serve_chat_job_sse(handler: Any, conversation_id: str, job_id: str, params: dict, srv: Any) -> None:
+    """Real-time SSE stream of live token deltas, thoughts, tool calls & planning updates for a chat job."""
+    persisted_snap: dict | None = None
+    with srv._CHAT_JOBS_LOCK:
+        job = srv._CHAT_JOBS.get(job_id)
+        if not job or job.get("conversation_id") != conversation_id:
+            job = None
+            cond = None
+        else:
+            cond = job.get("cond")
+    if job is None:
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            persisted_snap = srv._get_chat_job(conversation_id, job_id, cp=cp)
+        except Exception:
+            persisted_snap = None
+        if persisted_snap is None:
+            handler._json_response({"ok": False, "error": "Chat job not found"}, status=404)
+            return
+
+    raw_last = (handler.headers.get("Last-Event-ID") or params.get("since", [""])[0] or "0").strip()
+    try:
+        last_seq = max(0, int(raw_last))
+    except ValueError:
+        last_seq = 0
+
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache, no-store")
+    handler.send_header("Connection", "keep-alive")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    origin = (handler.headers.get("Origin") or "").strip().rstrip("/")
+    if origin and origin in handler._allowed_origins():
+        handler.send_header("Access-Control-Allow-Origin", origin)
+        handler.send_header("Vary", "Origin")
+    handler.end_headers()
+
+    def _send_sse(ev_name: str, data_obj: dict, ev_id: int | None = None) -> bool:
+        try:
+            lines = []
+            if ev_id is not None:
+                lines.append(f"id: {ev_id}")
+            lines.append(f"event: {ev_name}")
+            lines.append(f"data: {json.dumps(data_obj, ensure_ascii=False, default=str)}")
+            frame = ("\n".join(lines) + "\n\n").encode("utf-8")
+            handler.wfile.write(frame)
+            handler.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    if persisted_snap is not None:
+        if _send_sse("snapshot", persisted_snap, ev_id=0):
+            _send_sse("done", persisted_snap, ev_id=0)
+        return
+
+    # Send initial snapshot so late-joining tabs immediately see accumulated text/tools
+    with srv._CHAT_JOBS_LOCK:
+        j = srv._CHAT_JOBS.get(job_id)
+        if not j:
+            return
+        snap = srv._serialize_chat_job(j)
+        cur_seq = int(j.get("event_seq") or 0)
+    if not _send_sse("snapshot", snap, ev_id=cur_seq):
+        return
+    if snap["status"] not in ("running", "cancelling"):
+        _send_sse("done", snap, ev_id=cur_seq)
+        return
+    last_seq = max(last_seq, cur_seq)
+    last_ping = time.monotonic()
+
+    while True:
+        batch: list[dict] = []
+        terminal_snap: dict | None = None
+        with srv._CHAT_JOBS_LOCK:
+            j = srv._CHAT_JOBS.get(job_id)
+            if not j:
+                return
+            ev_list = j.get("events") or []
+            batch = [e for e in ev_list if int(e["seq"]) > last_seq]
+            if not batch:
+                if j.get("status") not in ("running", "cancelling"):
+                    terminal_snap = srv._serialize_chat_job(j)
+                elif cond is not None:
+                    cond.wait(timeout=1.0)
+                    ev_list = j.get("events") or []
+                    batch = [e for e in ev_list if int(e["seq"]) > last_seq]
+                    if not batch and j.get("status") not in ("running", "cancelling"):
+                        terminal_snap = srv._serialize_chat_job(j)
+
+        for ev in batch:
+            if not _send_sse(str(ev["event"]), ev["data"], ev_id=int(ev["seq"])):
+                return
+            last_seq = int(ev["seq"])
+            if ev["event"] == "done":
+                return
+
+        if terminal_snap is not None:
+            _send_sse("done", terminal_snap, ev_id=last_seq)
+            return
+
+        now_m = time.monotonic()
+        if (now_m - last_ping) >= 15.0:
+            try:
+                handler.wfile.write(b": ping\n\n")
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            last_ping = now_m
+
+
+def handle_chat_get(handler: Any, path: str, params: dict, srv: Any) -> bool:
+    """Handle GET /api/conversations and GET /api/conversations/*."""
+    if path == "/api/conversations":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            st = params.get("status", ["active"])[0].strip() or "active"
+            limit = int(params.get("limit", ["200"])[0] or 200)
+            q = params.get("q", [""])[0].strip()
+            convs = cp.chat.list_all_conversations(status=st, limit=limit, query=q)
+            handler._json_response({
+                "ok": True,
+                "conversations": convs,
+                "host": socket.gethostname(),
+                "volume": os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK"),
+            })
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
+    if path.startswith("/api/conversations/"):
+        rest = path[len("/api/conversations/"):].strip("/")
+        parts = [unquote(p) for p in rest.split("/") if p]
+        if len(parts) == 1:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det = cp.chat.get_conversation_detail(parts[0])
+            if not det:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+            else:
+                interrupted_rows = cp.db.list_chat_jobs(conversation_id=parts[0], status="interrupted", limit=1)
+                last_interrupted = srv._serialize_persisted_chat_job(interrupted_rows[0]) if interrupted_rows else None
+                handler._json_response({
+                    "ok": True,
+                    **det,
+                    "active_job": srv._get_active_chat_job_for_conv(parts[0]),
+                    "last_interrupted_job": last_interrupted,
+                })
+        elif len(parts) == 3 and parts[1] == "jobs":
+            cp_for_lookup = None
+            try:
+                cp_for_lookup = handler._cp()
+                cp_for_lookup.ensure_initialized()
+            except Exception:
+                cp_for_lookup = None
+            job = srv._get_chat_job(parts[0], parts[2], cp=cp_for_lookup)
+            if not job:
+                handler._json_response({"ok": False, "error": "Chat job not found"}, status=404)
+            else:
+                handler._json_response({"ok": True, "job": job})
+        elif len(parts) == 4 and parts[1] == "jobs" and parts[3] == "stream":
+            handler._serve_chat_job_sse(parts[0], parts[2], params)
+        else:
+            handler._json_response({"ok": False, "error": "Not found"}, status=404)
+        return True
+
+    return False
+
+
+def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
+    """Handle POST /api/conversations/*."""
+    if not path.startswith("/api/conversations/"):
+        return False
+
+    rest = path[len("/api/conversations/"):].strip("/")
+    parts = [unquote(p) for p in rest.split("/") if p]
+
+    if len(parts) == 2 and parts[1] == "messages":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            use_real_cli = bool(body.get("live_cli", True))
+            req_mode = str(body.get("mode") or "auto")
+            req_plan_cfg = body.get("planning_config") if isinstance(body.get("planning_config"), dict) else None
+            req_visual_mode = body.get("visual_mode")
+            if bool(body.get("async", False)):
+                if bool(body.get("queue_if_busy", False)):
+                    queued_job = srv._queue_followup_on_active_job(parts[0], {
+                        "content": str(body.get("content") or ""),
+                        "mode": req_mode,
+                        "adapter_id": str(body.get("adapter_id") or ""),
+                        "model": str(body.get("model") or ""),
+                        "execution_profile": body.get("execution_profile"),
+                        "feature_id": body.get("feature_id"),
+                        "visual_mode": req_visual_mode,
+                    })
+                    if queued_job is not None:
+                        handler._json_response({"ok": True, "async": True, "queued": True, "job": queued_job}, status=202)
+                        return True
+                job = srv._start_async_chat_job(
+                    cp,
+                    conversation_id=parts[0],
+                    content=str(body.get("content") or ""),
+                    mode=req_mode,
+                    adapter_override=str(body.get("adapter_id") or ""),
+                    model=str(body.get("model") or ""),
+                    execution_profile=body.get("execution_profile"),
+                    feature_id=body.get("feature_id"),
+                    use_real_cli=use_real_cli,
+                    planning_config=req_plan_cfg,
+                    visual_mode=req_visual_mode,
+                )
+                handler._json_response({"ok": True, "async": True, "job": job}, status=202)
+            else:
+                with cp.governor.slot_context(
+                    "chat_sync",
+                    f"sync-{secrets.token_hex(4)}",
+                    metadata={"conversation_id": parts[0]},
+                ):
+                    res = cp.chat.send_message(
+                        conversation_id=parts[0],
+                        content=str(body.get("content") or ""),
+                        mode=req_mode,
+                        adapter_override=str(body.get("adapter_id") or ""),
+                        model=str(body.get("model") or ""),
+                        execution_profile=body.get("execution_profile"),
+                        feature_id=body.get("feature_id"),
+                        visual_mode=req_visual_mode,
+                        qa_responder=srv._make_chat_qa_responder(cp=cp) if use_real_cli else None,
+                        work_item_executor=srv._make_chat_work_item_executor(cp) if use_real_cli else None,
+                        planning_config=req_plan_cfg,
+                        planning_responder=srv._make_planning_agent_responder(cp=cp) if use_real_cli else None,
+                    )
+                try:
+                    cp.run_manager.dispatch_queued()
+                except Exception:
+                    pass
+                handler._json_response(res)
+        except ConcurrencyLimitError as exc:
+            handler._json_response(
+                exc.to_dict(),
+                status=exc.http_status,
+                extra_headers={"Retry-After": str(exc.retry_after_seconds)},
+            )
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=409)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
+    if len(parts) == 2 and parts[1] == "compact":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det = cp.chat.get_conversation_detail(parts[0])
+            if not det:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+                return True
+            srv.cli_adapters._AGY_POOL.close_conversation(parts[0])
+            agy_sess = next((s for s in det.get("adapter_sessions") or [] if s.get("adapter_id") == "agy_local"), None)
+            compact_cli = (
+                srv.cli_adapters.compact_agy_conversation(agy_sess["native_session_id"])
+                if agy_sess
+                else {"ok": True, "output": "Local history compacted"}
+            )
+            msgs = det.get("messages") or []
+            digest_lines = [
+                f"- **{m['sender']}**: {str(m['content'] or '').strip().splitlines()[0][:140]}"
+                for m in msgs[-10:]
+                if m.get("content")
+            ]
+            summary_msg = cp.chat.append_message(
+                conversation_id=parts[0],
+                sender="system",
+                content=(
+                    f"🗜️ **Đã nén ngữ cảnh phiên ({len(msgs)} tin nhắn)**\n\n"
+                    + ("\n".join(digest_lines) if digest_lines else "*(Chưa có lịch sử)*")
+                ),
+            )
+            handler._json_response({"ok": True, "cli_compact": compact_cli, "summary_message": summary_msg})
+        except Exception as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        return True
+
+    if len(parts) == 2 and parts[1] == "attachments":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det = cp.chat.get_conversation_detail(parts[0])
+            if not det:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+                return True
+            filename = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(body.get("filename") or "attachment.png"))[:80]
+            raw_b64 = str(body.get("data_base64") or "").strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            raw_bytes = base64.b64decode(raw_b64)
+            if len(raw_bytes) > 6 * 1024 * 1024:
+                handler._json_response({"ok": False, "error": "Attachment exceeds 6 MiB limit"}, status=413)
+                return True
+            att_dir = cp.guard.config.review_snapshots_dir / "chat-attachments" / parts[0]
+            cp.guard.assert_volume_identity(att_dir.parent, require_writable=True)
+            att_dir.mkdir(parents=True, exist_ok=True)
+            dest = att_dir / f"{int(time.time() * 1000)}_{filename}"
+            dest.write_bytes(raw_bytes)
+            handler._json_response(
+                {"ok": True, "path": str(dest), "filename": filename, "size_bytes": len(raw_bytes)},
+                status=201,
+            )
+        except Exception as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        return True
+
+    if len(parts) == 2 and parts[1] == "planning-config":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det = cp.chat.get_conversation_detail(parts[0])
+            if not det:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+                return True
+            conv = det["conversation"]
+            proj = cp.db.get_project_by_id(conv["project_id"])
+            policy = cp.gov.get_or_create_project_policy(proj["project_id"]) if proj else {}
+            raw_cfg = body.get("planning_config")
+            norm_cfg = None
+            if isinstance(raw_cfg, dict) and raw_cfg.get("participants"):
+                norm_cfg = normalize_planning_config(
+                    raw_cfg,
+                    verified_adapters=cp.db.list_adapter_capabilities(),
+                    allowed_adapters=policy.get("allowed_adapters") or None,
+                )
+            updated = cp.chat.update_conversation_planning_config(
+                parts[0],
+                session_mode=body.get("session_mode"),
+                planning_config=norm_cfg if norm_cfg is not None else (raw_cfg if isinstance(raw_cfg, dict) else None),
+            )
+            handler._json_response({"ok": True, "conversation": updated})
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
+    if len(parts) == 4 and parts[1] == "jobs" and parts[3] == "cancel":
+        job = srv._cancel_chat_job(parts[0], parts[2])
+        if not job:
+            handler._json_response({"ok": False, "error": "Chat job not found"}, status=404)
+        else:
+            handler._json_response({"ok": True, "job": job})
+        return True
+
+    if len(parts) == 2 and parts[1] == "rename":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            updated = cp.chat.rename_conversation(parts[0], str(body.get("title") or ""))
+            if not updated:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+            else:
+                handler._json_response({"ok": True, "conversation": updated})
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
+    if len(parts) == 2 and parts[1] == "archive":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            archived = cp.chat.archive_conversation(parts[0])
+            if not archived:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+            else:
+                handler._json_response({"ok": True, "conversation": archived})
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
+    handler._json_response({"ok": False, "error": "Not found"}, status=404)
+    return True
