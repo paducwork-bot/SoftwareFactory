@@ -701,6 +701,28 @@ class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
             "The 'cx/gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
         )
 
+    def test_12_worktree_sf_root_env_isolation(self) -> None:
+        """Subprocesses launched inside a Kaizen worktree must never inherit launchd's live SF_ROOT."""
+        from control_plane.kaizen_benchmark import _wd_black_env
+
+        with tempfile.TemporaryDirectory(prefix="sf_wt_env_") as td:
+            wt_factory = Path(td) / "wt_factory"
+            (wt_factory / "dashboard").mkdir(parents=True)
+            (wt_factory / "dashboard" / "server.py").write_text("# stub\n", encoding="utf-8")
+            wt_other = Path(td) / "wt_other_project"
+            wt_other.mkdir(parents=True)
+
+            with mock.patch.dict("os.environ", {"SF_ROOT": "/Volumes/WD_BLACK/Documents/SoftwareFactory"}):
+                b_fac = _wd_black_env(cwd=wt_factory)
+                self.assertEqual(b_fac.get("SF_ROOT"), str(wt_factory.resolve()))
+                b_oth = _wd_black_env(cwd=wt_other)
+                self.assertNotIn("SF_ROOT", b_oth)
+
+                c_fac = cli_adapters._build_env(adapter_id="agy_local", cwd=wt_factory)
+                self.assertEqual(c_fac.get("SF_ROOT"), str(wt_factory.resolve()))
+                c_oth = cli_adapters._build_env(adapter_id="agy_local", cwd=wt_other)
+                self.assertNotIn("SF_ROOT", c_oth)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

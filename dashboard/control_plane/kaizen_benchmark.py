@@ -115,8 +115,12 @@ def _fingerprint(*parts: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def _wd_black_env() -> dict[str, str]:
-    """Build subprocess environment strictly adhering to WD_BLACK storage policy."""
+def _wd_black_env(cwd: Path | None = None) -> dict[str, str]:
+    """Build subprocess environment strictly adhering to WD_BLACK storage policy.
+
+    When executing inside a worktree (`cwd`), isolates `SF_ROOT` so launchd's live repo
+    `SF_ROOT` NEVER shadows the worktree's own `dashboard/` / `control_plane/` imports.
+    """
     env = dict(os.environ)
     extra_paths = [
         "/Volumes/WD_BLACK/System/Environments/npm-global/bin",
@@ -131,6 +135,15 @@ def _wd_black_env() -> dict[str, str]:
         env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
         env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
         env.setdefault("NPM_CONFIG_PREFIX", "/Volumes/WD_BLACK/System/Environments/npm-global")
+    if cwd is not None:
+        try:
+            rcwd = cwd.resolve()
+            if (rcwd / "dashboard" / "server.py").is_file():
+                env["SF_ROOT"] = str(rcwd)
+            else:
+                env.pop("SF_ROOT", None)
+        except OSError:
+            env.pop("SF_ROOT", None)
     return env
 
 
@@ -372,7 +385,7 @@ def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=_wd_black_env(),
+            env=_wd_black_env(cwd=cwd),
         )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")

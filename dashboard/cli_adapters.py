@@ -797,7 +797,11 @@ ADAPTER_MAP: dict[str, dict[str, Any]] = {a["id"]: a for a in ADAPTER_SPECS}
 
 # ── Env & Persistence Helpers ────────────────────────────────
 
-def _build_env(env_overrides: dict[str, str] | None = None, adapter_id: str = "") -> dict[str, str]:
+def _build_env(
+    env_overrides: dict[str, str] | None = None,
+    adapter_id: str = "",
+    cwd: Path | str | None = None,
+) -> dict[str, str]:
     env = dict(os.environ)
     for _secret_var in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
         env.pop(_secret_var, None)
@@ -831,6 +835,17 @@ def _build_env(env_overrides: dict[str, str] | None = None, adapter_id: str = ""
         tmp_dir = WD_BLACK_SYSTEM / "Temp"
         if tmp_dir.is_dir():
             env.setdefault("TMPDIR", str(tmp_dir))
+
+    # Isolate worktree CLI subprocesses from launchd's live repo SF_ROOT
+    if cwd is not None:
+        try:
+            rcwd = Path(cwd).resolve()
+            if (rcwd / "dashboard" / "server.py").is_file():
+                env["SF_ROOT"] = str(rcwd)
+            else:
+                env.pop("SF_ROOT", None)
+        except OSError:
+            env.pop("SF_ROOT", None)
 
     if env_overrides:
         for k, v in env_overrides.items():
@@ -3643,7 +3658,7 @@ def _execute_prompt_core(
         except Exception:
             tool_env = {}
     merged_overrides = {**tool_env, **(acfg.get("env_overrides") or {})}
-    env = _build_env(merged_overrides, adapter_id=aid)
+    env = _build_env(merged_overrides, adapter_id=aid, cwd=cwd_path)
     binary_path = _resolve_binary(spec, acfg, env)
     if not binary_path:
         return {
