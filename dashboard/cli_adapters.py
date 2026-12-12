@@ -85,6 +85,7 @@ _URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+:)([^@\s/]+)(@)"
 _CUSTOM_CLI_PLACEHOLDER_RE = re.compile(r"\{(prompt|model|cwd)\}")
 MASK_SENTINEL = "••••••••"
 SYNTHETIC_SESSION_PREFIXES: tuple[str, ...] = ("sess_", "plan_")
+_DEFAULT_MODEL_SENTINEL = "(default)"
 
 
 _FATAL_QUOTA_ERROR_PHRASES: tuple[str, ...] = (
@@ -153,6 +154,105 @@ def _sanitize_cli_session_id(session_id: str | None) -> str:
     if not sid or sid.startswith(SYNTHETIC_SESSION_PREFIXES) or sid.startswith("-"):
         return ""
     return sid
+
+
+def _sanitize_agy_model(model: str | None) -> str:
+    """Strip SoftwareFactory's `(default)` display placeholder for `agy_local` execution."""
+    m = str(model or "").strip()
+    if not m or m.lower() == _DEFAULT_MODEL_SENTINEL:
+        return ""
+    return m
+
+
+def _parse_agy_extra_args(extra_args: list[str]) -> tuple[list[str], str]:
+    """Parse and strip `--model` / `--model=...` flags (before `--`) from `agy_local` extra_args
+    without mutating saved user config. Returns `(cleaned_args, extra_model)`.
+
+    Handles:
+    - sentinel `(default)` (case-insensitive) -> dropped, yields no model
+    - empty/whitespace value (`--model=`, `--model ""`) -> dropped, yields no model
+    - missing value (trailing `--model`, `--model -- ...`, `--model --other-flag`) -> drops `--model` only, preserves following args
+    - valid model value -> stripped from `cleaned_args` and returned as `extra_model` (last valid wins)
+    - tokens at/after `--` -> preserved verbatim and never parsed as `--model`"""
+    cleaned: list[str] = []
+    extra_model = ""
+    i = 0
+    n = len(extra_args)
+    while i < n:
+        arg = extra_args[i]
+        if arg == "--":
+            cleaned.extend(extra_args[i:])
+            break
+        if arg == "--model":
+            if i + 1 >= n:
+                i += 1
+                continue
+            val = extra_args[i + 1]
+            if val == "--" or val.startswith("-"):
+                i += 1
+                continue
+            candidate = _sanitize_agy_model(val)
+            if candidate:
+                extra_model = candidate
+            i += 2
+            continue
+        if arg.startswith("--model="):
+            val = arg.split("=", 1)[1]
+            candidate = _sanitize_agy_model(val)
+            if candidate:
+                extra_model = candidate
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    return cleaned, extra_model
+
+
+def _resolve_agy_model_and_extra_args(
+    request_model: str | None = "",
+    adapter_cfg: dict[str, Any] | None = None,
+    spec_default_model: str | None = "",
+    *,
+    strict_extra_args: bool = False,
+) -> tuple[str, list[str]]:
+    """Resolve the single effective execution model and sanitized `extra_args` for `agy_local`.
+
+    Precedence (dropping `(default)` sentinel / empty / missing values at every level):
+      request_model -> adapter_cfg.extra_args (--model) -> adapter_cfg.default_model -> spec_default_model -> ""
+    Strips `--model` flags (before `--`) from `extra_args` so callers emit at most one
+    canonical `--model` flag and argv, persistent pool key, and metadata fallback stay aligned."""
+    cfg = adapter_cfg if isinstance(adapter_cfg, dict) else {}
+    extra_raw = str(cfg.get("extra_args") or "").strip()
+    if extra_raw:
+        try:
+            raw_args = shlex.split(extra_raw)
+        except ValueError as exc:
+            if strict_extra_args:
+                raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
+            raw_args = []
+    else:
+        raw_args = []
+    cleaned_extra, extra_model = _parse_agy_extra_args(raw_args)
+    for candidate in (request_model, extra_model, cfg.get("default_model"), spec_default_model):
+        cleaned = _sanitize_agy_model(candidate)
+        if cleaned:
+            return cleaned, cleaned_extra
+    return "", cleaned_extra
+
+
+def _resolve_agy_execution_model(
+    request_model: str | None = "",
+    adapter_cfg: dict[str, Any] | None = None,
+    spec_default_model: str | None = "",
+) -> str:
+    """Resolve the single effective execution model for `agy_local`."""
+    effective_model, _ = _resolve_agy_model_and_extra_args(
+        request_model,
+        adapter_cfg,
+        spec_default_model,
+        strict_extra_args=False,
+    )
+    return effective_model
 
 # Extra PATH search directories (WD_BLACK environments first, then standard host paths)
 EXTRA_BIN_DIRS = [
@@ -1266,12 +1366,19 @@ def build_command(
     execution_mode: str = "",
 ) -> list[str]:
     cfg = adapter_cfg or {}
-    extra_raw = (cfg.get("extra_args") or "").strip()
-    try:
-        extra_args = shlex.split(extra_raw) if extra_raw else []
-    except ValueError as exc:
-        raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
-    use_model = (model or cfg.get("default_model") or "").strip()
+    if adapter_id == "agy_local":
+        use_model, extra_args = _resolve_agy_model_and_extra_args(
+            model,
+            cfg,
+            strict_extra_args=True,
+        )
+    else:
+        extra_raw = (cfg.get("extra_args") or "").strip()
+        try:
+            extra_args = shlex.split(extra_raw) if extra_raw else []
+        except ValueError as exc:
+            raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
+        use_model = (model or cfg.get("default_model") or "").strip()
     if use_model.startswith("-"):
         raise ValueError("Invalid model name: must not start with '-'")
     session_id = _sanitize_cli_session_id(session_id)
@@ -2955,12 +3062,11 @@ class PersistentAgySessionPool:
         adapter_cfg: dict[str, Any] | None = None,
     ) -> list[str]:
         cfg = adapter_cfg or {}
-        extra_raw = (cfg.get("extra_args") or "").strip()
-        try:
-            extra_args = shlex.split(extra_raw) if extra_raw else []
-        except ValueError:
-            extra_args = []
-        clean_model = str(model or "").strip()
+        clean_model, extra_args = _resolve_agy_model_and_extra_args(
+            model,
+            cfg,
+            strict_extra_args=False,
+        )
         if clean_model.startswith("-"):
             raise ValueError("Invalid model name: must not start with '-'")
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly)
@@ -3012,7 +3118,8 @@ class PersistentAgySessionPool:
         Returns run dict on completion/cancel/timeout, or None to trigger one-shot fallback."""
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly) or "auto"
         session_id = _sanitize_cli_session_id(session_id)
-        key = (conv_key, cwd, model, eff_mode)
+        resolved_model = _resolve_agy_execution_model(model, adapter_cfg)
+        key = (conv_key, cwd, resolved_model, eff_mode)
         to_close: list[_WarmAgyWorker] = []
         worker: _WarmAgyWorker | None = None
         busy_fallback = False
@@ -3041,7 +3148,7 @@ class PersistentAgySessionPool:
                 try:
                     cmd = self.build_persistent_cmd(
                         binary_path,
-                        model=model,
+                        model=resolved_model,
                         session_id=session_id,
                         readonly=readonly,
                         execution_mode=eff_mode,
@@ -3242,7 +3349,7 @@ class PersistentAgySessionPool:
                 "timed_out": timed_out,
                 "cancelled": cancelled,
                 "duration_ms": duration_ms,
-                "model": parsed.get("model_used") or model or "(default)",
+                "model": parsed.get("model_used") or resolved_model or "(default)",
                 "cwd": cwd,
                 "prompt": prompt[:500],
                 "reply": (parsed.get("reply") or "")[:MAX_OUTPUT_CHARS],
@@ -3492,7 +3599,10 @@ def _execute_prompt_core(
             "error": f"CLI binary không tìm thấy trên máy ({', '.join(spec['binaries']) or 'custom'}).",
         }
 
-    model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
+    if aid == "agy_local":
+        model = _resolve_agy_execution_model(body.get("model"), acfg, spec.get("default_model"))
+    else:
+        model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
     session_id = _sanitize_cli_session_id(body.get("session_id"))
     conv_key = str(body.get("conversation_id") or "").strip()
     default_timeout = _safe_int(acfg.get("timeout_seconds"), 90)
