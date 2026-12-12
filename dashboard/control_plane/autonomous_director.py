@@ -2141,10 +2141,16 @@ class FactoryMetaDirector:
         return sorted(locked)
 
     def _get_backlog_status(self, project_slug: str = "factory") -> dict[str, Any]:
-        """Summarize unresolved Deferred/Interrupted (Tier 0), Rejected/Failed (Tier 1), and Brand-New (Tier 2) backlog."""
+        """Summarize RETRYABLE backlog (Deferred/Paused Tier 0 + Failed/Connection-Error Tier 1) vs Brand-New (Tier 2).
+
+        Legitimately rejected proposals (`discarded` / `rolled_back` with explicit reason) are FINAL (`superseded`)
+        and are NEVER re-queued as pending backlog.
+        """
         out = {
             "deferred_count": 0,
-            "rejected_count": 0,
+            "failed_count": 0,
+            "retryable_count": 0,
+            "rejected_count": 0,  # backward-compatible alias for retryable failed count
             "new_count": 0,
             "unresolved_backlog_count": 0,
             "backlog_drain_mode": False,
@@ -2154,7 +2160,15 @@ class FactoryMetaDirector:
                 rows = conn.execute(
                     """
                     SELECT o.status, o.last_cycle_id,
-                           (SELECT c.status FROM kaizen_cycles c WHERE c.id = o.last_cycle_id) AS last_cyc_status
+                           (SELECT c.status FROM kaizen_cycles c WHERE c.id = o.last_cycle_id) AS last_cyc_status,
+                           EXISTS (
+                               SELECT 1 FROM kaizen_cycles pc
+                                WHERE pc.opportunity_id = o.id AND pc.status = 'deferred'
+                           ) AS had_deferred,
+                           EXISTS (
+                               SELECT 1 FROM kaizen_cycles pc
+                                WHERE pc.opportunity_id = o.id AND pc.status = 'failed'
+                           ) AS had_failed
                       FROM kaizen_opportunities o
                      WHERE o.project_slug = ?
                        AND o.status IN ('open', 'running', 'cooldown')
@@ -2163,16 +2177,24 @@ class FactoryMetaDirector:
                     (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
                 ).fetchall()
             for r in rows:
+                ost = str(r["status"] or "").strip().lower()
                 lcid = str(r["last_cycle_id"] or "").strip()
                 lcst = str(r["last_cyc_status"] or "").strip().lower()
-                if not lcid:
+                if ost == "running":
+                    if r["had_deferred"]:
+                        out["deferred_count"] += 1
+                    elif r["had_failed"]:
+                        out["failed_count"] += 1
+                elif not lcid:
                     out["new_count"] += 1
-                elif lcst in ("deferred", "exported", "running"):
+                elif lcst in ("deferred", "exported"):
                     out["deferred_count"] += 1
-                else:
-                    out["rejected_count"] += 1
-            out["unresolved_backlog_count"] = out["deferred_count"] + out["rejected_count"]
-            out["backlog_drain_mode"] = out["unresolved_backlog_count"] > 0
+                elif lcst == "failed":
+                    out["failed_count"] += 1
+            out["retryable_count"] = out["deferred_count"] + out["failed_count"]
+            out["rejected_count"] = out["failed_count"]
+            out["unresolved_backlog_count"] = out["retryable_count"]
+            out["backlog_drain_mode"] = out["retryable_count"] > 0
         except Exception:
             pass
         return out
@@ -2256,16 +2278,28 @@ class FactoryMetaDirector:
                         live_sibling_paths.add(p)
 
         with self.db.transaction() as conn:
-            # 0) Auto-retire exhausted opportunities (`attempt_count >= max`) so dead items never rot in backlog
+            # 0) Auto-retire exhausted opportunities (`attempt_count >= max`) AND any finalized rejected
+            #    opportunities (`discarded` / `rolled_back` — already rejected with reason, never retry!)
             conn.execute(
                 """
                 UPDATE kaizen_opportunities
                    SET status = 'superseded', cooldown_until = NULL, updated_at = ?
-                 WHERE project_slug = ? AND status IN ('open', 'cooldown') AND attempt_count >= ?
+                 WHERE project_slug = ? AND status IN ('open', 'cooldown')
+                   AND (
+                       attempt_count >= ?
+                       OR (
+                           last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                           AND EXISTS (
+                               SELECT 1 FROM kaizen_cycles lc
+                                WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                  AND lc.status IN ('discarded', 'rolled_back')
+                           )
+                       )
+                   )
                 """,
                 (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
             )
-            # 1) Re-open expired cooldown opportunities
+            # 1) Re-open expired cooldown opportunities (retryable transient failures only)
             conn.execute(
                 """
                 UPDATE kaizen_opportunities
@@ -2275,18 +2309,36 @@ class FactoryMetaDirector:
                 """,
                 (now, project_slug, now),
             )
-            # 2) Strict Backlog-First Policy on `factory`: ALWAYS finish Deferred/Interrupted (Tier 0)
-            #    and Rejected/Discarded/Failed (Tier 1) items BEFORE starting ANY brand-new Tier 2 item!
+            # 2) Strict Retry-First Policy on `factory`: ALWAYS finish retryable Deferred/Paused (Tier 0)
+            #    and retryable Failed/Connection-Error (Tier 1) items BEFORE starting ANY brand-new Tier 2 item!
+            #    Legitimately rejected (`discarded` / `rolled_back`) proposals are FINAL and excluded.
             unresolved_backlog = 0
             if project_slug == "factory" and not opportunity_id:
                 unresolved_backlog = int(
                     conn.execute(
                         """
-                        SELECT COUNT(*) FROM kaizen_opportunities
-                         WHERE project_slug = ?
-                           AND status IN ('open', 'running', 'cooldown')
-                           AND attempt_count < ?
-                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                        SELECT COUNT(*) FROM kaizen_opportunities o
+                         WHERE o.project_slug = ?
+                           AND o.attempt_count < ?
+                           AND (
+                               (
+                                   o.status IN ('open', 'cooldown')
+                                   AND o.last_cycle_id IS NOT NULL AND o.last_cycle_id != ''
+                                   AND EXISTS (
+                                       SELECT 1 FROM kaizen_cycles lc
+                                        WHERE lc.id = o.last_cycle_id
+                                          AND lc.status IN ('deferred', 'failed', 'exported')
+                                   )
+                               )
+                               OR (
+                                   o.status = 'running'
+                                   AND EXISTS (
+                                       SELECT 1 FROM kaizen_cycles pc
+                                        WHERE pc.opportunity_id = o.id
+                                          AND pc.status IN ('deferred', 'failed')
+                                   )
+                               )
+                           )
                         """,
                         (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
                     ).fetchone()[0]
@@ -2295,17 +2347,22 @@ class FactoryMetaDirector:
                     open_backlog = int(
                         conn.execute(
                             """
-                            SELECT COUNT(*) FROM kaizen_opportunities
-                             WHERE project_slug = ?
-                               AND status = 'open'
-                               AND attempt_count < ?
-                               AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                            SELECT COUNT(*) FROM kaizen_opportunities o
+                             WHERE o.project_slug = ?
+                               AND o.status = 'open'
+                               AND o.attempt_count < ?
+                               AND o.last_cycle_id IS NOT NULL AND o.last_cycle_id != ''
+                               AND EXISTS (
+                                   SELECT 1 FROM kaizen_cycles lc
+                                    WHERE lc.id = o.last_cycle_id
+                                      AND lc.status IN ('deferred', 'failed', 'exported')
+                               )
                             """,
                             (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
                         ).fetchone()[0]
                     )
                     if open_backlog == 0:
-                        # Wake fixable cooled-down deferred/rejected backlog items immediately so we drain them instead of idling!
+                        # Wake cooled-down retryable (`failed` / `deferred`) items immediately so transient errors retry right away!
                         conn.execute(
                             """
                             UPDATE kaizen_opportunities
@@ -2314,10 +2371,10 @@ class FactoryMetaDirector:
                                AND status = 'cooldown'
                                AND attempt_count < ?
                                AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                               AND NOT EXISTS (
+                               AND EXISTS (
                                    SELECT 1 FROM kaizen_cycles lc
                                     WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                      AND lc.status = 'exported'
+                                      AND lc.status IN ('deferred', 'failed')
                                )
                             """,
                             (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
@@ -2366,7 +2423,11 @@ class FactoryMetaDirector:
             clauses = ["project_slug = ?", "status = 'open'", "attempt_count < ?"]
             params: list[Any] = [project_slug, _MAX_OPPORTUNITY_ATTEMPTS]
             if project_slug == "factory" and unresolved_backlog > 0:
-                clauses.append("last_cycle_id IS NOT NULL AND last_cycle_id != ''")
+                clauses.append(
+                    "last_cycle_id IS NOT NULL AND last_cycle_id != '' "
+                    "AND EXISTS (SELECT 1 FROM kaizen_cycles lc WHERE lc.id = kaizen_opportunities.last_cycle_id "
+                    "AND lc.status IN ('deferred', 'failed', 'exported'))"
+                )
             if axis and axis in ("space", "time", "energy"):
                 clauses.append("axis = ?")
                 params.append(axis)
@@ -2380,7 +2441,11 @@ class FactoryMetaDirector:
                                  WHERE lc.id = kaizen_opportunities.last_cycle_id
                                    AND lc.status IN ('deferred', 'exported')
                             ) THEN 0
-                            WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
+                            WHEN EXISTS (
+                                SELECT 1 FROM kaizen_cycles lc
+                                 WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                   AND lc.status = 'failed'
+                            ) THEN 1
                             ELSE 2
                           END ASC,
                           roi_score DESC, attempt_count ASC, created_at ASC
@@ -4016,10 +4081,48 @@ class FactoryMetaDirector:
                     extra_immutable_globs=profile.get("immutable_test_globs"),
                 )
                 if not imm_guard["ok"]:
+                    viol_paths = [
+                        str(v.get("path") or "").strip()
+                        for v in (imm_guard.get("violations") or [])
+                        if isinstance(v, dict) and v.get("path")
+                    ]
+                    debate_transcript.append({
+                        "round": round_num,
+                        "phase": "verification_failed",
+                        "speaker": "Immutable Verification Harness Guard",
+                        "verdict": "immutable_harness_violation",
+                        "reasons": [
+                            f"Touched protected verification/test path(s): {', '.join(viol_paths[:6]) or 'immutable harness'}"
+                        ],
+                    })
+                    if round_num < eff_max_rounds and viol_paths:
+                        # Auto-revert violated immutable paths in the worktree and give Builder a clean in-cycle repair round
+                        for vrel in viol_paths:
+                            try:
+                                vp = (wt_path / vrel).resolve()
+                                if str(vp).startswith(str(wt_path.resolve())):
+                                    tracked = run_git(wt_path, ["ls-files", "--error-unmatch", "--", vrel])
+                                    if tracked.returncode == 0:
+                                        run_git(wt_path, ["checkout", base_sha, "--", vrel])
+                                    elif vp.is_file():
+                                        vp.unlink()
+                            except Exception:
+                                pass
+                        revision_feedback = {
+                            "kind": "verification_failed",
+                            "round": round_num,
+                            "reasons": [
+                                f"Immutable Verification Harness violation: NEVER modify/create {json.dumps(viol_paths[:6])}. "
+                                "Those protected files were reverted — apply ONLY safe production code edits."
+                            ],
+                            "test_tail": "",
+                        }
+                        continue
+                    viol_detail = f": {', '.join(viol_paths[:4])}" if viol_paths else ""
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
                         status="discarded",
-                        reason="Immutable verification harness violation (anti-Goodhart)",
+                        reason=f"Immutable verification harness violation (anti-Goodhart){viol_detail}",
                         tokens_used=tokens_used,
                         t0=t0,
                         immutable_guard=imm_guard,
@@ -4141,7 +4244,7 @@ class FactoryMetaDirector:
                             int(cand_metrics.get("test_failed") or 0) > 0
                             or int(cand_metrics.get("type_errors") or 0) > 0
                             or int(cand_metrics.get("lint_errors") or 0) > 0
-                            or pareto_verdict.get("verdict") == "below_min_gain"
+                            or pareto_verdict.get("verdict") in ("insufficient_gain", "below_min_gain", "cross_axis_regression")
                         )
                     )
                     if can_repair_verify:
@@ -4345,10 +4448,9 @@ class FactoryMetaDirector:
                 else self._verify_director_lease_held(project_slug, active_holder, lease_keys=lease_keys)
             )
             if not lease_still_valid:
-                return self._finalize_discard(
-                    cycle_id, project_slug, opp, profile,
-                    status="discarded",
-                    reason="Execution lease lost before merge; refusing stale commit",
+                return self._finalize_deferred(
+                    cycle_id, project_slug, opp,
+                    reason="Execution lease lost before merge; requeued for clean retry",
                     tokens_used=tokens_used,
                     t0=t0,
                     candidate_snapshot_id=cand_snap["id"],
@@ -4557,22 +4659,26 @@ class FactoryMetaDirector:
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
             opp_att_row = conn.execute("SELECT attempt_count FROM kaizen_opportunities WHERE id = ?", (opp["id"],)).fetchone()
             cur_attempts = int((opp_att_row["attempt_count"] if opp_att_row else opp.get("attempt_count")) or 0)
-        is_pre_reject = bool((council_verdict or {}).get("astra_pre_rejected"))
-        if cur_attempts >= _MAX_OPPORTUNITY_ATTEMPTS or (is_pre_reject and project_slug == "factory"):
-            # Cleanly retire permanently rejected / exhausted opportunities so backlog drains cleanly to 0
-            self._set_opportunity_state(
-                opp["id"],
-                status="superseded",
-                cycle_id=cycle_id,
-                cooldown_minutes=None,
-            )
-        else:
-            cd_min = min(5, int(profile.get("cooldown_minutes") or 60)) if project_slug == "factory" else int(profile.get("cooldown_minutes") or 60)
+        # Clean Outcome Policy:
+        #   - `failed` (lost connection, timeout, CLI error, git conflict) -> RETRYABLE up to max attempts!
+        #   - `discarded` (Astra veto / Council rejected after debate / Pareto rejected / empty diff / cancelled)
+        #     -> FINAL REJECTED (with explicit reason in cycle.summary), retired immediately (`superseded`) and NEVER re-queued!
+        is_retryable_fail = str(status or "").strip().lower() == "failed"
+        if is_retryable_fail and cur_attempts < _MAX_OPPORTUNITY_ATTEMPTS:
+            cd_min = min(2, int(profile.get("cooldown_minutes") or 60)) if project_slug == "factory" else min(5, int(profile.get("cooldown_minutes") or 60))
             self._set_opportunity_state(
                 opp["id"],
                 status="cooldown",
                 cycle_id=cycle_id,
                 cooldown_minutes=cd_min,
+            )
+        else:
+            # Finalized rejection (or retryable failure exhausted max attempts) -> retire cleanly (`superseded`)
+            self._set_opportunity_state(
+                opp["id"],
+                status="superseded",
+                cycle_id=cycle_id,
+                cooldown_minutes=None,
             )
         self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, discarded_delta=1)
         return {"ok": True, "merged": False, "cycle": self._hydrate_cycle(row)}
@@ -4976,9 +5082,9 @@ class FactoryMetaDirector:
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
                 self._set_opportunity_state(
                     opp["id"],
-                    status="cooldown",
+                    status="superseded" if project_slug == "factory" else "cooldown",
                     cycle_id=cycle_id,
-                    cooldown_minutes=max(120, int(profile.get("cooldown_minutes") or 60) * 2),
+                    cooldown_minutes=None if project_slug == "factory" else max(120, int(profile.get("cooldown_minutes") or 60) * 2),
                 )
                 self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, rollback_delta=1)
                 self.notifier.notify_exception(
@@ -5521,7 +5627,8 @@ class FactoryMetaDirector:
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
         if cyc.get("opportunity_id"):
-            self._set_opportunity_state(cyc["opportunity_id"], status="cooldown", cycle_id=cycle_id, cooldown_minutes=240)
+            # Operator explicitly rejected -> permanently retire (`superseded`), never auto-retry!
+            self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
         self._record_director_usage(discarded_delta=1)
         return {"ok": True, "rejected": True, "cycle": self._hydrate_cycle(row)}
 

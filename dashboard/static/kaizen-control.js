@@ -57,13 +57,13 @@ function axisBadge(axis) {
 
 function cycleBadge(status) {
   const map = {
-    merged: { label: 'Merged', tone: 'is-ok' },
-    exported: { label: 'Exported', tone: 'is-cyan' },
-    rolled_back: { label: 'Rollback', tone: 'is-err' },
-    discarded: { label: 'Discarded', tone: '' },
-    running: { label: 'Running', tone: 'is-accent' },
-    deferred: { label: 'Deferred', tone: 'is-warn' },
-    failed: { label: 'Failed', tone: 'is-err' },
+    merged: { label: '✓ Success', tone: 'is-ok' },
+    exported: { label: '✓ Success (PR)', tone: 'is-cyan' },
+    rolled_back: { label: '✕ Rejected (Rollback)', tone: 'is-err' },
+    discarded: { label: '✕ Rejected', tone: 'is-err' },
+    running: { label: '● Running', tone: 'is-accent' },
+    deferred: { label: '↻ Retry (Paused)', tone: 'is-warn' },
+    failed: { label: '↻ Retry (Failed)', tone: 'is-warn' },
   };
   const m = map[String(status || '').toLowerCase()] || { label: status || 'unknown', tone: '' };
   return kzPill(m.label, m.tone);
@@ -298,13 +298,13 @@ function renderKaizenPanel() {
   const statusCounts = pdata.cycle_status_counts || {};
   const countSuccess = Number((statusCounts.exported || 0) + (statusCounts.merged || 0)) || successfulCycles.length;
   const countRunning = Number(statusCounts.running || cycles.filter((c) => c.status === 'running').length);
-  const countDiscarded = Number(statusCounts.discarded || cycles.filter((c) => c.status === 'discarded').length);
-  const countDeferred = Number(statusCounts.deferred || cycles.filter((c) => c.status === 'deferred').length);
+  const countRejected = Number((statusCounts.discarded || 0) + (statusCounts.rolled_back || 0)) || cycles.filter((c) => c.status === 'discarded' || c.status === 'rolled_back').length;
+  const countRetryable = Number((statusCounts.deferred || 0) + (statusCounts.failed || 0)) || cycles.filter((c) => c.status === 'deferred' || c.status === 'failed').length;
   const filteredCycles = (() => {
     if (kzState.cycleFilter === 'success') return successfulCycles;
     if (kzState.cycleFilter === 'running') return cycles.filter((c) => c.status === 'running');
-    if (kzState.cycleFilter === 'discarded') return cycles.filter((c) => c.status === 'discarded' || c.status === 'failed' || c.status === 'rolled_back');
-    if (kzState.cycleFilter === 'deferred') return cycles.filter((c) => c.status === 'deferred');
+    if (kzState.cycleFilter === 'rejected' || kzState.cycleFilter === 'discarded') return cycles.filter((c) => c.status === 'discarded' || c.status === 'rolled_back');
+    if (kzState.cycleFilter === 'retryable' || kzState.cycleFilter === 'deferred') return cycles.filter((c) => c.status === 'deferred' || c.status === 'failed');
     return cycles;
   })();
   const cycleById = new Map([...cycles, ...successfulCycles].map((c) => [String(c.id || ''), c]));
@@ -375,7 +375,7 @@ function renderKaizenPanel() {
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
           ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
           ${prof.merge_policy === 'auto_merge_main' ? kzPill('🚀 Auto-Merge + Deploy', 'is-ok') : ''}
-          ${backlogStatus.backlog_drain_mode ? kzPill(`🧹 Dọn backlog cũ: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.rejected_count || 0} drop`, 'is-warn') : ''}
+          ${backlogStatus.backlog_drain_mode ? kzPill(`🔁 Chạy lại lỗi/tạm dừng: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
           ${pendingDeploy ? kzPill(`🚦 Hẹn Deploy ${String(pendingDeploy.target_sha || pendingDeploy.sha || '').slice(0, 7)}${deployWaiting.length ? ` (chờ ${deployWaiting.join(', ')})` : ''}`, 'is-cyan') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
           ${pendingApprovals.length ? kzPill(`${pendingApprovals.length} chờ merge`, 'is-warn') : ''}
@@ -415,7 +415,7 @@ function renderKaizenPanel() {
           <div class="kz-kpi-v mono">
             <span style="color:var(--green)">${dir.total_merged_cycles || 0}</span> merged
           </div>
-          <div class="kz-kpi-sub mono">Running ${activeParallel}/${maxParallel} · Discarded ${dir.total_discarded_cycles || 0}</div>
+          <div class="kz-kpi-sub mono">Running ${activeParallel}/${maxParallel} · Rejected ${dir.total_discarded_cycles || 0}</div>
         </div>
 
         <div class="kz-kpi-tile">
@@ -561,10 +561,10 @@ function renderKaizenPanel() {
             <div style="display:flex;gap:4px;flex-wrap:wrap">
               ${[
                 { k: 'all', label: `All (${cycles.length})` },
-                { k: 'success', label: `OK (${countSuccess})` },
+                { k: 'success', label: `Success (${countSuccess})` },
                 { k: 'running', label: `Run (${countRunning})` },
-                { k: 'discarded', label: `Drop (${countDiscarded})` },
-                { k: 'deferred', label: `Hold (${countDeferred})` },
+                { k: 'rejected', label: `Rejected (${countRejected})` },
+                { k: 'retryable', label: `Retry (${countRetryable})` },
               ].map((t) => `<button class="btn btn-xs kz-cycle-filter-btn ${kzState.cycleFilter === t.k ? 'btn-primary' : ''}" data-filter="${t.k}" style="padding:2px 7px;font-size:10.5px">${esc(t.label)}</button>`).join('')}
             </div>
           </div>

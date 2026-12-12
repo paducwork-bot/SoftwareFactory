@@ -2348,22 +2348,33 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                     "roi_score": 9.9,
                 },
                 {
-                    "fingerprint": "bf_rejected_mid_roi",
+                    "fingerprint": "bf_failed_conn_mid_roi",
                     "axis": "energy",
                     "playbook_key": "energy-architecture-hardener",
                     "category": "factory_reliability_fix",
-                    "title": "Previously discarded task (Tier 1)",
+                    "title": "Previously failed connection/timeout task (Tier 1 - RETRYABLE)",
                     "target_paths": ["dashboard/control_plane/db.py"],
                     "expected_gain_pct": 15.0,
                     "estimated_tokens": 15000,
                     "roi_score": 2.0,
                 },
                 {
+                    "fingerprint": "bf_rejected_bad_proposal",
+                    "axis": "energy",
+                    "playbook_key": "energy-architecture-hardener",
+                    "category": "factory_reliability_fix",
+                    "title": "Legitimately rejected proposal (FINAL - MUST NOT RETRY)",
+                    "target_paths": ["dashboard/control_plane/retention.py"],
+                    "expected_gain_pct": 30.0,
+                    "estimated_tokens": 12000,
+                    "roi_score": 8.5,
+                },
+                {
                     "fingerprint": "bf_deferred_low_roi",
                     "axis": "time",
                     "playbook_key": "turbo-speed-optimizer",
                     "category": "factory_reliability_fix",
-                    "title": "Previously deferred/interrupted task (Tier 0)",
+                    "title": "Previously deferred/interrupted task (Tier 0 - RETRYABLE)",
                     "target_paths": ["dashboard/control_plane/routines.py"],
                     "expected_gain_pct": 10.0,
                     "estimated_tokens": 15000,
@@ -2383,40 +2394,73 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             conn.execute(
                 """
                 INSERT INTO kaizen_cycles (id, project_slug, opportunity_id, axis, playbook_key, merge_policy, status, summary, immutable_guard_json, started_at, created_at)
-                VALUES ('kcyc_prev_disc', 'factory', ?, 'energy', 'energy-architecture-hardener', 'auto_merge_main', 'discarded', 'Immutable violation', '{"violations":[{"path":"scripts/test_x.py"}]}', ?, ?)
+                VALUES ('kcyc_prev_fail', 'factory', ?, 'energy', 'energy-architecture-hardener', 'auto_merge_main', 'failed', 'Connection lost during CLI execution', '{"violations":[{"path":"scripts/test_x.py"}]}', ?, ?)
                 """,
-                (by_fp["bf_rejected_mid_roi"]["id"], now, now),
+                (by_fp["bf_failed_conn_mid_roi"]["id"], now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles (id, project_slug, opportunity_id, axis, playbook_key, merge_policy, status, summary, immutable_guard_json, started_at, created_at)
+                VALUES ('kcyc_prev_rej', 'factory', ?, 'energy', 'energy-architecture-hardener', 'auto_merge_main', 'discarded', '[gpt-6.3-astra phản biện từ chối]: Đề xuất không cần thiết', '{}', ?, ?)
+                """,
+                (by_fp["bf_rejected_bad_proposal"]["id"], now, now),
             )
             conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_def', attempt_count = 1 WHERE id = ?", (by_fp["bf_deferred_low_roi"]["id"],))
-            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_disc', attempt_count = 1, status = 'cooldown', cooldown_until = '2099-01-01T00:00:00Z' WHERE id = ?", (by_fp["bf_rejected_mid_roi"]["id"],))
+            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_fail', attempt_count = 1, status = 'cooldown', cooldown_until = '2099-01-01T00:00:00Z' WHERE id = ?", (by_fp["bf_failed_conn_mid_roi"]["id"],))
+            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_rej', attempt_count = 1, status = 'cooldown', cooldown_until = '2099-01-01T00:00:00Z' WHERE id = ?", (by_fp["bf_rejected_bad_proposal"]["id"],))
 
-        # Claim #1 MUST pick Tier 0 (deferred) over ROI-9.9 brand-new!
+        # Backlog status counts ONLY retryable items (1 deferred + 1 failed), NEVER finalized rejections!
+        bs = self.director._get_backlog_status("factory")
+        self.assertEqual(bs["deferred_count"], 1)
+        self.assertEqual(bs["failed_count"], 1)
+        self.assertEqual(bs["retryable_count"], 2)
+        self.assertTrue(bs["backlog_drain_mode"])
+
+        # Claim #1 MUST pick Tier 0 (deferred) over ROI-9.9 brand-new AND auto-retire rejected proposal!
         c1, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c1")
         self.assertIsNotNone(c1)
         assert c1 is not None
         self.assertEqual(c1["fingerprint"], "bf_deferred_low_roi")
+        with self.db.connection() as conn:
+            rej_status = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (by_fp["bf_rejected_bad_proposal"]["id"],)).fetchone()["status"]
+        self.assertEqual(rej_status, "superseded", "Legitimately rejected proposal must be permanently retired, never retried")
 
-        # Claim #2: Tier 1 (discarded) is still in cooldown, NO other Tier 0/1 open -> auto-wakes Tier 1 instead of touching brand-new ROI-9.9!
-        # Also verify postmortem helper extracts prior immutable violation cleanly!
+        # Claim #2: Tier 1 (failed connection) is still in cooldown -> auto-wakes retryable fail instead of touching brand-new ROI-9.9!
         c2, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c2")
         self.assertIsNotNone(c2)
         assert c2 is not None
-        self.assertEqual(c2["fingerprint"], "bf_rejected_mid_roi")
-        pm = self.director._get_last_cycle_postmortem({"last_cycle_id": "kcyc_prev_disc"})
+        self.assertEqual(c2["fingerprint"], "bf_failed_conn_mid_roi")
+        pm = self.director._get_last_cycle_postmortem({"last_cycle_id": "kcyc_prev_fail"})
         self.assertIn("scripts/test_x.py", pm)
 
-        # Claim #3 while Tier 0 & Tier 1 are still running -> MUST NOT jump ahead to brand-new Tier 2!
+        # Claim #3 while retryable Tier 0 & Tier 1 are still running -> MUST NOT jump ahead to brand-new Tier 2!
         c3, reason3 = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c3")
         self.assertIsNone(c3)
         self.assertEqual(reason3, "no_eligible_opportunity")
 
-        # Once Tier 0 & Tier 1 finish (`merged`), Tier 2 (brand-new) is now eligible!
+        # Once retryable Tier 0 & Tier 1 finish (`merged`), Tier 2 (brand-new) is now eligible (rejected item is NEVER claimed)!
         self.director._set_opportunity_state(by_fp["bf_deferred_low_roi"]["id"], status="merged", cycle_id="kcyc_c1")
-        self.director._set_opportunity_state(by_fp["bf_rejected_mid_roi"]["id"], status="merged", cycle_id="kcyc_c2")
+        self.director._set_opportunity_state(by_fp["bf_failed_conn_mid_roi"]["id"], status="merged", cycle_id="kcyc_c2")
         c4, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c4")
         self.assertIsNotNone(c4)
         assert c4 is not None
         self.assertEqual(c4["fingerprint"], "bf_new_high_roi")
+
+        # Verify _finalize_discard: `discarded` -> final `superseded` immediately; `failed` -> retryable `cooldown`!
+        prof_f = self.director.get_or_create_profile("factory")
+        with self.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO kaizen_cycles (id, project_slug, opportunity_id, axis, playbook_key, merge_policy, status, started_at, created_at) VALUES ('kcyc_c4', 'factory', ?, 'energy', 'energy-architecture-hardener', 'auto_merge_main', 'running', ?, ?)",
+                (c4["id"], now, now),
+            )
+        self.director._finalize_discard("kcyc_c4", "factory", c4, prof_f, status="failed", reason="Socket timeout", tokens_used=100, t0=time.monotonic())
+        with self.db.connection() as conn:
+            st_fail = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (c4["id"],)).fetchone()["status"]
+        self.assertEqual(st_fail, "cooldown", "Transient `failed` must remain retryable")
+        self.director._finalize_discard("kcyc_c4", "factory", c4, prof_f, status="discarded", reason="Council rejected: unnecessary refactor", tokens_used=100, t0=time.monotonic())
+        with self.db.connection() as conn:
+            st_rej = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (c4["id"],)).fetchone()["status"]
+        self.assertEqual(st_rej, "superseded", "Legitimate `discarded`/rejected must retire permanently")
 
     def test_23_stale_frontier_git_sha_auto_refreshes_baseline(self) -> None:
         """When external/manual commits advance HEAD past frontier git_sha, observe_project & run_cycle auto-promote fresh HEAD as frontier."""
