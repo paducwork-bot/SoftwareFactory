@@ -743,7 +743,7 @@ class FactoryMetaDirector:
                 wt_p = Path(wt_str)
                 with _get_repo_merge_lock(git_root):
                     if wt_p.exists():
-                        self.wt.remove(git_root, wt_p, force=True)
+                        self.wt.remove_worktree(git_root, wt_p)
                     else:
                         run_git(git_root, ["worktree", "prune"])
                     short_id = cid[-8:]
