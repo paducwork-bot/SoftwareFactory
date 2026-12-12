@@ -20,3 +20,8 @@
 - **Summary**: Fallback self-audit succeeded
   - [ENERGY · factory_reliability_fix] **[Self-Audit P0] Harden critic failover telemetry and recovery** → `dashboard/control_plane/autonomous_director.py`
 
+## 2026-12-12T15:22:52.783579Z · Models: `codex_local/gpt-6.3-astra, agy_local/gemini-4-carbon-high`
+- **Signals**: sessions=0, feedback=0, failed_runs=0, web_failovers=0, kaizen_discarded=0
+- **Summary**: Fallback self-audit succeeded
+  - [ENERGY · factory_reliability_fix] **[Self-Audit P0] Harden critic failover telemetry and recovery** → `dashboard/control_plane/autonomous_director.py`
+

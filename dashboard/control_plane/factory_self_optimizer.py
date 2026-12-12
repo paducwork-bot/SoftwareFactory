@@ -23,6 +23,7 @@ SoftwareFactory (`factory`) BEFORE optimizing downstream projects:
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from collections import Counter
@@ -84,6 +85,319 @@ _FACTORY_FILE_REF_RE = re.compile(
 )
 
 _MODEL_FAILOVER_DETAIL_RE = re.compile(r"`([^`]+)`")
+
+_CHAT_JOBS_SAMPLE_LIMIT = 20
+_WORK_ITEMS_SAMPLE_LIMIT = 15
+_SELF_AUDIT_DIGEST_MAX_CHARS = 9500
+_USER_CANCELLED_REASONS: frozenset[str] = frozenset({"cancelled_by_user"})
+_DIGEST_TOP_SOURCES: tuple[str, ...] = ("sessions", "human_feedback", "errors", "kaizen_health", "website_missions")
+
+# Priority order: (source_name, min_budget_share, max_str_chars_per_field)
+_DIGEST_SOURCE_PRIORITY: tuple[tuple[str, float, int], ...] = (
+    ("website_missions", 0.26, 220),
+    ("errors", 0.22, 220),
+    ("kaizen_health", 0.16, 220),
+    ("human_feedback", 0.16, 200),
+    ("sessions", 0.20, 160),
+)
+
+_DIGEST_LIST_PRIORITY: dict[str, tuple[str, ...]] = {
+    "website_missions": ("model_failover_hotspots", "recurring_gaps", "unverified_obligations_by_category", "missions"),
+    "errors": ("failed_runs_by_family", "noisy_findings", "findings_by_category"),
+    "kaizen_health": ("sample_rejection_reasons",),
+    "human_feedback": ("rejected_kaizen_branches", "mission_directives_and_reopens", "review_overrides_sample", "learning_recommendations"),
+    "sessions": (
+        "failed_or_interrupted_chat_jobs", "final_consensus_plans", "mentioned_factory_files",
+        "human_intervened_work_items", "blocked_without_intervention_work_items",
+        "failed_without_intervention_work_items", "unknown_intervention_work_items",
+        "human_friction_messages", "factory_planning_sessions",
+        "cancelled_by_user_chat_jobs", "cancelled_unspecified_chat_jobs",
+    ),
+}
+
+
+def _classify_chat_job_outcome(status: Any, reason: Any) -> str:
+    st = str(status or "").strip().lower()
+    if st in ("failed", "interrupted"):
+        return st
+    if st == "cancelled":
+        rs = str(reason or "").strip().lower()
+        return "cancelled_by_user" if rs in _USER_CANCELLED_REASONS else "cancelled_unspecified"
+    return "other"
+
+
+def _parse_non_negative_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    try:
+        if isinstance(raw, float):
+            return int(raw) if math.isfinite(raw) and raw >= 0 and raw.is_integer() else None
+        if isinstance(raw, str):
+            s = raw.strip()
+            return int(s) if (s and s.isascii() and s.isdigit()) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _classify_work_item_bucket(status: Any, interventions_raw: Any) -> str:
+    """Mutually exclusive work-item bucket without coercing NULL/invalid interventions to 0."""
+    interv = _parse_non_negative_int(interventions_raw)
+    if interv is not None and interv > 0:
+        return "human_intervened"
+    if interv == 0:
+        st = str(status or "").strip().lower()
+        if st == "blocked":
+            return "blocked_without_intervention"
+        if st == "failed":
+            return "failed_without_intervention"
+    return "unknown_intervention"
+
+
+def _dumps_compact(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _bound_digest_value(value: Any, *, max_str: int = 180, depth: int = 0) -> Any:
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        s = value.strip()
+        return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
+    if depth >= 5:
+        s = str(value).strip()
+        return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
+    if isinstance(value, dict):
+        return {
+            str(k): _bound_digest_value(v, max_str=max_str, depth=depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        nested_str = min(max_str, 140)
+        return [_bound_digest_value(item, max_str=nested_str, depth=depth + 1) for item in value]
+    s = str(value).strip()
+    return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
+
+
+def _pack_self_audit_digest_json(
+    signal_digest: dict[str, Any] | None,
+    *,
+    max_chars: int = _SELF_AUDIT_DIGEST_MAX_CHARS,
+) -> str:
+    """Pack a non-mutating, valid JSON copy of signal_digest strictly within max_chars.
+
+    Preserves generated_at, lookback_days, summary_counts and all 5 sources even when empty.
+    Lazily bounds/serializes list items only when considered for budget, caching pending
+    candidates across phases. Raises ValueError if max_chars cannot fit mandatory metadata.
+    """
+    limit = _parse_non_negative_int(max_chars)
+    if limit is None or limit <= 0:
+        raise ValueError(f"max_chars must be a positive integer, got {max_chars!r}")
+    raw_digest = signal_digest if isinstance(signal_digest, dict) else {}
+
+    raw_sc = raw_digest.get("summary_counts")
+    summary_counts = (
+        {str(k): _bound_digest_value(v, max_str=120) for k, v in raw_sc.items()}
+        if isinstance(raw_sc, dict)
+        else {}
+    )
+    raw_lookback = raw_digest.get("lookback_days")
+    packed: dict[str, Any] = {
+        "generated_at": _bound_digest_value(raw_digest.get("generated_at") or "", max_str=64),
+        "lookback_days": raw_lookback if isinstance(raw_lookback, int) and not isinstance(raw_lookback, bool) else 0,
+        "summary_counts": summary_counts,
+    }
+
+    str_cap_by_source = {src: cap for src, _share, cap in _DIGEST_SOURCE_PRIORITY}
+    raw_lists: dict[str, dict[str, list[Any]]] = {}
+    ordered_fields: dict[str, list[str]] = {}
+    kept_counts: dict[str, dict[str, int]] = {}
+    input_totals: dict[str, int] = {}
+
+    for src_name in _DIGEST_TOP_SOURCES:
+        src_dict = raw_digest.get(src_name) if isinstance(raw_digest.get(src_name), dict) else {}
+        str_cap = str_cap_by_source.get(src_name, 180)
+        out_src: dict[str, Any] = {}
+        list_fields: dict[str, list[Any]] = {}
+        for k, v in src_dict.items():
+            sk = str(k)
+            if sk in ("omitted_count", "omitted_by_field"):
+                continue
+            if isinstance(v, list):
+                list_fields[sk] = v
+                out_src[sk] = []
+            else:
+                out_src[sk] = _bound_digest_value(v, max_str=str_cap)
+
+        ordered = [p for p in _DIGEST_LIST_PRIORITY.get(src_name, ()) if p in list_fields]
+        ordered.extend(extra for extra in sorted(list_fields) if extra not in ordered)
+        obf = {f: len(list_fields[f]) for f in ordered if list_fields[f]}
+        tot_om = sum(obf.values())
+        out_src["omitted_count"] = tot_om
+        if obf:
+            out_src["omitted_by_field"] = obf
+
+        packed[src_name] = out_src
+        raw_lists[src_name] = list_fields
+        ordered_fields[src_name] = ordered
+        kept_counts[src_name] = {f: 0 for f in ordered}
+        input_totals[src_name] = tot_om
+
+    include_omitted_by_field = True
+
+    def _sync_omitted(src_name: str) -> None:
+        out_src = packed[src_name]
+        obf: dict[str, int] = {}
+        tot = 0
+        for fname, items in raw_lists[src_name].items():
+            om = len(items) - kept_counts[src_name].get(fname, 0)
+            if om > 0:
+                obf[fname] = om
+                tot += om
+        out_src["omitted_count"] = tot
+        if include_omitted_by_field and obf:
+            out_src["omitted_by_field"] = obf
+        else:
+            out_src.pop("omitted_by_field", None)
+
+    # Measure skeleton with worst-case omitted metadata; compact progressively if > limit.
+    base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        for src_name in _DIGEST_TOP_SOURCES:
+            out_src = packed[src_name]
+            for k in list(out_src):
+                if k not in ("omitted_count", "omitted_by_field") and not isinstance(out_src[k], list):
+                    out_src[k] = _bound_digest_value(out_src[k], max_str=48)
+        packed["summary_counts"] = {
+            k: _bound_digest_value(v, max_str=48) for k, v in packed["summary_counts"].items()
+        }
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        include_omitted_by_field = False
+        for src_name in _DIGEST_TOP_SOURCES:
+            packed[src_name].pop("omitted_by_field", None)
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        for src_name in _DIGEST_TOP_SOURCES:
+            for fname in list(ordered_fields[src_name]):
+                if not raw_lists[src_name][fname]:
+                    packed[src_name].pop(fname, None)
+                    ordered_fields[src_name].remove(fname)
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        for src_name in _DIGEST_TOP_SOURCES:
+            out_src = packed[src_name]
+            ordered_fields[src_name] = []
+            for k in list(out_src):
+                if k != "omitted_count" and (isinstance(out_src[k], list) or not isinstance(out_src[k], (int, float)) or isinstance(out_src[k], bool)):
+                    out_src.pop(k, None)
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        for src_name in _DIGEST_TOP_SOURCES:
+            packed[src_name] = {"omitted_count": input_totals[src_name]}
+        packed["summary_counts"] = {
+            k: _bound_digest_value(v, max_str=24) for k, v in packed["summary_counts"].items()
+        }
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        raise ValueError(
+            f"max_chars={limit} is insufficient for mandatory self-audit digest metadata (minimum {len(base_json)} chars)"
+        )
+
+    available = limit - len(base_json)
+    if available <= 0 or not any(raw_lists[s][f] for s in _DIGEST_TOP_SOURCES for f in ordered_fields[s]):
+        return base_json
+
+    pending_cache: dict[tuple[str, str], tuple[Any, int]] = {}
+
+    def _try_add_next(src_name: str, fname: str, budget_left: int) -> int:
+        raw_items = raw_lists[src_name][fname]
+        idx = kept_counts[src_name][fname]
+        if idx >= len(raw_items):
+            return -1
+        key = (src_name, fname)
+        cand = pending_cache.get(key)
+        if cand is None:
+            bounded = _bound_digest_value(raw_items[idx], max_str=str_cap_by_source.get(src_name, 180))
+            cand = (bounded, len(_dumps_compact(bounded)))
+            pending_cache[key] = cand
+        bounded, item_len = cand
+        cost = item_len if idx == 0 else (item_len + 1)
+        if cost > budget_left:
+            return -1
+        packed[src_name][fname].append(bounded)
+        kept_counts[src_name][fname] = idx + 1
+        pending_cache.pop(key, None)
+        return cost
+
+    # Phase 1: Guaranteed minimum budget floor per source (1st representative item, then priority fill)
+    for src_name, share, _cap in _DIGEST_SOURCE_PRIORITY:
+        src_budget = int(available * share)
+        if src_budget <= 0 or not ordered_fields[src_name]:
+            continue
+        changed = False
+        for fname in ordered_fields[src_name]:
+            cost = _try_add_next(src_name, fname, src_budget)
+            if cost >= 0:
+                src_budget -= cost
+                changed = True
+        for fname in ordered_fields[src_name]:
+            while src_budget > 0:
+                cost = _try_add_next(src_name, fname, src_budget)
+                if cost < 0:
+                    break
+                src_budget -= cost
+                changed = True
+        if changed:
+            _sync_omitted(src_name)
+
+    # Phase 2: Reallocate unused capacity (empty-source floors + freed omitted_by_field bytes) by priority
+    surplus = max(0, limit - len(_dumps_compact(packed)))
+    if surplus > 0:
+        for only_unrepresented in (True, False):
+            for src_name, _share, _cap in _DIGEST_SOURCE_PRIORITY:
+                if surplus <= 0:
+                    break
+                changed = False
+                for fname in ordered_fields[src_name]:
+                    if only_unrepresented:
+                        if kept_counts[src_name][fname] == 0:
+                            cost = _try_add_next(src_name, fname, surplus)
+                            if cost >= 0:
+                                surplus -= cost
+                                changed = True
+                    else:
+                        while surplus > 0:
+                            cost = _try_add_next(src_name, fname, surplus)
+                            if cost < 0:
+                                break
+                            surplus -= cost
+                            changed = True
+                if changed:
+                    _sync_omitted(src_name)
+
+    result = _dumps_compact(packed)
+    if len(result) > limit:
+        for src_name, _share, _cap in reversed(_DIGEST_SOURCE_PRIORITY):
+            for fname in reversed(ordered_fields[src_name]):
+                while kept_counts[src_name][fname] > 0 and len(result) > limit:
+                    packed[src_name][fname].pop()
+                    kept_counts[src_name][fname] -= 1
+                    _sync_omitted(src_name)
+                    result = _dumps_compact(packed)
+                if len(result) <= limit:
+                    break
+            if len(result) <= limit:
+                break
+    if len(result) > limit:
+        raise ValueError(
+            f"max_chars={limit} exceeded after pruning all optional items ({len(result)} chars)"
+        )
+    return result
 
 
 def is_factory_self_opt_opportunity(opportunity: dict[str, Any] | None) -> bool:
@@ -221,7 +535,21 @@ def collect_factory_self_signals(
         "final_consensus_plans": [],
         "human_friction_messages": [],
         "failed_or_interrupted_chat_jobs": [],
+        "cancelled_by_user_chat_jobs": [],
+        "cancelled_unspecified_chat_jobs": [],
+        "chat_jobs_sample_counts": {
+            "failed": 0, "interrupted": 0, "cancelled_by_user": 0, "cancelled_unspecified": 0,
+            "sample_rows": 0, "sample_limit": _CHAT_JOBS_SAMPLE_LIMIT,
+        },
         "human_intervened_work_items": [],
+        "blocked_without_intervention_work_items": [],
+        "failed_without_intervention_work_items": [],
+        "unknown_intervention_work_items": [],
+        "work_items_sample_counts": {
+            "human_intervened": 0, "blocked_without_intervention": 0,
+            "failed_without_intervention": 0, "unknown_intervention": 0,
+            "sample_rows": 0, "sample_limit": _WORK_ITEMS_SAMPLE_LIMIT,
+        },
         "mentioned_factory_files": [],
     }
     feedback_info: dict[str, Any] = {
@@ -358,43 +686,67 @@ def collect_factory_self_signals(
 
         try:
             job_rows = conn.execute(
-                """
+                f"""
                 SELECT job_id, conversation_id, status, mode, interrupted_reason, started_at
                   FROM chat_jobs
                  WHERE status IN ('failed', 'interrupted', 'cancelled')
                    AND started_at >= ?
                  ORDER BY started_at DESC
-                 LIMIT 20
+                 LIMIT {_CHAT_JOBS_SAMPLE_LIMIT}
                 """,
                 (cutoff_iso,),
             ).fetchall()
-            sessions_info["failed_or_interrupted_chat_jobs"] = [
-                {
-                    "job_id": r["job_id"],
-                    "conversation_id": r["conversation_id"],
-                    "status": r["status"],
-                    "reason": str(r["interrupted_reason"] or "")[:180],
-                    "started_at": r["started_at"],
+            failed_or_interrupted_jobs: list[dict[str, Any]] = []
+            cancelled_buckets: dict[str, list[dict[str, Any]]] = {"cancelled_by_user": [], "cancelled_unspecified": []}
+            job_counts = {
+                "failed": 0, "interrupted": 0, "cancelled_by_user": 0, "cancelled_unspecified": 0,
+                "sample_rows": len(job_rows), "sample_limit": _CHAT_JOBS_SAMPLE_LIMIT,
+            }
+            for r in job_rows:
+                outcome = _classify_chat_job_outcome(r["status"], r["interrupted_reason"])
+                if outcome not in job_counts:
+                    continue
+                item = {
+                    "job_id": r["job_id"], "conversation_id": r["conversation_id"], "status": r["status"],
+                    "reason": str(r["interrupted_reason"] or "")[:180], "started_at": r["started_at"],
                 }
-                for r in job_rows
-            ]
+                job_counts[outcome] += 1
+                (failed_or_interrupted_jobs if outcome in ("failed", "interrupted") else cancelled_buckets[outcome]).append(item)
+            sessions_info["failed_or_interrupted_chat_jobs"] = failed_or_interrupted_jobs
+            sessions_info["cancelled_by_user_chat_jobs"] = cancelled_buckets["cancelled_by_user"]
+            sessions_info["cancelled_unspecified_chat_jobs"] = cancelled_buckets["cancelled_unspecified"]
+            sessions_info["chat_jobs_sample_counts"] = job_counts
         except Exception:
             pass
 
         try:
             wi_rows = conn.execute(
-                """
+                f"""
                 SELECT wi.id, p.slug AS project_slug, wi.title, wi.status, wi.human_interventions_count, wi.updated_at
                   FROM work_items wi
                   LEFT JOIN projects_ref p ON p.project_id = wi.project_id
                  WHERE (wi.human_interventions_count > 0 OR wi.status IN ('blocked', 'failed'))
                    AND wi.updated_at >= ?
                  ORDER BY wi.human_interventions_count DESC, wi.updated_at DESC
-                 LIMIT 15
+                 LIMIT {_WORK_ITEMS_SAMPLE_LIMIT}
                 """,
                 (cutoff_iso,),
             ).fetchall()
-            sessions_info["human_intervened_work_items"] = [dict(r) for r in wi_rows]
+            wi_buckets: dict[str, list[dict[str, Any]]] = {
+                "human_intervened": [], "blocked_without_intervention": [],
+                "failed_without_intervention": [], "unknown_intervention": [],
+            }
+            for r in wi_rows:
+                wi_buckets[_classify_work_item_bucket(r["status"], r["human_interventions_count"])].append(dict(r))
+            sessions_info["human_intervened_work_items"] = wi_buckets["human_intervened"]
+            sessions_info["blocked_without_intervention_work_items"] = wi_buckets["blocked_without_intervention"]
+            sessions_info["failed_without_intervention_work_items"] = wi_buckets["failed_without_intervention"]
+            sessions_info["unknown_intervention_work_items"] = wi_buckets["unknown_intervention"]
+            sessions_info["work_items_sample_counts"] = {
+                **{k: len(v) for k, v in wi_buckets.items()},
+                "sample_rows": len(wi_rows),
+                "sample_limit": _WORK_ITEMS_SAMPLE_LIMIT,
+            }
         except Exception:
             pass
 
@@ -663,11 +1015,21 @@ def collect_factory_self_signals(
 
     sessions_info["mentioned_factory_files"] = filter_existing_factory_paths(root, mentioned_files)[:12]
 
+    chat_job_counts = sessions_info["chat_jobs_sample_counts"]
+    wi_counts = sessions_info["work_items_sample_counts"]
     summary_counts = {
         "sessions_total": sessions_info["total_recent_conversations"],
         "factory_plans_count": len(sessions_info["final_consensus_plans"]),
         "human_friction_count": len(sessions_info["human_friction_messages"]),
-        "failed_chat_jobs_count": len(sessions_info["failed_or_interrupted_chat_jobs"]),
+        # Sample-bounded counts (chat_jobs LIMIT 20, work_items LIMIT 15)
+        "failed_chat_jobs_count": int(chat_job_counts["failed"]),
+        "interrupted_chat_jobs_count": int(chat_job_counts["interrupted"]),
+        "cancelled_by_user_chat_jobs_count": int(chat_job_counts["cancelled_by_user"]),
+        "cancelled_unspecified_chat_jobs_count": int(chat_job_counts["cancelled_unspecified"]),
+        "human_intervened_work_items_count": int(wi_counts["human_intervened"]),
+        "blocked_without_intervention_count": int(wi_counts["blocked_without_intervention"]),
+        "failed_without_intervention_count": int(wi_counts["failed_without_intervention"]),
+        "unknown_intervention_work_items_count": int(wi_counts["unknown_intervention"]),
         "human_feedback_count": (
             len(feedback_info["rejected_kaizen_branches"])
             + len(feedback_info["mission_directives_and_reopens"])
@@ -1022,7 +1384,7 @@ def run_factory_multi_agent_self_audit(
     synth_model = choose_diverse_model_for_role(synth_gw, "backend_architect", "engineering") if synth_gw else ""
 
     core_modules = _list_core_factory_modules(root)
-    digest_compact = json.dumps(signal_digest, ensure_ascii=False, default=str)[:9500]
+    digest_compact = _pack_self_audit_digest_json(signal_digest, max_chars=_SELF_AUDIT_DIGEST_MAX_CHARS)
     tokens_used = 0
     models_used: list[str] = []
 
