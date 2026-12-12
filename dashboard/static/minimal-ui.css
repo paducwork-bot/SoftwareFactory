@@ -1080,6 +1080,25 @@ tr:hover td {
     overflow: hidden;
   }
 
+  /* Lock outer document in chat/workspace mode so iOS Safari 100vh vs 100dvh never creates a bottom gap or steals topbar scroll */
+  html.sf-viewport-lock,
+  body.sf-viewport-lock,
+  html:has(.main.chat-mode),
+  html:has(.main.workspace-mode) {
+    height: 100%;
+    min-height: 0 !important;
+    overflow: hidden !important;
+    overscroll-behavior: none;
+  }
+
+  body.sf-viewport-lock .app,
+  .app:has(> .main.chat-mode),
+  .app:has(> .main.workspace-mode) {
+    height: 100%;
+    min-height: 0 !important;
+    overflow: hidden;
+  }
+
   /* Main content full-width below mobile topbar */
   .main {
     margin-left: 0 !important;
@@ -1090,17 +1109,15 @@ tr:hover td {
 
   .main.chat-mode,
   .main.workspace-mode {
-    padding: calc(var(--mobile-topbar-h) + env(safe-area-inset-top, 0px)) 0 0 !important;
-    height: 100dvh !important;
-    height: 100vh;
+    position: fixed;
+    top: calc(var(--mobile-topbar-h) + env(safe-area-inset-top, 0px));
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 0 !important;
     overflow: hidden;
-  }
-
-  @supports (height: 100dvh) {
-    .main.chat-mode,
-    .main.workspace-mode {
-      height: 100dvh !important;
-    }
   }
 
   /* Page headers & action buttons */
@@ -1426,16 +1443,46 @@ tr:hover td {
   }
 
   .ag-composer-ctx {
-    padding: 6px 10px !important;
+    padding: 5px 10px !important;
+    gap: 6px !important;
+  }
+
+  .ag-ctx-left {
+    gap: 8px !important;
+    flex-wrap: nowrap !important;
+    width: 100%;
+    overflow: hidden;
+  }
+
+  .ag-ctx-item {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .ag-ctx-item > span:not(.ag-ctx-dirty) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ag-ctx-health {
+    flex-shrink: 0;
+    margin-left: auto !important;
+  }
+
+  .ag-composer-body {
+    padding: 8px 12px 2px !important;
   }
 
   .ag-textarea {
     font-size: 16px !important; /* Prevents iOS Safari auto-zoom on focus */
-    padding: 10px 12px 6px !important;
+    min-height: 36px !important;
+    max-height: 120px !important;
+    padding: 0 !important;
+    line-height: 1.45 !important;
   }
 
   .ag-composer-bar {
-    padding: 6px 8px 8px !important;
+    padding: 4px 8px 7px !important;
     gap: 6px !important;
     flex-wrap: wrap;
   }
@@ -1444,6 +1491,17 @@ tr:hover td {
     flex: 1 1 100%;
     flex-wrap: wrap;
     gap: 4px !important;
+    overflow: hidden;
+  }
+
+  .ag-bar-left:has(.ag-plan-summary-btn) {
+    flex-wrap: nowrap;
+  }
+
+  .ag-plan-summary-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 4px 8px;
   }
 
   .ag-bar-right {
@@ -1475,11 +1533,14 @@ tr:hover td {
   }
 
   .ag-messages-scroll {
-    padding: 10px 10px 16px !important;
+    padding: 10px 10px 14px !important;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
   }
 
   .ag-composer-dock {
-    padding: 6px 8px calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+    padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+    background: var(--ag-canvas) !important;
   }
 
   .ag-plan-row,

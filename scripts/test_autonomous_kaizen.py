@@ -2185,6 +2185,36 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertEqual(sa_calls[1][0], "agy_local")
         self.assertGreaterEqual(sa_res.get("proposals_count", 0), 1)
 
+    def test_20_retention_never_sweeps_running_kaizen_worktree(self) -> None:
+        """RetentionManager must NEVER delete a live running Kaizen cycle's worktree during periodic cleanup."""
+        from control_plane.governance_store import GovernanceStore
+        from control_plane.retention import RetentionManager
+
+        wt_live = self.guard.config.worktrees_dir / self.sample_slug / "kcyc_live_protected"
+        wt_orphan = self.guard.config.worktrees_dir / self.sample_slug / "kcyc_stale_orphan"
+        wt_live.mkdir(parents=True, exist_ok=True)
+        wt_orphan.mkdir(parents=True, exist_ok=True)
+        (wt_live / "marker.txt").write_text("alive", encoding="utf-8")
+        (wt_orphan / "marker.txt").write_text("orphan", encoding="utf-8")
+
+        now = "2026-12-12T15:00:00.000000Z"
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles (
+                    id, project_slug, axis, playbook_key, merge_policy, status,
+                    worktree_path, started_at, created_at
+                ) VALUES (?, ?, 'energy', 'energy-architecture-hardener', 'auto_branch', 'running', ?, ?, ?)
+                """,
+                ("kcyc_live_protected", self.sample_slug, str(wt_live), now, now),
+            )
+
+        rm = RetentionManager(self.db, self.guard, GovernanceStore(self.db), self.wt)
+        res = rm.run_retention(dry_run=False, min_worktree_age_seconds=0.0)
+        self.assertTrue(wt_live.exists(), "Running Kaizen cycle worktree MUST NEVER be swept by RetentionManager!")
+        self.assertFalse(wt_orphan.exists(), "Genuine orphaned worktree should still be swept cleanly.")
+        self.assertIn(str(wt_orphan.resolve()), res.get("cleaned_worktrees") or [])
+
 
 if __name__ == "__main__":
     unittest.main()

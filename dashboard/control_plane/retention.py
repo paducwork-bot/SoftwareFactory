@@ -245,6 +245,37 @@ class RetentionManager:
                         ).fetchall()
                         if r["worktree_path"]
                     }
+                    # CRITICAL: Protect all active Autonomous Kaizen Director worktrees so long multi-round
+                    # Builder ↔ Critic cycles (>10 min) are NEVER deleted out from under running workers!
+                    try:
+                        for kr in conn.execute(
+                            """
+                            SELECT worktree_path
+                              FROM kaizen_cycles
+                             WHERE status = 'running'
+                               AND worktree_path IS NOT NULL
+                               AND worktree_path != ''
+                            """
+                        ).fetchall():
+                            if kr["worktree_path"]:
+                                active_wts.add(kr["worktree_path"])
+                    except Exception:
+                        pass
+                    try:
+                        for kr in conn.execute(
+                            """
+                            SELECT c.worktree_path
+                              FROM kaizen_opportunities o
+                              JOIN kaizen_cycles c ON c.id = o.last_cycle_id
+                             WHERE o.status = 'running'
+                               AND c.worktree_path IS NOT NULL
+                               AND c.worktree_path != ''
+                            """
+                        ).fetchall():
+                            if kr["worktree_path"]:
+                                active_wts.add(kr["worktree_path"])
+                    except Exception:
+                        pass
                 if min_worktree_age_seconds is not None:
                     eff_min_wt_age = max(0.0, float(min_worktree_age_seconds))
                 elif now_iso is not None and abs(time.time() - now_dt.timestamp()) > 3600.0:
