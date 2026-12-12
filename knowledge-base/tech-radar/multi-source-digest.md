@@ -1,27 +1,27 @@
 # Multi-Source 24/7 Tech & AI Knowledge Radar Digest
 
 > Tự động thu thập & chắt lọc 24/7 từ **GitHub**, **Hacker News**, **HuggingFace Daily Papers**, và **arXiv (cs.SE / cs.AI)** để nạp vào ngữ cảnh AI Agent của SoftwareFactory.
-> Cập nhật lần cuối: `2026-12-12T09:45:53.389354Z` · Tổng tín hiệu đang lưu: `32`
+> Cập nhật lần cuối: `2026-12-12T15:46:19.748820Z` · Tổng tín hiệu đang lưu: `38`
 
 | Nguồn | Tiêu đề | Điểm / Tín hiệu | Tóm tắt ngắn |
 |---|---|---:|---|
-| `github` | [morluto/rea (★496360)](https://github.com/morluto/rea) | 4964 | Challenger for slot 'agent-skills-orchestration': Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binari |
-| `github` | [affaan-m/ECC (★321165)](https://github.com/affaan-m/ECC) | 3212 | Challenger for slot 'agent-skills-orchestration': The agent harness performance optimization system. Skills, instincts, memory, security, and research |
-| `github` | [deepseek-ai/deepseek-harness (★293466)](https://github.com/deepseek-ai/deepseek-harness) | 2935 | DeepSeek Harness: Everything is a Plugin. |
-| `github` | [NousResearch/hermes-agent (★270598)](https://github.com/NousResearch/hermes-agent) | 2706 | Challenger for slot 'agent-skills-orchestration': The agent that grows with you |
-| `github` | [firecrawl/firecrawl (★219314)](https://github.com/firecrawl/firecrawl) | 2193 | Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everythin |
-| `github` | [yt-dlp/yt-dlp (★214647)](https://github.com/yt-dlp/yt-dlp) | 2146 | Challenger for slot 'testing-verification-harness': A feature-rich command-line audio/video downloader |
-| `github` | [n8n-io/n8n (★213840)](https://github.com/n8n-io/n8n) | 2138 | Challenger for slot 'testing-verification-harness': Fair-code workflow automation platform with native AI capabilities. Combine visual building with c |
-| `github` | [DietrichGebert/ponytail (★208984)](https://github.com/DietrichGebert/ponytail) | 2090 | Challenger for slot 'agent-skills-orchestration': Makes your AI agent think like the laziest senior dev in the room. The best code is the code you nev |
-| `hackernews` | [Cosmopolitan v5.0](https://github.com/jart/cosmopolitan/releases/tag/5.0.0) | 278 | HN 278 pts · 66 comments |
-| `hackernews` | [How Diplomats See the World](https://asteriskmag.com/issues/15/how-diplomats-see-the-world) | 229 | HN 229 pts · 58 comments |
-| `hackernews` | [PostHog got attacked and what we're doing about it](https://posthog.com/blog/posthog-attack-dec-2026) | 163 | HN 163 pts · 95 comments |
-| `hackernews` | [Humans Have Rights. Machines Do Not](https://spectrum.ieee.org/human-vs-machine-rights) | 118 | HN 118 pts · 89 comments |
-| `hackernews` | [TensorFlow Enters Maintenance Mode](https://developers.googleblog.com/whats-new-in-tensorflow-222/) | 116 | HN 116 pts · 28 comments |
-| `hackernews` | [Notes on the TRACE Act](https://neilmacintyre.com/posts/trace-act/) | 107 | HN 107 pts · 26 comments |
-| `hackernews` | [Search smuggling: AI rigs its research to prove its point](https://www.danshapiro.com/blog/2026/12/search-smuggling/) | 79 | HN 79 pts · 24 comments |
-| `hackernews` | [Show HN: AI Era: an open timeline of artificial intelligence since 1700](https://eraofai.org/) | 62 | HN 62 pts · 21 comments |
-| `huggingface` | [Causal Self Forcing: Causal Teachers Beat Bidirectional Teachers in Interactive Video Model Distillation](https://huggingface.co/papers/2611.38678) | 19 | Current few-step autoregressive video world models are predominantly distilled with Distribution Matching Distillation (DMD) from bidirectional teache |
+| `github` | [DietrichGebert/ponytail (★210113)](https://github.com/DietrichGebert/ponytail) | 13391 | Challenger for slot 'agent-skills-orchestration': Makes your AI agent think like the laziest senior dev in the room. The best code is the code you nev |
+| `github` | [morluto/rea (★497150)](https://github.com/morluto/rea) | 12872 | Challenger for slot 'agent-skills-orchestration': Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binari |
+| `github` | [affaan-m/ECC (★321618)](https://github.com/affaan-m/ECC) | 7746 | Challenger for slot 'agent-skills-orchestration': The agent harness performance optimization system. Skills, instincts, memory, security, and research |
+| `github` | [deepseek-ai/deepseek-harness (★293850)](https://github.com/deepseek-ai/deepseek-harness) | 6778 | DeepSeek Harness: Everything is a Plugin. |
+| `github` | [NousResearch/hermes-agent (★270912)](https://github.com/NousResearch/hermes-agent) | 5849 | Challenger for slot 'agent-skills-orchestration': The agent that grows with you |
+| `github` | [firecrawl/firecrawl (★219658)](https://github.com/firecrawl/firecrawl) | 5637 | Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everythin |
+| `github` | [Leonxlnx/taste-skill (★128572)](https://github.com/Leonxlnx/taste-skill) | 4896 | Challenger for slot 'agent-skills-orchestration': Agent skills that give coding agents taste: art direction, reference images and a browser check inst |
+| `github` | [KKKKhazix/khazix-skills (★23641)](https://github.com/KKKKhazix/khazix-skills) | 3006 | Challenger for slot 'agent-skills-orchestration': 数字生命卡兹克开源的 AI Skills 合集 / agent-cast（多模型协作）、leader、storage-analyzer、aihot、neat-freak、hv-analysis、kha |
+| `hackernews` | [Search smuggling: AI rigs its research to prove its point](https://www.danshapiro.com/blog/2026/12/search-smuggling/) | 421 | HN 421 pts · 126 comments |
+| `hackernews` | [Notes on the TRACE Act](https://neilmacintyre.com/posts/trace-act/) | 217 | HN 217 pts · 76 comments |
+| `hackernews` | [Apple Store Employees Sign Customers Up for Auto-Renewing Trial Without Consent](https://consumerrights.wiki/w/Apple_Store_subscription_trial_sign-ups) | 203 | HN 203 pts · 96 comments |
+| `hackernews` | [Humans Have Rights. Machines Do Not](https://spectrum.ieee.org/human-vs-machine-rights) | 168 | HN 168 pts · 165 comments |
+| `hackernews` | [Show HN: AI Era: an open timeline of artificial intelligence since 1700](https://eraofai.org/) | 87 | HN 87 pts · 29 comments |
+| `hackernews` | [Show HN: Building a Peer to Peer "Internet"](https://github.com/plainprince/pwb) | 84 | HN 84 pts · 47 comments |
+| `hackernews` | [What the Old Internet Was and Why It Was Better](https://www.plainmeaning.com/Articles/Money/14_what-the-old-internet-was-and-why-it-was-better.html) | 83 | HN 83 pts · 76 comments |
+| `hackernews` | [Majority of proposed data centres in Texas do not have customers](https://www.ft.com/content/e6e26762-735b-4501-adae-aa2a164eb914) | 73 | HN 73 pts · 33 comments |
+| `huggingface` | [Causal Self Forcing: Causal Teachers Beat Bidirectional Teachers in Interactive Video Model Distillation](https://huggingface.co/papers/2611.38678) | 27 | Current few-step autoregressive video world models are predominantly distilled with Distribution Matching Distillation (DMD) from bidirectional teache |
 | `arxiv` | [MI-MMSearch: Multi-Image Vision Centric Benchmark for Multimodal Agentic Search](http://arxiv.org/abs/2612.17347v1) | 10 | Multimodal large language models (MLLMs) are now capable of leveraging external search tools for visual question answering. However, existing multimod |
 | `arxiv` | [Agentic Video Motion Editing with Point Tracks](http://arxiv.org/abs/2612.17336v1) | 10 | Many video edits change what happens rather than how things look: a pass should reach another player, or a ball should knock down all ten pins. Such m |
 | `arxiv` | [Mini-Frontier-Lab: Can Agents Automate AI Research and Train Language Models from Scratch?](http://arxiv.org/abs/2612.17333v1) | 10 | AI systems are becoming increasingly capable of building their successors, turning recursive self-improvement (RSI) from an idea into a measurable cap |
@@ -37,3 +37,9 @@
 | `huggingface` | [Preserving Task Principles in Recursive Self-Play](https://huggingface.co/papers/2612.14114) | 1 | Task-generating recursive self-play enables language models to improve through iterative task generation and learning. However, its learning objective |
 | `huggingface` | [Flow Model Post-Training as Representation Distribution Matching](https://huggingface.co/papers/2612.16508) | 1 | Flow models are often post-trained with non-differentiable rewards. Most methods weight samples independently or move a group along one mean direction |
 | `huggingface` | [OmniDiMM: Bridging 1D, 2D, and 3D with Any-to-Any Multimodal Modeling](https://huggingface.co/papers/2612.09231) | 0 | The physical world is spatially three-dimensional, yet existing large-scale multimodal models are often built mostly around 1D, 2D and 2.5D modalities |
+| `github` | [yt-dlp/yt-dlp (★214647)](https://github.com/yt-dlp/yt-dlp) | 2146 | Challenger for slot 'testing-verification-harness': A feature-rich command-line audio/video downloader |
+| `github` | [n8n-io/n8n (★213840)](https://github.com/n8n-io/n8n) | 2138 | Challenger for slot 'testing-verification-harness': Fair-code workflow automation platform with native AI capabilities. Combine visual building with c |
+| `hackernews` | [Cosmopolitan v5.0](https://github.com/jart/cosmopolitan/releases/tag/5.0.0) | 278 | HN 278 pts · 66 comments |
+| `hackernews` | [How Diplomats See the World](https://asteriskmag.com/issues/15/how-diplomats-see-the-world) | 229 | HN 229 pts · 58 comments |
+| `hackernews` | [PostHog got attacked and what we're doing about it](https://posthog.com/blog/posthog-attack-dec-2026) | 163 | HN 163 pts · 95 comments |
+| `hackernews` | [TensorFlow Enters Maintenance Mode](https://developers.googleblog.com/whats-new-in-tensorflow-222/) | 116 | HN 116 pts · 28 comments |
