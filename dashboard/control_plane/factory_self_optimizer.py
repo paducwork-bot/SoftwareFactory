@@ -157,8 +157,11 @@ def _classify_work_item_bucket(status: Any, interventions_raw: Any) -> str:
     return "unknown_intervention"
 
 
-def _dumps_compact(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+_COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=str)
+_dumps_compact = _COMPACT_JSON_ENCODER.encode
+_KNOWN_KEY_JSON: dict[str, str] = {
+    f: _dumps_compact(f) for fields in _DIGEST_LIST_PRIORITY.values() for f in fields
+}
 
 
 def _bound_digest_value(value: Any, *, max_str: int = 180, depth: int = 0) -> Any:
@@ -192,8 +195,9 @@ def _pack_self_audit_digest_json(
     """Pack a non-mutating, valid JSON copy of signal_digest strictly within max_chars.
 
     Preserves generated_at, lookback_days, summary_counts and all 5 sources even when empty.
-    Lazily bounds/serializes list items only when considered for budget, caching pending
-    candidates across phases. Raises ValueError if max_chars cannot fit mandatory metadata.
+    Lazily bounds/serializes list items at most once, reusing their JSON strings and lengths
+    across allocation passes and final assembly. Raises ValueError if max_chars cannot fit
+    mandatory metadata.
     """
     limit = _parse_non_negative_int(max_chars)
     if limit is None or limit <= 0:
@@ -250,21 +254,6 @@ def _pack_self_audit_digest_json(
 
     include_omitted_by_field = True
 
-    def _sync_omitted(src_name: str) -> None:
-        out_src = packed[src_name]
-        obf: dict[str, int] = {}
-        tot = 0
-        for fname, items in raw_lists[src_name].items():
-            om = len(items) - kept_counts[src_name].get(fname, 0)
-            if om > 0:
-                obf[fname] = om
-                tot += om
-        out_src["omitted_count"] = tot
-        if include_omitted_by_field and obf:
-            out_src["omitted_by_field"] = obf
-        else:
-            out_src.pop("omitted_by_field", None)
-
     # Measure skeleton with worst-case omitted metadata; compact progressively if > limit.
     base_json = _dumps_compact(packed)
     if len(base_json) > limit:
@@ -313,9 +302,62 @@ def _pack_self_audit_digest_json(
     if available <= 0 or not any(raw_lists[s][f] for s in _DIGEST_TOP_SOURCES for f in ordered_fields[s]):
         return base_json
 
-    pending_cache: dict[tuple[str, str], tuple[Any, int]] = {}
+    key_json: dict[str, dict[str, str]] = {
+        src: {f: (_KNOWN_KEY_JSON.get(f) or _dumps_compact(f)) for f in ordered_fields[src]}
+        for src in _DIGEST_TOP_SOURCES
+    }
+    key_json_len: dict[str, dict[str, int]] = {
+        src: {f: len(kj) for f, kj in kmap.items()}
+        for src, kmap in key_json.items()
+    }
+    kept_item_jsons: dict[str, dict[str, list[str]]] = {
+        src: {f: [] for f in ordered_fields[src]}
+        for src in _DIGEST_TOP_SOURCES
+    }
+
+    def _omitted_meta_len(src_name: str, tot: int, obf: dict[str, int] | None) -> int:
+        meta_len = len(str(tot))
+        if include_omitted_by_field and obf:
+            k_lens = key_json_len[src_name]
+            # 20 chars for ',"omitted_by_field":' + 1 for '{'; per-entry +2 accounts for ':' and ','/'}'
+            meta_len += 21 + sum(k_lens[k] + 2 + len(str(v)) for k, v in obf.items())
+        return meta_len
+
+    current_len = len(base_json)
+    omitted_meta_len: dict[str, int] = {
+        src: _omitted_meta_len(
+            src,
+            packed[src]["omitted_count"],
+            packed[src].get("omitted_by_field") if include_omitted_by_field else None,
+        )
+        for src in _DIGEST_TOP_SOURCES
+    }
+
+    def _sync_omitted(src_name: str) -> None:
+        nonlocal current_len
+        out_src = packed[src_name]
+        obf: dict[str, int] = {}
+        tot = 0
+        for fname, items in raw_lists[src_name].items():
+            om = len(items) - kept_counts[src_name].get(fname, 0)
+            if om > 0:
+                obf[fname] = om
+                tot += om
+        out_src["omitted_count"] = tot
+        if include_omitted_by_field and obf:
+            out_src["omitted_by_field"] = obf
+            new_meta_len = _omitted_meta_len(src_name, tot, obf)
+        else:
+            out_src.pop("omitted_by_field", None)
+            new_meta_len = _omitted_meta_len(src_name, tot, None)
+        current_len += new_meta_len - omitted_meta_len[src_name]
+        omitted_meta_len[src_name] = new_meta_len
+
+    # Cache (item_json, item_len) across both allocation passes so each item is serialized at most once.
+    pending_cache: dict[tuple[str, str], tuple[str, int]] = {}
 
     def _try_add_next(src_name: str, fname: str, budget_left: int) -> int:
+        nonlocal current_len
         raw_items = raw_lists[src_name][fname]
         idx = kept_counts[src_name][fname]
         if idx >= len(raw_items):
@@ -324,14 +366,16 @@ def _pack_self_audit_digest_json(
         cand = pending_cache.get(key)
         if cand is None:
             bounded = _bound_digest_value(raw_items[idx], max_str=str_cap_by_source.get(src_name, 180))
-            cand = (bounded, len(_dumps_compact(bounded)))
+            item_json = _dumps_compact(bounded)
+            cand = (item_json, len(item_json))
             pending_cache[key] = cand
-        bounded, item_len = cand
+        item_json, item_len = cand
         cost = item_len if idx == 0 else (item_len + 1)
         if cost > budget_left:
             return -1
-        packed[src_name][fname].append(bounded)
+        kept_item_jsons[src_name][fname].append(item_json)
         kept_counts[src_name][fname] = idx + 1
+        current_len += cost
         pending_cache.pop(key, None)
         return cost
 
@@ -357,7 +401,7 @@ def _pack_self_audit_digest_json(
             _sync_omitted(src_name)
 
     # Phase 2: Reallocate unused capacity (empty-source floors + freed omitted_by_field bytes) by priority
-    surplus = max(0, limit - len(_dumps_compact(packed)))
+    surplus = max(0, limit - current_len)
     if surplus > 0:
         for only_unrepresented in (True, False):
             for src_name, _share, _cap in _DIGEST_SOURCE_PRIORITY:
@@ -381,15 +425,53 @@ def _pack_self_audit_digest_json(
                 if changed:
                     _sync_omitted(src_name)
 
-    result = _dumps_compact(packed)
+    if current_len > limit:
+        for src_name, _share, _cap in reversed(_DIGEST_SOURCE_PRIORITY):
+            for fname in reversed(ordered_fields[src_name]):
+                while kept_counts[src_name][fname] > 0 and current_len > limit:
+                    popped_len = len(kept_item_jsons[src_name][fname].pop())
+                    kept_counts[src_name][fname] -= 1
+                    current_len -= popped_len if kept_counts[src_name][fname] == 0 else (popped_len + 1)
+                    _sync_omitted(src_name)
+                if current_len <= limit:
+                    break
+            if current_len <= limit:
+                break
+
+    def _render_packed() -> str:
+        top_parts = [
+            f'"generated_at":{_dumps_compact(packed["generated_at"])}',
+            f'"lookback_days":{int(packed["lookback_days"])}',
+            f'"summary_counts":{_dumps_compact(packed["summary_counts"])}',
+        ]
+        for src_name in _DIGEST_TOP_SOURCES:
+            src_lists = kept_item_jsons[src_name]
+            src_keys = key_json[src_name]
+            src_parts: list[str] = []
+            for k, v in packed[src_name].items():
+                if k in src_lists:
+                    src_parts.append(f'{src_keys[k]}:[{",".join(src_lists[k])}]')
+                elif k == "omitted_count":
+                    src_parts.append(f'"omitted_count":{v}')
+                elif k == "omitted_by_field":
+                    obf_parts = ",".join(f"{src_keys[fk]}:{fv}" for fk, fv in v.items())
+                    src_parts.append(f'"omitted_by_field":{{{obf_parts}}}')
+                elif type(v) is int:
+                    src_parts.append(f'{_dumps_compact(k)}:{v}')
+                else:
+                    src_parts.append(f'{_dumps_compact(k)}:{_dumps_compact(v)}')
+            top_parts.append(f'"{src_name}":{{{",".join(src_parts)}}}')
+        return "{" + ",".join(top_parts) + "}"
+
+    result = _render_packed()
     if len(result) > limit:
         for src_name, _share, _cap in reversed(_DIGEST_SOURCE_PRIORITY):
             for fname in reversed(ordered_fields[src_name]):
                 while kept_counts[src_name][fname] > 0 and len(result) > limit:
-                    packed[src_name][fname].pop()
+                    kept_item_jsons[src_name][fname].pop()
                     kept_counts[src_name][fname] -= 1
                     _sync_omitted(src_name)
-                    result = _dumps_compact(packed)
+                    result = _render_packed()
                 if len(result) <= limit:
                     break
             if len(result) <= limit:
