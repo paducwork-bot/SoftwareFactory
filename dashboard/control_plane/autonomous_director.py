@@ -553,6 +553,7 @@ class FactoryMetaDirector:
 
         self._lock = threading.Lock()
         self._distill_lock = threading.Lock()
+        self._baseline_refresh_locks: dict[str, threading.Lock] = {}
         self._live_cycles: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_cycle_slots: dict[str, str] = {}
@@ -1070,6 +1071,14 @@ class FactoryMetaDirector:
 
     # ── Snapshots & Opportunity Persistence ───────────────────────────────────
 
+    def _get_baseline_refresh_lock(self, project_slug: str) -> threading.Lock:
+        with self._lock:
+            lk = self._baseline_refresh_locks.get(project_slug)
+            if lk is None:
+                lk = threading.Lock()
+                self._baseline_refresh_locks[project_slug] = lk
+            return lk
+
     def get_frontier_snapshot(self, project_slug: str) -> dict[str, Any] | None:
         with self.db.connection() as conn:
             row = conn.execute(
@@ -1562,14 +1571,19 @@ class FactoryMetaDirector:
                 baseline_metrics=frontier,
                 axes_weights=profile.get("axes_weights"),
             )
-            promote_first = frontier is None
+            cur_sha = str((report.get("metrics") or {}).get("git_sha") or "").strip()
+            frontier_sha = str((frontier or {}).get("git_sha") or "").strip()
+            head_moved = bool(cur_sha and frontier_sha and cur_sha != frontier_sha)
+            promote_baseline = (frontier is None) or (
+                bool(run_checks) and (trigger_kind == "baseline" or head_moved)
+            )
             snap = self._save_snapshot(
                 project_slug=project_slug,
                 metrics=report["metrics"],
                 details=report["details"],
-                trigger_kind="baseline" if promote_first else trigger_kind,
+                trigger_kind="baseline" if promote_baseline else trigger_kind,
                 axis="all",
-                promote_frontier=promote_first,
+                promote_frontier=promote_baseline,
             )
             raw_opps = discover_opportunities(
                 report,
@@ -3580,23 +3594,40 @@ class FactoryMetaDirector:
             pdir = self._resolve_project_dir(project_slug)
             git_root = _ensure_project_git_repo(pdir, project_slug)
 
+            head_proc = run_git(git_root, ["rev-parse", "HEAD"])
+            head_sha = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
             frontier = self.get_frontier_snapshot(project_slug)
-            if frontier is None:
-                obs = self.observe_project(
-                    project_slug,
-                    run_checks=True,
-                    write_symbol_index=False,
-                    trigger_kind="baseline",
-                    lease_holder_id=active_holder,
-                )
-                if obs.get("deferred"):
-                    return {
-                        "ok": True,
-                        "deferred": True,
-                        "reason": str(obs.get("reason") or "lease_busy"),
-                        "conflicts": obs.get("conflicts") or [],
-                    }
-                frontier = obs["snapshot"]
+            frontier_stale = bool(
+                frontier is not None
+                and head_sha
+                and str(frontier.get("git_sha") or "").strip()
+                and str(frontier.get("git_sha") or "").strip() != head_sha
+            )
+            if frontier is None or frontier_stale:
+                with self._get_baseline_refresh_lock(project_slug):
+                    frontier = self.get_frontier_snapshot(project_slug)
+                    frontier_stale = bool(
+                        frontier is not None
+                        and head_sha
+                        and str(frontier.get("git_sha") or "").strip()
+                        and str(frontier.get("git_sha") or "").strip() != head_sha
+                    )
+                    if frontier is None or frontier_stale:
+                        obs = self.observe_project(
+                            project_slug,
+                            run_checks=True,
+                            write_symbol_index=False,
+                            trigger_kind="baseline",
+                            lease_holder_id=active_holder,
+                        )
+                        if obs.get("deferred"):
+                            return {
+                                "ok": True,
+                                "deferred": True,
+                                "reason": str(obs.get("reason") or "lease_busy"),
+                                "conflicts": obs.get("conflicts") or [],
+                            }
+                        frontier = obs["snapshot"]
 
             opp, claim_reason = self._claim_next_opportunity(
                 project_slug,

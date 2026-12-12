@@ -2418,6 +2418,50 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         assert c4 is not None
         self.assertEqual(c4["fingerprint"], "bf_new_high_roi")
 
+    def test_23_stale_frontier_git_sha_auto_refreshes_baseline(self) -> None:
+        """When external/manual commits advance HEAD past frontier git_sha, observe_project & run_cycle auto-promote fresh HEAD as frontier."""
+        import subprocess
+        obs1 = self.director.observe_project(self.sample_slug, run_checks=True, write_symbol_index=False)
+        old_snap = obs1["snapshot"]
+        old_sha = old_snap["git_sha"]
+        self.assertTrue(old_sha)
+        self.assertEqual(old_snap["is_frontier"], 1)
+
+        # Simulate a manual feature commit that adds 150 lines to the repo (advancing HEAD beyond old frontier)
+        extra_file = self.sample_dir / "src" / "manual_feature.js"
+        extra_file.write_text(
+            "\n".join(f"export function feat_{i}(x) {{ return x + {i}; }}" for i in range(150)) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(self.sample_dir), check=True)
+        subprocess.run(["git", "commit", "-m", "feat: manual feature outside kaizen"], cwd=str(self.sample_dir), check=True)
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(self.sample_dir), text=True).strip()
+        self.assertNotEqual(new_head, old_sha)
+
+        # Before refresh, frontier still points to old_sha; observe_project(run_checks=True) must auto-promote new_head!
+        stale_before = self.director.get_frontier_snapshot(self.sample_slug)
+        self.assertEqual(stale_before["git_sha"], old_sha)
+        obs2 = self.director.observe_project(self.sample_slug, run_checks=True, write_symbol_index=False)
+        self.assertEqual(obs2["snapshot"]["git_sha"], new_head)
+        self.assertEqual(obs2["snapshot"]["is_frontier"], 1)
+        fresh_after = self.director.get_frontier_snapshot(self.sample_slug)
+        self.assertEqual(fresh_after["git_sha"], new_head)
+        self.assertGreater(fresh_after["effective_loc"], old_snap["effective_loc"])
+
+        # Also verify run_cycle() detects stale frontier SHA and auto-refreshes before claiming/running!
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_snapshots SET git_sha = ? WHERE id = ?", ("0000stale0000", fresh_after["id"]))
+        res = self.director.run_cycle(
+            self.sample_slug,
+            force_resource=True,
+            bypass_kill_switch=True,
+            opportunity_id="nonexistent_opp_id",
+        )
+        self.assertTrue(res.get("deferred"))
+        self.assertEqual(res.get("reason"), "no_eligible_opportunity")
+        refreshed = self.director.get_frontier_snapshot(self.sample_slug)
+        self.assertEqual(refreshed["git_sha"], new_head)
+
 
 if __name__ == "__main__":
     unittest.main()
