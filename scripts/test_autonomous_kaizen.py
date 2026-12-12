@@ -213,7 +213,7 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertIn("https://trade.mexxai.com", pilot_prof["reference_urls"])
         self.assertEqual(pilot_prof["verify_command"], "npm run typecheck && npm test")
         factory_prof = self.director.get_or_create_profile("factory")
-        self.assertEqual(factory_prof["merge_policy"], "auto_branch")
+        self.assertEqual(factory_prof["merge_policy"], "auto_merge_main")
 
     def test_02_3d_benchmark_and_opportunity_discovery(self) -> None:
         report = run_3d_benchmark(
@@ -2214,6 +2214,82 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertTrue(wt_live.exists(), "Running Kaizen cycle worktree MUST NEVER be swept by RetentionManager!")
         self.assertFalse(wt_orphan.exists(), "Genuine orphaned worktree should still be swept cleanly.")
         self.assertIn(str(wt_orphan.resolve()), res.get("cleaned_worktrees") or [])
+
+    def test_21_meta_kaizen_auto_deploy_and_quota_fast_fail(self) -> None:
+        """Verify quota fast-fail detector, Meta-Kaizen self-improvement synthesis, and coordinated auto-deploy drain."""
+        import cli_adapters
+        from control_plane.factory_self_optimizer import (
+            is_factory_self_opt_opportunity,
+            synthesize_factory_opportunities,
+        )
+
+        # 1) Quota fast-fail detector catches fatal provider JSON error frames & stderr, ignores normal code lines
+        self.assertTrue(
+            cli_adapters._detect_fatal_quota_line(
+                '{"type":"error","message":"Your workspace is out of credits. Ask your workspace owner to refill."}',
+                is_stderr=False,
+            )
+        )
+        self.assertTrue(
+            cli_adapters._detect_fatal_quota_line("Error: insufficient_quota for project", is_stderr=True)
+        )
+        self.assertEqual(
+            cli_adapters._detect_fatal_quota_line('    "Your workspace is out of credits"  # normal code line', is_stderr=False),
+            "",
+        )
+
+        # 2) Meta-Kaizen synthesizes self-improving process upgrades when Kaizen health shows friction/discards
+        digest = {
+            "sessions": {},
+            "human_feedback": {},
+            "errors": {},
+            "website_missions": {},
+            "kaizen_health": {
+                "recent_cycles_total": 10,
+                "merged_count": 2,
+                "exported_count": 0,
+                "discarded_or_failed_count": 4,
+                "rolled_back_count": 0,
+                "multi_round_revision_count": 3,
+                "wasted_discard_tokens": 900_000,
+                "success_rate_pct": 33.3,
+                "failure_buckets": [{"bucket": "council_rejected", "count": 3}],
+                "recurring_critic_fixes": ["autonomous_director.py: tighten prompt context"],
+            },
+        }
+        opps = synthesize_factory_opportunities(digest, sf_root=SF_ROOT)
+        meta = [o for o in opps if o["category"] == "factory_kaizen_meta_upgrade"]
+        self.assertEqual(len(meta), 1, f"Expected 1 Meta-Kaizen opportunity, got {opps}")
+        self.assertIn("[Meta-Kaizen]", meta[0]["title"])
+        self.assertTrue(is_factory_self_opt_opportunity(meta[0]))
+
+        # 3) Coordinated Auto-Deploy waits while sibling Kaizen slots are active, then deploys once drained!
+        deployed_payloads: list[dict] = []
+        self.director._deploy_fn = lambda p: (deployed_payloads.append(dict(p)) or {"ok": True})
+        self.director._queue_factory_auto_deploy(merged_sha="deadbeef1234", cycle_id="kcyc_test_1", title="Meta-Kaizen fix")
+        # Simulate an active sibling slot -> must NOT deploy mid-flight!
+        with self.director._lock:
+            self.director._active_cycle_slots["kcyc_sibling"] = "kaizen_director:slot:1"
+        r_wait = self.director._maybe_trigger_factory_auto_deploy()
+        self.assertIsNotNone(r_wait)
+        assert r_wait is not None
+        self.assertFalse(r_wait["triggered"])
+        self.assertEqual(r_wait["reason"], "draining_active_kaizen_workers")
+        self.assertEqual(deployed_payloads, [])
+
+        # Drain completes -> deploys immediately and clears pending state!
+        with self.director._lock:
+            self.director._active_cycle_slots.pop("kcyc_sibling", None)
+        r_go = self.director._maybe_trigger_factory_auto_deploy()
+        self.assertIsNotNone(r_go)
+        assert r_go is not None
+        self.assertTrue(r_go["triggered"])
+        self.assertTrue(r_go["ok"])
+        self.assertEqual(len(deployed_payloads), 1)
+        self.assertEqual(deployed_payloads[0]["sha"], "deadbeef1234")
+        st = self.director.get_director_status()
+        self.assertIsNone(st["auto_deploy"]["pending"])
+        self.assertIsNotNone(st["auto_deploy"]["last_deploy"])
 
 
 if __name__ == "__main__":

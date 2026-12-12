@@ -82,7 +82,7 @@ SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.pare
 DEFAULT_PILOT_PROFILES: dict[str, dict[str, Any]] = {
     "factory": {
         "enabled": 1,
-        "merge_policy": "auto_branch",
+        "merge_policy": "auto_merge_main",
         "reference_urls": [],
         "axes_weights": {"space": 1.0, "time": 1.15, "energy": 1.25},
         "tolerances": {"max_space_regression_pct": 6.0, "max_time_regression_pct": 5.0, "max_energy_regression_pct": 5.0},
@@ -367,8 +367,15 @@ def _live_repo_dirty_paths(git_root: Path) -> list[str]:
         rel = entry["path"]
         if xy == "??" and _is_benign_build_path(rel):
             continue
-        # Ignore transient runtime sqlite/logs under data/ or .mission-artifacts/ or tsconfig.tsbuildinfo
-        if rel.startswith(("data/", ".mission-artifacts/")) or rel.endswith(".tsbuildinfo"):
+        # Ignore transient runtime sqlite/logs & auto-generated Kaizen ledgers so self-distillation never blocks auto-merge
+        if (
+            rel.startswith(("data/", ".mission-artifacts/"))
+            or rel.endswith(".tsbuildinfo")
+            or rel in (
+                "knowledge-base/lessons-learned/kaizen-auto-log.md",
+                "knowledge-base/lessons-learned/factory-self-audit-log.md",
+            )
+        ):
             continue
         dirty.append(rel)
     return dirty
@@ -545,6 +552,9 @@ class FactoryMetaDirector:
         self._pending_worker_spawns: int = 0
         self._critic_gateway_cooldown: dict[str, dict[str, Any]] = {}
         self._codex_quota_cache: tuple[float, dict[str, Any]] | None = None
+        self._pending_factory_deploy: dict[str, Any] | None = None
+        self._last_factory_deploy: dict[str, Any] | None = None
+        self._deploy_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self._sched_stop = threading.Event()
         self._sched_wake = threading.Event()
         self._sched_thread: threading.Thread | None = None
@@ -1878,6 +1888,8 @@ class FactoryMetaDirector:
             last_manual = dict(self._last_manual_dispatch) if self._last_manual_dispatch else None
             sched_alive = bool(self._sched_thread is not None and self._sched_thread.is_alive())
             active_parallel_cnt = len(self._active_cycle_slots)
+            pending_deploy = dict(self._pending_factory_deploy) if self._pending_factory_deploy else None
+            last_deploy = dict(self._last_factory_deploy) if self._last_factory_deploy else None
         pending_approvals = self.list_pending_merge_approvals()
         signal_digest = state.get("last_signal_digest") or {}
         codex_quota = self._get_codex_quota_snapshot()
@@ -1894,6 +1906,11 @@ class FactoryMetaDirector:
             "gateway_routing": routing,
             "codex_quota": codex_quota,
             "critic_failover": critic_failover,
+            "auto_deploy": {
+                "enabled": True,
+                "pending": pending_deploy,
+                "last_deploy": last_deploy,
+            },
             "profiles": profiles,
             "open_opportunities_count": open_opps,
             "factory_open_opportunities_count": factory_open_opps,
@@ -2606,7 +2623,8 @@ class FactoryMetaDirector:
                     "cwd": str(worktree_path),
                     "readonly": True,
                     "execution_mode": "review",
-                    "timeout_seconds": 240,
+                    "timeout_seconds": 3600,
+                    "max_wall_seconds": 0,
                 },
                 cancel_event=cancel_event,
                 on_progress=self._make_cli_progress_handler(
@@ -2880,6 +2898,14 @@ class FactoryMetaDirector:
                 else ""
             )
         )
+        meta_kaizen_hint = (
+            "META-KAIZEN DIRECTIVE: In `next_optimization_suggestions`, ALSO inspect whether the Kaizen improvement process itself "
+            "(prompts, context pack, verification harness, Pareto rules, debate loop, retention/worktree lifecycle, quota failover, or token efficiency) "
+            "caused unnecessary rounds or friction; if so, include a concrete Meta-Kaizen suggestion upgrading the improvement engine itself "
+            "(targeting `dashboard/control_plane/autonomous_director.py`, `factory_self_optimizer.py`, `kaizen_benchmark.py`, `kaizen_pareto.py`, `retention.py`, or `worktree_manager.py`).\n"
+            if opportunity.get("project_slug") == "factory"
+            else ""
+        )
         prompt = (
             "STRICT READ-ONLY ADVERSARIAL CODE REVIEW (DO NOT edit any files).\n"
             f"Role: {critic_agent['display_name']} ({critic_agent['role_key']})\n"
@@ -2893,13 +2919,14 @@ class FactoryMetaDirector:
             f"{pareto_note}"
             f"Files changed ({diff_manifest.get('files_changed_count', 0)}): "
             f"{json.dumps([f.get('path') for f in (diff_manifest.get('changed_files') or [])[:12]])}\n"
-            "NOTE: Kaizen Immutable Harness Policy FORBIDS the Builder from modifying existing test files; do NOT reject solely for not editing locked test files if production logic is sound and existing tests pass.\n\n"
+            "NOTE: Kaizen Immutable Harness Policy FORBIDS the Builder from modifying existing test files; do NOT reject solely for not editing locked test files if production logic is sound and existing tests pass.\n"
+            f"{meta_kaizen_hint}\n"
             f"Compact Unified Diff:\n{compact_diff}\n\n"
             "Use vote='revise' (with concrete 'required_fixes') if the direction is right but specific lines/edge-cases need fixing so the Builder can revise in-place.\n"
             "Return ONLY a single JSON object:\n"
             '{"vote": "approve"|"revise"|"reject", "confidence": 0.9, "rationale": "detailed technical reason", '
             '"required_fixes": ["file.py:line concrete fix required if vote is revise/reject"], '
-            '"next_optimization_suggestions": [{"axis": "space"|"time"|"energy", "title": "concrete next win", '
+            '"next_optimization_suggestions": [{"axis": "space"|"time"|"energy", "title": "concrete next win (or [Meta-Kaizen] process upgrade)", '
             '"target_paths": ["src/..."], "expected_gain_pct": 10}]}'
         )
         try:
@@ -2918,7 +2945,8 @@ class FactoryMetaDirector:
                     "cwd": str(worktree_path),
                     "readonly": True,
                     "execution_mode": "review",
-                    "timeout_seconds": 240,
+                    "timeout_seconds": 3600,
+                    "max_wall_seconds": 0,
                 },
                 cancel_event=cancel_event,
                 on_progress=self._make_cli_progress_handler(
@@ -4210,6 +4238,11 @@ class FactoryMetaDirector:
                     self.db.release_execution_leases(lease_keys, active_holder)
                 except Exception:
                     pass
+            # If a `factory` improvement auto-merged into main and all parallel Kaizen slots just drained, trigger safe auto-deploy!
+            try:
+                self._maybe_trigger_factory_auto_deploy()
+            except Exception:
+                pass
 
     def _finalize_deferred(
         self,
@@ -4637,35 +4670,55 @@ class FactoryMetaDirector:
             # Full Zero-Human Auto-Merge straight into current live branch (main)
             pre_head_res = run_git(git_root, ["rev-parse", "HEAD"])
             pre_head = pre_head_res.stdout.strip()
-            m_res = run_git(git_root, ["merge", "--ff-only", wt_branch])
-            if m_res.returncode != 0:
+            parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{wt_branch}^"])
+            is_overlay_branch = (
+                parent_msg_res.returncode == 0
+                and parent_msg_res.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
+            )
+            if is_overlay_branch:
                 m_res = run_git(
                     git_root,
                     [
                         "-c", "user.name=SoftwareFactory Kaizen",
                         "-c", "user.email=kaizen@softwarefactory.local",
-                        "merge", "--no-ff", "-m", f"Merge {wt_branch} (Kaizen {opp['axis']})", wt_branch,
+                        "cherry-pick", wt_branch,
                     ],
                 )
-            if m_res.returncode != 0:
-                run_git(git_root, ["merge", "--abort"])
-                return self._finalize_discard(
-                    cycle_id, project_slug, opp, profile,
-                    status="failed", reason=f"Merge conflict on live branch: {m_res.stderr[:220]}",
-                    tokens_used=tokens_used, t0=t0,
-                    candidate_snapshot_id=cand_snap["id"],
-                    immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
-                )
+                if m_res.returncode != 0:
+                    run_git(git_root, ["cherry-pick", "--abort"])
+                    return self._finalize_discard(
+                        cycle_id, project_slug, opp, profile,
+                        status="failed", reason=f"Cherry-pick conflict on live branch: {(m_res.stderr or m_res.stdout)[:220]}",
+                        tokens_used=tokens_used, t0=t0,
+                        candidate_snapshot_id=cand_snap["id"],
+                        immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+                    )
+            else:
+                m_res = run_git(git_root, ["merge", "--ff-only", wt_branch])
+                if m_res.returncode != 0:
+                    m_res = run_git(
+                        git_root,
+                        [
+                            "-c", "user.name=SoftwareFactory Kaizen",
+                            "-c", "user.email=kaizen@softwarefactory.local",
+                            "merge", "--no-ff", "-m", f"Merge {wt_branch} (Kaizen {opp['axis']})", wt_branch,
+                        ],
+                    )
+                if m_res.returncode != 0:
+                    run_git(git_root, ["merge", "--abort"])
+                    return self._finalize_discard(
+                        cycle_id, project_slug, opp, profile,
+                        status="failed", reason=f"Merge conflict on live branch: {m_res.stderr[:220]}",
+                        tokens_used=tokens_used, t0=t0,
+                        candidate_snapshot_id=cand_snap["id"],
+                        immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+                    )
 
-            # Post-Merge H1 Verification on LIVE repository!
+            # Post-Merge H1 Verification (+ pre-deploy Python/JS syntax verification for `factory`) on LIVE repository!
             if post_merge_verify_fn is not None:
                 h1_res = post_merge_verify_fn(git_root, profile)
             else:
-                vcmd = str(profile.get("verify_command") or "").strip() or _detect_default_verify_command(git_root)
-                if vcmd:
-                    h1_res = _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
-                else:
-                    h1_res = {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "output": "No verify_command configured"}
+                h1_res = self._run_post_merge_h1_checks(git_root, project_slug, profile, imm_guard.get("touched_paths") or [])
 
             if not h1_res.get("ok"):
                 # AUTOMATIC ROLLBACK (`git reset --hard <pre_head>`)
@@ -4716,8 +4769,18 @@ class FactoryMetaDirector:
                 return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
 
             merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+            main_pushed = False
+            if "unittest" not in sys.modules or push_fn is not None:
+                try:
+                    rem = run_git(git_root, ["remote", "get-url", "origin"])
+                    if rem.returncode == 0 and rem.stdout.strip():
+                        cur_br = run_git(git_root, ["branch", "--show-current"]).stdout.strip() or "main"
+                        pr = run_git(git_root, ["push", "origin", cur_br], timeout=60.0)
+                        main_pushed = pr.returncode == 0
+                except Exception:
+                    main_pushed = False
 
-        # Post-Merge H1 PASSED! Promote frontier snapshot & auto-distill knowledge
+        # Post-Merge H1 PASSED! Promote frontier snapshot, auto-distill knowledge & queue zero-downtime auto-deploy for `factory`
         promoted_snap = self._save_snapshot(
             project_slug=project_slug,
             metrics={**cand_metrics, "git_sha": merged_sha},
@@ -4734,10 +4797,16 @@ class FactoryMetaDirector:
             pareto_verdict=pareto_verdict,
             tokens_used=tokens_used,
         )
+        deploy_queued = False
+        if project_slug == "factory" and ("unittest" not in sys.modules or self._deploy_fn is not None):
+            self._queue_factory_auto_deploy(merged_sha=merged_sha, cycle_id=cycle_id, title=opp["title"])
+            deploy_queued = True
         dur_ms = int((time.monotonic() - t0) * 1000.0)
         summary = (
-            f"Merged {merged_sha[:10]} into main — {opp['axis']} +{pareto_verdict.get('target_gain_pct', 0):.2f}%, "
+            f"Merged {merged_sha[:10]} into main — {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}%, "
             f"Council {council_pct:.1f}%, Post-Merge H1 PASS"
+            + (", pushed origin/main" if main_pushed else "")
+            + (", Auto-Deploy queued" if deploy_queued else "")
         )
         with self.db.transaction() as conn:
             conn.execute(
@@ -4768,7 +4837,183 @@ class FactoryMetaDirector:
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
         self._set_opportunity_state(opp["id"], status="merged", cycle_id=cycle_id)
         self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, merged_delta=1)
-        return {"ok": True, "merged": True, "rolled_back": False, "cycle": self._hydrate_cycle(row)}
+        return {
+            "ok": True,
+            "merged": True,
+            "rolled_back": False,
+            "main_pushed": main_pushed,
+            "auto_deploy_queued": deploy_queued,
+            "cycle": self._hydrate_cycle(row),
+        }
+
+    def _run_post_merge_h1_checks(
+        self,
+        git_root: Path,
+        project_slug: str,
+        profile: dict[str, Any],
+        touched_paths: list[str],
+    ) -> dict[str, Any]:
+        """Run pre-deploy Python/JS syntax checks (for `factory`) + configured `verify_command` on live `main`."""
+        if project_slug == "factory":
+            py_files = [
+                str(git_root / p)
+                for p in (touched_paths or [])
+                if str(p).endswith(".py") and (git_root / p).is_file()
+            ]
+            if py_files:
+                syn = subprocess.run(
+                    [sys.executable, "-m", "py_compile", *py_files],
+                    cwd=str(git_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if syn.returncode != 0:
+                    return {
+                        "ok": False,
+                        "returncode": syn.returncode,
+                        "elapsed_ms": 0.0,
+                        "output": f"py_compile failed: {(syn.stderr or syn.stdout)[:400]}",
+                    }
+            node_bin = shutil.which("node")
+            if node_bin:
+                js_files = [
+                    str(git_root / p)
+                    for p in (touched_paths or [])
+                    if str(p).endswith((".js", ".mjs")) and (git_root / p).is_file()
+                ]
+                for jf in js_files:
+                    jsyn = subprocess.run(
+                        [node_bin, "--check", jf],
+                        cwd=str(git_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if jsyn.returncode != 0:
+                        return {
+                            "ok": False,
+                            "returncode": jsyn.returncode,
+                            "elapsed_ms": 0.0,
+                            "output": f"node --check failed on {Path(jf).name}: {(jsyn.stderr or jsyn.stdout)[:400]}",
+                        }
+        vcmd = str(profile.get("verify_command") or "").strip() or _detect_default_verify_command(git_root)
+        if vcmd:
+            return _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
+        return {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "output": "No verify_command configured"}
+
+    def _queue_factory_auto_deploy(self, *, merged_sha: str, cycle_id: str, title: str = "") -> None:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._pending_factory_deploy
+            if cur is None:
+                self._pending_factory_deploy = {
+                    "sha": merged_sha,
+                    "cycle_ids": [cycle_id],
+                    "titles": [title[:120]] if title else [],
+                    "queued_at": now,
+                    "deploying": False,
+                }
+            else:
+                cur["sha"] = merged_sha
+                if cycle_id and cycle_id not in cur["cycle_ids"]:
+                    cur["cycle_ids"].append(cycle_id)
+                if title and title[:120] not in cur["titles"]:
+                    cur["titles"].append(title[:120])
+
+    def _has_active_chat_jobs(self) -> bool:
+        try:
+            with self.db.connection() as conn:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'queued')"
+                ).fetchone()[0]
+                return int(cnt or 0) > 0
+        except Exception:
+            return False
+
+    def _maybe_trigger_factory_auto_deploy(self) -> dict[str, Any] | None:
+        """Launch zero-downtime `safe-reload-dashboard.sh` once all parallel Kaizen slots & chat jobs drain."""
+        with self._lock:
+            pend = self._pending_factory_deploy
+            if not pend or pend.get("deploying"):
+                return None
+            if len(self._active_cycle_slots) > 0 or self._pending_worker_spawns > 0:
+                return {"triggered": False, "reason": "draining_active_kaizen_workers", "pending": dict(pend)}
+            if self._deploy_fn is None and self._has_active_chat_jobs():
+                return {"triggered": False, "reason": "waiting_active_chat_jobs", "pending": dict(pend)}
+            pend["deploying"] = True
+            payload = dict(pend)
+
+        # Injectable test hook
+        if self._deploy_fn is not None:
+            try:
+                res = self._deploy_fn(payload) or {"ok": True}
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)[:240]}
+            with self._lock:
+                self._last_factory_deploy = {**payload, "deployed_at": utc_now_iso(), "result": res}
+                if res.get("ok"):
+                    self._pending_factory_deploy = None
+                elif self._pending_factory_deploy is not None:
+                    self._pending_factory_deploy["deploying"] = False
+            return {"triggered": True, "ok": bool(res.get("ok")), "payload": payload, "result": res}
+
+        script_path = self.sf_root / "scripts" / "safe-reload-dashboard.sh"
+        if not script_path.is_file():
+            with self._lock:
+                self._pending_factory_deploy = None
+            return {"triggered": False, "reason": "reload_script_missing"}
+
+        log_dir = Path("/Volumes/WD_BLACK/System/Logs")
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        log_file = log_dir / "kaizen-auto-deploy.log"
+
+        def _spawn_detached_reload() -> None:
+            ok_dep = False
+            rc_code = -1
+            try:
+                with log_file.open("a", encoding="utf-8") as lf:
+                    lf.write(
+                        f"\n=== [{utc_now_iso()}] Kaizen Auto-Deploy SHA={payload.get('sha', '')[:10]} "
+                        f"cycles={payload.get('cycle_ids')} ===\n"
+                    )
+                    lf.flush()
+                    proc = subprocess.Popen(
+                        ["/bin/bash", str(script_path), "--wait=300"],
+                        cwd=str(self.sf_root),
+                        stdout=lf,
+                        stderr=lf,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                        env=_wd_black_env(),
+                    )
+                    rc_code = proc.wait()
+                    ok_dep = rc_code == 0
+            except Exception:
+                ok_dep = False
+            finally:
+                with self._lock:
+                    self._last_factory_deploy = {
+                        **payload,
+                        "deployed_at": utc_now_iso(),
+                        "ok": ok_dep,
+                        "returncode": rc_code,
+                    }
+                    if ok_dep:
+                        self._pending_factory_deploy = None
+                    elif self._pending_factory_deploy is not None:
+                        # Retry cleanly on next scheduler tick if wait timed out (rc=2)
+                        self._pending_factory_deploy["deploying"] = False
+
+        threading.Thread(
+            target=_spawn_detached_reload,
+            daemon=True,
+            name=f"KaizenAutoDeploy-{str(payload.get('sha') or '')[:8]}",
+        ).start()
+        return {"triggered": True, "ok": True, "payload": payload}
 
     # ── Human Approval Gate for Merging Exported Branches into `main` ─────────
 
@@ -5201,6 +5446,27 @@ class FactoryMetaDirector:
                 }
             except Exception as exc:
                 tick_summary["factory_self_audit"] = {"ok": False, "error": str(exc)[:200]}
+
+        # 3b) Coordinated Auto-Deploy Drain Gate: if a verified `factory` merge is awaiting live deploy,
+        # drain currently-running workers instead of spawning new ones, and deploy as soon as slots hit 0!
+        with self._lock:
+            has_pending_deploy = self._pending_factory_deploy is not None
+        if has_pending_deploy:
+            dep_res = self._maybe_trigger_factory_auto_deploy()
+            tick_summary["auto_deploy"] = dep_res
+            tick_summary["results"].append({
+                "project_slug": "factory",
+                "deferred": False,
+                "merged": False,
+                "spawned": 0,
+                "reason": "draining_for_auto_deploy",
+            })
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE kaizen_director_state SET last_tick_at = ?, last_tick_summary_json = ?, updated_at = ? WHERE id = 'global'",
+                    (now, json.dumps(tick_summary, ensure_ascii=False, default=str)[:8000], now),
+                )
+            return {"ok": True, **tick_summary}
 
         # 4) Autonomous 3D Observe (if missing or >6h stale) & Optimization Cycles (parallel when `spawn_parallel=True`)
         # Under `factory_first`, `factory` ALWAYS runs first and downstream projects only run if `factory` has no open work!

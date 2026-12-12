@@ -30,9 +30,11 @@ fi
 echo "🔍 Pre-deploy syntax verification..."
 python3 -m py_compile \
   "$SF_ROOT/dashboard/server.py" \
+  "$SF_ROOT/dashboard/cli_adapters.py" \
   "$SF_ROOT/dashboard/adapters/parsing.py" \
   "$SF_ROOT/dashboard/control_plane/resource_governor.py" \
   "$SF_ROOT/dashboard/control_plane/orchestrator.py" \
+  "$SF_ROOT/dashboard/control_plane/retention.py" \
   "$SF_ROOT/dashboard/control_plane/routines.py" \
   "$SF_ROOT/dashboard/control_plane/autonomous_director.py" \
   "$SF_ROOT/dashboard/control_plane/factory_self_optimizer.py" \

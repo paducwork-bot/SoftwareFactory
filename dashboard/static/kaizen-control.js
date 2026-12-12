@@ -242,6 +242,7 @@ function fmtTickReason(reason) {
   if (r === 'parallel_slots_full' || r === 'running_at_capacity') return 'đang chạy đủ luồng song song';
   if (r === 'running_active_cycles') return 'đang chạy các vòng hiện tại';
   if (r === 'target_paths_overlap_running') return 'chờ luồng khác nhả file trùng';
+  if (r === 'draining_for_auto_deploy') return 'đang chờ chốt luồng để Auto-Deploy bản mới';
   if (r.startsWith('parallel_dispatched')) return r.replace('parallel_dispatched', 'đã kích hoạt song song');
   return r;
 }
@@ -355,11 +356,13 @@ function renderKaizenPanel() {
   const cycUnlimited = Boolean(dir.cycle_limit_unlimited) || cycCapRaw <= 0;
   const missionGoal = String(dir.mission_goal || 'Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session chat/planning, human feedback, lỗi thực tế và luồng làm lại website theo link để chuẩn hóa mọi luồng build app web, check lỗi và tự tối ưu.');
   const sigCounts = kzState.statusData.signal_counts || (dir.last_signal_digest && dir.last_signal_digest.summary_counts) || {};
+  const autoDeploy = kzState.statusData.auto_deploy || {};
+  const pendingDeploy = autoDeploy.pending || null;
   const policyLabel = prof.merge_policy === 'auto_branch'
     ? '⎇ AUTO-BRANCH + GitHub Push (Duyệt người khi Merge main)'
     : prof.merge_policy === 'auto_merge_main'
-      ? 'FULL ZERO-HUMAN → main (+ H1 Auto-Rollback)'
-      : (prof.merge_policy || 'auto_branch');
+      ? '🚀 AUTO-MERGE → main + AUTO-DEPLOY LIVE (+ H1 Rollback)'
+      : (prof.merge_policy || 'auto_merge_main');
 
   el.innerHTML = `
     <div class="card kz-card ${dir.enabled ? 'is-active-loop' : ''}">
@@ -368,6 +371,8 @@ function renderKaizenPanel() {
           <h3 class="kz-title">Autonomous Kaizen</h3>
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
           ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
+          ${prof.merge_policy === 'auto_merge_main' ? kzPill('🚀 Auto-Merge + Deploy', 'is-ok') : ''}
+          ${pendingDeploy ? kzPill(`⏳ Auto-Deploy ${String(pendingDeploy.sha || '').slice(0, 7)}`, 'is-cyan') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
           ${pendingApprovals.length ? kzPill(`${pendingApprovals.length} chờ merge`, 'is-warn') : ''}
         </div>

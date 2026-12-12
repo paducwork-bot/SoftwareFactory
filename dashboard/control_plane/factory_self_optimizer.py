@@ -45,8 +45,8 @@ from .routines import LearningSignalExtractor
 DEFAULT_FACTORY_MISSION_GOAL = (
     "Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session "
     "chat/planning, human feedback, lỗi thực tế (runs/findings/kaizen) và luồng làm lại website "
-    "theo link (missions) để chuẩn hóa luồng build app web, luồng check lỗi và luồng tự tối ưu "
-    "dự án trước khi cải thiện các project khác."
+    "theo link (missions) để chuẩn hóa luồng build app web, luồng check lỗi, tự đề xuất nâng cấp "
+    "chính quy trình tự cải tiến (Meta-Kaizen), và tự động áp dụng + deploy mọi cải tiến đã kiểm chứng."
 )
 
 VALID_FOCUS_MODES: tuple[str, ...] = ("factory_first", "factory_only", "all_projects")
@@ -57,6 +57,7 @@ FACTORY_SELF_OPT_CATEGORIES: frozenset[str] = frozenset({
     "factory_session_feedback_upgrade",
     "factory_reliability_fix",
     "factory_director_self_audit",
+    "factory_kaizen_meta_upgrade",
 })
 
 _NON_FACTORY_PREFIXES: tuple[str, ...] = (
@@ -247,6 +248,13 @@ def collect_factory_self_signals(
         "astra_pre_veto_count": 0,
         "pareto_rejected_count": 0,
         "missing_worktree_path_count": 0,
+        "missing_worktree_killed_count": 0,
+        "mandatory_critic_failed_count": 0,
+        "multi_round_revision_count": 0,
+        "wasted_discard_tokens": 0,
+        "success_rate_pct": 0.0,
+        "failure_buckets": [],
+        "recurring_critic_fixes": [],
         "sample_rejection_reasons": [],
     }
     website_info: dict[str, Any] = {
@@ -515,34 +523,76 @@ def collect_factory_self_signals(
         try:
             kc_rows = conn.execute(
                 """
-                SELECT id, project_slug, axis, status, approval_status, summary, rollback_reason,
-                       council_verdict_json, pareto_verdict_json, created_at
+                SELECT id, project_slug, axis, status, approval_status, tokens_used, summary, rollback_reason,
+                       immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
                   FROM kaizen_cycles
                  WHERE created_at >= ?
                  ORDER BY created_at DESC
-                 LIMIT 40
+                 LIMIT 50
                 """,
                 (cutoff_iso,),
             ).fetchall()
             kaizen_health["recent_cycles_total"] = len(kc_rows)
             samples: list[dict[str, Any]] = []
+            failure_buckets: Counter[str] = Counter()
+            fix_samples: list[str] = []
+            terminal_count = 0
             for kr in kc_rows:
                 st = str(kr["status"] or "")
+                toks = max(0, int(kr["tokens_used"] or 0))
                 summ = str(kr["summary"] or kr["rollback_reason"] or "")
+                ig = _safe_json(kr["immutable_guard_json"], {})
                 cv = _safe_json(kr["council_verdict_json"], {})
                 pv = _safe_json(kr["pareto_verdict_json"], {})
                 if st == "merged":
                     kaizen_health["merged_count"] += 1
+                    terminal_count += 1
                 elif st == "exported":
                     kaizen_health["exported_count"] += 1
+                    terminal_count += 1
                 elif st == "rolled_back":
                     kaizen_health["rolled_back_count"] += 1
+                    kaizen_health["wasted_discard_tokens"] += toks
+                    terminal_count += 1
+                    failure_buckets["post_merge_rollback"] += 1
                 elif st in ("discarded", "failed"):
                     kaizen_health["discarded_or_failed_count"] += 1
+                    kaizen_health["wasted_discard_tokens"] += toks
+                    terminal_count += 1
+                if int(cv.get("rounds_completed") or 0) >= 2:
+                    kaizen_health["multi_round_revision_count"] += 1
                 if cv.get("astra_pre_rejected"):
                     kaizen_health["astra_pre_veto_count"] += 1
+                    failure_buckets["astra_pre_veto"] += 1
                 if pv and pv.get("accepted") is False:
                     kaizen_health["pareto_rejected_count"] += 1
+                    failure_buckets["pareto_rejected"] += 1
+                if any(
+                    isinstance(v, dict) and v.get("code") == "missing_worktree"
+                    for v in (ig.get("violations") or [])
+                ):
+                    kaizen_health["missing_worktree_killed_count"] += 1
+                    failure_buckets["missing_worktree_killed"] += 1
+                elif any(
+                    isinstance(v, dict) and v.get("mandatory_critic_failed")
+                    for v in (cv.get("votes") or [])
+                ) or "out of credits" in summ.lower():
+                    kaizen_health["mandatory_critic_failed_count"] += 1
+                    failure_buckets["critic_unavailable_or_quota"] += 1
+                elif st in ("discarded", "failed") and "consensus council rejected" in summ.lower():
+                    failure_buckets["council_rejected"] += 1
+                elif st in ("discarded", "failed") and "immutable" in summ.lower():
+                    failure_buckets["immutable_harness_violation"] += 1
+                # Collect concrete recurring critic required_fixes from debate transcripts
+                for turn in (cv.get("debate_transcript") or []):
+                    if not isinstance(turn, dict) or turn.get("phase") != "council_review":
+                        continue
+                    for vt in (turn.get("votes") or []):
+                        if isinstance(vt, dict) and vt.get("external_cli_reviewed"):
+                            for fx in (vt.get("required_fixes") or [])[:2]:
+                                fxs = re.sub(r"\s+", " ", str(fx or "").strip())[:140]
+                                if len(fxs) >= 12 and fxs not in fix_samples and len(fix_samples) < 8:
+                                    fix_samples.append(fxs)
                 low_s = summ.lower()
                 if "worktree" in low_s and ("không tồn tại" in low_s or "vắng mặt" in low_s or "gitignore" in low_s):
                     kaizen_health["missing_worktree_path_count"] += 1
@@ -552,8 +602,15 @@ def collect_factory_self_signals(
                         "project_slug": kr["project_slug"],
                         "axis": kr["axis"],
                         "status": st,
+                        "tokens_used": toks,
                         "summary": summ[:220],
                     })
+            succ = kaizen_health["merged_count"] + kaizen_health["exported_count"]
+            kaizen_health["success_rate_pct"] = round((succ / terminal_count) * 100.0, 1) if terminal_count > 0 else 0.0
+            kaizen_health["failure_buckets"] = [
+                {"bucket": b, "count": cnt} for b, cnt in failure_buckets.most_common(6)
+            ]
+            kaizen_health["recurring_critic_fixes"] = fix_samples
             kaizen_health["sample_rejection_reasons"] = samples
         except Exception:
             pass
@@ -923,6 +980,47 @@ def synthesize_factory_opportunities(
             priority_boost=1.8,
         )
 
+    # ── 5. Meta-Kaizen: Self-Improve the Improvement Process Itself ───────────
+    mk_disc = int(kh.get("discarded_or_failed_count") or 0)
+    mk_revs = int(kh.get("multi_round_revision_count") or 0)
+    mk_wasted = int(kh.get("wasted_discard_tokens") or 0)
+    mk_buckets = kh.get("failure_buckets") or []
+    mk_succ_pct = float(kh.get("success_rate_pct") or 0.0)
+    if mk_disc >= 2 or mk_revs >= 2 or mk_wasted >= 500_000:
+        top_b = ", ".join(f"{b['bucket']}({b['count']}x)" for b in mk_buckets[:3]) or "revision_friction"
+        _add(
+            axis="energy",
+            category="factory_kaizen_meta_upgrade",
+            title=(
+                f"[Meta-Kaizen] Tự nâng cấp quy trình cải tiến (tỷ lệ đạt {mk_succ_pct:.0f}%, "
+                f"{mk_revs} vòng phản biện đa lượt, lỗi: {top_b})"
+            ),
+            description=(
+                "Phân tích trực tiếp telemetry thất bại/loại bỏ/phản biện lặp lại của chính Kaizen Director "
+                "(prompts Builder & Critic, cổng Pareto/verification, cô lập worktree/retention, quota failover, "
+                "và giảm token lãng phí) để vòng tự cải tiến ngày càng nhanh, chính xác ngay từ vòng 1 và ít đốt token hơn."
+            ),
+            candidate_paths=[
+                "dashboard/control_plane/autonomous_director.py",
+                "dashboard/control_plane/factory_self_optimizer.py",
+                "dashboard/control_plane/kaizen_benchmark.py",
+                "dashboard/control_plane/kaizen_pareto.py",
+                "dashboard/control_plane/retention.py",
+                "dashboard/control_plane/worktree_manager.py",
+            ],
+            evidence={
+                "kaizen_health": kh,
+                "failure_buckets": mk_buckets[:6],
+                "recurring_critic_fixes": (kh.get("recurring_critic_fixes") or [])[:6],
+                "wasted_discard_tokens": mk_wasted,
+                "success_rate_pct": mk_succ_pct,
+            },
+            expected_gain_pct=28.0,
+            estimated_tokens=16000,
+            fp_key="meta_kaizen_process_upgrade",
+            priority_boost=2.0,
+        )
+
     opportunities.sort(key=lambda o: float(o["roi_score"]), reverse=True)
     return opportunities
 
@@ -1027,7 +1125,7 @@ def run_factory_multi_agent_self_audit(
     tokens_used = 0
     models_used: list[str] = []
 
-    def _call_cli(*, gw: str, model: str, role_tag: str, prompt: str, timeout_s: int = 180) -> dict[str, Any]:
+    def _call_cli(*, gw: str, model: str, role_tag: str, prompt: str, timeout_s: int = 3600) -> dict[str, Any]:
         if invoke_fn is not None:
             return invoke_fn(
                 gateway=gw,
@@ -1048,6 +1146,7 @@ def run_factory_multi_agent_self_audit(
                 "readonly": True,
                 "execution_mode": "review",
                 "timeout_seconds": timeout_s,
+                "max_wall_seconds": 0,
             },
             cancel_event=cancel_event,
             concurrency_governor=governor,
@@ -1086,19 +1185,20 @@ def run_factory_multi_agent_self_audit(
         "STRICT READ-ONLY SOFTWAREFACTORY SELF-AUDIT (Critic · Devil's Advocate — DO NOT edit any files).\n"
         f"24/7 Mission Goal: {mission_goal}\n\n"
         "Priority pillars (ALWAYS optimize SoftwareFactory itself BEFORE other projects):\n"
-        "  1. Standardize web-app build & website-rebuild-by-link flow (missions, REA/QA/acceptance gates, model failover, web templates)\n"
-        "  2. Standardize error-checking, review & project-optimization flow (Kaizen benchmark/Pareto, ProactiveObserver, ReviewRunner)\n"
-        "  3. Harden Factory core stability across multi-session chat/planning, CLI adapters, Resource Governor & SQLite leases.\n\n"
+        "  1. Meta-Kaizen (self-improve the improvement process itself): diagnose Kaizen discard/failure buckets, wasted tokens, multi-round debate friction, prompt/harness/retention/worktree bottlenecks so every future Kaizen cycle succeeds faster with higher precision\n"
+        "  2. Standardize web-app build & website-rebuild-by-link flow (missions, REA/QA/acceptance gates, model failover, web templates)\n"
+        "  3. Standardize error-checking, review & project-optimization flow (Kaizen benchmark/Pareto, ProactiveObserver, ReviewRunner)\n"
+        "  4. Harden Factory core stability across multi-session chat/planning, CLI adapters, Resource Governor & SQLite leases.\n\n"
         f"Real Factory Core Files (ONLY cite paths from this repo, NEVER projects/* or archive/* or scripts/test_*.py):\n"
         f"{json.dumps(core_modules, ensure_ascii=False)}\n\n"
         f"Live Multi-Source Telemetry Digest (sessions, human feedback, errors, website missions, kaizen outcomes):\n"
         f"{digest_compact}\n\n"
         "Inspect the telemetry and relevant core files read-only. Propose the TOP 3–5 concrete, high-ROI, surgical "
-        "P0/P1 optimizations that measurably upgrade SoftwareFactory itself.\n"
+        "P0/P1 optimizations (MUST include at least 1 Meta-Kaizen proposal upgrading the Kaizen improvement process itself whenever kaizen_health shows friction or discards).\n"
         "Return ONLY a single JSON object:\n"
         '{"summary": "concise diagnosis", "proposals": [{'
         '"axis": "space"|"time"|"energy", '
-        '"category": "factory_website_flow_hardening"|"factory_error_and_qa_hardening"|"factory_session_feedback_upgrade"|"factory_reliability_fix"|"factory_director_self_audit", '
+        '"category": "factory_kaizen_meta_upgrade"|"factory_website_flow_hardening"|"factory_error_and_qa_hardening"|"factory_session_feedback_upgrade"|"factory_reliability_fix"|"factory_director_self_audit", '
         '"priority": "P0"|"P1", '
         '"title": "concrete optimization title", '
         '"description": "root cause + exact surgical change + why it improves Factory flows", '

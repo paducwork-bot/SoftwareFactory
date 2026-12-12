@@ -87,6 +87,41 @@ MASK_SENTINEL = "••••••••"
 SYNTHETIC_SESSION_PREFIXES: tuple[str, ...] = ("sess_", "plan_")
 
 
+_FATAL_QUOTA_ERROR_PHRASES: tuple[str, ...] = (
+    "your workspace is out of credits",
+    "insufficient_quota",
+    "exceeded your current quota",
+    "credit balance is too low",
+    "usage limit reached",
+)
+
+
+def _detect_fatal_quota_line(line: str, *, is_stderr: bool = False) -> str:
+    """Detect unambiguous provider out-of-credits / quota-exhausted lines so CLI calls fail fast without waiting."""
+    raw = str(line or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if not any(p in low for p in _FATAL_QUOTA_ERROR_PHRASES):
+        return ""
+    if is_stderr:
+        return raw[:240]
+    # On stdout, only trigger on structured CLI error/turn.failed frames (never normal code/diff output)
+    if raw.startswith("{") and any(tok in low for tok in ('"type":"error"', '"type": "error"', '"type":"turn.failed"', '"type": "turn.failed"')):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                err_obj = obj.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    return str(err_obj["message"])[:240]
+                if obj.get("message"):
+                    return str(obj["message"])[:240]
+        except Exception:
+            pass
+        return raw[:240]
+    return ""
+
+
 def _mask_url_creds(text: str) -> str:
     return _URL_CRED_RE.sub(r"\1" + MASK_SENTINEL + r"\3", text)
 
@@ -3531,6 +3566,7 @@ def _execute_prompt_core(
     timed_out = False
     timeout_reason = ""
     cancelled = False
+    quota_abort_state = {"reason": ""}
     stdout_capture = _BoundedStreamCapture(max_bytes=MAX_STDOUT_CAPTURE_BYTES, keep_head_lines=16)
     stderr_capture = _BoundedStreamCapture(max_bytes=MAX_STDERR_CAPTURE_BYTES, keep_head_lines=4)
     exit_code = -1
@@ -3558,6 +3594,10 @@ def _execute_prompt_core(
                     if line.strip():
                         activity_state["last"] = time.monotonic()
                         activity_state["saw_output"] = True
+                        if not quota_abort_state["reason"]:
+                            q_msg = _detect_fatal_quota_line(line, is_stderr=False)
+                            if q_msg:
+                                quota_abort_state["reason"] = q_msg
                     if on_progress is not None:
                         prog = _extract_progress_event(aid, line)
                         if prog:
@@ -3587,6 +3627,10 @@ def _execute_prompt_core(
                     if not _is_startup_stderr_noise(line):
                         activity_state["last"] = time.monotonic()
                         activity_state["saw_output"] = True
+                        if not quota_abort_state["reason"]:
+                            q_msg = _detect_fatal_quota_line(line, is_stderr=True)
+                            if q_msg:
+                                quota_abort_state["reason"] = q_msg
             except Exception:
                 pass
 
@@ -3599,6 +3643,10 @@ def _execute_prompt_core(
             rc = proc.poll()
             if rc is not None:
                 exit_code = int(rc)
+                break
+            if quota_abort_state["reason"]:
+                _terminate_proc_group(proc, grace_seconds=1.5)
+                exit_code = 1
                 break
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -3687,11 +3735,14 @@ def _execute_prompt_core(
     # Parse the COMPLETE stdout/stderr before capping raw previews!
     parsed = parse_cli_output(aid, stdout_text, stderr_text)
     parsed_err = str(parsed.get("error") or "").strip()
-    ok = (not timed_out) and (not cancelled) and (exit_code == 0) and (not parsed_err)
+    quota_fast_err = str(quota_abort_state.get("reason") or "").strip()
+    ok = (not timed_out) and (not cancelled) and (not quota_fast_err) and (exit_code == 0) and (not parsed_err)
 
     error_msg = ""
     if cancelled:
         error_msg = "Đã dừng theo yêu cầu người dùng"
+    elif quota_fast_err:
+        error_msg = quota_fast_err[:600]
     elif timed_out:
         error_msg = _format_timeout_error(timeout_reason, idle_timeout, max_wall, duration_ms / 1000.0)
     elif exit_code != 0:
