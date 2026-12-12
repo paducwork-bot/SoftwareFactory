@@ -27,7 +27,9 @@ import math
 import re
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
 
@@ -101,6 +103,12 @@ _DIGEST_SOURCE_PRIORITY: tuple[tuple[str, float, int], ...] = (
     ("human_feedback", 0.16, 200),
     ("sessions", 0.20, 160),
 )
+_DIGEST_STR_CAP_BY_SOURCE: dict[str, int] = {src: cap for src, _share, cap in _DIGEST_SOURCE_PRIORITY}
+_PLAYBOOK_BY_AXIS: dict[str, str] = {
+    "space": "subtractive-code-surgeon",
+    "time": "turbo-speed-optimizer",
+    "energy": "energy-architecture-hardener",
+}
 
 _DIGEST_LIST_PRIORITY: dict[str, tuple[str, ...]] = {
     "website_missions": ("model_failover_hotspots", "recurring_gaps", "unverified_obligations_by_category", "missions"),
@@ -166,21 +174,13 @@ def _bound_digest_value(value: Any, *, max_str: int = 180, depth: int = 0) -> An
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
-    if isinstance(value, str):
-        s = value.strip()
-        return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
-    if depth >= 5:
-        s = str(value).strip()
-        return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
-    if isinstance(value, dict):
-        return {
-            str(k): _bound_digest_value(v, max_str=max_str, depth=depth + 1)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        nested_str = min(max_str, 140)
-        return [_bound_digest_value(item, max_str=nested_str, depth=depth + 1) for item in value]
-    s = str(value).strip()
+    if depth < 5:
+        if isinstance(value, dict):
+            return {str(k): _bound_digest_value(v, max_str=max_str, depth=depth + 1) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            nested_str = min(max_str, 140)
+            return [_bound_digest_value(item, max_str=nested_str, depth=depth + 1) for item in value]
+    s = value.strip() if isinstance(value, str) else str(value).strip()
     return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
 
 
@@ -213,15 +213,12 @@ def _pack_self_audit_digest_json(
         "summary_counts": summary_counts,
     }
 
-    str_cap_by_source = {src: cap for src, _share, cap in _DIGEST_SOURCE_PRIORITY}
     raw_lists: dict[str, dict[str, list[Any]]] = {}
     ordered_fields: dict[str, list[str]] = {}
-    kept_counts: dict[str, dict[str, int]] = {}
-    input_totals: dict[str, int] = {}
 
     for src_name in _DIGEST_TOP_SOURCES:
         src_dict = raw_digest.get(src_name) if isinstance(raw_digest.get(src_name), dict) else {}
-        str_cap = str_cap_by_source.get(src_name, 180)
+        str_cap = _DIGEST_STR_CAP_BY_SOURCE.get(src_name, 180)
         out_src: dict[str, Any] = {}
         list_fields: dict[str, list[Any]] = {}
         for k, v in src_dict.items():
@@ -234,19 +231,16 @@ def _pack_self_audit_digest_json(
             else:
                 out_src[sk] = _bound_digest_value(v, max_str=str_cap)
 
-        ordered = [p for p in _DIGEST_LIST_PRIORITY.get(src_name, ()) if p in list_fields]
-        ordered.extend(extra for extra in sorted(list_fields) if extra not in ordered)
-        obf = {f: len(list_fields[f]) for f in ordered if list_fields[f]}
-        tot_om = sum(obf.values())
-        out_src["omitted_count"] = tot_om
+        ordered = [p for p in _DIGEST_LIST_PRIORITY.get(src_name, ()) if p in list_fields and list_fields[p]]
+        ordered.extend(extra for extra in sorted(list_fields) if list_fields[extra] and extra not in ordered)
+        obf = {f: len(list_fields[f]) for f in ordered}
+        out_src["omitted_count"] = sum(obf.values())
         if obf:
             out_src["omitted_by_field"] = obf
 
         packed[src_name] = out_src
         raw_lists[src_name] = list_fields
         ordered_fields[src_name] = ordered
-        kept_counts[src_name] = {f: 0 for f in ordered}
-        input_totals[src_name] = tot_om
 
     include_omitted_by_field = True
 
@@ -254,8 +248,8 @@ def _pack_self_audit_digest_json(
         out_src = packed[src_name]
         obf: dict[str, int] = {}
         tot = 0
-        for fname, items in raw_lists[src_name].items():
-            om = len(items) - kept_counts[src_name].get(fname, 0)
+        for fname in ordered_fields[src_name]:
+            om = len(raw_lists[src_name][fname]) - len(out_src[fname])
             if om > 0:
                 obf[fname] = om
                 tot += om
@@ -270,9 +264,9 @@ def _pack_self_audit_digest_json(
     if len(base_json) > limit:
         for src_name in _DIGEST_TOP_SOURCES:
             out_src = packed[src_name]
-            for k in list(out_src):
-                if k not in ("omitted_count", "omitted_by_field") and not isinstance(out_src[k], list):
-                    out_src[k] = _bound_digest_value(out_src[k], max_str=48)
+            for k, v in out_src.items():
+                if k not in ("omitted_count", "omitted_by_field") and not isinstance(v, list):
+                    out_src[k] = _bound_digest_value(v, max_str=48)
         packed["summary_counts"] = {
             k: _bound_digest_value(v, max_str=48) for k, v in packed["summary_counts"].items()
         }
@@ -284,22 +278,22 @@ def _pack_self_audit_digest_json(
         base_json = _dumps_compact(packed)
     if len(base_json) > limit:
         for src_name in _DIGEST_TOP_SOURCES:
-            for fname in list(ordered_fields[src_name]):
-                if not raw_lists[src_name][fname]:
-                    packed[src_name].pop(fname, None)
-                    ordered_fields[src_name].remove(fname)
-        base_json = _dumps_compact(packed)
-    if len(base_json) > limit:
-        for src_name in _DIGEST_TOP_SOURCES:
             out_src = packed[src_name]
-            ordered_fields[src_name] = []
-            for k in list(out_src):
-                if k != "omitted_count" and (isinstance(out_src[k], list) or not isinstance(out_src[k], (int, float)) or isinstance(out_src[k], bool)):
-                    out_src.pop(k, None)
+            for fname, items in raw_lists[src_name].items():
+                if not items:
+                    out_src.pop(fname, None)
         base_json = _dumps_compact(packed)
     if len(base_json) > limit:
         for src_name in _DIGEST_TOP_SOURCES:
-            packed[src_name] = {"omitted_count": input_totals[src_name]}
+            ordered_fields[src_name] = []
+            packed[src_name] = {
+                k: v for k, v in packed[src_name].items()
+                if k == "omitted_count" or (isinstance(v, (int, float)) and not isinstance(v, bool))
+            }
+        base_json = _dumps_compact(packed)
+    if len(base_json) > limit:
+        for src_name in _DIGEST_TOP_SOURCES:
+            packed[src_name] = {"omitted_count": packed[src_name]["omitted_count"]}
         packed["summary_counts"] = {
             k: _bound_digest_value(v, max_str=24) for k, v in packed["summary_counts"].items()
         }
@@ -310,74 +304,68 @@ def _pack_self_audit_digest_json(
         )
 
     available = limit - len(base_json)
-    if available <= 0 or not any(raw_lists[s][f] for s in _DIGEST_TOP_SOURCES for f in ordered_fields[s]):
+    if available <= 0 or not any(ordered_fields.values()):
         return base_json
 
     pending_cache: dict[tuple[str, str], tuple[Any, int]] = {}
 
     def _try_add_next(src_name: str, fname: str, budget_left: int) -> int:
         raw_items = raw_lists[src_name][fname]
-        idx = kept_counts[src_name][fname]
+        dest = packed[src_name][fname]
+        idx = len(dest)
         if idx >= len(raw_items):
             return -1
         key = (src_name, fname)
         cand = pending_cache.get(key)
         if cand is None:
-            bounded = _bound_digest_value(raw_items[idx], max_str=str_cap_by_source.get(src_name, 180))
+            bounded = _bound_digest_value(raw_items[idx], max_str=_DIGEST_STR_CAP_BY_SOURCE.get(src_name, 180))
             cand = (bounded, len(_dumps_compact(bounded)))
             pending_cache[key] = cand
         bounded, item_len = cand
         cost = item_len if idx == 0 else (item_len + 1)
         if cost > budget_left:
             return -1
-        packed[src_name][fname].append(bounded)
-        kept_counts[src_name][fname] = idx + 1
+        dest.append(bounded)
         pending_cache.pop(key, None)
         return cost
+
+    def _fill_source(src_name: str, budget: int, *, first_only: bool = False, only_empty: bool = False) -> tuple[int, bool]:
+        changed = False
+        for fname in ordered_fields[src_name]:
+            if budget <= 0:
+                break
+            if only_empty and packed[src_name][fname]:
+                continue
+            while budget > 0:
+                cost = _try_add_next(src_name, fname, budget)
+                if cost < 0:
+                    break
+                budget -= cost
+                changed = True
+                if first_only:
+                    break
+        return budget, changed
 
     # Phase 1: Guaranteed minimum budget floor per source (1st representative item, then priority fill)
     for src_name, share, _cap in _DIGEST_SOURCE_PRIORITY:
         src_budget = int(available * share)
         if src_budget <= 0 or not ordered_fields[src_name]:
             continue
-        changed = False
-        for fname in ordered_fields[src_name]:
-            cost = _try_add_next(src_name, fname, src_budget)
-            if cost >= 0:
-                src_budget -= cost
-                changed = True
-        for fname in ordered_fields[src_name]:
-            while src_budget > 0:
-                cost = _try_add_next(src_name, fname, src_budget)
-                if cost < 0:
-                    break
-                src_budget -= cost
-                changed = True
-        if changed:
+        src_budget, c1 = _fill_source(src_name, src_budget, first_only=True)
+        src_budget, c2 = _fill_source(src_name, src_budget)
+        if c1 or c2:
             _sync_omitted(src_name)
 
     # Phase 2: Reallocate unused capacity (empty-source floors + freed omitted_by_field bytes) by priority
     surplus = max(0, limit - len(_dumps_compact(packed)))
     if surplus > 0:
-        for only_unrepresented in (True, False):
+        for only_empty in (True, False):
             for src_name, _share, _cap in _DIGEST_SOURCE_PRIORITY:
                 if surplus <= 0:
                     break
-                changed = False
-                for fname in ordered_fields[src_name]:
-                    if only_unrepresented:
-                        if kept_counts[src_name][fname] == 0:
-                            cost = _try_add_next(src_name, fname, surplus)
-                            if cost >= 0:
-                                surplus -= cost
-                                changed = True
-                    else:
-                        while surplus > 0:
-                            cost = _try_add_next(src_name, fname, surplus)
-                            if cost < 0:
-                                break
-                            surplus -= cost
-                            changed = True
+                if not ordered_fields[src_name]:
+                    continue
+                surplus, changed = _fill_source(src_name, surplus, first_only=only_empty, only_empty=only_empty)
                 if changed:
                     _sync_omitted(src_name)
 
@@ -385,9 +373,9 @@ def _pack_self_audit_digest_json(
     if len(result) > limit:
         for src_name, _share, _cap in reversed(_DIGEST_SOURCE_PRIORITY):
             for fname in reversed(ordered_fields[src_name]):
-                while kept_counts[src_name][fname] > 0 and len(result) > limit:
-                    packed[src_name][fname].pop()
-                    kept_counts[src_name][fname] -= 1
+                dest = packed[src_name][fname]
+                while dest and len(result) > limit:
+                    dest.pop()
                     _sync_omitted(src_name)
                     result = _dumps_compact(packed)
                 if len(result) <= limit:
@@ -453,15 +441,18 @@ def _extract_json_block(text: str) -> dict[str, Any]:
 
 def filter_existing_factory_paths(
     sf_root: Path,
-    candidates: list[str],
+    candidates: Iterable[str] | None,
     *,
     allow_standards: bool = False,
+    limit: int | None = None,
 ) -> list[str]:
     """Return deduplicated relative paths that exist inside SoftwareFactory core (never projects/archive/tests/secrets)."""
+    if limit is not None and limit <= 0:
+        return []
     root = Path(sf_root).resolve()
     out: list[str] = []
     seen: set[str] = set()
-    for raw in candidates or []:
+    for raw in candidates or ():
         rel = str(raw or "").strip().lstrip("./").replace("\\", "/")
         if not rel or rel in seen or ".." in rel.split("/"):
             continue
@@ -482,6 +473,8 @@ def filter_existing_factory_paths(
             continue
         seen.add(rel)
         out.append(rel)
+        if limit is not None and len(out) >= limit:
+            break
     return out
 
 
@@ -644,8 +637,7 @@ def collect_factory_self_signals(
             ).fetchall()
             for pr in plan_rows:
                 txt = str(pr["content"] or "")
-                for fm in _FACTORY_FILE_REF_RE.findall(txt):
-                    mentioned_files.append(fm)
+                mentioned_files.extend(m.group(1) for m in _FACTORY_FILE_REF_RE.finditer(txt))
                 sessions_info["final_consensus_plans"].append({
                     "conversation_id": pr["conversation_id"],
                     "title": str(pr["title"] or "")[:140],
@@ -678,8 +670,7 @@ def collect_factory_self_signals(
                 if len(body) > 3000 and "Final Consensus Plan" in body:
                     continue
                 if _HUMAN_SIGNAL_RE.search(body):
-                    for fm in _FACTORY_FILE_REF_RE.findall(body):
-                        mentioned_files.append(fm)
+                    mentioned_files.extend(m.group(1) for m in _FACTORY_FILE_REF_RE.finditer(body))
                     sessions_info["human_friction_messages"].append({
                         "conversation_id": hr["conversation_id"],
                         "project_slug": str(hr["project_slug"] or "factory"),
@@ -858,14 +849,14 @@ def collect_factory_self_signals(
             noisy: list[dict[str, Any]] = []
             for fr in f_rows:
                 cat_counts[str(fr["category"] or "unknown")] += 1
-                if int(fr["occurrence_count"] or 0) >= 5:
+                if len(noisy) < 10 and int(fr["occurrence_count"] or 0) >= 5:
                     noisy.append({
                         "project_slug": str(fr["project_slug"] or ""),
                         "feature_id": str(fr["feature_id"] or ""),
                         "category": str(fr["category"] or ""),
                         "occurrence_count": int(fr["occurrence_count"] or 0),
                     })
-            errors_info["noisy_findings"] = noisy[:10]
+            errors_info["noisy_findings"] = noisy
             errors_info["findings_by_category"] = [
                 {"category": cat, "count": cnt} for cat, cnt in cat_counts.most_common(8)
             ]
@@ -936,15 +927,20 @@ def collect_factory_self_signals(
                 elif st in ("discarded", "failed") and "immutable" in summ.lower():
                     failure_buckets["immutable_harness_violation"] += 1
                 # Collect concrete recurring critic required_fixes from debate transcripts
-                for turn in (cv.get("debate_transcript") or []):
-                    if not isinstance(turn, dict) or turn.get("phase") != "council_review":
-                        continue
-                    for vt in (turn.get("votes") or []):
-                        if isinstance(vt, dict) and vt.get("external_cli_reviewed"):
-                            for fx in (vt.get("required_fixes") or [])[:2]:
-                                fxs = re.sub(r"\s+", " ", str(fx or "").strip())[:140]
-                                if len(fxs) >= 12 and fxs not in fix_samples and len(fix_samples) < 8:
-                                    fix_samples.append(fxs)
+                if len(fix_samples) < 8:
+                    for fx in (
+                        fx
+                        for turn in (cv.get("debate_transcript") or ())
+                        if isinstance(turn, dict) and turn.get("phase") == "council_review"
+                        for vt in (turn.get("votes") or ())
+                        if isinstance(vt, dict) and vt.get("external_cli_reviewed")
+                        for fx in (vt.get("required_fixes") or ())[:2]
+                    ):
+                        fxs = re.sub(r"\s+", " ", str(fx or "").strip())[:140]
+                        if len(fxs) >= 12 and fxs not in fix_samples:
+                            fix_samples.append(fxs)
+                            if len(fix_samples) >= 8:
+                                break
                 low_s = summ.lower()
                 if "worktree" in low_s and ("không tồn tại" in low_s or "vắng mặt" in low_s or "gitignore" in low_s):
                     kaizen_health["missing_worktree_path_count"] += 1
@@ -1070,7 +1066,7 @@ def collect_factory_self_signals(
     except Exception:
         pass
 
-    sessions_info["mentioned_factory_files"] = filter_existing_factory_paths(root, mentioned_files)[:12]
+    sessions_info["mentioned_factory_files"] = filter_existing_factory_paths(root, mentioned_files, limit=12)
 
     chat_job_counts = sessions_info["chat_jobs_sample_counts"]
     wi_counts = sessions_info["work_items_sample_counts"]
@@ -1137,25 +1133,20 @@ def synthesize_factory_opportunities(
         fp_key: str,
         priority_boost: float = 1.6,
     ) -> None:
-        valid_paths = filter_existing_factory_paths(root, candidate_paths)
+        valid_paths = filter_existing_factory_paths(root, candidate_paths, limit=8)
         if not valid_paths:
             return
-        playbook_by_axis = {
-            "space": "subtractive-code-surgeon",
-            "time": "turbo-speed-optimizer",
-            "energy": "energy-architecture-hardener",
-        }
         tok_k = max(1.0, estimated_tokens / 1000.0)
         axis_w = max(0.1, float(w.get(axis, 1.0)))
         roi = round(((expected_gain_pct * axis_w) / tok_k) * priority_boost, 3)
         opportunities.append({
             "project_slug": "factory",
             "axis": axis,
-            "playbook_key": playbook_by_axis.get(axis, "energy-architecture-hardener"),
+            "playbook_key": _PLAYBOOK_BY_AXIS.get(axis, "energy-architecture-hardener"),
             "category": category,
             "title": title[:180],
             "description": description[:600],
-            "target_paths": valid_paths[:8],
+            "target_paths": valid_paths,
             "evidence": {
                 **evidence,
                 "opportunity_mode": "reliability_upgrade",
@@ -1272,7 +1263,9 @@ def synthesize_factory_opportunities(
     # ── 3. Recurring CLI / Runs / Chat-Job Operational Error Hardening ────────
     failed_runs = int(errs.get("failed_runs_total") or 0)
     failed_jobs = sess.get("failed_or_interrupted_chat_jobs") or []
-    real_failed_jobs = [j for j in failed_jobs if j.get("status") in ("failed", "interrupted")]
+    real_failed_jobs = list(
+        islice((j for j in failed_jobs if j.get("status") in ("failed", "interrupted")), 5)
+    )
     if failed_runs >= 2 or len(real_failed_jobs) >= 2:
         top_fams = errs.get("failed_runs_by_family") or []
         fam_label = ", ".join(f"{x['family']}({x['count']}x)" for x in top_fams[:3]) or "chat_job_failures"
@@ -1295,7 +1288,7 @@ def synthesize_factory_opportunities(
             evidence={
                 "failed_runs_total": failed_runs,
                 "failed_runs_by_family": top_fams[:5],
-                "failed_chat_jobs": real_failed_jobs[:5],
+                "failed_chat_jobs": real_failed_jobs,
             },
             expected_gain_pct=22.0,
             estimated_tokens=15000,
@@ -1309,14 +1302,14 @@ def synthesize_factory_opportunities(
     rej_branches = fb.get("rejected_kaizen_branches") or []
     mission_dirs = fb.get("mission_directives_and_reopens") or []
     if plans or rej_branches or mission_dirs or len(friction) >= 2:
-        mentioned = list(sess.get("mentioned_factory_files") or [])
-        fallback_targets = [
+        mentioned = sess.get("mentioned_factory_files") or []
+        fallback_targets = (
             "dashboard/control_plane/resource_governor.py",
             "dashboard/control_plane/context_compiler.py",
             "dashboard/control_plane/autonomous_director.py",
             "dashboard/control_plane/db.py",
-        ]
-        merged_targets = mentioned[:4] + [p for p in fallback_targets if p not in mentioned]
+        )
+        merged_targets = [*mentioned[:4], *(p for p in fallback_targets if p not in mentioned)]
         lead_plan_title = plans[0]["title"] if plans else (
             friction[0]["snippet"][:80] if friction else "Human feedback & session signals"
         )
@@ -1429,6 +1422,8 @@ def _append_self_audit_log(
 
 
 def _list_core_factory_modules(sf_root: Path, limit: int = 35) -> list[str]:
+    if limit <= 0:
+        return []
     root = Path(sf_root).resolve()
     candidates: list[str] = []
     for sub in ("dashboard/control_plane", "dashboard/routes", "dashboard", "scripts"):
@@ -1436,17 +1431,15 @@ def _list_core_factory_modules(sf_root: Path, limit: int = 35) -> list[str]:
         if not d.is_dir():
             continue
         for fp in sorted(d.iterdir()):
-            if not fp.is_file():
-                continue
-            if fp.suffix not in (".py", ".js", ".sh"):
+            if not fp.is_file() or fp.suffix not in (".py", ".js", ".sh"):
                 continue
             rel = fp.relative_to(root).as_posix()
-            if rel.startswith("scripts/test_"):
-                continue
-            if is_sensitive_path(rel):
+            if rel.startswith("scripts/test_") or is_sensitive_path(rel):
                 continue
             candidates.append(rel)
-    return candidates[:limit]
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
 
 
 def run_factory_multi_agent_self_audit(
@@ -1621,11 +1614,6 @@ def run_factory_multi_agent_self_audit(
 
     raw_props = final_parsed.get("proposals") if isinstance(final_parsed.get("proposals"), list) else []
     w = {"space": 1.0, "time": 1.1, "energy": 1.2, **(axes_weights or {})}
-    playbook_by_axis = {
-        "space": "subtractive-code-surgeon",
-        "time": "turbo-speed-optimizer",
-        "energy": "energy-architecture-hardener",
-    }
 
     opportunities: list[dict[str, Any]] = []
     for prop in raw_props[:6]:
@@ -1635,12 +1623,15 @@ def run_factory_multi_agent_self_audit(
         if len(title) < 10:
             continue
         axis = str(prop.get("axis") or "energy").strip().lower()
-        if axis not in playbook_by_axis:
+        if axis not in _PLAYBOOK_BY_AXIS:
             axis = "energy"
         cat = str(prop.get("category") or "factory_director_self_audit").strip().lower()
         if cat not in FACTORY_SELF_OPT_CATEGORIES:
             cat = "factory_director_self_audit"
-        tpaths = filter_existing_factory_paths(root, list(prop.get("target_paths") or []))
+        raw_tp = prop.get("target_paths")
+        tpaths = filter_existing_factory_paths(
+            root, raw_tp if isinstance(raw_tp, (list, tuple)) else (), limit=8
+        )
         if not tpaths:
             continue
         prio = str(prop.get("priority") or "P1").strip().upper()
@@ -1651,11 +1642,11 @@ def run_factory_multi_agent_self_audit(
         opportunities.append({
             "project_slug": "factory",
             "axis": axis,
-            "playbook_key": playbook_by_axis[axis],
+            "playbook_key": _PLAYBOOK_BY_AXIS[axis],
             "category": cat,
             "title": f"[Self-Audit {prio}] {title}"[:180],
             "description": str(prop.get("description") or prop.get("rationale") or "")[:600],
-            "target_paths": tpaths[:8],
+            "target_paths": tpaths,
             "evidence": {
                 "opportunity_mode": "reliability_upgrade",
                 "signal_source": "multi_agent_self_audit",
