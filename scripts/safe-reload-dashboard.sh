@@ -108,27 +108,66 @@ PY
     echo "🚦 Đã báo tín hiệu hẹn Deploy tới toàn bộ các bên (Kaizen / Missions / Chat / Scout) — đợi hoàn thành các lượt đang chạy..."
   fi
   START_TS=$(date +%s)
+  IDLE_STREAK=0
+  FACTORY_DB="${SF_FACTORY_DB:-/Volumes/WD_BLACK/System/SoftwareFactory/factory.db}"
   while true; do
     BUSY=""
     for pid in $OLD_PIDS; do
-      CHILDREN=$(pgrep -P "$pid" -l 2>/dev/null | grep -Ei "agy|codex|claude|next|playwright|node" || true)
+      CHILDREN=$(pgrep -P "$pid" -l 2>/dev/null | grep -Ei "agy|codex|claude|next|playwright|node|git|pytest" || true)
       if [[ -n "$CHILDREN" ]]; then
-        BUSY="$CHILDREN"
+        BUSY="child_procs: $(echo "$CHILDREN" | tr '\n' '; ')"
         break
       fi
     done
+    if [[ -z "$BUSY" && -f "$FACTORY_DB" ]]; then
+      DB_BUSY=$(python3 - "$FACTORY_DB" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+from datetime import datetime, timezone
+p = sys.argv[1]
+try:
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2.0)
+    parts = []
+    kc = conn.execute("SELECT COUNT(*) FROM kaizen_cycles WHERE status = 'running'").fetchone()[0]
+    if kc > 0:
+        parts.append(f"kaizen_cycles={kc}")
+    cj = conn.execute("SELECT COUNT(*) FROM chat_jobs WHERE status = 'running'").fetchone()[0]
+    if cj > 0:
+        parts.append(f"chat_jobs={cj}")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    try:
+        el = conn.execute("SELECT COUNT(*) FROM execution_leases WHERE expires_at > ?", (now,)).fetchone()[0]
+        if el > 0:
+            parts.append(f"execution_leases={el}")
+    except Exception:
+        pass
+    if parts:
+        print(", ".join(parts))
+except Exception:
+    pass
+PY
+)
+      if [[ -n "$DB_BUSY" ]]; then
+        BUSY="db_active: $DB_BUSY"
+      fi
+    fi
     if [[ -z "$BUSY" ]]; then
-      break
+      IDLE_STREAK=$((IDLE_STREAK + 1))
+      # Require 2 consecutive idle checks (2s) so Builder->Critic transitions never race a reload
+      if [[ "$IDLE_STREAK" -ge 2 ]]; then
+        break
+      fi
+    else
+      IDLE_STREAK=0
     fi
     NOW_TS=$(date +%s)
     ELAPSED=$((NOW_TS - START_TS))
     if [[ "$ELAPSED" -ge "$MAX_WAIT" ]]; then
-      echo "⚠️ Timeout (${MAX_WAIT}s) waiting for active child jobs to finish. Re-run with --force to reload immediately." >&2
+      echo "⚠️ Timeout (${MAX_WAIT}s) waiting for active jobs to finish. Re-run with --force to reload immediately." >&2
       echo "$BUSY" >&2
       exit 2
     fi
-    if (( ELAPSED % 10 == 0 )); then
-      echo "⏳ Đang chờ các vòng đang chạy chốt xong trước khi cùng Deploy (${ELAPSED}s/${MAX_WAIT}s)..."
+    if (( ELAPSED % 15 == 0 )); then
+      echo "⏳ Đang chờ các vòng đang chạy chốt xong trước khi cùng Deploy (${ELAPSED}s/${MAX_WAIT}s) [${BUSY}]..."
     fi
     sleep 1
   done
