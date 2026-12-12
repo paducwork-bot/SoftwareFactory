@@ -1,0 +1,9 @@
+{
+  "id": "edge-service",
+  "name": "Edge Service (Cloudflare Workers + Hono)",
+  "tier": "phase-1",
+  "runtime": "edge",
+  "description": "Lightweight APIs, webhooks, Telegram bots, and scheduled edge workers",
+  "tech": ["cloudflare-workers", "hono", "typescript", "vitest"],
+  "patterns": ["cloudflare-worker", "telegram-bot", "deploy-pipeline"]
+}

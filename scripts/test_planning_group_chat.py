@@ -41,11 +41,14 @@ from control_plane.context_compiler import ContextCompiler  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
 from control_plane.governance_store import GovernanceStore  # noqa: E402
 from control_plane.planning_chat import (  # noqa: E402
+    REVIEW_VERDICT_NEEDS_FIX,
+    REVIEW_VERDICT_PASS,
     VERDICT_AGREE,
     VERDICT_NEED_USER_INPUT,
     VERDICT_REVISE,
     normalize_planning_config,
     parse_agent_verdict,
+    parse_review_verdict,
 )
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 
@@ -459,6 +462,323 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
         assert det is not None
         self.assertEqual(len(det["messages"]), 7)
         cp.shutdown()
+
+    def test_07_auto_execute_config_and_review_verdict_parser(self) -> None:
+        caps = self.db.list_adapter_capabilities()
+
+        # Default executor picks Pragmatist when present
+        norm = normalize_planning_config(
+            self._three_agent_config(auto_execute=True, max_review_cycles=4),
+            verified_adapters=caps,
+        )
+        self.assertTrue(norm["auto_execute"])
+        self.assertEqual(norm["executor"]["participant_id"], "agent_3")
+        self.assertEqual(norm["executor"]["name"], "Pragmatist")
+        self.assertEqual(norm["executor_permission_mode"], "turbo")
+        self.assertEqual(norm["max_review_cycles"], 4)
+
+        # Custom verified executor allowed; unverified rejected when auto_execute=True
+        norm_custom = normalize_planning_config(
+            self._three_agent_config(
+                auto_execute=True,
+                executor={"participant_id": "", "adapter_id": "agy_local", "model": "gemini-4-neon-xhigh", "name": "TurboWorker"},
+                max_review_cycles=99,
+            ),
+            verified_adapters=caps,
+        )
+        self.assertEqual(norm_custom["executor"]["participant_id"], "")
+        self.assertEqual(norm_custom["executor"]["adapter_id"], "agy_local")
+        self.assertEqual(norm_custom["max_review_cycles"], 5)  # clamped to MAX_REVIEW_CYCLES_CAP
+
+        with self.assertRaises(ValueError):
+            normalize_planning_config(
+                self._three_agent_config(
+                    auto_execute=True,
+                    executor={"participant_id": "", "adapter_id": "ollama_local", "model": "qwen"},
+                ),
+                verified_adapters=caps,
+            )
+
+        # Review verdict parser: strips tag and fails closed to NEEDS_FIX if missing
+        rv1, rt1 = parse_review_verdict("Mọi thứ đạt 100%.\n\n[REVIEW_VERDICT: PASS]")
+        self.assertEqual(rv1, REVIEW_VERDICT_PASS)
+        self.assertEqual(rt1, "Mọi thứ đạt 100%.")
+
+        rv2, rt2 = parse_review_verdict("Thiếu test case.\n**[REVIEW_VERDICT: NEEDS_FIX]**")
+        self.assertEqual(rv2, REVIEW_VERDICT_NEEDS_FIX)
+        self.assertEqual(rt2, "Thiếu test case.")
+
+        rv3, rt3 = parse_review_verdict("Nhận xét chưa có tag verdict rõ ràng.")
+        self.assertEqual(rv3, REVIEW_VERDICT_NEEDS_FIX)
+        self.assertEqual(rt3, "Nhận xét chưa có tag verdict rõ ràng.")
+
+    def test_08_auto_execute_full_permissions_then_critic_passes_100_percent(self) -> None:
+        # Pre-existing unrelated dirty file in workspace (must NOT be misattributed to execution!)
+        (self.proj_dir / "preexisting_dirty.txt").write_text("unrelated\n", encoding="utf-8")
+
+        conv = self.chat.create_conversation(project_id="proj_alpha", session_mode="planning")
+        calls: list[dict] = []
+
+        def responder(ctx: dict) -> dict:
+            calls.append(ctx)
+            phase = ctx["phase"]
+            if phase == "opening":
+                return {"ok": True, "reply": "Architect: Create feature_x.py.\n[VERDICT: REVISE]", "model": ctx["model"]}
+            if phase == "debate":
+                return {"ok": True, "reply": f"{ctx['participant']['name']}: Agree 100%.\n[VERDICT: AGREE]", "model": ctx["model"]}
+            if phase == "synthesis":
+                return {"ok": True, "reply": "## Final Consensus Plan\n1. Create `feature_x.py`", "model": ctx["model"]}
+            if phase == "execution":
+                # Verify full permissions (Turbo, non-readonly) and create the planned file
+                self.assertFalse(ctx["readonly"])
+                self.assertEqual(ctx["execution_mode"], "turbo")
+                (self.proj_dir / "feature_x.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+                return {
+                    "ok": True,
+                    "reply": "Implemented `feature_x.py` and verified tests pass.",
+                    "model": ctx["model"],
+                    "session_id": "real-exec-sid-100",
+                }
+            if phase == "exec_review":
+                self.assertTrue(ctx["readonly"])
+                self.assertEqual(ctx["execution_mode"], "review")
+                # Workspace evidence must isolate `feature_x.py` and warn about pre-existing dirty file
+                self.assertIn("feature_x.py", ctx["prompt"])
+                self.assertIn("không liên quan", ctx["prompt"])
+                return {
+                    "ok": True,
+                    "reply": f"{ctx['participant']['name']}: Verified `feature_x.py` — 100% OK.\n[REVIEW_VERDICT: PASS]",
+                    "model": ctx["model"],
+                }
+            raise AssertionError(f"Unexpected phase: {phase}")
+
+        cfg = self._three_agent_config(auto_execute=True, max_review_cycles=3)
+        res = self.chat.send_planning_message(
+            conversation_id=conv["id"],
+            content="Tạo module feature_x.py",
+            planning_config=cfg,
+            agent_responder=responder,
+        )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["outcome"], "executed_verified")
+        self.assertTrue(res["verified_ok"])
+        self.assertEqual(res["execution_cycles"], 1)
+        self.assertIsNotNone(res["exec_report_message"])
+        self.assertTrue(res["exec_report_message"]["metadata"]["verified_ok"])
+        self.assertIn("feature_x.py", res["execution_summary"]["changed_files"])
+        self.assertNotIn("preexisting_dirty.txt", res["execution_summary"]["changed_files"])
+
+        # Exact post-synthesis sequence: Pragmatist (execution) -> Critic (exec_review) -> Architect (exec_review)
+        post_synth = [(c["phase"], c["participant"]["id"], c["readonly"], c["execution_mode"]) for c in calls if c["phase"] in ("execution", "exec_review")]
+        self.assertEqual(
+            post_synth,
+            [
+                ("execution", "agent_3", False, "turbo"),
+                ("exec_review", "agent_2", True, "review"),
+                ("exec_review", "agent_1", True, "review"),
+            ],
+        )
+
+    def test_09_critic_needs_fix_loops_back_to_executor_until_100_percent_ok(self) -> None:
+        conv = self.chat.create_conversation(project_id="proj_alpha", session_mode="planning")
+        calls: list[dict] = []
+        exec_attempts = 0
+
+        def responder(ctx: dict) -> dict:
+            nonlocal exec_attempts
+            calls.append(ctx)
+            phase = ctx["phase"]
+            rnd = ctx["round"]
+            pid = ctx["participant"]["id"]
+            if phase == "opening":
+                return {"ok": True, "reply": "Opening plan.\n[VERDICT: REVISE]", "model": ctx["model"]}
+            if phase == "debate":
+                return {"ok": True, "reply": "Agree.\n[VERDICT: AGREE]", "model": ctx["model"]}
+            if phase == "synthesis":
+                return {"ok": True, "reply": "## Final Plan\nAdd edge-case guard.", "model": ctx["model"]}
+            if phase == "execution":
+                exec_attempts += 1
+                if exec_attempts == 1:
+                    self.assertEqual(ctx["session_id"], "")
+                    return {"ok": True, "reply": "Draft v1 done.", "model": ctx["model"], "session_id": "real-exec-warm-1"}
+                # Cycle 2 MUST resume warm executor session and receive Critic's exact defect
+                self.assertEqual(ctx["session_id"], "real-exec-warm-1")
+                self.assertIn("MISSING_NULL_CHECK", ctx["prompt"])
+                return {"ok": True, "reply": "Fixed MISSING_NULL_CHECK and all tests pass.", "model": ctx["model"], "session_id": "real-exec-warm-1"}
+            if phase == "exec_review":
+                # Reviewers ALWAYS start fresh (session_id == "") to audit actual current files
+                self.assertEqual(ctx["session_id"], "")
+                if rnd == 1 and pid == "agent_2":
+                    return {"ok": True, "reply": "Found bug: MISSING_NULL_CHECK in handler.\n[REVIEW_VERDICT: NEEDS_FIX]", "model": ctx["model"]}
+                return {"ok": True, "reply": "All defects resolved — 100% OK.\n[REVIEW_VERDICT: PASS]", "model": ctx["model"]}
+            raise AssertionError(f"Unexpected phase: {phase}")
+
+        res = self.chat.send_planning_message(
+            conversation_id=conv["id"],
+            content="Hardening handler",
+            planning_config=self._three_agent_config(auto_execute=True, max_review_cycles=3),
+            agent_responder=responder,
+        )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["outcome"], "executed_verified")
+        self.assertTrue(res["verified_ok"])
+        self.assertEqual(res["execution_cycles"], 2)
+        self.assertEqual(exec_attempts, 2)
+
+        # Cycle 1 short-circuited after Critic NEEDS_FIX (Architect did NOT waste a turn in Cycle 1!)
+        post_synth = [(c["round"], c["phase"], c["participant"]["id"]) for c in calls if c["phase"] in ("execution", "exec_review")]
+        self.assertEqual(
+            post_synth,
+            [
+                (1, "execution", "agent_3"),
+                (1, "exec_review", "agent_2"),
+                (2, "execution", "agent_3"),
+                (2, "exec_review", "agent_2"),
+                (2, "exec_review", "agent_1"),
+            ],
+        )
+
+    def test_10_guards_no_auto_exec_without_100_consensus_and_max_cycle_cap(self) -> None:
+        # Part A: 1 of 3 agents fails during debate -> NOT 100% unanimous -> MUST NOT auto-execute!
+        conv1 = self.chat.create_conversation(project_id="proj_alpha", session_mode="planning")
+        saw_exec_a = False
+
+        def partial_fail_responder(ctx: dict) -> dict:
+            nonlocal saw_exec_a
+            if ctx["phase"] == "execution":
+                saw_exec_a = True
+            if ctx["participant"]["id"] == "agent_2":
+                return {"ok": False, "error": "CLI timeout", "reply": "timeout", "model": ctx["model"]}
+            if ctx["phase"] == "opening":
+                return {"ok": True, "reply": "Plan.\n[VERDICT: REVISE]", "model": ctx["model"]}
+            if ctx["phase"] == "debate":
+                return {"ok": True, "reply": "Agree.\n[VERDICT: AGREE]", "model": ctx["model"]}
+            return {"ok": True, "reply": "## Plan", "model": ctx["model"]}
+
+        res1 = self.chat.send_planning_message(
+            conversation_id=conv1["id"],
+            content="Partial failure guard",
+            planning_config=self._three_agent_config(auto_execute=True),
+            agent_responder=partial_fail_responder,
+        )
+        self.assertFalse(saw_exec_a)
+        self.assertFalse(res1["execution_summary"]["ran"])
+        self.assertTrue(res1["execution_summary"]["skipped_reason"])
+
+        # Part B: Stubborn Critic hits max_review_cycles=2 -> cleanly stops & posts warning report
+        conv2 = self.chat.create_conversation(project_id="proj_alpha", session_mode="planning")
+        exec_count_b = 0
+
+        def stubborn_critic(ctx: dict) -> dict:
+            nonlocal exec_count_b
+            phase = ctx["phase"]
+            if phase == "opening":
+                return {"ok": True, "reply": "Plan.\n[VERDICT: REVISE]", "model": ctx["model"]}
+            if phase == "debate":
+                return {"ok": True, "reply": "Agree.\n[VERDICT: AGREE]", "model": ctx["model"]}
+            if phase == "synthesis":
+                return {"ok": True, "reply": "## Final Plan", "model": ctx["model"]}
+            if phase == "execution":
+                exec_count_b += 1
+                return {"ok": True, "reply": f"Exec attempt {exec_count_b}", "model": ctx["model"]}
+            return {"ok": True, "reply": "Still missing benchmark.\n[REVIEW_VERDICT: NEEDS_FIX]", "model": ctx["model"]}
+
+        res2 = self.chat.send_planning_message(
+            conversation_id=conv2["id"],
+            content="Cap test",
+            planning_config=self._three_agent_config(
+                auto_execute=True,
+                max_review_cycles=2,
+                executor={"participant_id": "", "adapter_id": "codex_local", "model": "gpt-6.3-astra", "name": "CustomExec"},
+            ),
+            agent_responder=stubborn_critic,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["outcome"], "executed_needs_fix")
+        self.assertFalse(res2["verified_ok"])
+        self.assertEqual(res2["execution_cycles"], 2)
+        self.assertEqual(exec_count_b, 2)
+        self.assertEqual(res2["execution_summary"]["executor"]["name"], "CustomExec")
+        self.assertIsNotNone(res2["exec_report_message"])
+        self.assertIn("Still missing benchmark", res2["exec_report_message"]["metadata"]["remaining_feedback"])
+
+    def test_11_server_planning_responder_enforces_turbo_and_readonly_modes(self) -> None:
+        from unittest import mock
+
+        cp = ControlPlaneRuntime(sf_root=SF_ROOT, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        try:
+            conv = cp.chat.create_conversation(project_id="proj_alpha", session_mode="planning")
+            recorded_bodies: list[dict] = []
+
+            def fake_execute_prompt(body: dict, **_kw) -> dict:
+                recorded_bodies.append(dict(body))
+                prompt = str(body.get("prompt") or "")
+                if "Opening Proposal" in prompt:
+                    return {"ok": True, "reply": "Plan A.\n[VERDICT: REVISE]", "model": body.get("model") or "m", "session_id": "sid-p1"}
+                if "Sequential Critique" in prompt or "Ý kiến mới từ đồng đội" in prompt:
+                    return {"ok": True, "reply": "Agree 100%.\n[VERDICT: AGREE]", "model": body.get("model") or "m", "session_id": "sid-p2"}
+                if "Final Consensus Plan" in prompt and "Execution Instructions" not in prompt and "Your Audit Task" not in prompt:
+                    return {"ok": True, "reply": "## Final Plan\nDo X.", "model": body.get("model") or "m", "session_id": "sid-p1"}
+                if "Execution Instructions" in prompt:
+                    return {"ok": True, "reply": "Executed X cleanly.", "model": body.get("model") or "m", "session_id": "sid-exec-1"}
+                return {"ok": True, "reply": "Verified X 100% OK.\n[REVIEW_VERDICT: PASS]", "model": body.get("model") or "m", "session_id": "sid-rev-1"}
+
+            with mock.patch.object(dashboard_server.cli_adapters, "execute_prompt", side_effect=fake_execute_prompt):
+                res = cp.chat.send_planning_message(
+                    conversation_id=conv["id"],
+                    content="Implement X",
+                    planning_config=self._three_agent_config(auto_execute=True, max_review_cycles=2),
+                    agent_responder=dashboard_server._make_planning_agent_responder(cp=cp),
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["outcome"], "executed_verified")
+            self.assertTrue(res["verified_ok"])
+
+            exec_bodies = [b for b in recorded_bodies if not b.get("readonly")]
+            ro_bodies = [b for b in recorded_bodies if b.get("readonly")]
+            self.assertEqual(len(exec_bodies), 1)
+            self.assertEqual(exec_bodies[0]["execution_mode"], "turbo")
+            self.assertIn(":exec:", exec_bodies[0]["conversation_id"])
+            self.assertGreaterEqual(len(ro_bodies), 6)  # 3 debate + 1 synth + 2 reviews
+            for b in ro_bodies:
+                self.assertEqual(b["execution_mode"], "review")
+
+            # Verify _apply_planning_event_locked forwards tool_event & clears on agent_start
+            job_stub = {
+                "job_id": "j1",
+                "status": "running",
+                "planning_phase": "execution",
+                "planning_round": 1,
+                "planning_total_rounds": 3,
+                "participants_status": [],
+                "messages_posted": 0,
+                "stage": "",
+                "steps": 0,
+                "tool_events": [],
+                "events": [],
+                "event_seq": 0,
+                "cond": threading.Condition(dashboard_server._CHAT_JOBS_LOCK),
+            }
+            with dashboard_server._CHAT_JOBS_LOCK:
+                dashboard_server._apply_planning_event_locked(
+                    job_stub,
+                    {"event": "agent_progress", "phase": "execution", "tool_event": {"id": "t1", "label": "Run pytest", "state": "running"}},
+                    emit_sse=True,
+                )
+                self.assertEqual(len(job_stub["tool_events"]), 1)
+                self.assertEqual(job_stub["events"][-1]["data"]["tool_event"]["label"], "Run pytest")
+                dashboard_server._apply_planning_event_locked(
+                    job_stub,
+                    {"event": "agent_start", "phase": "exec_review", "stage": "Reviewing..."},
+                    emit_sse=True,
+                )
+                self.assertEqual(job_stub["tool_events"], [])
+                self.assertTrue(job_stub["events"][-1]["data"]["reset_tools"])
+        finally:
+            cp.shutdown()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/chrome_profiles.py and shared/libs/chrome-manager/chrome_session.py."""
+
+from __future__ import annotations
+
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+SF_ROOT = SCRIPTS_DIR.parent
+CHROME_MGR_DIR = SF_ROOT / "shared/libs/chrome-manager"
+for p in (SCRIPTS_DIR, CHROME_MGR_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import chrome_profiles as cp  # noqa: E402
+import chrome_session as cs  # noqa: E402
+
+
+def _make_factory(root: Path, yaml_extra: str = "") -> None:
+    (root / "shared/chrome-profiles").mkdir(parents=True, exist_ok=True)
+    (root / "projects/learning/language-extension").mkdir(parents=True, exist_ok=True)
+    (root / "projects/automation/feedcontrolbot/app/feedcrawler-runner").mkdir(parents=True, exist_ok=True)
+    (root / "factory.yaml").write_text(
+        "factory:\n"
+        '  name: "SoftwareFactory"\n'
+        "\n"
+        "projects:\n"
+        "  feedcontrolbot:\n"
+        "    category: automation\n"
+        "    status: active\n"
+        "    path: projects/automation/feedcontrolbot\n"
+        "  language-extension:\n"
+        "    category: learning\n"
+        "    status: active\n"
+        "    path: projects/learning/language-extension\n"
+        "  agent-scroll:\n"
+        "    category: automation\n"
+        "    status: paused\n"
+        "    path: projects/automation/agent-scroll\n"
+        "\n"
+        "shared:\n"
+        "  chrome_profiles:\n"
+        "    path: shared/chrome-profiles\n"
+        '    policy: "centralized_only"\n'
+        '    default_profile: "shared"\n'
+        "    project_routes:\n"
+        "      feedcontrolbot: feedcontrolbot\n"
+        "      language-extension: language-extension\n"
+        "      agent-scroll: shared\n"
+        "    lifecycle_policy:\n"
+        '      keychain_mode: "mock"\n'
+        '      profile_directory: "Default"\n'
+        "      cookie_flush_settle_seconds: 3.0\n"
+        "      graceful_close_timeout_seconds: 15.0\n"
+        "      sigterm_timeout_seconds: 10.0\n"
+        "      restart_cooldown_seconds: 2.5\n"
+        "      request_delay_min_seconds: 1.5\n"
+        "      request_delay_max_seconds: 3.5\n"
+        "      target_delay_min_seconds: 3.0\n"
+        "      target_delay_max_seconds: 7.0\n"
+        "      chunk_size: 20\n"
+        "      chunk_pause_min_seconds: 20.0\n"
+        "      chunk_pause_max_seconds: 30.0\n"
+        "      risk_failure_threshold: 3\n"
+        "      risk_cooldown_seconds: 900\n"
+        "    profiles:\n"
+        "      shared:\n"
+        "        scope: shared\n"
+        '        project: "*"\n'
+        '        description: "Shared profile for general projects"\n'
+        "        debug_port: 9220\n"
+        "        profile_directory: Default\n"
+        "        keychain_mode: mock\n"
+        '        start_url: "about:blank"\n'
+        "      feedcontrolbot:\n"
+        "        scope: dedicated\n"
+        "        project: projects/automation/feedcontrolbot\n"
+        '        description: "FeedControlBot crawler"\n'
+        "        debug_port: 9222\n"
+        "        profile_directory: Default\n"
+        "        keychain_mode: mock\n"
+        '        start_url: "https://www.tiktok.com/"\n'
+        "      language-extension:\n"
+        "        scope: dedicated\n"
+        "        project: projects/learning/language-extension\n"
+        '        description: "OnlyDict QA"\n'
+        "        debug_port: 9224\n"
+        "        profile_directory: Default\n"
+        "        keychain_mode: mock\n"
+        '        start_url: "about:blank"\n'
+        f"{yaml_extra}"
+        "\n"
+        "  agent_config:\n"
+        "    base_template: shared/agent-config/base-project-os\n",
+        encoding="utf-8",
+    )
+
+
+def _seed_valid_profile(path: Path) -> None:
+    (path / "Default").mkdir(parents=True, exist_ok=True)
+    (path / "Local State").write_text("{}", encoding="utf-8")
+    (path / "Default/Cookies").write_bytes(b"sqlite")
+    (path / "Default/Preferences").write_text("{}", encoding="utf-8")
+
+
+class ChromeProfilesTest(unittest.TestCase):
+    def test_parse_manifest_reads_profiles_scope_and_lifecycle_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            manifest = cp.parse_chrome_profiles_manifest(root)
+            self.assertEqual(manifest["base_path"], "shared/chrome-profiles")
+            self.assertEqual(manifest["policy"], "centralized_only")
+            self.assertEqual(manifest["default_profile"], "shared")
+            self.assertEqual(manifest["lifecycle_policy"]["cookie_flush_settle_seconds"], 3.0)
+            self.assertEqual(manifest["lifecycle_policy"]["restart_cooldown_seconds"], 2.5)
+            self.assertEqual(manifest["lifecycle_policy"]["chunk_size"], 20)
+            self.assertEqual(
+                sorted(manifest["profiles"].keys()),
+                ["feedcontrolbot", "language-extension", "shared"],
+            )
+            self.assertEqual(manifest["profiles"]["shared"]["scope"], "shared")
+            self.assertEqual(manifest["profiles"]["shared"]["debug_port"], 9220)
+            self.assertEqual(manifest["profiles"]["feedcontrolbot"]["scope"], "dedicated")
+            self.assertEqual(manifest["profiles"]["language-extension"]["debug_port"], 9224)
+
+    def test_resolve_profile_dir_defaults_to_shared_and_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            self.assertEqual(
+                cp.resolve_profile_dir(root),
+                (root / "shared/chrome-profiles/shared").resolve(),
+            )
+            self.assertEqual(
+                cp.resolve_profile_dir(root, "feedcontrolbot"),
+                (root / "shared/chrome-profiles/feedcontrolbot").resolve(),
+            )
+            for bad in ("..", "../escape", "a/b", "a\\b"):
+                with self.assertRaises(ValueError):
+                    cp.resolve_profile_dir(root, bad)
+
+    def test_create_profile_registers_allocates_port_and_writes_valid_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            _seed_valid_profile(root / "shared/chrome-profiles/feedcontrolbot")
+            _seed_valid_profile(root / "shared/chrome-profiles/language-extension")
+
+            launcher_rel = "projects/tools/new-bot/bin/open-chrome-profile.sh"
+            created = cp.create_profile(
+                root,
+                "new-bot",
+                project="projects/tools/new-bot",
+                description="Dedicated bot profile",
+                start_url="https://example.com/",
+                write_launcher=launcher_rel,
+            )
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["debug_port"], 9226)
+            self.assertEqual(created["scope"], "dedicated")
+            self.assertEqual(created["keychain_mode"], "mock")
+            self.assertTrue((root / "shared/chrome-profiles/new-bot").is_dir())
+
+            # Verify factory.yaml updated cleanly without breaking sibling sections
+            manifest = cp.parse_chrome_profiles_manifest(root)
+            self.assertIn("new-bot", manifest["profiles"])
+            self.assertEqual(manifest["profiles"]["new-bot"]["debug_port"], 9226)
+            self.assertIn("agent_config:", (root / "factory.yaml").read_text(encoding="utf-8"))
+
+            # Verify launcher script passes bash -n and resolves centralized path
+            launcher_path = root / launcher_rel
+            self.assertTrue(launcher_path.is_file())
+            syntax = subprocess.run(["bash", "-n", str(launcher_path)], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            dry = subprocess.run(
+                [str(launcher_path)],
+                env={**os.environ, "CHROME_BIN": "/bin/echo", "SF_ROOT": str(root)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn(f"--user-data-dir={root}/shared/chrome-profiles/new-bot", dry.stdout)
+            self.assertIn("--remote-debugging-port=9226", dry.stdout)
+            self.assertIn("--use-mock-keychain", dry.stdout)
+            self.assertIn("--profile-directory=Default", dry.stdout)
+
+            # Duplicate name & duplicate port must be rejected
+            with self.assertRaises(ValueError):
+                cp.create_profile(root, "new-bot")
+            with self.assertRaises(ValueError):
+                cp.create_profile(root, "another-bot", debug_port=9226)
+            with self.assertRaises(ValueError):
+                cp.create_profile(root, "../bad")
+
+    def test_doctor_detects_orphaned_crash_temps_and_stray_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            _seed_valid_profile(root / "shared/chrome-profiles/language-extension")
+            _seed_valid_profile(root / "shared/chrome-profiles/feedcontrolbot")
+
+            # Clean state passes even when `shared` has not been launched yet
+            ok_report = cp.verify_profiles(root)
+            self.assertTrue(ok_report["ok"], ok_report)
+            self.assertEqual(ok_report["errors"], [])
+
+            # Seed orphaned `.com.google.Chrome.*` crash temp file
+            (root / "shared/chrome-profiles/feedcontrolbot/Default/.com.google.Chrome.abc123").write_text(
+                "tmp", encoding="utf-8"
+            )
+            warn_report = cp.verify_profiles(root)
+            self.assertTrue(warn_report["ok"])
+            self.assertTrue(any("orphaned_crash_temp_files:1" in w for w in warn_report["warnings"]))
+
+            # Add stray project-local profiles
+            _seed_valid_profile(root / "projects/learning/language-extension/.chrome-test-profile")
+            _seed_valid_profile(
+                root / "projects/automation/feedcontrolbot/app/feedcrawler-runner/.chrome-feedcontrol-profile"
+            )
+            bad_report = cp.verify_profiles(root)
+            self.assertFalse(bad_report["ok"])
+            self.assertEqual(
+                bad_report["stray_project_profiles"],
+                [
+                    "projects/automation/feedcontrolbot/app/feedcrawler-runner/.chrome-feedcontrol-profile",
+                    "projects/learning/language-extension/.chrome-test-profile",
+                ],
+            )
+
+    def test_build_chrome_args_and_process_matching(self):
+        p = "/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/shared"
+        args = cp.build_chrome_args(p, 9220, "about:blank")
+        self.assertIn(f"--user-data-dir={p}", args)
+        self.assertIn("--profile-directory=Default", args)
+        self.assertIn("--remote-debugging-port=9220", args)
+        self.assertIn("--use-mock-keychain", args)
+        self.assertTrue(cp._command_matches_profile_dir(f"Chrome --user-data-dir={p} --no-first-run", p))
+        self.assertFalse(cp._command_matches_profile_dir(f"Chrome --user-data-dir={p}-extra", p))
+        self.assertTrue(cp._is_helper_process_command("Chrome Helper --type=utility --user-data-dir=" + p))
+
+    def test_project_routes_save_resolve_override_and_sync_feedcontrolbot_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            _seed_valid_profile(root / "shared/chrome-profiles/feedcontrolbot")
+            _seed_valid_profile(root / "shared/chrome-profiles/language-extension")
+
+            # Seed fake feedcontrolbot .env to verify automatic sync on route save
+            fc_env = root / "projects/automation/feedcontrolbot/app/feedcrawler-runner/.env"
+            fc_env.write_text(
+                "CHROME_PROFILE_DIR=/old/path\nCHROME_DEBUG_PORT=9222\nBOT_TOKEN=test\n",
+                encoding="utf-8",
+            )
+
+            # Create dedicated profile & route agent-scroll immediately
+            created = cp.create_profile(
+                root,
+                "agent-scroll-pro",
+                route_project="agent-scroll",
+                description="Dedicated agent-scroll profile",
+            )
+            self.assertEqual(created["debug_port"], 9226)
+            self.assertEqual(created["routed_project"], "agent-scroll")
+            resolved_as = cp.resolve_project_chrome(root, "agent-scroll")
+            self.assertEqual(resolved_as["profile"], "agent-scroll-pro")
+            self.assertEqual(resolved_as["debug_port"], 9226)
+            self.assertTrue(resolved_as["explicit"])
+
+            # Re-route feedcontrolbot to shared -> must override owning profile AND sync .env!
+            res = cp.set_project_routes(root, {"feedcontrolbot": "shared"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["synced_files"]), 1)
+            resolved_fc = cp.resolve_project_chrome(root, "feedcontrolbot")
+            self.assertEqual(resolved_fc["profile"], "shared")
+            self.assertEqual(resolved_fc["debug_port"], 9220)
+            env_text = fc_env.read_text(encoding="utf-8")
+            self.assertIn(f"CHROME_PROFILE_DIR={resolved_fc['path']}", env_text)
+            self.assertIn("CHROME_DEBUG_PORT=9220", env_text)
+            self.assertIn("BOT_TOKEN=test", env_text)
+
+            # Unknown profile must be rejected
+            with self.assertRaises(ValueError):
+                cp.set_project_routes(root, {"agent-scroll": "nonexistent-profile"})
+
+            # ManagedChromeSession(project=...) must follow saved route!
+            state_dir = root / "state"
+            with mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}):
+                sess = cs.ManagedChromeSession(project="agent-scroll", sf_root=root)
+                self.assertEqual(sess.profile, "agent-scroll-pro")
+                self.assertEqual(sess.debug_port, 9226)
+
+    def test_close_profile_discovers_running_port_and_normalizes_sticky_crash(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/feedcontrolbot"
+            _seed_valid_profile(pdir)
+            prefs = pdir / "Default/Preferences"
+            prefs.write_text(
+                _json.dumps({"profile": {"exit_type": "Crashed", "name": "Person 1"}, "custom": 42}),
+                encoding="utf-8",
+            )
+            os.chmod(prefs, 0o600)
+            state_dir = root / "state"
+
+            running_proc = [{"pid": 4100, "debug_port": 9227, "command": f"Chrome --user-data-dir={pdir} --remote-debugging-port=9227"}]
+
+            def fake_find_procs(path, *, include_helpers=False, ps_snapshot=None):
+                # 1st & 2nd calls (before & after settle) -> running; subsequent calls -> exited
+                fake_find_procs.calls += 1
+                if not include_helpers and fake_find_procs.calls <= 2:
+                    return running_proc
+                return []
+
+            fake_find_procs.calls = 0
+
+            def fake_check_cdp(port, timeout=0.6):
+                if port == 9227 and fake_find_procs.calls <= 2:
+                    return {"port": 9227, "browser": "Chrome/158", "ws_url": "ws://127.0.0.1:9227/devtools/browser/abc"}
+                return None
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(cp, "find_profile_processes", side_effect=fake_find_procs),
+                mock.patch.object(cp, "check_cdp_port", side_effect=fake_check_cdp),
+                mock.patch.object(cp, "_send_cdp_browser_close", return_value=True) as send_close,
+                mock.patch.object(cp.os, "kill") as kill_mock,
+            ):
+                res = cp.close_profile(root, "feedcontrolbot", settle_seconds=0.0)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["method"], "cdp_browser_close")
+            self.assertEqual(res["cdp_port_used"], 9227)
+            self.assertTrue(res["normalized_exit_type"])
+            send_close.assert_called_once_with("ws://127.0.0.1:9227/devtools/browser/abc")
+            kill_mock.assert_not_called()
+
+            updated = _json.loads(prefs.read_text(encoding="utf-8"))
+            self.assertEqual(updated["profile"]["exit_type"], "Normal")
+            self.assertEqual(updated["profile"]["name"], "Person 1")
+            self.assertEqual(updated["custom"], 42)
+            self.assertEqual(prefs.stat().st_mode & 0o777, 0o600)
+
+    def test_close_profile_uses_macos_appkit_terminate_before_sigterm(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/feedcontrolbot"
+            _seed_valid_profile(pdir)
+            prefs = pdir / "Default/Preferences"
+            prefs.write_text(_json.dumps({"profile": {"exit_type": "SessionEnded"}}), encoding="utf-8")
+            state_dir = root / "state"
+
+            running_proc = [{"pid": 4242, "debug_port": 9222, "command": f"Chrome --user-data-dir={pdir}"}]
+            call_state = {"terminated": False}
+
+            def fake_find_procs(path, *, include_helpers=False, ps_snapshot=None):
+                if call_state["terminated"]:
+                    return []
+                return running_proc
+
+            def fake_appkit(pid, timeout=5.0):
+                call_state["terminated"] = True
+                return pid == 4242
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(cp.sys, "platform", "darwin"),
+                mock.patch.object(cp, "find_profile_processes", side_effect=fake_find_procs),
+                mock.patch.object(cp, "check_cdp_port", return_value=None),
+                mock.patch.object(cp, "_terminate_macos_app", side_effect=fake_appkit) as appkit_mock,
+                mock.patch.object(cp.os, "kill") as kill_mock,
+            ):
+                res = cp.close_profile(root, "feedcontrolbot", settle_seconds=0.0)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["method"], "macos_app_terminate")
+            self.assertTrue(res["normalized_exit_type"])
+            appkit_mock.assert_called_once_with(4242)
+            kill_mock.assert_not_called()
+            self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Normal")
+
+    def test_close_profile_sigterm_fallback_does_not_mask_unclean_exit(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/feedcontrolbot"
+            _seed_valid_profile(pdir)
+            prefs = pdir / "Default/Preferences"
+            prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+            state_dir = root / "state"
+
+            running_proc = [{"pid": 4343, "debug_port": 9222, "command": f"Chrome --user-data-dir={pdir}"}]
+            killed = {"done": False}
+
+            def fake_find_procs(path, *, include_helpers=False, ps_snapshot=None):
+                return [] if killed["done"] else running_proc
+
+            def fake_kill(pid, sig):
+                killed["done"] = True
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(cp, "find_profile_processes", side_effect=fake_find_procs),
+                mock.patch.object(cp, "check_cdp_port", return_value=None),
+                mock.patch.object(cp, "_terminate_macos_app", return_value=False),
+                mock.patch.object(cp.os, "kill", side_effect=fake_kill) as kill_mock,
+            ):
+                res = cp.close_profile(root, "feedcontrolbot", settle_seconds=0.0)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["method"], "sigterm_main_pid")
+            self.assertFalse(res["normalized_exit_type"])
+            kill_mock.assert_called_once_with(4343, 15)
+            self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Crashed")
+
+    def test_inspect_profile_warns_unclean_exit_only_when_stopped(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/feedcontrolbot"
+            _seed_valid_profile(pdir)
+            (pdir / "Default/Preferences").write_text(
+                _json.dumps({"profile": {"exit_type": "Crashed"}}),
+                encoding="utf-8",
+            )
+            meta = cp.parse_chrome_profiles_manifest(root)["profiles"]["feedcontrolbot"]
+
+            with (
+                mock.patch.object(cp, "find_profile_processes", return_value=[]),
+                mock.patch.object(cp, "check_cdp_port", return_value=None),
+            ):
+                stopped = cp.inspect_profile(root, "feedcontrolbot", meta, include_size=False)
+            self.assertEqual(stopped["last_exit_type"], "Crashed")
+            self.assertIn("unclean_last_exit:Crashed", stopped["warnings"])
+
+            with (
+                mock.patch.object(cp, "find_profile_processes", return_value=[{"pid": 999, "debug_port": 9222, "command": "Chrome"}]),
+                mock.patch.object(cp, "check_cdp_port", return_value=None),
+            ):
+                running = cp.inspect_profile(root, "feedcontrolbot", meta, include_size=False)
+            self.assertIsNone(running["last_exit_type"])
+            self.assertFalse(any(w.startswith("unclean_last_exit:") for w in running["warnings"]))
+
+
+class ChromeSessionLibraryTest(unittest.TestCase):
+    def test_pacing_controller_jitter_chunks_and_circuit_breaker(self):
+        sleeps: list[float] = []
+        policy = cs.ProfileLifecyclePolicy(
+            request_delay_min_seconds=1.5,
+            request_delay_max_seconds=3.5,
+            target_delay_min_seconds=3.0,
+            target_delay_max_seconds=7.0,
+            chunk_size=3,
+            chunk_pause_min_seconds=20.0,
+            chunk_pause_max_seconds=30.0,
+            risk_failure_threshold=3,
+            risk_cooldown_seconds=900.0,
+        )
+        pacing = cs.PacingController(policy, sleep_fn=sleeps.append, rng=random.Random(42))
+
+        req_d = pacing.sleep_request()
+        self.assertGreaterEqual(req_d, 1.5)
+        self.assertLessEqual(req_d, 3.5)
+
+        d1 = pacing.after_item(has_more=True)
+        d2 = pacing.after_item(has_more=True)
+        d3 = pacing.after_item(has_more=True)  # 3rd item -> chunk pause!
+        d4 = pacing.after_item(has_more=False)  # last item -> no sleep
+        self.assertTrue(3.0 <= d1 <= 7.0)
+        self.assertTrue(3.0 <= d2 <= 7.0)
+        self.assertTrue(20.0 <= d3 <= 30.0)
+        self.assertEqual(d4, 0.0)
+
+        pacing.record_risk_failure("http_429")
+        pacing.record_risk_failure("http_429")
+        pacing.record_success()  # resets consecutive counter
+        self.assertEqual(pacing.consecutive_risk_failures, 0)
+        pacing.record_risk_failure("challenge_1")
+        pacing.record_risk_failure("challenge_2")
+        with self.assertRaises(cs.RiskCircuitOpenError) as ctx:
+            pacing.record_risk_failure("challenge_3")
+        self.assertEqual(ctx.exception.failures, 3)
+        self.assertEqual(ctx.exception.cooldown_seconds, 900.0)
+
+    def test_profile_lock_excludes_concurrent_and_recovers_stale_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_root = Path(tmp) / "locks"
+            lock1 = cs.ProfileLock("shared", lock_root=lock_root, wait_timeout=0.1, poll_interval=0.05)
+            lock2 = cs.ProfileLock("shared", lock_root=lock_root, wait_timeout=0.1, poll_interval=0.05)
+            with lock1:
+                with self.assertRaises(cs.ProfileLockError):
+                    lock2.acquire()
+            # Released -> second lock succeeds
+            with lock2:
+                self.assertTrue(lock2.lock_dir.is_dir())
+
+            # Simulate stale lock with dead PID
+            stale_dir = lock_root / "shared.lock"
+            stale_dir.mkdir(parents=True)
+            (stale_dir / "pid").write_text("999999\n", encoding="utf-8")
+            with cs.ProfileLock("shared", lock_root=lock_root, wait_timeout=0.5):
+                self.assertEqual(int((stale_dir / "pid").read_text().strip()), os.getpid())
+
+    def test_managed_session_attach_first_leaves_browser_open_and_owned_closes_gracefully(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state"
+
+            with mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}):
+                # Case 1: Chrome already running -> attach-first, NEVER call close_profile
+                with (
+                    mock.patch.object(
+                        cp,
+                        "open_profile",
+                        return_value={
+                            "ok": True,
+                            "already_running": True,
+                            "profile": "shared",
+                            "path": str(root / "shared/chrome-profiles/shared"),
+                            "debug_port": 9220,
+                            "ws_url": "ws://127.0.0.1:9220/devtools/browser/1",
+                        },
+                    ),
+                    mock.patch.object(cp, "cdp_call", side_effect=[{"targetId": "tab-1"}, {"success": True}]) as cdp_mock,
+                    mock.patch.object(cp, "close_profile") as close_mock,
+                ):
+                    with cs.ManagedChromeSession("shared", sf_root=root) as sess:
+                        self.assertTrue(sess.reused)
+                        self.assertFalse(sess.owned)
+                        with sess.temp_tab("https://example.com") as tid:
+                            self.assertEqual(tid, "tab-1")
+                    close_mock.assert_not_called()
+                    self.assertEqual(cdp_mock.call_count, 2)
+
+                # Case 2: Owned launch -> waits cookie_flush_settle_seconds & calls close_profile
+                with (
+                    mock.patch.object(
+                        cp,
+                        "open_profile",
+                        return_value={
+                            "ok": True,
+                            "already_running": False,
+                            "profile": "shared",
+                            "path": str(root / "shared/chrome-profiles/shared"),
+                            "debug_port": 9220,
+                            "ws_url": "ws://127.0.0.1:9220/devtools/browser/2",
+                        },
+                    ),
+                    mock.patch.object(cp, "close_profile") as close_mock,
+                ):
+                    with cs.ManagedChromeSession("shared", sf_root=root) as sess:
+                        self.assertFalse(sess.reused)
+                        self.assertTrue(sess.owned)
+                    close_mock.assert_called_once_with(root.resolve(), "shared", settle_seconds=3.0)
+
+    def test_open_profile_opens_separate_window_via_cdp_when_already_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/shared"
+            _seed_valid_profile(pdir)
+
+            running_proc = [{"pid": 5100, "debug_port": 9220, "command": f"Chrome --user-data-dir={pdir}"}]
+            cdp_info = {"port": 9220, "browser": "Chrome/158", "ws_url": "ws://127.0.0.1:9220/devtools/browser/xyz"}
+
+            with (
+                mock.patch.object(cp, "find_profile_processes", return_value=running_proc),
+                mock.patch.object(cp, "_find_active_cdp", return_value=cdp_info),
+                mock.patch.object(
+                    cp,
+                    "cdp_call",
+                    side_effect=[
+                        {"targetId": "target-win-2"},
+                        {},
+                        {"windowId": 42},
+                    ],
+                ) as cdp_mock,
+                mock.patch.object(cp.subprocess, "Popen") as popen_mock,
+            ):
+                res = cp.open_profile(
+                    root,
+                    "shared",
+                    "https://project-b.local/",
+                    new_window_if_running=True,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["already_running"])
+            self.assertTrue(res["opened_new_window"])
+            self.assertEqual(res["target_id"], "target-win-2")
+            self.assertEqual(res["window_id"], 42)
+            self.assertEqual(res["url"], "https://project-b.local/")
+            popen_mock.assert_not_called()
+            first_call = cdp_mock.call_args_list[0]
+            self.assertEqual(first_call.args[1], "Target.createTarget")
+            self.assertEqual(first_call.args[2], {"url": "https://project-b.local/", "newWindow": True})
+
+    def test_create_cdp_target_falls_back_when_new_window_unsupported(self):
+        with mock.patch.object(
+            cp,
+            "cdp_call",
+            side_effect=[None, {"targetId": "fallback-tab-1"}],
+        ) as cdp_mock:
+            res = cp.create_cdp_target("ws://127.0.0.1:9220/devtools/browser/1", "https://example.com", new_window=True)
+
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["target_id"], "fallback-tab-1")
+        self.assertFalse(res["new_window"])
+        self.assertEqual(cdp_mock.call_count, 2)
+        self.assertEqual(cdp_mock.call_args_list[0].args[2], {"url": "https://example.com", "newWindow": True})
+        self.assertEqual(cdp_mock.call_args_list[1].args[2], {"url": "https://example.com"})
+
+    def test_managed_session_concurrent_tasks_separate_windows_and_refcounted_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state"
+
+            open_side_effects = [
+                {
+                    "ok": True,
+                    "already_running": False,
+                    "profile": "shared",
+                    "path": str(root / "shared/chrome-profiles/shared"),
+                    "debug_port": 9220,
+                    "ws_url": "ws://127.0.0.1:9220/devtools/browser/shared-1",
+                },
+                {
+                    "ok": True,
+                    "already_running": True,
+                    "profile": "shared",
+                    "path": str(root / "shared/chrome-profiles/shared"),
+                    "debug_port": 9220,
+                    "ws_url": "ws://127.0.0.1:9220/devtools/browser/shared-1",
+                },
+            ]
+            cdp_side_effects = [
+                {"targetId": "win-task-1"},
+                {"targetId": "win-task-2"},
+                {"success": True},
+                {"success": True},
+            ]
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(cp, "open_profile", side_effect=open_side_effects),
+                mock.patch.object(cp, "cdp_call", side_effect=cdp_side_effects) as cdp_mock,
+                mock.patch.object(cp, "close_profile") as close_mock,
+            ):
+                s1 = cs.ManagedChromeSession("shared", project="app-clone", task="task-1", sf_root=root)
+                s2 = cs.ManagedChromeSession("shared", project="app-clone", task="task-2", sf_root=root)
+                s1.__enter__()
+                self.assertTrue(s1.owned)
+                self.assertEqual(s1.active_leases_on_enter, 1)
+                t1 = s1.open_tab("https://task1.local")
+                self.assertEqual(t1, "win-task-1")
+
+                # Second task enters concurrently without ProfileLockError!
+                s2.__enter__()
+                self.assertTrue(s2.reused)
+                self.assertEqual(s2.active_leases_on_enter, 2)
+                t2 = s2.open_tab("https://task2.local")
+                self.assertEqual(t2, "win-task-2")
+
+                # Task 1 exits first -> closes ONLY its own window, must NOT close Chrome!
+                s1.__exit__(None, None, None)
+                close_mock.assert_not_called()
+
+                # Task 2 exits last -> closes its window AND gracefully shuts down Chrome!
+                s2.__exit__(None, None, None)
+                close_mock.assert_called_once_with(root.resolve(), "shared", settle_seconds=3.0)
+
+            self.assertEqual(cdp_mock.call_args_list[0].args[2], {"url": "https://task1.local"})
+            self.assertEqual(cdp_mock.call_args_list[1].args[2], {"url": "https://task2.local", "newWindow": True})
+            self.assertEqual(cdp_mock.call_args_list[2].args[1], "Target.closeTarget")
+            self.assertEqual(cdp_mock.call_args_list[2].args[2], {"targetId": "win-task-1"})
+            self.assertEqual(cdp_mock.call_args_list[3].args[1], "Target.closeTarget")
+            self.assertEqual(cdp_mock.call_args_list[3].args[2], {"targetId": "win-task-2"})
+
+    def test_same_session_multiple_tabs_and_sequential_tasks_reuse_single_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state"
+
+            # 1) Same session opens 2 tabs -> NEVER passes newWindow=True!
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    cp,
+                    "open_profile",
+                    return_value={"ok": True, "already_running": True, "profile": "shared", "debug_port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/1"},
+                ),
+                mock.patch.object(cp, "list_cdp_targets", return_value=[]),
+                mock.patch.object(
+                    cp,
+                    "cdp_call",
+                    side_effect=[
+                        {"targetId": "tab-a"},
+                        {},  # activateTarget(tab-a) before sibling tab
+                        {"targetId": "tab-b"},
+                        {"success": True},
+                        {"success": True},
+                    ],
+                ) as cdp_mock,
+            ):
+                with cs.ManagedChromeSession("shared", sf_root=root) as sess:
+                    t1 = sess.open_tab("https://a.local")
+                    t2 = sess.open_tab("https://b.local")
+                    self.assertEqual((t1, t2), ("tab-a", "tab-b"))
+
+            create_calls = [c for c in cdp_mock.call_args_list if c.args[1] == "Target.createTarget"]
+            self.assertEqual(len(create_calls), 2)
+            self.assertNotIn("newWindow", create_calls[0].args[2])
+            self.assertNotIn("newWindow", create_calls[1].args[2])
+
+            # 2) Sequential tasks with keep_open=True -> Task 2 reuses Task 1's finished idle window/tab!
+            live_tab = [{"id": "idle-tab-1", "type": "page", "url": "https://app.example.com/"}]
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    cp,
+                    "open_profile",
+                    return_value={"ok": True, "already_running": True, "profile": "shared", "debug_port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/1"},
+                ),
+                mock.patch.object(cp, "list_cdp_targets", return_value=live_tab),
+                mock.patch.object(cp, "get_cdp_window_id", return_value=777),
+                mock.patch.object(cp, "cdp_call", return_value={"targetId": "idle-tab-1"}) as cdp_mock,
+            ):
+                # Task 1 runs and keeps its window open -> returned to idle_windows on exit
+                with cs.ManagedChromeSession("shared", keep_open=True, sf_root=root) as s1:
+                    acq1 = s1.acquire_task_target("https://app.example.com/", allow_reuse_idle_tab=True, track_for_close=False)
+                    self.assertEqual(acq1["target_id"], "idle-tab-1")
+                    self.assertFalse(acq1["new_window"])
+
+                # Task 2 starts AFTER Task 1 finished -> MUST reuse idle-tab-1 directly (0 Target.createTarget calls!)
+                cdp_mock.reset_mock()
+                with cs.ManagedChromeSession("shared", keep_open=True, sf_root=root) as s2:
+                    acq2 = s2.acquire_task_target("https://app.example.com/", allow_reuse_idle_tab=True, track_for_close=False)
+                    self.assertTrue(acq2["reused_tab"])
+                    self.assertEqual(acq2["target_id"], "idle-tab-1")
+                    self.assertEqual(acq2["window_id"], 777)
+                cdp_mock.assert_not_called()
+
+    def test_open_profile_if_busy_reuses_when_idle_and_splits_when_task_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            pdir = root / "shared/chrome-profiles/shared"
+            _seed_valid_profile(pdir)
+            state_dir = root / "state"
+            running_proc = [{"pid": 5100, "debug_port": 9220, "command": f"Chrome --user-data-dir={pdir}"}]
+            cdp_info = {"port": 9220, "browser": "Chrome/158", "ws_url": "ws://127.0.0.1:9220/devtools/browser/xyz"}
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(cp, "find_profile_processes", return_value=running_proc),
+                mock.patch.object(cp, "_find_active_cdp", return_value=cdp_info),
+            ):
+                # Idle (0 leases) -> reuses existing window (no newWindow: True)
+                with mock.patch.object(cp, "cdp_call", side_effect=[{"targetId": "t-idle"}, {}, {"windowId": 10}]) as cdp_mock:
+                    res_idle = cp.open_profile(root, "shared", "https://idle.local/", new_window_if_running="if_busy")
+                self.assertFalse(res_idle["opened_new_window"])
+                self.assertTrue(res_idle["reused_existing_window"])
+                self.assertEqual(cdp_mock.call_args_list[0].args[2], {"url": "https://idle.local/"})
+
+                # Active lease present -> splits into a new window (newWindow: True)
+                leases_dir = state_dir / "leases" / "shared"
+                leases_dir.mkdir(parents=True, exist_ok=True)
+                (leases_dir / "lease-active.json").write_text(f'{{"session_id":"active","pid":{os.getpid()}}}', encoding="utf-8")
+                with mock.patch.object(cp, "cdp_call", side_effect=[{"targetId": "t-busy"}, {}, {"windowId": 20}]) as cdp_mock:
+                    res_busy = cp.open_profile(root, "shared", "https://busy.local/", new_window_if_running="if_busy")
+                self.assertTrue(res_busy["opened_new_window"])
+                self.assertFalse(res_busy["reused_existing_window"])
+                self.assertEqual(cdp_mock.call_args_list[0].args[2], {"url": "https://busy.local/", "newWindow": True})
+
+    def test_managed_session_keep_open_and_stale_lease_pruning_and_exclusive_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_factory(root)
+            (root / "shared/chrome-profiles/shared").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state"
+
+            # Seed a stale lease owned by a dead PID -> must be pruned automatically
+            leases_dir = state_dir / "leases" / "shared"
+            leases_dir.mkdir(parents=True, exist_ok=True)
+            (leases_dir / "lease-dead.json").write_text('{"session_id":"dead","pid":999999}', encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    cp,
+                    "open_profile",
+                    side_effect=[
+                        {"ok": True, "already_running": False, "profile": "shared", "debug_port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/1"},
+                        {"ok": True, "already_running": True, "profile": "shared", "debug_port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/1"},
+                    ],
+                ),
+                mock.patch.object(cp, "close_profile") as close_mock,
+            ):
+                s1 = cs.ManagedChromeSession("shared", keep_open=True, sf_root=root)
+                s2 = cs.ManagedChromeSession("shared", keep_open=False, sf_root=root)
+                s1.__enter__()
+                self.assertEqual(s1.active_leases_on_enter, 1)  # stale dead lease pruned!
+                s2.__enter__()
+                self.assertEqual(s2.active_leases_on_enter, 2)
+                s1.__exit__(None, None, None)
+                s2.__exit__(None, None, None)
+                # Because s1 had keep_open=True, Chrome stays open even after s2 exits last
+                close_mock.assert_not_called()
+
+            # Exclusive mode still blocks a second exclusive session on the same profile
+            with (
+                mock.patch.dict(os.environ, {"SF_CHROME_STATE_DIR": str(state_dir)}),
+                mock.patch.object(
+                    cp,
+                    "open_profile",
+                    return_value={"ok": True, "already_running": True, "profile": "shared", "debug_port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/1"},
+                ),
+            ):
+                ex1 = cs.ManagedChromeSession("shared", exclusive=True, lock_wait_timeout=0.1, sf_root=root)
+                ex2 = cs.ManagedChromeSession("shared", exclusive=True, lock_wait_timeout=0.1, sf_root=root)
+                with ex1:
+                    with self.assertRaises(cs.ProfileLockError):
+                        ex2.__enter__()
+
+
+if __name__ == "__main__":
+    unittest.main()

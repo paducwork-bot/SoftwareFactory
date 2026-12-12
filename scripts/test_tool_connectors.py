@@ -330,9 +330,10 @@ class TestToolConnectorsEngine(unittest.TestCase):
         agy_cfg_text = Path(tc.TARGET_AGENT_MAP["agy_local"]["config_path"]).read_text(encoding="utf-8")
         self.assertNotIn("secret_hash_never_leak", agy_cfg_text)
 
-        # Spawn stdio MCP server and test initialize + tools/list + write guard
+        # Spawn stdio MCP server and test initialize + tools/list + write guard (isolated temp config)
         env = dict(os.environ)
         env["SF_ROOT"] = str(SF_ROOT)
+        env["SF_TOOL_CONNECTORS_CONFIG"] = str(tc.CONFIG_PATH)
         proc = subprocess.Popen(
             [sys.executable, str(mcp_script)],
             stdin=subprocess.PIPE,

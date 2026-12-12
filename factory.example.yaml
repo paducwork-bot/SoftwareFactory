@@ -61,16 +61,52 @@ projects:
 shared:
   chrome_profiles:
     path: shared/chrome-profiles
+    policy: "centralized_only"
+    default_profile: "shared"
+    project_routes:
+      example-bot: example-bot
+      example-web-app: example-web-app
+    lifecycle_policy:
+      keychain_mode: "mock"
+      profile_directory: "Default"
+      cookie_flush_settle_seconds: 3.0
+      graceful_close_timeout_seconds: 15.0
+      sigterm_timeout_seconds: 10.0
+      restart_cooldown_seconds: 2.5
+      request_delay_min_seconds: 1.5
+      request_delay_max_seconds: 3.5
+      target_delay_min_seconds: 3.0
+      target_delay_max_seconds: 7.0
+      chunk_size: 20
+      chunk_pause_min_seconds: 20.0
+      chunk_pause_max_seconds: 30.0
+      risk_failure_threshold: 3
+      risk_cooldown_seconds: 900
     profiles:
-      default:
-        description: "Primary authenticated profile (gitignored locally)"
-        sessions: []
-      testing:
-        description: "Clean profile for automated & manual testing"
-        extensions: []
-      automation:
-        description: "Headless-compatible profile for bots & scrapers"
-        headless: true
+      shared:
+        scope: shared
+        project: "*"
+        description: "Shared Chrome profile for general project QA & browser tasks (gitignored locally)"
+        debug_port: 9220
+        profile_directory: Default
+        keychain_mode: mock
+        start_url: "about:blank"
+      example-bot:
+        scope: dedicated
+        project: projects/automation/example-bot
+        description: "Dedicated automation/crawler Chrome profile (gitignored locally)"
+        debug_port: 9222
+        profile_directory: Default
+        keychain_mode: mock
+        start_url: "about:blank"
+      example-web-app:
+        scope: dedicated
+        project: projects/products/example-web-app
+        description: "Dedicated QA & extension testing Chrome profile (gitignored locally)"
+        debug_port: 9224
+        profile_directory: Default
+        keychain_mode: mock
+        start_url: "about:blank"
 
   agent_config:
     base_template: shared/agent-config/base-project-os
@@ -80,11 +116,15 @@ shared:
   templates:
     path: shared/templates
     available:
-      - chrome-extension
-      - cloudflare-worker
-      - python-automation
-      - nextjs-app
-      - tg-bot
+      # Phase 1 — Core Active
+      - web-app
+      - edge-service
+      - python-engine
+      - browser-extension
+      # Phase 2 — Ready to Use
+      - backend-service
+      - desktop-app
+      - mobile-app
 
 # ── Quality Gates ──────────────────────────────────────────
 quality:

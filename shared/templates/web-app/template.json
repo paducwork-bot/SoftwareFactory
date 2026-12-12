@@ -1,0 +1,9 @@
+{
+  "id": "web-app",
+  "name": "Web App (Next.js + React + TS)",
+  "tier": "phase-1",
+  "runtime": "web",
+  "description": "SaaS, CRM, dashboard, and full-stack web applications",
+  "tech": ["nextjs", "react", "typescript", "vitest"],
+  "patterns": ["auth-flow", "deploy-pipeline"]
+}

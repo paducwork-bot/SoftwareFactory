@@ -1,0 +1,15 @@
+{
+  "expo": {
+    "name": "mobile-app-starter",
+    "slug": "mobile-app-starter",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "adaptiveIcon": {}
+    }
+  }
+}

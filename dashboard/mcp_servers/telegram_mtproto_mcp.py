@@ -31,14 +31,17 @@ import json
 import os
 import re
 import shutil
+import signal
+import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Python 3.14 compatibility shim for Pyrogram 2.x (must run before importing pyrogram)
 try:
@@ -47,11 +50,157 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
-CONFIG_PATH = SF_ROOT / "dashboard" / "data" / "tool-connectors-config.json"
+CONFIG_PATH = Path(
+    os.environ.get("SF_TOOL_CONNECTORS_CONFIG")
+    or (SF_ROOT / "dashboard" / "data" / "tool-connectors-config.json")
+)
 WD_BLACK_TEMP = Path(os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK")) / "System" / "Temp"
 MASK_SENTINEL = "••••••••"
 
 BOT_TOKEN_RE = re.compile(r"\b(\d{6,15}:[A-Za-z0-9_-]{30,80})\b")
+BOT_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
+_BF_ERR_HINTS = (
+    "sorry",
+    "invalid",
+    "error",
+    "failed",
+    "not found",
+    "no bots",
+    "don't have any bots",
+    "too long",
+    "incorrect",
+    "too many",
+    "limit",
+    "can't",
+    "cannot",
+)
+_BF_USERNAME_TAKEN_HINTS = (
+    "already taken",
+    "username is already",
+    "choose something different",
+    "try something different",
+)
+
+
+def _validate_bot_username(username: str) -> tuple[bool, str]:
+    u = str(username or "").strip().lstrip("@")
+    if not u:
+        return False, "Username của bot không được để trống."
+    if len(u) < 5 or len(u) > 32:
+        return False, f"Username `{u}` phải dài từ 5 đến 32 ký tự."
+    if not u.lower().endswith("bot"):
+        return False, f"Telegram yêu cầu username của bot (`{u}`) phải kết thúc bằng `bot` (vd: sf_factory_agent_bot)."
+    if not BOT_USERNAME_RE.fullmatch(u):
+        return False, f"Username `{u}` chỉ được bắt đầu bằng chữ cái và chứa a-z, A-Z, 0-9 hoặc `_`."
+    return True, u
+
+
+def _build_candidate_usernames(
+    primary: str,
+    fallbacks: list[str] | None = None,
+    *,
+    auto_suffix: bool = True,
+) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(raw: str) -> None:
+        ok, clean = _validate_bot_username(raw)
+        if ok and clean.lower() not in seen:
+            seen.add(clean.lower())
+            out.append(clean)
+
+    _add(primary)
+    for fb in (fallbacks or []):
+        _add(str(fb or ""))
+
+    if auto_suffix and out:
+        base = out[0]
+        stem = re.sub(r"_?bot$", "", base, flags=re.IGNORECASE).rstrip("_") or "sf_agent"
+        import hashlib
+        short_hash = hashlib.sha1(f"{base}:{int(time.time())}".encode("utf-8")).hexdigest()[:4]
+        for suffix in ("_sf_bot", "_hq_bot", "_ops_bot", f"_{short_hash}_bot"):
+            max_stem = 32 - len(suffix)
+            cand = f"{stem[:max_stem].rstrip('_') or 'sf'}{suffix}"
+            _add(cand)
+    return out
+
+
+def _is_botfather_username_taken(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(h in low for h in _BF_USERNAME_TAKEN_HINTS)
+
+
+def _is_botfather_error(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(h in low for h in _BF_ERR_HINTS)
+
+
+def _parse_commands_spec(raw: Any) -> list[dict[str, str]]:
+    """Normalize BotFather command text or list of dicts into Bot API BotCommand objects."""
+    cmds: list[dict[str, str]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            cmd = str(item.get("command") or "").strip().lstrip("/").lower()
+            desc = str(item.get("description") or "").strip()
+            if cmd and desc and re.fullmatch(r"[a-z0-9_]{1,32}", cmd):
+                cmds.append({"command": cmd, "description": desc[:256]})
+    elif isinstance(raw, str):
+        for line in raw.splitlines():
+            ln = line.strip()
+            if not ln or "-" not in ln:
+                continue
+            left, right = ln.split("-", 1)
+            cmd = left.strip().lstrip("/").lower()
+            desc = right.strip()
+            if cmd and desc and re.fullmatch(r"[a-z0-9_]{1,32}", cmd):
+                cmds.append({"command": cmd, "description": desc[:256]})
+    return cmds[:100]
+
+
+def _configure_bot_via_bot_api(
+    token: str,
+    *,
+    description: str = "",
+    short_description: str = "",
+    commands: Any = None,
+) -> dict[str, Any]:
+    """Configure bot metadata deterministically via official Telegram Bot API."""
+    results: dict[str, Any] = {}
+    if description.strip():
+        r = _bot_api_call(token, "setMyDescription", {"description": description.strip()[:512]})
+        results["description"] = {"ok": bool(r.get("ok")), "error": "" if r.get("ok") else str(r.get("description") or "")}
+    if short_description.strip():
+        r = _bot_api_call(token, "setMyShortDescription", {"short_description": short_description.strip()[:120]})
+        results["short_description"] = {"ok": bool(r.get("ok")), "error": "" if r.get("ok") else str(r.get("description") or "")}
+    parsed_cmds = _parse_commands_spec(commands)
+    if parsed_cmds:
+        r = _bot_api_call(token, "setMyCommands", {"commands": parsed_cmds})
+        results["commands"] = {
+            "ok": bool(r.get("ok")),
+            "count": len(parsed_cmds),
+            "error": "" if r.get("ok") else str(r.get("description") or ""),
+        }
+    return results
+
+
+def _find_bot_token_by_username(bot_username: str) -> str:
+    target = "@" + str(bot_username or "").strip().lstrip("@").lower()
+    if target == "@":
+        return ""
+    cfg = _load_sf_config()
+    tb = (cfg.get("connectors") or {}).get("telegram_bot") or {}
+    for p in (tb.get("profiles") or []):
+        if not isinstance(p, dict):
+            continue
+        ident = str(p.get("identity") or "").strip().lower()
+        if ident == target:
+            tok = str((p.get("env_overrides") or {}).get("TELEGRAM_BOT_TOKEN") or "").strip()
+            if tok and tok != MASK_SENTINEL:
+                return tok
+    return ""
 
 
 def _load_sf_config() -> dict[str, Any]:
@@ -77,23 +226,37 @@ def _load_sf_config() -> dict[str, Any]:
     return {"connectors": {}}
 
 
+def _write_sf_config_unlocked(cfg: dict[str, Any]) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
+
+
 def _save_sf_config(cfg: dict[str, Any]) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_path = CONFIG_PATH.with_suffix(".lock")
     with open(lock_path, "a+") as lock_f:
         try:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-            tmp = CONFIG_PATH.with_suffix(f".json.tmp.{os.getpid()}")
-            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp, CONFIG_PATH)
-            try:
-                os.chmod(CONFIG_PATH, 0o600)
-            except OSError:
-                pass
+            _write_sf_config_unlocked(cfg)
         finally:
             try:
                 fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
@@ -101,8 +264,34 @@ def _save_sf_config(cfg: dict[str, Any]) -> None:
                 pass
 
 
-def _resolve_profile_env(connector_id: str, profile_id: str = "") -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve effective env_overrides + profile metadata for a connector/profile."""
+def _locked_update_sf_config(mutator: Callable[[dict[str, Any]], Any]) -> Any:
+    """Hold LOCK_EX across load-modify-save of tool-connectors-config.json."""
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = CONFIG_PATH.with_suffix(".lock")
+    with open(lock_path, "a+") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            cfg: dict[str, Any] = {"version": 1, "connectors": {}, "custom_connectors": {}}
+            if CONFIG_PATH.is_file():
+                try:
+                    loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+                        cfg.setdefault("connectors", {})
+                except Exception:
+                    pass
+            res = mutator(cfg)
+            _write_sf_config_unlocked(cfg)
+            return res
+        finally:
+            try:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def _resolve_profile_env(connector_id: str, profile_id: str = "") -> tuple[dict[str, str], dict[str, Any], bool]:
+    """Resolve effective (env_overrides, profile_meta, resolved_from_config) for a connector/profile."""
     cfg = _load_sf_config()
     ccfg = (cfg.get("connectors") or {}).get(connector_id) or {}
     profiles = ccfg.get("profiles") if isinstance(ccfg.get("profiles"), list) else []
@@ -135,24 +324,32 @@ def _resolve_profile_env(connector_id: str, profile_id: str = "") -> tuple[dict[
         if k and v and v != MASK_SENTINEL:
             env_map[str(k)] = str(v)
 
-    # Explicit process environment overrides only when no explicit profile_id was requested
+    from_config = bool(chosen or (ccfg.get("env_overrides") or {}))
+
+    # Explicit process environment fallback only when no explicit profile_id was requested.
+    # Never let host process TELEGRAM_ALLOW_WRITE override a profile resolved from tool-connectors-config.json.
     if not profile_id:
-        for k in (
+        fallback_keys = (
             "TELEGRAM_API_ID",
             "TELEGRAM_API_HASH",
             "TELEGRAM_SESSION_STRING",
             "TELEGRAM_SESSION_FILE",
             "TELEGRAM_BOT_TOKEN",
             "TELEGRAM_CHAT_ID",
-            "TELEGRAM_ALLOW_WRITE",
-        ):
-            if os.environ.get(k):
+        )
+        for k in fallback_keys:
+            if not env_map.get(k) and os.environ.get(k):
                 env_map[k] = os.environ[k]
-    return env_map, chosen
+        if not from_config and os.environ.get("TELEGRAM_ALLOW_WRITE"):
+            env_map["TELEGRAM_ALLOW_WRITE"] = os.environ["TELEGRAM_ALLOW_WRITE"]
+    return env_map, chosen, from_config
 
 
-def _is_write_allowed(env_map: dict[str, str]) -> bool:
-    raw = str(env_map.get("TELEGRAM_ALLOW_WRITE") or os.environ.get("TELEGRAM_ALLOW_WRITE") or "").strip().lower()
+def _is_write_allowed(env_map: dict[str, str], *, from_config: bool = True) -> bool:
+    if from_config:
+        raw = str(env_map.get("TELEGRAM_ALLOW_WRITE") or "").strip().lower()
+    else:
+        raw = str(env_map.get("TELEGRAM_ALLOW_WRITE") or os.environ.get("TELEGRAM_ALLOW_WRITE") or "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
@@ -174,11 +371,21 @@ def _bot_api_call(token: str, method: str, params: dict[str, Any] | None = None,
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read(65536).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
-        body = exc.read(4096).decode("utf-8", errors="replace")
         try:
-            return json.loads(body)
+            body = exc.read(4096).decode("utf-8", errors="replace")
+            code = exc.code
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        try:
+            parsed_err = json.loads(body)
+            if isinstance(parsed_err, dict) and parsed_err.get("description"):
+                parsed_err["description"] = _redact_bot_secret(str(parsed_err["description"]), token)
+            return parsed_err
         except Exception:
-            return {"ok": False, "error_code": exc.code, "description": _redact_bot_secret(body or str(exc), token)}
+            return {"ok": False, "error_code": code, "description": _redact_bot_secret(body or str(exc), token)}
     except Exception as exc:
         return {"ok": False, "description": _redact_bot_secret(str(exc), token)}
 
@@ -232,8 +439,21 @@ def _create_pyrogram_client(env_map: dict[str, str]) -> tuple[Any, str | None]:
             raise RuntimeError(f"WD_BLACK temp directory unavailable (fail-closed storage policy): {WD_BLACK_TEMP}")
         tmp_base.mkdir(parents=True, exist_ok=True)
         workdir = tempfile.mkdtemp(prefix="sf-tg-sess-", dir=str(tmp_base))
+        try:
+            os.chmod(workdir, 0o700)
+        except OSError:
+            pass
         snap = Path(workdir) / "session.session"
-        shutil.copy2(src, snap)
+        fd = os.open(str(snap), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        src_uri = f"file:{urllib.parse.quote(str(src.resolve()))}?mode=ro"
+        try:
+            with sqlite3.connect(src_uri, uri=True, timeout=5.0) as src_conn:
+                with sqlite3.connect(str(snap), timeout=5.0) as dst_conn:
+                    src_conn.backup(dst_conn)
+        except Exception:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
         try:
             os.chmod(snap, 0o600)
         except OSError:
@@ -305,30 +525,69 @@ async def _shutdown_pyrogram_pool() -> None:
             await _close_pooled_entry(entry)
 
 
-async def _with_pyrogram(env_map: dict[str, str], coro_fn):
+def _is_flood_wait(exc: Exception) -> bool:
+    if type(exc).__name__ == "FloodWait":
+        return True
+    try:
+        from pyrogram.errors import FloodWait  # type: ignore
+        return isinstance(exc, FloodWait)
+    except Exception:
+        return False
+
+
+def _is_retryable_transport_error(exc: Exception) -> bool:
+    if _is_flood_wait(exc):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    cname = type(exc).__name__
+    if cname in ("ConnectionError", "TimeoutError", "InternalServerError", "ServiceUnavailable", "BadMsgNotification"):
+        return True
+    low = str(exc).lower()
+    return any(tok in low for tok in ("not connected", "disconnected", "connection lost", "connection reset", "broken pipe", "transport"))
+
+
+async def _start_pyrogram_client(env_map: dict[str, str]) -> dict[str, Any]:
+    client, tmp_workdir = _create_pyrogram_client(env_map)
+    try:
+        await client.start()
+    except Exception:
+        try:
+            await client.stop()
+        except Exception:
+            pass
+        if tmp_workdir:
+            shutil.rmtree(tmp_workdir, ignore_errors=True)
+        raise
+    return {"client": client, "tmp_workdir": tmp_workdir, "last_used": time.monotonic()}
+
+
+async def _with_pyrogram(env_map: dict[str, str], coro_fn, *, allow_retry: bool = True):
     """Reuse a warm Pyrogram client per credential set (avoids 1-3s DC reconnect per tool call & FloodWait)."""
     await _evict_stale_pyrogram_clients()
     key = _cred_pool_key(env_map)
     entry = _PYROGRAM_POOL.get(key)
     if entry is None:
-        client, tmp_workdir = _create_pyrogram_client(env_map)
-        await client.start()
-        entry = {"client": client, "tmp_workdir": tmp_workdir, "last_used": time.monotonic()}
+        entry = await _start_pyrogram_client(env_map)
         _PYROGRAM_POOL[key] = entry
     try:
         entry["last_used"] = time.monotonic()
         return await coro_fn(entry["client"])
-    except Exception:
-        # On connection/session failure, recycle the pooled entry and retry once cleanly
+    except Exception as exc:
+        if _is_flood_wait(exc):
+            raise
+        if not _is_retryable_transport_error(exc):
+            raise
         stale = _PYROGRAM_POOL.pop(key, None)
         if stale:
             await _close_pooled_entry(stale)
-        client, tmp_workdir = _create_pyrogram_client(env_map)
-        await client.start()
-        entry = {"client": client, "tmp_workdir": tmp_workdir, "last_used": time.monotonic()}
+        if not allow_retry:
+            raise
+        # Idempotent read retry on transport/connection failure
+        entry = await _start_pyrogram_client(env_map)
         _PYROGRAM_POOL[key] = entry
         try:
-            return await coro_fn(client)
+            return await coro_fn(entry["client"])
         except Exception:
             failed = _PYROGRAM_POOL.pop(key, None)
             if failed:
@@ -337,8 +596,23 @@ async def _with_pyrogram(env_map: dict[str, str], coro_fn):
 
 
 def _run_async(coro):
-    loop = asyncio.get_event_loop()
-    return loop.run_until_complete(coro)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    # Fallback when called synchronously from a thread with a running loop
+    box: dict[str, Any] = {}
+    def _runner():
+        try:
+            box["val"] = asyncio.run(coro)
+        except BaseException as exc:
+            box["err"] = exc
+    t = threading.Thread(target=_runner)
+    t.start()
+    t.join()
+    if "err" in box:
+        raise box["err"]
+    return box.get("val")
 
 
 def _normalize_chat_id(raw: Any) -> int | str:
@@ -378,27 +652,29 @@ def _tool_list_profiles(_args: dict[str, Any]) -> dict[str, Any]:
                 "identity": p.get("identity", ""),
                 "scope": p.get("scope", "global"),
                 "projects": p.get("projects") or [],
+                "role": p.get("role", ""),
+                "admin_user_id": p.get("admin_user_id", e.get("TELEGRAM_USER_ID", e.get("TELEGRAM_ADMIN_IDS", ""))),
                 "has_session_string": bool(e.get("TELEGRAM_SESSION_STRING")),
                 "has_session_file": bool(e.get("TELEGRAM_SESSION_FILE")),
                 "has_bot_token": bool(e.get("TELEGRAM_BOT_TOKEN")),
-                "allow_write": _is_write_allowed(e),
+                "allow_write": _is_write_allowed(e, from_config=True),
                 "notes": p.get("notes", ""),
             })
     return {"ok": True, **out}
 
 
-def _tool_whoami(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_whoami(args: dict[str, Any]) -> dict[str, Any]:
     mode = str(args.get("mode") or "mtproto").strip().lower()
     profile_id = str(args.get("profile_id") or "").strip()
 
     if mode == "bot_api":
-        env_map, prof = _resolve_profile_env("telegram_bot", profile_id)
+        env_map, prof, _ = _resolve_profile_env("telegram_bot", profile_id)
         tok = env_map.get("TELEGRAM_BOT_TOKEN") or ""
         if not tok:
             return {"ok": False, "error": "Missing TELEGRAM_BOT_TOKEN in selected telegram_bot profile"}
-        res = _bot_api_call(tok, "getMe")
+        res = await asyncio.to_thread(_bot_api_call, tok, "getMe")
         if not res.get("ok"):
-            return {"ok": False, "error": res.get("description") or "getMe failed"}
+            return {"ok": False, "error": _redact_bot_secret(str(res.get("description") or "getMe failed"), tok)}
         me = res.get("result") or {}
         return {
             "ok": True,
@@ -412,7 +688,7 @@ def _tool_whoami(args: dict[str, Any]) -> dict[str, Any]:
             "can_read_all_group_messages": me.get("can_read_all_group_messages"),
         }
 
-    env_map, prof = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, prof, from_cfg = _resolve_profile_env("telegram_mtproto", profile_id)
 
     async def _op(client):
         me = await client.get_me()
@@ -427,18 +703,18 @@ def _tool_whoami(args: dict[str, Any]) -> dict[str, Any]:
             "is_bot": bool(me.is_bot),
             "phone": _mask_phone(getattr(me, "phone_number", None)),
             "can_use_botfather": not bool(me.is_bot),
-            "allow_write": _is_write_allowed(env_map),
+            "allow_write": _is_write_allowed(env_map, from_config=from_cfg),
         }
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=True)
 
 
-def _tool_list_chats(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_list_chats(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
     limit = max(1, min(100, int(args.get("limit") or 30)))
     query = str(args.get("query") or "").strip().lower()
     chat_type_filter = str(args.get("chat_type") or "").strip().lower()
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, _, _ = _resolve_profile_env("telegram_mtproto", profile_id)
 
     async def _op(client):
         me = await client.get_me()
@@ -469,15 +745,15 @@ def _tool_list_chats(args: dict[str, Any]) -> dict[str, Any]:
                 break
         return {"ok": True, "count": len(items), "chats": items}
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=True)
 
 
-def _tool_get_chat_info(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_get_chat_info(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
     chat_id = _normalize_chat_id(args.get("chat_id"))
     if not str(chat_id):
         return {"ok": False, "error": "chat_id is required"}
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, _, _ = _resolve_profile_env("telegram_mtproto", profile_id)
 
     async def _op(client):
         chat = await client.get_chat(chat_id)
@@ -493,17 +769,17 @@ def _tool_get_chat_info(args: dict[str, Any]) -> dict[str, Any]:
             "is_forum": bool(getattr(chat, "is_forum", False)),
         }
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=True)
 
 
-def _tool_read_messages(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_read_messages(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
     chat_id = _normalize_chat_id(args.get("chat_id"))
     if not str(chat_id):
         return {"ok": False, "error": "chat_id is required"}
     limit = max(1, min(50, int(args.get("limit") or 15)))
     query = str(args.get("query") or "").strip()
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, _, _ = _resolve_profile_env("telegram_mtproto", profile_id)
 
     async def _op(client):
         me = await client.get_me()
@@ -537,12 +813,12 @@ def _tool_read_messages(args: dict[str, Any]) -> dict[str, Any]:
             })
         return {"ok": True, "chat_id": chat_id, "count": len(msgs), "messages": msgs}
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=True)
 
 
-def _tool_list_my_bots(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_list_my_bots(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, _, _ = _resolve_profile_env("telegram_mtproto", profile_id)
 
     async def _op(client):
         me = await client.get_me()
@@ -577,105 +853,225 @@ def _tool_list_my_bots(args: dict[str, Any]) -> dict[str, Any]:
             "botfather_text": (reply.text or "")[:400],
         }
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=True)
 
 
-def _tool_create_bot_via_botfather(args: dict[str, Any]) -> dict[str, Any]:
+async def _ask_botfather(client, text: str, *, timeout: float = 10.0, poll_interval: float = 0.35):
+    """Send a message to @BotFather and wait for its reply message."""
+    sent = await client.send_message("BotFather", text)
+    deadline = time.monotonic() + max(timeout, 2.0)
+    while time.monotonic() < deadline:
+        await asyncio.sleep(poll_interval)
+        async for m in client.get_chat_history("BotFather", limit=5):
+            if m.id > sent.id and (m.from_user and m.from_user.is_bot):
+                return m
+    return None
+
+
+async def _tool_create_bot_via_botfather(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
     bot_name = str(args.get("name") or "").strip()
-    bot_username = str(args.get("username") or "").strip().lstrip("@")
+    raw_username = str(args.get("username") or "").strip().lstrip("@")
+    fallback_usernames = args.get("fallback_usernames") if isinstance(args.get("fallback_usernames"), list) else []
+    auto_suffix = bool(args.get("auto_suffix", True))
     save_to_registry = bool(args.get("save_to_registry", True))
     project_slug = str(args.get("project") or "").strip()
+    role = str(args.get("role") or "").strip()
+    bot_profile_id = str(args.get("bot_profile_id") or "").strip()
+    description = str(args.get("description") or "").strip()
+    short_description = str(args.get("short_description") or args.get("about_text") or "").strip()
+    commands_spec = args.get("commands")
+    requested_admin_chat_id = str(args.get("admin_chat_id") or "").strip()
+    start_bot_dm = bool(args.get("start_bot_dm", True))
+    set_default = bool(args.get("set_default", False))
+    allow_write_bot = bool(args.get("allow_write", role == "factory_agent"))
 
-    if not bot_name or not bot_username:
+    if not bot_name or not raw_username:
         return {"ok": False, "error": "Cần cung cấp `name` và `username` (phải kết thúc bằng `bot`)."}
-    if not bot_username.lower().endswith("bot"):
-        return {"ok": False, "error": "Telegram yêu cầu username của bot phải kết thúc bằng `bot` (vd: my_factory_bot)."}
 
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
-    if not _is_write_allowed(env_map):
+    ok_u, u_or_err = _validate_bot_username(raw_username)
+    if not ok_u:
+        return {"ok": False, "error": u_or_err}
+
+    candidates = _build_candidate_usernames(u_or_err, [str(x) for x in fallback_usernames], auto_suffix=auto_suffix)
+
+    env_map, _, from_cfg = _resolve_profile_env("telegram_mtproto", profile_id)
+    if not _is_write_allowed(env_map, from_config=from_cfg):
         return {
             "ok": False,
             "error": "Quyền ghi / thao tác @BotFather đang TẮT (TELEGRAM_ALLOW_WRITE=false). "
                      "Hãy bật tuỳ chọn 'Cho phép Agent ghi & tạo bot qua @BotFather' trong Tools & MCP -> Telegram Account (MTProto).",
         }
 
-    async def _ask_bf(client, text: str, wait_sec: float = 2.0):
-        sent = await client.send_message("BotFather", text)
-        deadline = time.monotonic() + max(wait_sec, 4.0)
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.7)
-            async for m in client.get_chat_history("BotFather", limit=4):
-                if m.id > sent.id and (m.from_user and m.from_user.is_bot):
-                    return m
-        return None
-
     async def _op(client):
         me = await client.get_me()
         if me.is_bot:
-            return {"ok": False, "error": "Cần User Account (is_bot=false) để tạo bot qua @BotFather."}
-
-        r1 = await _ask_bf(client, "/newbot")
-        if not r1:
-            return {"ok": False, "error": "@BotFather không phản hồi lệnh /newbot"}
-
-        r2 = await _ask_bf(client, bot_name)
-        if not r2:
-            return {"ok": False, "error": "@BotFather không phản hồi sau khi gửi tên bot"}
-
-        r3 = await _ask_bf(client, bot_username, wait_sec=3.0)
-        if not r3:
-            return {"ok": False, "error": "@BotFather không phản hồi sau khi gửi username"}
-
-        bf_text = r3.text or ""
-        m_tok = BOT_TOKEN_RE.search(bf_text)
-        if not m_tok:
             return {
                 "ok": False,
-                "error": "@BotFather từ chối hoặc username đã tồn tại.",
-                "botfather_reply": bf_text[:500],
+                "error": "Session MTProto hiện tại là Bot (is_bot=true), Telegram không cho Bot nhắn @BotFather. "
+                         "Hãy đăng nhập User Account (SĐT + OTP) trong Tools & MCP -> Telegram Account (MTProto) hoặc chạy scripts/telegram-mtproto-login.py.",
             }
 
-        new_token = m_tok.group(1)
+        # Clear any leftover @BotFather state cleanly before starting /newbot
+        try:
+            await _ask_botfather(client, "/cancel", timeout=4.0, poll_interval=0.25)
+        except Exception:
+            pass
+
+        in_dialog = False
+        attempted: list[str] = []
+        new_token = ""
+        final_username = ""
+        last_reply_text = ""
+
+        try:
+            r1 = await _ask_botfather(client, "/newbot", timeout=10.0)
+            if not r1 or not (r1.text or "").strip():
+                return {"ok": False, "error": "@BotFather không phản hồi lệnh /newbot."}
+            r1_text = _redact_bot_secret(r1.text or "")
+            if _is_botfather_error(r1_text):
+                return {"ok": False, "error": "@BotFather từ chối lệnh /newbot.", "botfather_reply": r1_text[:500]}
+            in_dialog = True
+
+            r2 = await _ask_botfather(client, bot_name, timeout=10.0)
+            if not r2 or not (r2.text or "").strip():
+                return {"ok": False, "error": "@BotFather không phản hồi sau khi gửi tên bot."}
+            r2_text = _redact_bot_secret(r2.text or "")
+            if _is_botfather_error(r2_text):
+                return {"ok": False, "error": "@BotFather không chấp nhận tên bot.", "botfather_reply": r2_text[:500]}
+
+            for cand in candidates:
+                attempted.append(cand)
+                r3 = await _ask_botfather(client, cand, timeout=10.0)
+                if not r3 or not (r3.text or "").strip():
+                    return {
+                        "ok": False,
+                        "error": f"@BotFather không phản hồi sau khi gửi username @{cand}.",
+                        "attempted_usernames": attempted,
+                    }
+                bf_text = r3.text or ""
+                last_reply_text = _redact_bot_secret(bf_text)
+                m_tok = BOT_TOKEN_RE.search(bf_text)
+                if m_tok:
+                    new_token = m_tok.group(1)
+                    final_username = cand
+                    in_dialog = False
+                    break
+                if _is_botfather_username_taken(bf_text):
+                    # BotFather keeps waiting for another username in the same /newbot flow
+                    continue
+                return {
+                    "ok": False,
+                    "error": f"@BotFather từ chối username @{cand}.",
+                    "attempted_usernames": attempted,
+                    "botfather_reply": last_reply_text[:500],
+                }
+        finally:
+            if in_dialog:
+                try:
+                    await _ask_botfather(client, "/cancel", timeout=4.0, poll_interval=0.25)
+                except Exception:
+                    pass
+
+        if not new_token:
+            return {
+                "ok": False,
+                "error": "@BotFather báo tất cả username đề xuất đều đã tồn tại.",
+                "attempted_usernames": attempted,
+                "botfather_reply": last_reply_text[:500],
+            }
+
+        # Verify via Bot API getMe & optionally apply description/about/commands deterministically
+        me_bot = await asyncio.to_thread(_bot_api_call, new_token, "getMe")
+        bot_info = me_bot.get("result") if me_bot.get("ok") else {}
+        bot_id = bot_info.get("id")
+        if bot_info.get("username"):
+            final_username = str(bot_info["username"])
+
+        api_setup = {}
+        if description or short_description or commands_spec:
+            api_setup = await asyncio.to_thread(
+                _configure_bot_via_bot_api,
+                new_token,
+                description=description,
+                short_description=short_description,
+                commands=commands_spec,
+            )
+
+        # Auto-send /start from admin's MTProto account so the new bot can immediately DM the admin
+        dm_bootstrapped = False
+        dm_error = ""
+        if start_bot_dm and final_username:
+            try:
+                await client.send_message(final_username, "/start")
+                dm_bootstrapped = True
+            except Exception as dm_exc:
+                dm_error = _redact_bot_secret(str(dm_exc), new_token)[:200]
+
+        resolved_admin_id = requested_admin_chat_id or str(me.id)
         saved_profile_id = ""
         if save_to_registry:
-            cfg = _load_sf_config()
-            tb = cfg.setdefault("connectors", {}).setdefault("telegram_bot", {})
-            tb["enabled"] = True
-            profiles = tb.setdefault("profiles", [])
-            pid = re.sub(r"[^a-zA-Z0-9_-]+", "_", bot_username.lower()).strip("_") or f"bot_{int(time.time())}"
-            profiles = [p for p in profiles if not (isinstance(p, dict) and p.get("id") == pid)]
-            profiles.append({
-                "id": pid,
-                "label": bot_name,
-                "account_type": "bot",
-                "identity": f"@{bot_username}",
-                "enabled": True,
-                "scope": "projects" if project_slug else "global",
-                "projects": [project_slug] if project_slug else [],
-                "env_overrides": {"TELEGRAM_BOT_TOKEN": new_token},
-                "notes": f"Auto-created via @BotFather ({time.strftime('%Y-%m-%d %H:%M')})",
-            })
-            tb["profiles"] = profiles
-            if not tb.get("default_profile_id"):
-                tb["default_profile_id"] = pid
-            _save_sf_config(cfg)
+            pid = (
+                re.sub(r"[^a-zA-Z0-9_-]+", "_", bot_profile_id.lower()).strip("_")
+                if bot_profile_id
+                else (re.sub(r"[^a-zA-Z0-9_-]+", "_", final_username.lower()).strip("_") or f"bot_{int(time.time())}")
+            )
+            env_overrides = {
+                "TELEGRAM_BOT_TOKEN": new_token,
+                "TELEGRAM_CHAT_ID": resolved_admin_id,
+                "TELEGRAM_ADMIN_IDS": resolved_admin_id,
+                "TELEGRAM_ALLOW_WRITE": "true" if allow_write_bot else "false",
+            }
+            profile_scope = "projects" if project_slug else "global"
+            profile_projects = [project_slug] if project_slug else (["factory"] if role == "factory_agent" else [])
+
+            def _mutate(cfg: dict[str, Any]) -> None:
+                tb = cfg.setdefault("connectors", {}).setdefault("telegram_bot", {})
+                tb["enabled"] = True
+                profiles = tb.setdefault("profiles", [])
+                profiles = [p for p in profiles if not (isinstance(p, dict) and p.get("id") == pid)]
+                profiles.append({
+                    "id": pid,
+                    "label": bot_name,
+                    "account_type": "bot",
+                    "role": role,
+                    "identity": f"@{final_username}",
+                    "bot_id": bot_id,
+                    "admin_user_id": resolved_admin_id,
+                    "enabled": True,
+                    "scope": profile_scope,
+                    "projects": profile_projects,
+                    "env_overrides": env_overrides,
+                    "notes": f"Auto-created via @BotFather ({time.strftime('%Y-%m-%d %H:%M')}) · Admin ID: {resolved_admin_id}",
+                })
+                tb["profiles"] = profiles
+                if set_default or not tb.get("default_profile_id"):
+                    tb["default_profile_id"] = pid
+
+            await asyncio.to_thread(_locked_update_sf_config, _mutate)
             saved_profile_id = pid
 
         return {
             "ok": True,
             "bot_name": bot_name,
-            "bot_username": f"@{bot_username}",
+            "bot_username": f"@{final_username}",
+            "bot_id": bot_id,
+            "admin_user_id": resolved_admin_id,
+            "attempted_usernames": attempted,
             "saved_to_registry": save_to_registry,
             "profile_id": saved_profile_id,
+            "allow_write": allow_write_bot,
+            "dm_bootstrapped": dm_bootstrapped,
+            "dm_error": dm_error,
+            "bot_api_setup": api_setup,
             "token_masked": f"{new_token[:8]}••••••{new_token[-4:]}",
             "note": "Bot token đã được lưu an toàn (chmod 600) vào SoftwareFactory -> Tools & MCP -> Telegram Bot.",
         }
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=False)
 
 
-def _tool_configure_bot_via_botfather(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_configure_bot_via_botfather(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
     bot_username = "@" + str(args.get("bot_username") or "").strip().lstrip("@")
     action = str(args.get("action") or "").strip().lower()
@@ -689,35 +1085,81 @@ def _tool_configure_bot_via_botfather(args: dict[str, Any]) -> dict[str, Any]:
     if action not in allowed_actions or bot_username == "@" or not value:
         return {"ok": False, "error": "Cần `bot_username`, `action` (setdescription|setabouttext|setcommands), và `value`."}
 
-    env_map, _ = _resolve_profile_env("telegram_mtproto", profile_id)
-    if not _is_write_allowed(env_map):
+    env_map, _, from_cfg = _resolve_profile_env("telegram_mtproto", profile_id)
+    if not _is_write_allowed(env_map, from_config=from_cfg):
         return {"ok": False, "error": "TELEGRAM_ALLOW_WRITE đang TẮT. Hãy bật trong Tools & MCP -> Telegram Account (MTProto)."}
 
-    async def _ask_bf(client, text: str):
-        sent = await client.send_message("BotFather", text)
-        deadline = time.monotonic() + 4.5
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.7)
-            async for m in client.get_chat_history("BotFather", limit=4):
-                if m.id > sent.id and (m.from_user and m.from_user.is_bot):
-                    return m
-        return None
+    # Fast deterministic path: if the bot's token is already in SoftwareFactory's registry, use official Bot API directly!
+    local_token = _find_bot_token_by_username(bot_username)
+    if local_token:
+        setup_res = await asyncio.to_thread(
+            _configure_bot_via_bot_api,
+            local_token,
+            description=value if action == "setdescription" else "",
+            short_description=value if action == "setabouttext" else "",
+            commands=value if action == "setcommands" else None,
+        )
+        key_map = {"setdescription": "description", "setabouttext": "short_description", "setcommands": "commands"}
+        entry = setup_res.get(key_map[action]) or {}
+        if entry.get("ok"):
+            return {
+                "ok": True,
+                "mode": "bot_api",
+                "bot_username": bot_username,
+                "action": action,
+                "result": entry,
+            }
 
     async def _op(client):
         me = await client.get_me()
         if me.is_bot:
             return {"ok": False, "error": "Cần User Account (is_bot=false) để cấu hình bot qua @BotFather."}
-        await _ask_bf(client, allowed_actions[action])
-        await _ask_bf(client, bot_username)
-        r3 = await _ask_bf(client, value)
-        return {
-            "ok": True,
-            "bot_username": bot_username,
-            "action": action,
-            "botfather_reply": (r3.text if r3 else "")[:400],
-        }
 
-    return _run_async(_with_pyrogram(env_map, _op))
+        try:
+            await _ask_botfather(client, "/cancel", timeout=4.0, poll_interval=0.25)
+        except Exception:
+            pass
+
+        in_dialog = False
+        try:
+            r1 = await _ask_botfather(client, allowed_actions[action], timeout=10.0)
+            if not r1 or not (r1.text or "").strip():
+                return {"ok": False, "error": f"@BotFather không phản hồi lệnh {allowed_actions[action]}"}
+            r1_text = _redact_bot_secret(r1.text or "")
+            if _is_botfather_error(r1_text):
+                return {"ok": False, "error": "@BotFather từ chối lệnh cấu hình.", "botfather_reply": r1_text[:400]}
+            in_dialog = True
+
+            r2 = await _ask_botfather(client, bot_username, timeout=10.0)
+            if not r2 or not (r2.text or "").strip():
+                return {"ok": False, "error": f"@BotFather không phản hồi sau khi chọn {bot_username}"}
+            r2_text = _redact_bot_secret(r2.text or "")
+            if _is_botfather_error(r2_text):
+                return {"ok": False, "error": f"@BotFather không chấp nhận bot {bot_username}.", "botfather_reply": r2_text[:400]}
+
+            r3 = await _ask_botfather(client, value, timeout=10.0)
+            if not r3 or not (r3.text or "").strip():
+                return {"ok": False, "error": "@BotFather không phản hồi sau khi gửi giá trị cấu hình"}
+            r3_text = _redact_bot_secret(r3.text or "")
+            if _is_botfather_error(r3_text):
+                return {"ok": False, "error": "@BotFather báo lỗi khi cập nhật cấu hình bot.", "botfather_reply": r3_text[:400]}
+            in_dialog = False
+
+            return {
+                "ok": True,
+                "mode": "botfather_mtproto",
+                "bot_username": bot_username,
+                "action": action,
+                "botfather_reply": r3_text[:400],
+            }
+        finally:
+            if in_dialog:
+                try:
+                    await _ask_botfather(client, "/cancel", timeout=4.0, poll_interval=0.25)
+                except Exception:
+                    pass
+
+    return await _with_pyrogram(env_map, _op, allow_retry=False)
 
 
 def _tool_check_bot_health(args: dict[str, Any]) -> dict[str, Any]:
@@ -765,7 +1207,7 @@ def _tool_check_bot_health(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "checked": len(results), "bots": results}
 
 
-def _tool_send_message(args: dict[str, Any]) -> dict[str, Any]:
+async def _tool_send_message_async(args: dict[str, Any]) -> dict[str, Any]:
     mode = str(args.get("mode") or "bot_api").strip().lower()
     profile_id = str(args.get("profile_id") or "").strip()
     chat_id = args.get("chat_id")
@@ -776,8 +1218,8 @@ def _tool_send_message(args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "text is required"}
 
     if mode == "bot_api":
-        env_map, prof = _resolve_profile_env("telegram_bot", profile_id)
-        if not _is_write_allowed(env_map):
+        env_map, prof, from_cfg = _resolve_profile_env("telegram_bot", profile_id)
+        if not _is_write_allowed(env_map, from_config=from_cfg):
             return {"ok": False, "error": "TELEGRAM_ALLOW_WRITE đang TẮT trên bot profile này. Bật quyền ghi trong Tools & MCP trước khi gửi tin nhắn."}
         tok = env_map.get("TELEGRAM_BOT_TOKEN") or ""
         target_chat = str(chat_id or env_map.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -786,13 +1228,13 @@ def _tool_send_message(args: dict[str, Any]) -> dict[str, Any]:
         payload: dict[str, Any] = {"chat_id": target_chat, "text": text[:4000]}
         if thread_id:
             payload["message_thread_id"] = int(thread_id)
-        res = _bot_api_call(tok, "sendMessage", payload)
+        res = await asyncio.to_thread(_bot_api_call, tok, "sendMessage", payload)
         if not res.get("ok"):
-            return {"ok": False, "error": res.get("description") or "sendMessage failed"}
+            return {"ok": False, "error": _redact_bot_secret(str(res.get("description") or "sendMessage failed"), tok)}
         return {"ok": True, "mode": "bot_api", "profile_id": prof.get("id") or "default", "message_id": (res.get("result") or {}).get("message_id")}
 
-    env_map, prof = _resolve_profile_env("telegram_mtproto", profile_id)
-    if not _is_write_allowed(env_map):
+    env_map, prof, from_cfg = _resolve_profile_env("telegram_mtproto", profile_id)
+    if not _is_write_allowed(env_map, from_config=from_cfg):
         return {"ok": False, "error": "TELEGRAM_ALLOW_WRITE đang TẮT. Hãy bật trong Tools & MCP -> Telegram Account (MTProto)."}
     target_chat_mt = _normalize_chat_id(chat_id)
     if not str(target_chat_mt):
@@ -802,7 +1244,11 @@ def _tool_send_message(args: dict[str, Any]) -> dict[str, Any]:
         msg = await client.send_message(target_chat_mt, text[:4000])
         return {"ok": True, "mode": "mtproto", "profile_id": prof.get("id") or "default", "message_id": msg.id}
 
-    return _run_async(_with_pyrogram(env_map, _op))
+    return await _with_pyrogram(env_map, _op, allow_retry=False)
+
+
+def _tool_send_message(args: dict[str, Any]) -> dict[str, Any]:
+    return _run_async(_tool_send_message_async(args))
 
 
 # ── MCP Tool Schema Registry ─────────────────────────────────────────────
@@ -875,13 +1321,24 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "tg_create_bot_via_botfather",
-        "description": "Automatically create a new Telegram bot via @BotFather (/newbot) and save its token securely into SoftwareFactory's multi-bot registry. Requires TELEGRAM_ALLOW_WRITE=true and an MTProto User Account.",
+        "description": "Automatically create a new Telegram bot via @BotFather (/newbot) with username fallback retry, optional Bot API commands/description setup, auto /start DM bootstrap, and secure registry save. Requires TELEGRAM_ALLOW_WRITE=true and an MTProto User Account.",
         "inputSchema": {
             "type": "object",
             "required": ["name", "username"],
             "properties": {
-                "name": {"type": "string", "description": "Bot display name (e.g. 'OnlyDict Alerts')."},
-                "username": {"type": "string", "description": "Unique bot username ending with 'bot' (e.g. 'onlydict_alerts_bot')."},
+                "name": {"type": "string", "description": "Bot display name (e.g. 'SoftwareFactory Agent')."},
+                "username": {"type": "string", "description": "Unique bot username ending with 'bot' (e.g. 'sf_factory_agent_bot')."},
+                "fallback_usernames": {"type": "array", "items": {"type": "string"}, "description": "Optional fallback usernames if the primary username is taken."},
+                "auto_suffix": {"type": "boolean", "default": True, "description": "Automatically try clean suffix variants if the requested username is taken."},
+                "description": {"type": "string", "description": "Optional bot description applied via Bot API setMyDescription."},
+                "short_description": {"type": "string", "description": "Optional bot about text applied via Bot API setMyShortDescription."},
+                "commands": {"description": "Optional command list (BotFather text or array of {command, description})."},
+                "admin_chat_id": {"type": "string", "description": "Optional admin Telegram user/chat ID (defaults to authenticated MTProto user's ID)."},
+                "role": {"type": "string", "description": "Optional bot role (e.g. 'factory_agent')."},
+                "bot_profile_id": {"type": "string", "description": "Optional profile ID to store under telegram_bot."},
+                "allow_write": {"type": "boolean", "description": "Set TELEGRAM_ALLOW_WRITE on the newly saved bot profile."},
+                "start_bot_dm": {"type": "boolean", "default": True, "description": "Send /start to the newly created bot from the admin User Account so it can immediately send DMs."},
+                "set_default": {"type": "boolean", "default": False},
                 "project": {"type": "string", "description": "Optional SoftwareFactory project slug to scope this bot to."},
                 "save_to_registry": {"type": "boolean", "default": True},
                 "profile_id": {"type": "string"},
@@ -939,13 +1396,13 @@ TOOL_HANDLERS = {
     "tg_create_bot_via_botfather": _tool_create_bot_via_botfather,
     "tg_configure_bot_via_botfather": _tool_configure_bot_via_botfather,
     "tg_check_bot_health": _tool_check_bot_health,
-    "tg_send_message": _tool_send_message,
+    "tg_send_message": _tool_send_message_async,
 }
 
 
 # ── JSON-RPC 2.0 Stdio Server Loop ───────────────────────────────────────
 
-def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
+async def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     req_id = req.get("id")
     method = str(req.get("method") or "")
     params = req.get("params") if isinstance(req.get("params"), dict) else {}
@@ -985,7 +1442,10 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                 "error": {"code": -32601, "message": f"Unknown tool: {tname}"},
             }
         try:
-            res = handler(targs)
+            if asyncio.iscoroutinefunction(handler):
+                res = await handler(targs)
+            else:
+                res = await asyncio.to_thread(handler, targs)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -999,7 +1459,7 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": _redact_bot_secret(str(exc))}, ensure_ascii=False)}],
                     "isError": True,
                 },
             }
@@ -1011,10 +1471,41 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _serve_stdio() -> None:
-    """Serve MCP over newline-delimited JSON-RPC (standard MCP stdio framing)."""
+async def _serve_stdio_async() -> bool:
+    """Serve MCP over newline-delimited JSON-RPC inside a single running asyncio loop.
+    Returns True if terminated via signal, False on normal stdin EOF."""
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def _on_term(*_a) -> None:
+        loop.call_soon_threadsafe(stop_event.set)
+
     try:
-        for raw_line in sys.stdin:
+        loop.add_signal_handler(signal.SIGTERM, stop_event.set)
+        loop.add_signal_handler(signal.SIGINT, stop_event.set)
+    except (NotImplementedError, RuntimeError):
+        try:
+            signal.signal(signal.SIGTERM, _on_term)
+        except Exception:
+            pass
+
+    terminated_by_signal = False
+    try:
+        while not stop_event.is_set():
+            read_fut = loop.run_in_executor(None, sys.stdin.readline)
+            stop_task = asyncio.create_task(stop_event.wait())
+            done, _ = await asyncio.wait({read_fut, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            if stop_task in done:
+                terminated_by_signal = True
+                break
+            stop_task.cancel()
+            try:
+                await stop_task
+            except asyncio.CancelledError:
+                pass
+            raw_line = read_fut.result()
+            if not raw_line:
+                break
             line = raw_line.strip()
             if not line:
                 continue
@@ -1024,30 +1515,95 @@ def _serve_stdio() -> None:
                 continue
             if not isinstance(req, dict):
                 continue
-            resp = _handle_request(req)
+            resp = await _handle_request(req)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
     finally:
         try:
-            _run_async(_shutdown_pyrogram_pool())
+            await _shutdown_pyrogram_pool()
         except Exception:
             pass
+    return terminated_by_signal
+
+
+def _serve_stdio() -> None:
+    """Serve MCP over newline-delimited JSON-RPC (standard MCP stdio framing)."""
+    terminated = _run_async(_serve_stdio_async())
+    if terminated:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
-    # Direct CLI subcommand helper for dashboard probes: `--whoami [profile_id]`
+    # Direct CLI subcommand helpers for dashboard probes & automated bot provisioning
     if len(sys.argv) >= 2 and sys.argv[1] == "--whoami":
         pid = sys.argv[2] if len(sys.argv) >= 3 else ""
-        try:
-            print(json.dumps(_tool_whoami({"mode": "mtproto", "profile_id": pid}), ensure_ascii=False))
-        except Exception as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-            sys.exit(1)
-        finally:
+
+        async def _run_whoami_cli() -> int:
             try:
-                _run_async(_shutdown_pyrogram_pool())
-            except Exception:
-                pass
+                res = await _tool_whoami({"mode": "mtproto", "profile_id": pid})
+                print(json.dumps(res, ensure_ascii=False))
+                return 0
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": _redact_bot_secret(str(exc))}, ensure_ascii=False))
+                return 1
+            finally:
+                try:
+                    await _shutdown_pyrogram_pool()
+                except Exception:
+                    pass
+
+        rc = _run_async(_run_whoami_cli())
+        if rc != 0:
+            sys.exit(rc)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--create-bot":
+        raw_stdin = sys.stdin.read() or "{}"
+        try:
+            payload = json.loads(raw_stdin)
+            if not isinstance(payload, dict):
+                raise ValueError("JSON object expected on stdin")
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"Invalid JSON input: {exc}"}, ensure_ascii=False))
+            sys.exit(1)
+
+        async def _run_create_bot_cli() -> int:
+            try:
+                res = await _tool_create_bot_via_botfather(payload)
+                print(json.dumps(res, ensure_ascii=False))
+                return 0 if res.get("ok") else 1
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": _redact_bot_secret(str(exc))}, ensure_ascii=False))
+                return 1
+            finally:
+                try:
+                    await _shutdown_pyrogram_pool()
+                except Exception:
+                    pass
+
+        rc = _run_async(_run_create_bot_cli())
+        if rc != 0:
+            sys.exit(rc)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "--list-my-bots":
+        pid = sys.argv[2] if len(sys.argv) >= 3 else ""
+
+        async def _run_list_bots_cli() -> int:
+            try:
+                res = await _tool_list_my_bots({"profile_id": pid})
+                print(json.dumps(res, ensure_ascii=False))
+                return 0 if res.get("ok") else 1
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": _redact_bot_secret(str(exc))}, ensure_ascii=False))
+                return 1
+            finally:
+                try:
+                    await _shutdown_pyrogram_pool()
+                except Exception:
+                    pass
+
+        rc = _run_async(_run_list_bots_cli())
+        if rc != 0:
+            sys.exit(rc)
     else:
         _serve_stdio()

@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class ExecutionStatus(str, Enum):
@@ -37,6 +37,7 @@ VALID_EXECUTION_TRANSITIONS: dict[str, frozenset[str]] = {
         ExecutionStatus.CLAIMED.value,
         ExecutionStatus.FAILED.value,
         ExecutionStatus.CANCELLED.value,
+        ExecutionStatus.INTERRUPTED.value,
     }),
     ExecutionStatus.CLAIMED.value: frozenset({
         ExecutionStatus.STARTING.value,

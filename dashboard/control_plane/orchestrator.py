@@ -5,7 +5,7 @@ Coordinates independent Work Items across features with:
   - Readiness evaluation (`finish_to_start` and `artifact` dependencies)
   - File-ownership overlap detection across `repairPaths` (blocks parallel write conflicts!)
   - Resource-aware scheduling: defers routine/proactive items (`schedule`, `event`) whenever
-    `ram_pressure_level != 'normal'` or heavy host workloads (Chrome/Docker/FFmpeg) are active.
+    `ram_pressure_level != 'normal'` (physical RAM <= 4 GB or explicit warn policy).
 """
 
 from __future__ import annotations
@@ -302,11 +302,57 @@ class DAGOrchestrator:
         todo_items.sort(key=lambda w: (-fanout.get(w["id"], 0), str(w.get("created_at") or "")))
 
         gov = resource_eval or self.governor.evaluate(active_agent_runs=len(active_items), persist=False)
-        admitted = int(gov.get("admitted_concurrency", 2))
-        slots = max(0, admitted - len(active_items))
         pressure = str(gov.get("ram_pressure_level") or "normal")
+        has_bg_admitted = (
+            "admitted_background_concurrency" in gov
+            and gov.get("admitted_background_concurrency") is not None
+        )
+        raw_global = gov.get("admitted_concurrency")
+        raw_bg = gov.get("admitted_background_concurrency") if has_bg_admitted else raw_global
+
+        if pressure == "critical":
+            unlimited = False
+            admitted: int | None = (
+                0
+                if raw_bg is None or (isinstance(raw_bg, int) and raw_bg < 0)
+                else max(0, int(raw_bg))
+            )
+            if isinstance(raw_global, int) and raw_global >= 0:
+                admitted = min(admitted, raw_global)
+        elif has_bg_admitted:
+            bg_int = int(raw_bg)
+            if bg_int < 0:
+                unlimited = True
+                admitted = None
+            else:
+                unlimited = False
+                admitted = max(0, bg_int)
+            if isinstance(raw_global, int) and raw_global >= 0:
+                unlimited = False
+                admitted = raw_global if admitted is None else min(admitted, raw_global)
+        else:
+            # Backward-compatible fallback for minimal/legacy resource_eval dicts
+            unlimited = bool(gov.get("unlimited_concurrency")) or raw_global is None or (
+                isinstance(raw_global, int) and raw_global < 0
+            )
+            admitted = None if unlimited else max(0, int(raw_global))
+
+        has_bg_active = (
+            "active_background_slots" in gov
+            and gov.get("active_background_slots") is not None
+        )
+        gov_bg_active = (
+            max(0, int(gov["active_background_slots"]))
+            if has_bg_active
+            else max(0, int(gov.get("active_slots") or 0))
+        )
+        effective_active = max(len(active_items), gov_bg_active)
+        slots: int | None = None if unlimited else max(0, int(admitted or 0) - effective_active)
+        if isinstance(raw_global, int) and raw_global >= 0 and "active_slots" in gov and gov.get("active_slots") is not None:
+            global_free = max(0, raw_global - max(len(active_items), int(gov["active_slots"])))
+            slots = global_free if slots is None else min(slots, global_free)
         heavy = list(gov.get("heavy_workloads") or [])
-        defer_proactive = pressure != "normal" or len(heavy) > 0
+        defer_proactive = pressure != "normal"
 
         def _paths_for(wi: dict[str, Any]) -> list[str]:
             if feature_paths_resolver is not None:
@@ -340,10 +386,10 @@ class DAGOrchestrator:
                 })
                 continue
 
-            if slots <= 0:
+            if slots is not None and slots <= 0:
                 deferred_resource.append({
                     "work_item_id": wi["id"],
-                    "reason": f"concurrency_slots_exhausted (admitted={admitted}, active={len(active_items)})",
+                    "reason": f"concurrency_slots_exhausted (admitted={admitted}, active={effective_active})",
                 })
                 continue
 
@@ -369,13 +415,16 @@ class DAGOrchestrator:
                 active_write_paths.setdefault(wi["project_id"], []).append((wi["id"], cand_paths))
 
             dispatchable.append(wi)
-            slots -= 1
+            if slots is not None:
+                slots -= 1
 
         return {
             "ok": True,
             "governor": gov,
             "admitted_concurrency": admitted,
-            "active_count": len(active_items),
+            "admitted_background_concurrency": admitted,
+            "active_count": effective_active,
+            "active_background_count": effective_active,
             "dispatchable": dispatchable,
             "blocked_by_deps": blocked_by_deps,
             "deferred_resource": deferred_resource,

@@ -18,6 +18,7 @@ Enforces strict separation between disposable raw execution outputs and durable 
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,7 @@ class RetentionManager:
         project_id: str | None = None,
         now_iso: str | None = None,
         dry_run: bool = False,
+        min_worktree_age_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Execute layered retention across raw logs, expired prompts, resource telemetry, and worktrees."""
         self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
@@ -104,13 +106,21 @@ class RetentionManager:
             raw_days = int(rpol.get("raw_logs_days", 21))
             cutoff = _iso_cutoff(now_dt, raw_days)
             ts_ref = r.get("finished_at") or r.get("created_at") or ""
-            log_dir = Path(r["log_dir"])
+            raw_log_dir = str(r.get("log_dir") or "").strip()
+            if not raw_log_dir:
+                continue
+            log_dir = Path(raw_log_dir)
             if not log_dir.is_dir():
                 continue
 
-            # Ensure log_dir stays strictly on WD_BLACK before unlinking anything
+            # Ensure log_dir stays strictly inside runs_log_dir on WD_BLACK before unlinking anything
             try:
-                self.guard.assert_volume_identity(log_dir, require_writable=True)
+                log_dir_resolved = log_dir.resolve()
+                runs_log_root = self.guard.config.runs_log_dir.resolve()
+                log_dir_resolved.relative_to(runs_log_root)
+                if log_dir_resolved == runs_log_root:
+                    continue
+                self.guard.assert_volume_identity(log_dir_resolved, require_writable=True)
             except Exception:
                 continue
 
@@ -181,11 +191,15 @@ class RetentionManager:
                     )
 
         # ── Layer 3: Roll up & prune detailed resource_snapshots older than resource_raw_days ──
+        # Floor cutoff to UTC midnight so a partial day's snapshots are never split across rollups!
         res_days = min(
             (int(p.get("resource_raw_days", 14)) for p in policies_by_proj.values()),
             default=14,
         )
-        res_cutoff = _iso_cutoff(now_dt, res_days)
+        res_cutoff_dt = (now_dt - timedelta(days=max(0, int(res_days)))).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        res_cutoff = res_cutoff_dt.strftime("%Y-%m-%dT00:00:00.000000Z")
         pruned_resource_snapshots = 0
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
             old_days = [
@@ -205,25 +219,44 @@ class RetentionManager:
             if not dry_run and pruned_resource_snapshots > 0:
                 conn.execute("DELETE FROM resource_snapshots WHERE captured_at < ?", (res_cutoff,))
 
-        # ── Layer 4: Sweep orphaned worktrees ──
+        # ── Layer 4: Sweep orphaned worktrees (honoring project_id & auto_cleanup_worktree policy) ──
         cleaned_worktrees: list[str] = []
         if not dry_run:
-            with self.db.connection() as conn:
-                active_wts = {
-                    r["worktree_path"]
-                    for r in conn.execute(
-                        """
-                        SELECT r.worktree_path
-                          FROM runs r
-                          JOIN work_items w ON w.id = r.work_item_id
-                         WHERE r.worktree_path IS NOT NULL
-                           AND (r.execution_status NOT IN ('succeeded','failed','cancelled','timed_out','interrupted')
-                                OR w.status IN ('in_progress', 'awaiting_approval'))
-                        """
-                    ).fetchall()
-                    if r["worktree_path"]
-                }
-            cleaned_worktrees = self.wt.sweep_orphan_worktrees(active_worktree_paths=active_wts)
+            skip_project_ids = {
+                pid
+                for pid, pol in policies_by_proj.items()
+                if not pol.get("auto_cleanup_worktree", True)
+            }
+            only_project_ids: set[str] | None = {project_id} if project_id else None
+            should_sweep = not (project_id and project_id in skip_project_ids)
+            if should_sweep:
+                with self.db.connection() as conn:
+                    active_wts = {
+                        r["worktree_path"]
+                        for r in conn.execute(
+                            """
+                            SELECT r.worktree_path
+                              FROM runs r
+                              JOIN work_items w ON w.id = r.work_item_id
+                             WHERE r.worktree_path IS NOT NULL
+                               AND (r.execution_status NOT IN ('succeeded','failed','cancelled','timed_out','interrupted')
+                                    OR w.status IN ('in_progress', 'awaiting_approval'))
+                            """
+                        ).fetchall()
+                        if r["worktree_path"]
+                    }
+                if min_worktree_age_seconds is not None:
+                    eff_min_wt_age = max(0.0, float(min_worktree_age_seconds))
+                elif now_iso is not None and abs(time.time() - now_dt.timestamp()) > 3600.0:
+                    eff_min_wt_age = 0.0
+                else:
+                    eff_min_wt_age = 600.0
+                cleaned_worktrees = self.wt.sweep_orphan_worktrees(
+                    active_worktree_paths=active_wts,
+                    only_project_ids=only_project_ids,
+                    skip_project_ids=skip_project_ids,
+                    min_age_seconds=eff_min_wt_age,
+                )
 
         # Collect immutable audit preservation counts for verification reporting
         with self.db.connection() as conn:

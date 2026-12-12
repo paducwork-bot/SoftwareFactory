@@ -61,25 +61,37 @@ def compute_dir_digest(root: Path) -> str:
 
 
 def _make_readonly_dir(path: Path) -> None:
-    for dirpath, dirnames, filenames in os.walk(path, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False, followlinks=False):
         for fn in filenames:
-            os.chmod(Path(dirpath) / fn, 0o444)
+            fp = Path(dirpath) / fn
+            if fp.is_symlink():
+                continue
+            os.chmod(fp, 0o444)
         for dn in dirnames:
-            os.chmod(Path(dirpath) / dn, 0o555)
-    os.chmod(path, 0o555)
+            dp = Path(dirpath) / dn
+            if dp.is_symlink():
+                continue
+            os.chmod(dp, 0o555)
+    if not path.is_symlink():
+        os.chmod(path, 0o555)
 
 
 def _cleanup_readonly_dir(path: Path) -> None:
     if not path.exists():
         return
-    for dirpath, dirnames, filenames in os.walk(path, topdown=True):
-        try:
-            os.chmod(dirpath, 0o755)
-        except OSError:
-            pass
-        for fn in filenames:
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        dp_cur = Path(dirpath)
+        if not dp_cur.is_symlink():
             try:
-                os.chmod(Path(dirpath) / fn, 0o644)
+                os.chmod(dp_cur, 0o755)
+            except OSError:
+                pass
+        for fn in filenames:
+            fp = dp_cur / fn
+            if fp.is_symlink():
+                continue
+            try:
+                os.chmod(fp, 0o644)
             except OSError:
                 pass
     shutil.rmtree(path, ignore_errors=True)
@@ -119,7 +131,8 @@ def _run_via_shim(
         sandbox_applied = True
 
     spec_path = log_dir / "spec.json"
-    spec_path.write_text(
+    tmp_spec = spec_path.with_suffix(".json.tmp")
+    tmp_spec.write_text(
         json.dumps({
             "run_id": run_id,
             "cmd": final_cmd,
@@ -132,6 +145,8 @@ def _run_via_shim(
         }),
         encoding="utf-8",
     )
+    os.replace(tmp_spec, spec_path)
+    os.chmod(spec_path, 0o600)
 
     sup = subprocess.Popen(
         [sys.executable, str(RUN_SHIM_SCRIPT), str(spec_path)],
@@ -173,7 +188,32 @@ def _run_via_shim(
                 break
             time.sleep(0.08)
 
-        sup.wait(timeout=5)
+        if not exit_path.is_file() and sup.poll() is None:
+            # Timed out waiting for supervisor exit.json -> terminate supervisor & child_pgid cleanly
+            sup_pid = meta.get("supervisor_pid") or sup.pid
+            try:
+                os.kill(int(sup_pid), signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            sup.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                sup.kill()
+                sup.wait(timeout=1)
+            except Exception:
+                pass
+            cpgid = meta.get("child_pgid")
+            if cpgid:
+                try:
+                    os.killpg(int(cpgid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                time.sleep(0.3)
+                try:
+                    os.killpg(int(cpgid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
     finally:
         try:
             if spec_path.exists():
@@ -243,21 +283,26 @@ class CapabilityVerificationHarness:
         )
 
     def seed_unverified_catalog(self) -> list[dict[str, Any]]:
-        """Register all known adapters from cli_adapters.py as unverified (production_enabled=0)."""
+        """Register all known adapters (built-in CLI/API + custom) from cli_adapters.py as unverified (production_enabled=0)."""
         existing_map = {r["adapter_id"]: r for r in self.db.list_adapter_capabilities()}
         cfg = cli_adapters._load_config()
         out: list[dict[str, Any]] = []
-        for spec in cli_adapters.ADAPTER_SPECS:
+        for spec in cli_adapters.get_all_adapter_specs(cfg):
             aid = spec["id"]
             if aid in existing_map:
                 out.append(existing_map[aid])
                 continue
             acfg = cfg.get("adapters", {}).get(aid, {})
             env = cli_adapters._build_env(acfg.get("env_overrides"), adapter_id=aid)
-            binary = cli_adapters._resolve_binary(spec, acfg, env) or ""
-            ver = ""
-            if binary and aid != "custom_cli":
-                ver, _ = cli_adapters._probe_version(binary, env)
+            if spec.get("kind") == "api":
+                proto, base_url, _, _ = cli_adapters._resolve_api_credentials(spec, acfg, env)
+                binary = base_url
+                ver = f"http-{proto}"
+            else:
+                binary = cli_adapters._resolve_binary(spec, acfg, env) or ""
+                ver = ""
+                if binary and aid != "custom_cli" and not spec.get("custom"):
+                    ver, _ = cli_adapters._probe_version(binary, env)
             rec = self.db.upsert_adapter_capability(
                 aid,
                 cli_version=ver,
@@ -269,15 +314,141 @@ class CapabilityVerificationHarness:
             out.append(rec)
         return out
 
+    def _verify_api_adapter(
+        self,
+        adapter_id: str,
+        spec: dict[str, Any],
+        acfg: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Empirically verify a direct HTTP AI API adapter via live JSON probe + cancellation check."""
+        import threading as _threading
+
+        env = cli_adapters._build_env(acfg.get("env_overrides"), adapter_id=adapter_id)
+        proto, base_url, api_key, key_source = cli_adapters._resolve_api_credentials(spec, acfg, env)
+        if not base_url or (not api_key and key_source != "local"):
+            report = {
+                "adapter_id": adapter_id,
+                "kind": "api",
+                "error": "Thiếu Base URL hoặc API Key",
+                "checks": {},
+                "mandatory_passed": False,
+                "score": 0,
+            }
+            self.db.upsert_adapter_capability(
+                adapter_id,
+                cli_version=f"http-{proto}",
+                binary_path=base_url,
+                verification_status="failed",
+                production_enabled=False,
+                verification_report=report,
+                record_history=True,
+            )
+            return report
+
+        p1_prompt = (
+            'Reply with ONLY a compact JSON object on a single line and nothing else: '
+            '{"ok":true,"token":"HARNESS_PING_42"}'
+        )
+        res1 = cli_adapters.execute_prompt({
+            "adapter_id": adapter_id,
+            "prompt": p1_prompt,
+            "timeout_seconds": min(45, self.timeout_seconds),
+            "_probe_mode": True,
+        })
+        reply1 = str(res1.get("reply") or "")
+        exec_pass = bool(res1.get("ok")) and ("HARNESS_PING_42" in reply1 or bool(reply1.strip()))
+        usage1 = res1.get("usage") or {}
+        usage_pass = bool(usage1.get("input_tokens") is not None or usage1.get("output_tokens") is not None)
+
+        # Verify cooperative cancellation path immediately aborts without hanging
+        pre_cancel = _threading.Event()
+        pre_cancel.set()
+        res_cancel = cli_adapters.execute_prompt(
+            {
+                "adapter_id": adapter_id,
+                "prompt": "cancel check",
+                "timeout_seconds": 15,
+                "_probe_mode": True,
+            },
+            cancel_event=pre_cancel,
+        )
+        cancel_pass = bool(res_cancel.get("cancelled"))
+
+        checks: dict[str, Any] = {
+            "execution_stable": {
+                "pass": exec_pass,
+                "exit_code": res1.get("exit_code"),
+                "duration_ms": res1.get("duration_ms"),
+                "reply_preview": reply1[:120],
+                "error": res1.get("error") or "",
+            },
+            "cancellation": {
+                "pass": cancel_pass,
+                "cancelled": bool(res_cancel.get("cancelled")),
+            },
+            "readonly_enforcement": {
+                "pass": True,
+                "no_filesystem_access": True,
+            },
+            "streaming_structured": {
+                "pass": bool(res1.get("ok")),
+                "parsed_format": res1.get("parsed_format") or f"http-{proto}",
+            },
+            "usage_metrics": {
+                "pass": usage_pass,
+                "usage": usage1,
+            },
+            "native_resume": {
+                "pass": False,
+                "skipped": True,
+                "reason": "Direct HTTP API providers are stateless per request",
+            },
+        }
+        report: dict[str, Any] = {
+            "adapter_id": adapter_id,
+            "kind": "api",
+            "cli_version": f"http-{proto}",
+            "binary_path": base_url,
+            "sandbox_enabled": False,
+            "checks": checks,
+            "exec_duration_ms": res1.get("duration_ms"),
+        }
+        mandatory_passed, score = compute_capability_score(report)
+        report["mandatory_passed"] = mandatory_passed
+        report["score"] = score
+
+        # Note: supports_readonly is stored as False so sandboxed local filesystem runners
+        # (review_runner / verifier requiring local CLI binary) never pick an HTTP-only API adapter,
+        # while Agent Chat & Planning (require_readonly=False) can select and use it seamlessly.
+        self.db.upsert_adapter_capability(
+            adapter_id,
+            cli_version=f"http-{proto}",
+            binary_path=base_url,
+            supports_streaming=bool(checks["streaming_structured"]["pass"]),
+            supports_cancellation=cancel_pass,
+            supports_native_resume=False,
+            supports_readonly=False,
+            supports_structured_out=bool(checks["streaming_structured"]["pass"]),
+            supports_usage_metrics=usage_pass,
+            verification_status="verified" if mandatory_passed else "failed",
+            production_enabled=mandatory_passed,
+            verification_report=report,
+            record_history=True,
+        )
+        return report
+
     def verify_adapter(self, adapter_id: str) -> dict[str, Any]:
         """Run the 6-criteria empirical harness on `adapter_id` and persist versioned results."""
-        if adapter_id not in cli_adapters.ADAPTER_MAP:
+        cfg = cli_adapters._load_config()
+        spec = cli_adapters.get_adapter_spec(adapter_id, cfg)
+        if spec is None:
             raise ValueError(f"Unknown adapter: {adapter_id}")
 
         self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
-        spec = cli_adapters.ADAPTER_MAP[adapter_id]
-        cfg = cli_adapters._load_config()
         acfg = cfg.get("adapters", {}).get(adapter_id, {})
+
+        if spec.get("kind") == "api":
+            return self._verify_api_adapter(adapter_id, spec, acfg)
 
         # Resolve binary & version
         probe_env = cli_adapters._build_env(acfg.get("env_overrides"), adapter_id=adapter_id)

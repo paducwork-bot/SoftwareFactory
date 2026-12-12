@@ -50,8 +50,25 @@ from .contracts import (  # noqa: E402
     utc_now_iso,
 )
 from .db import ControlPlaneDB  # noqa: E402
+from .path_policy import is_sensitive_path  # noqa: E402
 from .run_manager import RunManager  # noqa: E402
 from .storage_guard import StorageGuard  # noqa: E402
+
+_SAFE_FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _strip_dot_slash(p: str) -> str:
+    s = p
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _validate_feature_id(fid: str, label: str = "feature_id") -> str:
+    clean = str(fid or "").strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or not _SAFE_FEATURE_ID_RE.match(clean):
+        raise ValueError(f"Invalid {label}: {fid!r}")
+    return clean
 
 FEATURE_PILLARS: dict[str, int] = {
     "functional": 35,
@@ -130,11 +147,13 @@ def create_readonly_review_snapshot(
             raise RuntimeError(f"git archive HEAD failed: {arch_res.stderr.decode('utf-8', 'replace')[:240]}")
 
         with tarfile.open(name=tmp_tar, mode="r:") as tf:
-            # Filter out any unsafe paths or secrets (.env, .env.*, *.pem, *.key)
+            # Filter out any unsafe paths or secrets (.env, .env.*, *.pem, *.key, etc.)
             safe_members = []
             for m in tf.getmembers():
-                norm = m.name.lstrip("./")
-                if ".." in Path(norm).parts or norm.startswith("/"):
+                norm = _strip_dot_slash(m.name)
+                if not norm or norm == "." or ".." in Path(norm).parts or norm.startswith("/"):
+                    continue
+                if is_sensitive_path(norm):
                     continue
                 base = Path(norm).name
                 if base == ".env" or (base.startswith(".env.") and base not in (".env.example", ".env.sample", ".env.template")):
@@ -146,7 +165,7 @@ def create_readonly_review_snapshot(
                     if m.linkname.startswith("/") or ".." in Path(m.linkname).parts:
                         continue
                 safe_members.append(m)
-            tf.extractall(path=snap_dir, members=safe_members)
+            tf.extractall(path=snap_dir, members=safe_members, filter="data")
     finally:
         try:
             if tmp_tar.exists():
@@ -333,10 +352,11 @@ def _save_review_projection(
     source_hash: str,
 ) -> Path:
     """Write Review Record projection in the exact canonical schema of `dashboard/server.py`."""
-    fid = spec["id"]
+    fid = _validate_feature_id(str(spec.get("id") or ""), "spec.id")
     reviews_dir = project_dir / "project-os" / "verification" / "reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)
     review_path = reviews_dir / f"{fid}.review.json"
+    review_path.resolve(strict=False).relative_to(reviews_dir.resolve())
 
     if review_path.is_file():
         try:
@@ -429,6 +449,7 @@ class ReviewRunner:
         origin_surface: str = "feature",
     ) -> dict[str, Any]:
         """Create read-only snapshot, select verified adapter, and dispatch Agent Review run."""
+        feature_id = _validate_feature_id(feature_id, "feature_id")
         self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
         proj = self.db.get_project_by_slug(project_slug)
         if not proj:
@@ -440,11 +461,18 @@ class ReviewRunner:
             raise PermissionError(f"Project '{project_slug}' is archived; reviews blocked by policy.")
 
         project_dir = Path(proj["canonical_path"])
-        spec_path = project_dir / "project-os" / "verification" / "features" / f"{feature_id}.json"
+        features_dir = project_dir / "project-os" / "verification" / "features"
+        spec_path = features_dir / f"{feature_id}.json"
+        try:
+            spec_path.resolve(strict=False).relative_to(features_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Invalid feature spec path for {feature_id!r}") from exc
         if not spec_path.is_file():
             raise ValueError(f"Feature spec not found: {spec_path}")
 
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if spec.get("id"):
+            _validate_feature_id(str(spec["id"]), "spec.id")
         review_path = project_dir / "project-os" / "verification" / "reviews" / f"{feature_id}.review.json"
         review = json.loads(review_path.read_text(encoding="utf-8")) if review_path.is_file() else {"humanReview": {"notes": []}}
 
@@ -461,7 +489,7 @@ class ReviewRunner:
             require_structured=True,
         )
         adapter_id = adapter_rec["adapter_id"]
-        adapter_spec = cli_adapters.ADAPTER_MAP[adapter_id]
+        adapter_spec = cli_adapters.get_adapter_spec(adapter_id) or {"id": adapter_id, "env_keys": [], "binaries": []}
         cli_cfg = cli_adapters._load_config().get("adapters", {}).get(adapter_id, {})
         binary_path = adapter_rec["binary_path"] or cli_adapters._resolve_binary(
             adapter_spec, cli_cfg, cli_adapters._build_env(cli_cfg.get("env_overrides"), adapter_id=adapter_id)
@@ -470,90 +498,103 @@ class ReviewRunner:
             raise RuntimeError(f"Adapter binary unavailable for {adapter_id}")
 
         # Build Detached Read-Only Snapshot (live repo is NEVER execution_cwd!)
+        snap_name = new_id(f"rev_{project_slug}_{feature_id.replace('.', '_')}")
+        snap_target = self.guard.config.review_snapshots_dir / snap_name
+        self.guard.assert_volume_identity(snap_target, require_writable=True)
+        try:
+            snap_target.resolve(strict=False).relative_to(self.guard.config.review_snapshots_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Snapshot path escapes review_snapshots_dir: {snap_target}") from exc
+
         snap_info = create_readonly_review_snapshot(
             project_dir=project_dir,
             snapshots_root=self.guard.config.review_snapshots_dir,
-            snapshot_name=new_id(f"rev_{project_slug}_{feature_id.replace('.', '_')}"),
+            snapshot_name=snap_name,
         )
         snap_dir: Path = snap_info["snapshot_dir"]
 
-        # Compile token-budgeted context pack (P1-B) so reviewer doesn't burn 200K+ tokens scanning the repo!
-        compiler = ContextCompiler()
-        compiled_ctx = compiler.compile_context(
-            project_dir=project_dir,
-            project_slug=project_slug,
-            feature_id=feature_id,
-            execution_profile=ExecutionProfile.REVIEW.value,
-            token_budget=5000,
-            custom_instructions=custom_instructions,
-        )
-        prompt = build_feature_review_prompt(
-            project_slug=project_slug,
-            feature_id=feature_id,
-            spec=spec,
-            review=review,
-            custom_instructions=custom_instructions,
-        )
-        if compiled_ctx.get("prompt_context"):
-            prompt = (
-                f"{prompt}\n\n"
-                "## Pre-Compiled Budgeted Feature Context (use this first; avoid redundant full-repo scans)\n"
-                f"{compiled_ctx['prompt_context']}"
+        try:
+            # Compile token-budgeted context pack (P1-B) so reviewer doesn't burn 200K+ tokens scanning the repo!
+            compiler = ContextCompiler()
+            compiled_ctx = compiler.compile_context(
+                project_dir=project_dir,
+                project_slug=project_slug,
+                feature_id=feature_id,
+                execution_profile=ExecutionProfile.REVIEW.value,
+                token_budget=5000,
+                custom_instructions=custom_instructions,
+            )
+            prompt = build_feature_review_prompt(
+                project_slug=project_slug,
+                feature_id=feature_id,
+                spec=spec,
+                review=review,
+                custom_instructions=custom_instructions,
+            )
+            if compiled_ctx.get("prompt_context"):
+                prompt = (
+                    f"{prompt}\n\n"
+                    "## Pre-Compiled Budgeted Feature Context (use this first; avoid redundant full-repo scans)\n"
+                    f"{compiled_ctx['prompt_context']}"
+                )
+
+            cmd = cli_adapters.build_command(
+                adapter_id,
+                binary_path,
+                prompt,
+                model=model,
+                cwd=str(snap_dir),
+                timeout_seconds=timeout_seconds,
+                adapter_cfg=cli_cfg,
+                probe_mode=True,  # Enables native read-only / plan flags!
             )
 
-        cmd = cli_adapters.build_command(
-            adapter_id,
-            binary_path,
-            prompt,
-            model=model,
-            cwd=str(snap_dir),
-            timeout_seconds=timeout_seconds,
-            adapter_cfg=cli_cfg,
-            probe_mode=True,  # Enables native read-only / plan flags!
-        )
+            # Reproducibility provenance (P1 #11)
+            standards_hash = _file_sha256(self.sf_root / "standards" / "feature-mapping.md")
+            project_os_digest = _file_sha256(project_dir / "project-os" / "current-state.md")
+            injected_refs = list(compiled_ctx.get("injected_context_refs") or [])
+            if not any(r.get("kind") == "feature_spec" for r in injected_refs):
+                injected_refs.insert(0, {"kind": "feature_spec", "path": f"project-os/verification/features/{feature_id}.json", "sha256": _file_sha256(spec_path)})
 
-        # Reproducibility provenance (P1 #11)
-        standards_hash = _file_sha256(self.sf_root / "standards" / "feature-mapping.md")
-        project_os_digest = _file_sha256(project_dir / "project-os" / "current-state.md")
-        injected_refs = list(compiled_ctx.get("injected_context_refs") or [])
-        if not any(r.get("kind") == "feature_spec" for r in injected_refs):
-            injected_refs.insert(0, {"kind": "feature_spec", "path": f"project-os/verification/features/{feature_id}.json", "sha256": _file_sha256(spec_path)})
+            extra_read = [str(Path(binary_path).resolve().parent)]
 
-        extra_read = [str(Path(binary_path).resolve().parent)]
-
-        return self.rm.submit_run(
-            project_id=proj["project_id"],
-            feature_id=feature_id,
-            execution_profile=ExecutionProfile.REVIEW.value,
-            title=f"Agent Review: {feature_id}",
-            adapter_id=adapter_id,
-            cmd=cmd,
-            repo_root=str(project_dir),
-            execution_cwd=str(snap_dir),
-            rendered_prompt=prompt,
-            adapter_env_keys=list(adapter_spec.get("env_keys") or []),
-            env_overrides=cli_cfg.get("env_overrides"),
-            model=model or str(cli_cfg.get("default_model") or ""),
-            base_git_commit=snap_info["base_git_commit"],
-            origin_surface=origin_surface,
-            timeout_seconds=timeout_seconds,
-            use_sandbox=self.use_sandbox,
-            readonly_workspace=True,
-            sandbox_extra_read_paths=extra_read,
-            injected_context_refs=injected_refs,
-            adapter_capabilities=adapter_rec,
-            standards_hash=standards_hash,
-            context_compiler_version=str(compiled_ctx.get("compiler_version") or "v3-smart-compacted"),
-            context_tokens_est=compiled_ctx.get("context_tokens_est"),
-            project_os_digest=project_os_digest,
-            policy_snapshot={
-                "phase": 1,
-                "h1_policy": "null_not_assessed",
-                "readonly_snapshot": True,
-                "sandbox_enabled": self.use_sandbox,
-            },
-            pre_snapshot_digest=snap_info["pre_snapshot_digest"],
-        )
+            return self.rm.submit_run(
+                project_id=proj["project_id"],
+                feature_id=feature_id,
+                execution_profile=ExecutionProfile.REVIEW.value,
+                title=f"Agent Review: {feature_id}",
+                adapter_id=adapter_id,
+                cmd=cmd,
+                repo_root=str(project_dir),
+                execution_cwd=str(snap_dir),
+                rendered_prompt=prompt,
+                adapter_env_keys=list(adapter_spec.get("env_keys") or []),
+                env_overrides=cli_cfg.get("env_overrides"),
+                model=model or str(cli_cfg.get("default_model") or ""),
+                base_git_commit=snap_info["base_git_commit"],
+                origin_surface=origin_surface,
+                timeout_seconds=timeout_seconds,
+                use_sandbox=self.use_sandbox,
+                readonly_workspace=True,
+                sandbox_extra_read_paths=extra_read,
+                injected_context_refs=injected_refs,
+                adapter_capabilities=adapter_rec,
+                standards_hash=standards_hash,
+                context_compiler_version=str(compiled_ctx.get("compiler_version") or "v3-smart-compacted"),
+                context_tokens_est=compiled_ctx.get("context_tokens_est"),
+                project_os_digest=project_os_digest,
+                policy_snapshot={
+                    "phase": 1,
+                    "h1_policy": "null_not_assessed",
+                    "readonly_snapshot": True,
+                    "sandbox_enabled": self.use_sandbox,
+                },
+                pre_snapshot_digest=snap_info["pre_snapshot_digest"],
+            )
+        except Exception:
+            if snap_dir.is_dir():
+                _cleanup_readonly_dir(snap_dir)
+            raise
 
     def finalize_review_run(self, run_id: str) -> dict[str, Any] | None:
         """Verify snapshot H3 immutability, parse review JSON, persist to DB & project review JSON."""
@@ -565,6 +606,24 @@ class ReviewRunner:
             return None
         if run["verification_status"] != VerificationStatus.NOT_RUN.value:
             return None
+
+        # Atomically claim verification ('not_run' -> 'running') to prevent duplicate finalization races
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            claim_res = conn.execute(
+                """
+                UPDATE runs
+                   SET verification_status = ?, updated_at = ?
+                 WHERE id = ? AND verification_status = ?
+                """,
+                (
+                    VerificationStatus.RUNNING.value,
+                    utc_now_iso(),
+                    run_id,
+                    VerificationStatus.NOT_RUN.value,
+                ),
+            )
+            if claim_res.rowcount != 1:
+                return None
 
         snap_dir = Path(run["execution_cwd"])
         scratch_dir = self.guard.config.review_snapshots_dir / f"{run_id}_scratch"
@@ -603,10 +662,13 @@ class ReviewRunner:
                         "message": f"Read-only snapshot digest changed ({pre_digest[:12]} -> {post_digest[:12]})",
                     })
 
-            # 3) Parse CLI stdout/stderr using existing cli_adapters.parse_cli_output()
+            # 3) Parse CLI stdout/stderr using existing cli_adapters.parse_cli_output() (capped at 2 MiB)
             log_dir = Path(run["log_dir"])
-            stdout_text = (log_dir / "stdout.log").read_text(encoding="utf-8", errors="replace") if (log_dir / "stdout.log").is_file() else ""
-            stderr_text = (log_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (log_dir / "stderr.log").is_file() else ""
+            max_log_read = 2 * 1024 * 1024
+            stdout_p = log_dir / "stdout.log"
+            stderr_p = log_dir / "stderr.log"
+            stdout_text = stdout_p.read_bytes()[-max_log_read:].decode("utf-8", errors="replace") if stdout_p.is_file() else ""
+            stderr_text = stderr_p.read_bytes()[-max_log_read:].decode("utf-8", errors="replace") if stderr_p.is_file() else ""
             cli_parsed = cli_adapters.parse_cli_output(run["adapter_id"], stdout_text, stderr_text)
             usage = cli_parsed.get("usage") or {}
 
@@ -715,8 +777,15 @@ class ReviewRunner:
 
             return {"ok": h3_ok, "verification": verif, "review": review_payload}
         finally:
-            # Always clean up temporary read-only snapshot & scratch dir on WD_BLACK
-            if snap_dir.is_dir() and str(self.guard.config.review_snapshots_dir) in str(snap_dir):
-                _cleanup_readonly_dir(snap_dir)
+            # Always clean up temporary read-only snapshot & scratch dir on WD_BLACK (strict containment check)
+            try:
+                snap_root_resolved = self.guard.config.review_snapshots_dir.resolve()
+                snap_resolved = snap_dir.resolve(strict=False)
+                snap_resolved.relative_to(snap_root_resolved)
+                if snap_dir.is_dir() and snap_resolved != snap_root_resolved:
+                    self.guard.assert_volume_identity(snap_dir, require_writable=True)
+                    _cleanup_readonly_dir(snap_dir)
+            except Exception:
+                pass
             if scratch_dir.is_dir():
                 _cleanup_readonly_dir(scratch_dir)

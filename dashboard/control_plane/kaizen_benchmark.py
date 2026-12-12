@@ -1,0 +1,1146 @@
+"""Phase 10A Zero-Token 3D Benchmark Engine & Static Opportunity Scanner (Space · Time · Energy).
+
+Measures every SoftwareFactory project deterministically using ONLY Python 3 stdlib
+(zero LLM tokens consumed for observation, telemetry, and opportunity discovery):
+
+  1. Space (Trục 1 — Dung lượng):
+     - Source files count, total lines, effective LOC, oversized files (>350 LOC)
+     - 6-line normalized duplicate code cluster estimation
+     - Unreferenced export candidates (TS/JS/Python)
+     - Declared dependencies & unused dependency candidates
+     - Built asset footprint (`.next/static`, `dist/`, `build/static` JS & CSS KB)
+
+  2. Time (Trục 2 — Thời gian & Tốc độ):
+     - Fast symbol-index generation (`project-os/symbol-index.json`) & indexing ms
+     - Static performance hotspot scanner (sync I/O in routes, sequential await loops,
+       `SELECT *`, eager heavy chart/editor imports, uncached GET routes)
+     - Real wall-clock `typecheck_ms`, `test_ms`, `lint_ms`, optional `build_ms`
+     - Optional HTTP median TTFB / P95 latency probe against local or live URL
+
+  3. Energy (Trục 3 — Năng lượng, Token & Chất lượng):
+     - ContextCompiler token footprint estimate (`context_tokens_est`)
+     - Lint error count, type error count, test passed/failed counts
+     - Test-to-source file ratio, oversized-module LLM context drag
+     - Historical `cache_hit_rate`, `first_pass_rate`, and `tokens_per_improvement` from `factory.db`
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import statistics
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from .context_compiler import ContextCompiler, estimate_tokens
+from .contracts import utc_now_iso
+from .path_policy import is_sensitive_path, is_test_or_verification_path
+from .worktree_manager import get_git_bin, resolve_git_root, run_git
+
+_SOURCE_EXTS = frozenset({
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".css", ".scss", ".html", ".astro", ".vue", ".svelte",
+})
+_CODE_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py"})
+_JS_TS_EXTS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+
+_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".next", ".turbo", ".plasmo", ".tmp", "dist", "build", "coverage",
+    "__pycache__", ".venv", "venv", ".mission-artifacts", "project-os",
+    "data", "public", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".idea", ".vscode", ".worktrees", "out", "Backups", "chrome-profiles", "credentials",
+})
+
+_FACTORY_TOP_SKIP_DIRS = frozenset({
+    "projects", "archive", "releases", "assessments", "sandbox", "public", "Backups",
+})
+
+_FACTORY_REL_SKIP_PREFIXES = (
+    "dashboard/data/",
+    "shared/chrome-profiles/",
+    "shared/credentials/",
+    "shared/resource-registry/evaluations/",
+)
+
+# Framework-reserved export names that are invoked implicitly by Next.js / bundlers
+_FRAMEWORK_EXPORTS = frozenset({
+    "default", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+    "metadata", "generateMetadata", "viewport", "generateViewport",
+    "dynamic", "revalidate", "runtime", "preferredRegion", "maxDuration",
+    "fetchCache", "dynamicParams", "generateStaticParams", "config",
+    "middleware", "register", "onRequestError", "instrumentation",
+    "reportWebVitals", "getServerSideProps", "getStaticProps", "getStaticPaths",
+})
+
+_TS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+_PY_DEF_RE = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_IMPORT_LINE_RE = re.compile(r"^\s*(?:import\b|from\b|export\s+\*|require\(|//|#|/\*|\*|\*/)")
+
+_SYNC_IO_RE = re.compile(
+    r"\b(?:readFileSync|writeFileSync|appendFileSync|readdirSync|statSync|existsSync|execSync|execFileSync|spawnSync)\s*\("
+)
+_SELECT_STAR_RE = re.compile(r"\bSELECT\s+\*\s+FROM\b", re.IGNORECASE)
+_HEAVY_LIB_IMPORT_RE = re.compile(
+    r"""^\s*import\b[^;\n]*\bfrom\s+['"](lightweight-charts|monaco-editor|recharts|chart\.js|echarts|three|xlsx|pdfjs-dist|lodash)['"]""",
+    re.MULTILINE,
+)
+_AWAIT_IN_LOOP_RE = re.compile(
+    r"\bfor\s*\([^)\n]{1,120}\)\s*\{[^}]{0,320}\bawait\b",
+    re.DOTALL,
+)
+
+# Standard Node (TAP `#` or spec `ℹ`) / Python test output parsers
+_TAP_TESTS_RE = re.compile(r"^(?:#|ℹ)\s+tests\s+(\d+)\s*$", re.MULTILINE)
+_TAP_PASS_RE = re.compile(r"^(?:#|ℹ)\s+pass\s+(\d+)\s*$", re.MULTILINE)
+_TAP_FAIL_RE = re.compile(r"^(?:#|ℹ)\s+fail\s+(\d+)\s*$", re.MULTILINE)
+_PY_RAN_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+", re.IGNORECASE)
+_PY_FAIL_ERR_RE = re.compile(r"(?:failures|errors)=(\d+)", re.IGNORECASE)
+_PYTEST_PASS_RE = re.compile(r"(\d+)\s+passed", re.IGNORECASE)
+_PYTEST_FAIL_RE = re.compile(r"(\d+)\s+(?:failed|errors?)", re.IGNORECASE)
+_TSC_ERR_RE = re.compile(r"error\s+TS\d+:")
+_ESLINT_ERR_RE = re.compile(r"(\d+)\s+errors?\b")
+
+
+def _fingerprint(*parts: str) -> str:
+    raw = "|".join(str(p or "").strip() for p in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _wd_black_env() -> dict[str, str]:
+    """Build subprocess environment strictly adhering to WD_BLACK storage policy."""
+    env = dict(os.environ)
+    extra_paths = [
+        "/Volumes/WD_BLACK/System/Environments/npm-global/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    cur_path = env.get("PATH", "/usr/bin:/bin")
+    parts = [p for p in extra_paths if p not in cur_path.split(":")]
+    env["PATH"] = ":".join(parts + [cur_path]) if parts else cur_path
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if Path("/Volumes/WD_BLACK/System").is_dir():
+        env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+        env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
+        env.setdefault("NPM_CONFIG_PREFIX", "/Volumes/WD_BLACK/System/Environments/npm-global")
+    return env
+
+
+def _git_ignored_rel_paths(git_root: Path, rel_paths: list[str]) -> set[str]:
+    """Return subset of `rel_paths` ignored by `.gitignore` in a single fast `git check-ignore` call."""
+    if not rel_paths:
+        return set()
+    try:
+        proc = subprocess.run(
+            [get_git_bin(), "-C", str(git_root), "check-ignore", "--stdin"],
+            input="\n".join(rel_paths) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode in (0, 1) and proc.stdout:
+            return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _iter_project_files(
+    project_dir: Path,
+    *,
+    project_slug: str = "",
+    git_root: Path | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Return (source_files, test_files) under project_dir, skipping build/vendor dirs, gitignored & sub-projects."""
+    source_files: list[Path] = []
+    test_files: list[Path] = []
+    root = project_dir.resolve()
+    is_factory_root = (
+        str(project_slug or "").strip().lower() == "factory"
+        or ((root / "factory.example.yaml").is_file() and (root / "dashboard").is_dir())
+    )
+    candidates: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        at_root = cur == root
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _SKIP_DIRS
+            and not d.startswith(".worktree")
+            and not (is_factory_root and at_root and d in _FACTORY_TOP_SKIP_DIRS)
+        )
+        for fname in sorted(filenames):
+            fp = cur / fname
+            if fp.is_symlink():
+                continue
+            try:
+                rel = fp.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if is_factory_root and rel.startswith(_FACTORY_REL_SKIP_PREFIXES):
+                continue
+            if is_sensitive_path(rel):
+                continue
+            if fp.suffix.lower() not in _SOURCE_EXTS:
+                continue
+            candidates.append((fp, rel))
+
+    ignored_rels: set[str] = set()
+    if git_root is not None and candidates:
+        try:
+            groot = Path(git_root).resolve()
+            if groot == root:
+                ignored_rels = _git_ignored_rel_paths(groot, [rel for _, rel in candidates])
+            else:
+                rel_to_git: list[str] = []
+                map_git_to_proj: dict[str, str] = {}
+                for fp, rel in candidates:
+                    try:
+                        g_rel = fp.relative_to(groot).as_posix()
+                        rel_to_git.append(g_rel)
+                        map_git_to_proj[g_rel] = rel
+                    except ValueError:
+                        continue
+                for g_ign in _git_ignored_rel_paths(groot, rel_to_git):
+                    if g_ign in map_git_to_proj:
+                        ignored_rels.add(map_git_to_proj[g_ign])
+        except Exception:
+            ignored_rels = set()
+
+    for fp, rel in candidates:
+        if rel in ignored_rels:
+            continue
+        if is_test_or_verification_path(rel):
+            test_files.append(fp)
+        else:
+            source_files.append(fp)
+    return source_files, test_files
+
+
+def _count_effective_loc(lines: list[str], suffix: str) -> int:
+    in_block = False
+    eff = 0
+    is_py = suffix == ".py"
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if is_py:
+            if s.startswith("#"):
+                continue
+            eff += 1
+            continue
+        if in_block:
+            if "*/" in s:
+                in_block = False
+            continue
+        if s.startswith("/*"):
+            if "*/" not in s:
+                in_block = True
+            continue
+        if s.startswith("//") or s.startswith("*"):
+            continue
+        eff += 1
+    return eff
+
+
+def _normalize_dup_line(line: str) -> str:
+    s = re.sub(r"\s+", " ", line.strip())
+    if len(s) < 14:
+        return ""
+    if _IMPORT_LINE_RE.match(s):
+        return ""
+    if s in ("{", "}", "});", "];", ");", "return null;", "return;", "break;", "continue;"):
+        return ""
+    return s
+
+
+def _measure_built_bundles(project_dir: Path) -> dict[str, float]:
+    """Measure compiled JS/CSS bundle sizes from `.next/static`, `dist/`, or `build/static` if present."""
+    candidates = [
+        project_dir / ".next" / "static",
+        project_dir / "dist" / "assets",
+        project_dir / "dist",
+        project_dir / "build" / "static",
+    ]
+    js_bytes = 0
+    css_bytes = 0
+    other_bytes = 0
+    bundle_root_found = ""
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        bundle_root_found = cand.relative_to(project_dir).as_posix()
+        for dp, dns, fns in os.walk(cand):
+            dns[:] = [d for d in dns if d not in ("node_modules", ".git")]
+            for fn in fns:
+                fp = Path(dp) / fn
+                if fp.is_symlink():
+                    continue
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    continue
+                ext = fp.suffix.lower()
+                if ext in (".js", ".mjs", ".cjs"):
+                    js_bytes += sz
+                elif ext == ".css":
+                    css_bytes += sz
+                elif ext in (".woff", ".woff2", ".svg", ".wasm"):
+                    other_bytes += sz
+        break
+    total = js_bytes + css_bytes + other_bytes
+    return {
+        "bundle_root": bundle_root_found,
+        "bundle_size_kb": round(total / 1024.0, 2),
+        "client_js_kb": round(js_bytes / 1024.0, 2),
+        "css_kb": round(css_bytes / 1024.0, 2),
+    }
+
+
+def _scan_dependencies(project_dir: Path, all_code_blob: str) -> dict[str, Any]:
+    """Count declared dependencies and flag obvious unused runtime deps."""
+    pkg_path = project_dir / "package.json"
+    deps: dict[str, str] = {}
+    dev_deps: dict[str, str] = {}
+    if pkg_path.is_file():
+        try:
+            data = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data.get("dependencies"), dict):
+                deps = {str(k): str(v) for k, v in data["dependencies"].items()}
+            if isinstance(data.get("devDependencies"), dict):
+                dev_deps = {str(k): str(v) for k, v in data["devDependencies"].items()}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    implicit_runtime = frozenset({"react", "react-dom", "next", "tailwindcss", "postcss", "autoprefixer"})
+    unused_deps: list[str] = []
+    for name in sorted(deps.keys()):
+        if name in implicit_runtime:
+            continue
+        if name not in all_code_blob:
+            unused_deps.append(name)
+
+    return {
+        "dependency_count": len(deps),
+        "dev_dependency_count": len(dev_deps),
+        "unused_dependency_candidates": unused_deps,
+    }
+
+
+def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
+    """Extract (passed, failed) test counts from Node TAP, Pytest, or Python unittest output."""
+    m_pass = _TAP_PASS_RE.search(output)
+    m_fail = _TAP_FAIL_RE.search(output)
+    if m_pass or m_fail:
+        return int(m_pass.group(1)) if m_pass else 0, int(m_fail.group(1)) if m_fail else 0
+
+    m_py = _PY_RAN_RE.search(output)
+    if m_py:
+        ran = int(m_py.group(1))
+        failed = sum(int(x) for x in _PY_FAIL_ERR_RE.findall(output))
+        if failed == 0 and returncode != 0:
+            failed = max(1, ran)
+        return max(0, ran - failed), failed
+
+    m_pt_pass = _PYTEST_PASS_RE.search(output)
+    m_pt_fail = _PYTEST_FAIL_RE.search(output)
+    if m_pt_pass or m_pt_fail:
+        return (
+            int(m_pt_pass.group(1)) if m_pt_pass else 0,
+            int(m_pt_fail.group(1)) if m_pt_fail else 0,
+        )
+
+    return (1, 0) if returncode == 0 else (0, 1)
+
+
+def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell: bool = False) -> dict[str, Any]:
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            shell=shell,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=_wd_black_env(),
+        )
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        return {
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "elapsed_ms": elapsed_ms,
+            "output": combined.strip()[-4000:],
+        }
+    except subprocess.TimeoutExpired:
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "returncode": 124,
+            "elapsed_ms": elapsed_ms,
+            "output": f"Timed out after {timeout}s",
+        }
+    except OSError as exc:
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "returncode": 127,
+            "elapsed_ms": elapsed_ms,
+            "output": f"Command error: {exc}",
+        }
+
+
+def _probe_http_latency(url: str, *, samples: int = 5, timeout: float = 4.0) -> dict[str, Any]:
+    if not url or not url.startswith(("http://", "https://")):
+        return {"probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": None, "error": ""}
+    timings_ms: list[float] = []
+    status_code: int | None = None
+    last_err = ""
+    for _ in range(max(1, min(10, samples))):
+        req = urllib.request.Request(url, headers={"User-Agent": "SoftwareFactory-KaizenBench/1.0"})
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp.read(65536)
+                status_code = int(getattr(resp, "status", 200))
+                timings_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = str(exc)[:200]
+            break
+    if not timings_ms:
+        return {"probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": status_code, "error": last_err}
+    srt = sorted(timings_ms)
+    med = round(statistics.median(srt), 2)
+    p95_idx = min(len(srt) - 1, max(0, int(round(0.95 * (len(srt) - 1)))))
+    return {
+        "probed": True,
+        "http_ttfb_ms": med,
+        "http_p95_ms": srt[p95_idx],
+        "samples_ms": srt,
+        "status_code": status_code,
+        "error": "",
+    }
+
+
+def compute_3d_scores(
+    metrics: dict[str, Any],
+    baseline: dict[str, Any] | None = None,
+    axes_weights: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Compute normalized Space, Time, Energy, and Composite scores (100.0 = baseline, higher = better)."""
+    w = {"space": 1.0, "time": 1.0, "energy": 1.0, **(axes_weights or {})}
+
+    def _ratio_gain(base_val: float | None, cur_val: float | None, *, lower_is_better: bool = True) -> float | None:
+        if base_val is None or cur_val is None or base_val <= 0:
+            return None
+        if lower_is_better:
+            return (base_val - cur_val) / base_val
+        return (cur_val - base_val) / base_val
+
+    if not baseline:
+        # Absolute baseline starts at 100.0, penalized lightly only for active errors
+        base_energy = 100.0 - min(40.0, float(metrics.get("test_failed") or 0) * 15.0 + float(metrics.get("type_errors") or 0) * 2.0 + float(metrics.get("lint_errors") or 0) * 0.5)
+        space_s = 100.0
+        time_s = 100.0
+        energy_s = round(max(10.0, base_energy), 2)
+    else:
+        # Space gains (lower LOC, bundle, duplicates, dead exports, deps => higher score)
+        space_components = [
+            (0.45, _ratio_gain(baseline.get("effective_loc"), metrics.get("effective_loc"))),
+            (0.25, _ratio_gain(baseline.get("bundle_size_kb"), metrics.get("bundle_size_kb"))),
+            (0.15, _ratio_gain(baseline.get("duplicate_lines_est"), metrics.get("duplicate_lines_est"))),
+            (0.10, _ratio_gain(baseline.get("dead_export_candidates"), metrics.get("dead_export_candidates"))),
+            (0.05, _ratio_gain(baseline.get("dependency_count"), metrics.get("dependency_count"))),
+        ]
+        s_num, s_den = 0.0, 0.0
+        for weight, g in space_components:
+            if g is not None:
+                s_num += weight * g
+                s_den += weight
+        space_s = round(100.0 * (1.0 + (s_num / s_den if s_den > 0 else 0.0)), 2)
+
+        # Time gains (lower HTTP p95/ttfb, test_ms, typecheck_ms, build_ms, perf hotspots => higher score)
+        time_components = [
+            (0.35, _ratio_gain(baseline.get("http_p95_ms"), metrics.get("http_p95_ms"))),
+            (0.20, _ratio_gain(baseline.get("http_ttfb_ms"), metrics.get("http_ttfb_ms"))),
+            (0.20, _ratio_gain(baseline.get("test_ms"), metrics.get("test_ms"))),
+            (0.15, _ratio_gain(baseline.get("typecheck_ms"), metrics.get("typecheck_ms"))),
+            (0.10, _ratio_gain(baseline.get("perf_hotspots_count"), metrics.get("perf_hotspots_count"))),
+        ]
+        t_num, t_den = 0.0, 0.0
+        for weight, g in time_components:
+            if g is not None:
+                t_num += weight * g
+                t_den += weight
+        time_s = round(100.0 * (1.0 + (t_num / t_den if t_den > 0 else 0.0)), 2)
+
+        # Energy gains (lower context tokens, lint/type errors, higher cache hit & first pass)
+        energy_components = [
+            (0.45, _ratio_gain(baseline.get("context_tokens_est"), metrics.get("context_tokens_est"))),
+            (0.25, _ratio_gain(baseline.get("lint_errors"), metrics.get("lint_errors"))),
+            (0.15, _ratio_gain(baseline.get("type_errors"), metrics.get("type_errors"))),
+            (0.15, _ratio_gain(baseline.get("cache_hit_rate"), metrics.get("cache_hit_rate"), lower_is_better=False)),
+        ]
+        e_num, e_den = 0.0, 0.0
+        for weight, g in energy_components:
+            if g is not None:
+                e_num += weight * g
+                e_den += weight
+        energy_s = round(100.0 * (1.0 + (e_num / e_den if e_den > 0 else 0.0)), 2)
+        if int(metrics.get("test_failed") or 0) > 0:
+            energy_s = round(max(0.0, energy_s - 40.0), 2)
+
+    w_sum = max(0.01, float(w["space"]) + float(w["time"]) + float(w["energy"]))
+    comp = round(
+        (space_s * float(w["space"]) + time_s * float(w["time"]) + energy_s * float(w["energy"])) / w_sum,
+        2,
+    )
+    return {
+        "space_score": space_s,
+        "time_score": time_s,
+        "energy_score": energy_s,
+        "composite_score": comp,
+    }
+
+
+def run_3d_benchmark(
+    project_dir: Path | str,
+    *,
+    project_slug: str = "",
+    run_checks: bool = True,
+    run_lint: bool = False,
+    run_build: bool = False,
+    benchmark_url: str = "",
+    verify_command: str = "",
+    write_symbol_index: bool = False,
+    timeout_seconds: int = 120,
+    db: Any = None,
+    baseline_metrics: dict[str, Any] | None = None,
+    axes_weights: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Execute a deterministic zero-token 3D benchmark (Space · Time · Energy) on a project directory."""
+    pdir = Path(project_dir).resolve()
+    if not pdir.is_dir():
+        raise FileNotFoundError(f"Project directory not found: {pdir}")
+
+    slug = project_slug or pdir.name
+    t_sym0 = time.monotonic()
+
+    # Git metadata
+    git_sha = ""
+    branch = ""
+    git_root: Path | None = None
+    try:
+        git_root = resolve_git_root(pdir)
+    except ValueError:
+        git_root = None
+    if git_root is not None:
+        r_sha = run_git(git_root, ["rev-parse", "HEAD"])
+        if r_sha.returncode == 0:
+            git_sha = r_sha.stdout.strip()
+        r_br = run_git(git_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        if r_br.returncode == 0:
+            branch = r_br.stdout.strip()
+
+    source_files, test_files = _iter_project_files(pdir, project_slug=slug, git_root=git_root)
+
+    total_lines = 0
+    effective_loc = 0
+    file_stats: list[dict[str, Any]] = []
+    symbol_index: dict[str, dict[str, Any]] = {}
+    exported_symbols: list[tuple[str, str]] = []  # (rel_path, symbol_name)
+    all_texts: dict[str, str] = {}
+    dup_windows: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+    perf_hotspots: list[dict[str, Any]] = []
+
+    for fp in source_files:
+        rel = fp.relative_to(pdir).as_posix()
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        all_texts[rel] = text
+        lines = text.splitlines()
+        n_lines = len(lines)
+        eff = _count_effective_loc(lines, fp.suffix.lower())
+        total_lines += n_lines
+        effective_loc += eff
+        file_stats.append({"path": rel, "effective_loc": eff, "total_lines": n_lines})
+
+        # Extract symbols & exports for both symbol-index (Time) and dead-export scan (Space)
+        syms: list[str] = []
+        if fp.suffix.lower() in _JS_TS_EXTS:
+            for ln in lines:
+                m = _TS_EXPORT_RE.match(ln)
+                if m:
+                    sym = m.group(1)
+                    syms.append(sym)
+                    if sym not in _FRAMEWORK_EXPORTS and not rel.endswith(".d.ts"):
+                        exported_symbols.append((rel, sym))
+        elif fp.suffix.lower() == ".py":
+            for ln in lines:
+                m = _PY_DEF_RE.match(ln)
+                if m:
+                    sym = m.group(1)
+                    syms.append(sym)
+                    if not sym.startswith("_"):
+                        exported_symbols.append((rel, sym))
+
+        symbol_index[rel] = {"effective_loc": eff, "symbols": syms[:40]}
+
+        # Duplicate 6-line normalized window hashing
+        if fp.suffix.lower() in _CODE_EXTS and eff >= 6:
+            norm_lines: list[tuple[int, str]] = []
+            for idx, raw_ln in enumerate(lines, start=1):
+                nl = _normalize_dup_line(raw_ln)
+                if nl:
+                    norm_lines.append((idx, nl))
+            win = 6
+            for i in range(0, max(0, len(norm_lines) - win + 1), 1):
+                chunk = norm_lines[i : i + win]
+                sig = hashlib.sha1("\n".join(x[1] for x in chunk).encode("utf-8")).hexdigest()[:16]
+                dup_windows[sig].append((rel, chunk[0][0], chunk[0][1][:100]))
+
+        # Static Performance Hotspot detection (0-token)
+        if fp.suffix.lower() in _CODE_EXTS:
+            is_api_route = "/api/" in f"/{rel}" or rel.endswith(("route.ts", "route.js", "server.py"))
+            if is_api_route and _SYNC_IO_RE.search(text):
+                matches = sorted(set(_SYNC_IO_RE.findall(text)))
+                perf_hotspots.append({
+                    "kind": "sync_io_in_route",
+                    "path": rel,
+                    "detail": f"Blocking sync I/O in server route: {', '.join(m.rstrip('(') for m in matches[:4])}",
+                })
+            if _SELECT_STAR_RE.search(text):
+                cnt = len(_SELECT_STAR_RE.findall(text))
+                perf_hotspots.append({
+                    "kind": "select_star_sql",
+                    "path": rel,
+                    "detail": f"{cnt} SELECT * query(ies) fetching unprojected columns",
+                })
+            is_client_static_ui = rel.startswith("dashboard/static/") or "/static/" in f"/{rel}"
+            if _AWAIT_IN_LOOP_RE.search(text) and not is_client_static_ui:
+                perf_hotspots.append({
+                    "kind": "await_in_loop",
+                    "path": rel,
+                    "detail": "Sequential await inside loop (potential async waterfall; batch or Promise.all)",
+                })
+            m_heavy = _HEAVY_LIB_IMPORT_RE.search(text)
+            if m_heavy and "next/dynamic" not in text and "React.lazy" not in text and "dynamic(" not in text:
+                perf_hotspots.append({
+                    "kind": "heavy_eager_import",
+                    "path": rel,
+                    "detail": f"Eager static import of heavy package '{m_heavy.group(1)}' without lazy/dynamic splitting",
+                })
+            if (rel.endswith("route.ts") or rel.endswith("route.js")) and "export async function GET" in text:
+                low_text = text.lower()
+                has_cache_or_wrapper = any(
+                    tok in low_text
+                    for tok in (
+                        "cache-control",
+                        "revalidate",
+                        "etag",
+                        "text/event-stream",
+                        "jsonprivateok",
+                        "jsoncached",
+                        "nostore",
+                        "cachecontrol",
+                    )
+                )
+                if not has_cache_or_wrapper:
+                    perf_hotspots.append({
+                        "kind": "uncached_get_route",
+                        "path": rel,
+                        "detail": "GET API route has no Cache-Control/ETag/revalidate directive",
+                    })
+
+    # Include test files in cross-reference corpus so tested exports are NOT flagged dead
+    for tfp in test_files:
+        rel = tfp.relative_to(pdir).as_posix()
+        try:
+            all_texts[rel] = tfp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+    combined_corpus = "\n".join(all_texts.values())
+
+    # Dead export scan (only when total symbols manageable; fast word-count lookup)
+    word_counts: dict[str, int] = defaultdict(int)
+    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", combined_corpus):
+        word_counts[tok] += 1
+
+    dead_exports: list[dict[str, str]] = []
+    seen_dead: set[tuple[str, str]] = set()
+    for rel, sym in exported_symbols:
+        if len(sym) < 3:
+            continue
+        if word_counts.get(sym, 0) <= 1 and (rel, sym) not in seen_dead:
+            seen_dead.add((rel, sym))
+            dead_exports.append({"path": rel, "symbol": sym})
+
+    # Duplicate clusters
+    dup_clusters: list[dict[str, Any]] = []
+    dup_lines_est = 0
+    for sig, locs in dup_windows.items():
+        if len(locs) >= 2:
+            distinct_locs = list({(r, ln): sample for r, ln, sample in locs}.items())
+            if len(distinct_locs) >= 2:
+                dup_lines_est += (len(distinct_locs) - 1) * 6
+                dup_clusters.append({
+                    "signature": sig,
+                    "occurrences": len(distinct_locs),
+                    "files": sorted({r for (r, _), _ in distinct_locs})[:5],
+                    "sample": distinct_locs[0][1],
+                })
+    dup_clusters.sort(key=lambda c: c["occurrences"], reverse=True)
+
+    symbol_index_ms = round((time.monotonic() - t_sym0) * 1000.0, 2)
+    symbol_index_written = ""
+    if write_symbol_index and (pdir / "project-os").is_dir():
+        sym_path = pdir / "project-os" / "symbol-index.json"
+        payload = {
+            "version": 1,
+            "generated_at": utc_now_iso(),
+            "git_sha": git_sha,
+            "source_files_count": len(source_files),
+            "effective_loc": effective_loc,
+            "files": symbol_index,
+        }
+        try:
+            sym_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            symbol_index_written = "project-os/symbol-index.json"
+        except OSError:
+            pass
+
+    bundle_info = _measure_built_bundles(pdir)
+    dep_info = _scan_dependencies(pdir, combined_corpus)
+    file_stats.sort(key=lambda x: x["effective_loc"], reverse=True)
+    oversized_files = [f for f in file_stats if f["effective_loc"] > 350]
+
+    # Context token estimate (Energy metric) via ContextCompiler
+    compiler = ContextCompiler()
+    try:
+        compiled = compiler.compile_context(
+            project_dir=pdir,
+            project_slug=slug,
+            execution_profile="review",
+            token_budget=12000,
+        )
+        base_ctx_tokens = int(compiled.get("total_tokens") or 0)
+    except Exception:
+        base_ctx_tokens = 0
+    # Add full source token drag so shrinking bloated files directly lowers context_tokens_est!
+    source_tokens_est = estimate_tokens("\n".join(all_texts.get(f["path"], "") for f in file_stats[:25]))
+    context_tokens_est = base_ctx_tokens + source_tokens_est
+
+    # Optional deterministic checks (typecheck, test, lint, build)
+    typecheck_ms: float | None = None
+    test_ms: float | None = None
+    lint_ms: float | None = None
+    build_ms: float | None = None
+    type_errors = 0
+    lint_errors = 0
+    test_passed = 0
+    test_failed = 0
+    checks_detail: dict[str, Any] = {}
+
+    if run_checks:
+        pkg_file = pdir / "package.json"
+        pkg_scripts: dict[str, str] = {}
+        if pkg_file.is_file():
+            try:
+                pkg_scripts = json.loads(pkg_file.read_text(encoding="utf-8", errors="replace")).get("scripts") or {}
+            except (OSError, json.JSONDecodeError):
+                pkg_scripts = {}
+
+        if verify_command.strip():
+            vres = _run_timed_cmd(verify_command.strip(), pdir, timeout=timeout_seconds, shell=True)
+            test_ms = vres["elapsed_ms"]
+            tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
+            test_passed, test_failed = tp, tf
+            type_errors = len(_TSC_ERR_RE.findall(vres["output"]))
+            checks_detail["verify_command"] = {
+                "ok": vres["ok"],
+                "returncode": vres["returncode"],
+                "elapsed_ms": vres["elapsed_ms"],
+                "summary": vres["output"][-600:],
+            }
+        else:
+            if "typecheck" in pkg_scripts:
+                r_tc = _run_timed_cmd(["npm", "run", "typecheck"], pdir, timeout=timeout_seconds)
+                typecheck_ms = r_tc["elapsed_ms"]
+                type_errors = len(_TSC_ERR_RE.findall(r_tc["output"])) if not r_tc["ok"] else 0
+                if not r_tc["ok"] and type_errors == 0:
+                    type_errors = 1
+                checks_detail["typecheck"] = {
+                    "ok": r_tc["ok"],
+                    "elapsed_ms": r_tc["elapsed_ms"],
+                    "errors": type_errors,
+                }
+            if "test" in pkg_scripts:
+                r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds)
+                test_ms = r_t["elapsed_ms"]
+                test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
+                checks_detail["test"] = {
+                    "ok": r_t["ok"],
+                    "elapsed_ms": r_t["elapsed_ms"],
+                    "passed": test_passed,
+                    "failed": test_failed,
+                }
+            elif test_files and any(f.suffix == ".py" for f in test_files):
+                r_t = _run_timed_cmd(["python3", "-m", "unittest", "discover", "-s", "tests"], pdir, timeout=timeout_seconds)
+                test_ms = r_t["elapsed_ms"]
+                test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
+                checks_detail["test"] = {
+                    "ok": r_t["ok"],
+                    "elapsed_ms": r_t["elapsed_ms"],
+                    "passed": test_passed,
+                    "failed": test_failed,
+                }
+            if run_lint and "lint" in pkg_scripts:
+                r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds)
+                lint_ms = r_l["elapsed_ms"]
+                m_le = _ESLINT_ERR_RE.search(r_l["output"])
+                lint_errors = int(m_le.group(1)) if m_le else (0 if r_l["ok"] else 1)
+                checks_detail["lint"] = {
+                    "ok": r_l["ok"],
+                    "elapsed_ms": r_l["elapsed_ms"],
+                    "errors": lint_errors,
+                }
+            if run_build and "build" in pkg_scripts:
+                r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds))
+                build_ms = r_b["elapsed_ms"]
+                checks_detail["build"] = {
+                    "ok": r_b["ok"],
+                    "elapsed_ms": r_b["elapsed_ms"],
+                }
+                if r_b["ok"]:
+                    bundle_info = _measure_built_bundles(pdir)
+
+    http_probe = _probe_http_latency(benchmark_url) if benchmark_url else {
+        "probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": None, "error": "",
+    }
+
+    # Historical Energy KPIs from ControlPlaneDB if available
+    cache_hit_rate: float | None = None
+    first_pass_rate: float | None = None
+    tokens_per_improvement: float | None = None
+    if db is not None:
+        try:
+            pref = db.get_project_by_slug(slug)
+            if pref:
+                with db.connection() as conn:
+                    row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt,
+                               SUM(CASE WHEN execution_status = 'succeeded' THEN 1 ELSE 0 END) AS ok_cnt,
+                               COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS in_tok,
+                               COALESCE(SUM(COALESCE(cached_input_tokens, 0)), 0) AS c_tok
+                          FROM runs
+                         WHERE project_id = ?
+                        """,
+                        (pref["project_id"],),
+                    ).fetchone()
+                    if row and int(row["cnt"] or 0) > 0:
+                        first_pass_rate = round(int(row["ok_cnt"] or 0) / int(row["cnt"]), 4)
+                        in_t = int(row["in_tok"] or 0)
+                        c_t = int(row["c_tok"] or 0)
+                        if in_t > 0:
+                            cache_hit_rate = round(min(1.0, c_t / (in_t + c_t if c_t > in_t else in_t)), 4)
+                    krow = conn.execute(
+                        """
+                        SELECT COUNT(*) AS merged_cnt, COALESCE(SUM(tokens_used), 0) AS tok_sum
+                          FROM kaizen_cycles
+                         WHERE project_slug = ? AND status = 'merged'
+                        """,
+                        (slug,),
+                    ).fetchone()
+                    if krow and int(krow["merged_cnt"] or 0) > 0:
+                        tokens_per_improvement = round(int(krow["tok_sum"] or 0) / int(krow["merged_cnt"]), 1)
+        except Exception:
+            pass
+
+    flat_metrics: dict[str, Any] = {
+        "project_slug": slug,
+        "git_sha": git_sha,
+        "branch": branch,
+        "measured_at": utc_now_iso(),
+        # Space
+        "source_files_count": len(source_files),
+        "total_lines": total_lines,
+        "effective_loc": effective_loc,
+        "duplicate_lines_est": dup_lines_est,
+        "dead_export_candidates": len(dead_exports),
+        "dependency_count": dep_info["dependency_count"],
+        "dev_dependency_count": dep_info["dev_dependency_count"],
+        "bundle_size_kb": bundle_info["bundle_size_kb"],
+        "client_js_kb": bundle_info["client_js_kb"],
+        "css_kb": bundle_info["css_kb"],
+        # Time
+        "typecheck_ms": typecheck_ms,
+        "test_ms": test_ms,
+        "lint_ms": lint_ms,
+        "build_ms": build_ms,
+        "http_ttfb_ms": http_probe["http_ttfb_ms"],
+        "http_p95_ms": http_probe["http_p95_ms"],
+        "symbol_index_ms": symbol_index_ms,
+        "perf_hotspots_count": len(perf_hotspots),
+        # Energy
+        "lint_errors": lint_errors,
+        "type_errors": type_errors,
+        "test_passed": test_passed,
+        "test_failed": test_failed,
+        "context_tokens_est": context_tokens_est,
+        "tokens_per_improvement": tokens_per_improvement,
+        "cache_hit_rate": cache_hit_rate,
+        "first_pass_rate": first_pass_rate,
+        "test_files_count": len(test_files),
+        "oversized_files_count": len(oversized_files),
+    }
+
+    scores = compute_3d_scores(flat_metrics, baseline=baseline_metrics, axes_weights=axes_weights)
+    flat_metrics.update(scores)
+
+    return {
+        "ok": True,
+        "metrics": flat_metrics,
+        "details": {
+            "largest_files": file_stats[:10],
+            "oversized_files": oversized_files[:10],
+            "dead_exports": dead_exports[:25],
+            "duplicate_clusters": dup_clusters[:10],
+            "unused_dependencies": dep_info["unused_dependency_candidates"][:15],
+            "bundle_root": bundle_info["bundle_root"],
+            "perf_hotspots": perf_hotspots[:25],
+            "checks": checks_detail,
+            "http_probe": http_probe,
+            "symbol_index_written": symbol_index_written,
+        },
+    }
+
+
+def discover_opportunities(
+    benchmark_report: dict[str, Any],
+    *,
+    project_slug: str,
+    axes_weights: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert raw 3D benchmark evidence into ranked, deduplicated Space/Time/Energy opportunities."""
+    m = benchmark_report.get("metrics") or {}
+    d = benchmark_report.get("details") or {}
+    w = {"space": 1.0, "time": 1.0, "energy": 1.0, **(axes_weights or {})}
+    opportunities: list[dict[str, Any]] = []
+
+    def _add(
+        *,
+        axis: str,
+        playbook_key: str,
+        category: str,
+        title: str,
+        description: str,
+        target_paths: list[str],
+        evidence: dict[str, Any],
+        expected_gain_pct: float,
+        estimated_tokens: int,
+        fp_key: str,
+    ) -> None:
+        tok_k = max(1.0, estimated_tokens / 1000.0)
+        axis_w = max(0.1, float(w.get(axis, 1.0)))
+        roi = round((expected_gain_pct * axis_w) / tok_k, 3)
+        opportunities.append({
+            "project_slug": project_slug,
+            "axis": axis,
+            "playbook_key": playbook_key,
+            "category": category,
+            "title": title,
+            "description": description,
+            "target_paths": target_paths[:10],
+            "evidence": evidence,
+            "expected_gain_pct": round(expected_gain_pct, 2),
+            "estimated_tokens": int(estimated_tokens),
+            "roi_score": roi,
+            "fingerprint": _fingerprint(project_slug, axis, category, fp_key),
+        })
+
+    # ── Axis 1: SPACE (subtractive-code-surgeon) ──────────────────────────────
+    dead_exports = d.get("dead_exports") or []
+    if dead_exports:
+        by_file: dict[str, list[str]] = defaultdict(list)
+        for item in dead_exports:
+            by_file[item["path"]].append(item["symbol"])
+        top_files = sorted(by_file.items(), key=lambda kv: len(kv[1]), reverse=True)[:4]
+        _add(
+            axis="space",
+            playbook_key="subtractive-code-surgeon",
+            category="dead_exports",
+            title=f"Prune {len(dead_exports)} unreferenced export(s) across {len(by_file)} file(s)",
+            description=(
+                "Remove dead exported functions/types/constants that have zero cross-file references "
+                "while preserving 100% of external API contracts and test invariants."
+            ),
+            target_paths=[f for f, _ in top_files],
+            evidence={"count": len(dead_exports), "top_files": {f: syms[:8] for f, syms in top_files}},
+            expected_gain_pct=min(25.0, max(4.0, len(dead_exports) * 1.4)),
+            estimated_tokens=12000,
+            fp_key="dead_exports_batch",
+        )
+
+    dup_clusters = d.get("duplicate_clusters") or []
+    if int(m.get("duplicate_lines_est") or 0) >= 18 and dup_clusters:
+        top_dup_files: list[str] = []
+        for cl in dup_clusters[:4]:
+            for f in cl.get("files") or []:
+                if f not in top_dup_files:
+                    top_dup_files.append(f)
+        eff_loc = max(1, int(m.get("effective_loc") or 1))
+        gain = min(30.0, max(5.0, (int(m["duplicate_lines_est"]) / eff_loc) * 180.0))
+        _add(
+            axis="space",
+            playbook_key="subtractive-code-surgeon",
+            category="duplicate_code_consolidation",
+            title=f"Consolidate ~{m['duplicate_lines_est']} duplicate lines into shared helpers",
+            description=(
+                "Extract repeated code blocks detected across source modules into compact, zero-overhead "
+                "shared utilities to shrink LOC and maintenance surface."
+            ),
+            target_paths=top_dup_files[:6],
+            evidence={"duplicate_lines_est": m["duplicate_lines_est"], "clusters": dup_clusters[:5]},
+            expected_gain_pct=gain,
+            estimated_tokens=18000,
+            fp_key="duplicate_consolidation",
+        )
+
+    unused_deps = d.get("unused_dependencies") or []
+    if unused_deps:
+        _add(
+            axis="space",
+            playbook_key="subtractive-code-surgeon",
+            category="unused_dependencies",
+            title=f"Audit & strip {len(unused_deps)} potentially unused runtime package(s)",
+            description="Verify whether runtime dependencies in package.json are genuinely referenced and remove bloat.",
+            target_paths=["package.json"],
+            evidence={"unused_dependencies": unused_deps},
+            expected_gain_pct=min(20.0, 5.0 + len(unused_deps) * 3.0),
+            estimated_tokens=9000,
+            fp_key="unused_deps:" + ",".join(unused_deps[:5]),
+        )
+
+    # ── Axis 2: TIME (turbo-speed-optimizer) ──────────────────────────────────
+    hotspots = d.get("perf_hotspots") or []
+    hs_by_kind: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for h in hotspots:
+        hs_by_kind[h["kind"]].append(h)
+
+    if hs_by_kind.get("heavy_eager_import"):
+        items = hs_by_kind["heavy_eager_import"]
+        _add(
+            axis="time",
+            playbook_key="turbo-speed-optimizer",
+            category="lazy_split_heavy_imports",
+            title=f"Code-split {len(items)} eager heavy client package import(s)",
+            description=(
+                "Convert eager heavy chart/visualization imports into lazy/dynamic chunks so initial "
+                "route hydration and FCP/LCP drop dramatically."
+            ),
+            target_paths=sorted({i["path"] for i in items}),
+            evidence={"hotspots": items[:8], "client_js_kb": m.get("client_js_kb")},
+            expected_gain_pct=22.0,
+            estimated_tokens=16000,
+            fp_key="heavy_eager_imports",
+        )
+
+    if hs_by_kind.get("sync_io_in_route") or hs_by_kind.get("await_in_loop"):
+        items = hs_by_kind.get("sync_io_in_route", []) + hs_by_kind.get("await_in_loop", [])
+        _add(
+            axis="time",
+            playbook_key="turbo-speed-optimizer",
+            category="eliminate_blocking_io_waterfalls",
+            title=f"Eliminate {len(items)} blocking sync I/O / async-loop waterfall(s)",
+            description="Replace blocking sync filesystem/exec calls and sequential await loops with parallel async or cached reads.",
+            target_paths=sorted({i["path"] for i in items}),
+            evidence={"hotspots": items[:8]},
+            expected_gain_pct=18.0,
+            estimated_tokens=15000,
+            fp_key="blocking_io_waterfalls",
+        )
+
+    if hs_by_kind.get("uncached_get_route"):
+        items = hs_by_kind["uncached_get_route"]
+        _add(
+            axis="time",
+            playbook_key="turbo-speed-optimizer",
+            category="api_get_caching_and_projection",
+            title=f"Add cache/ETag headers & lean payloads to {len(items)} GET route(s)",
+            description=(
+                "Add appropriate Cache-Control / stale-while-revalidate / in-memory memoization to read-only "
+                "GET routes to slash TTFB and P95 latency."
+            ),
+            target_paths=sorted({i["path"] for i in items})[:6],
+            evidence={"hotspots": items[:10]},
+            expected_gain_pct=20.0,
+            estimated_tokens=14000,
+            fp_key="uncached_get_routes",
+        )
+
+    if hs_by_kind.get("select_star_sql"):
+        items = hs_by_kind["select_star_sql"]
+        _add(
+            axis="time",
+            playbook_key="turbo-speed-optimizer",
+            category="sql_projection_and_indexing",
+            title=f"Replace SELECT * & optimize SQL queries in {len(items)} module(s)",
+            description="Project only needed columns and add missing composite SQLite/SQL indexes for hot paths.",
+            target_paths=sorted({i["path"] for i in items}),
+            evidence={"hotspots": items[:8]},
+            expected_gain_pct=14.0,
+            estimated_tokens=13000,
+            fp_key="sql_select_star",
+        )
+
+    # ── Axis 3: ENERGY (energy-architecture-hardener) ─────────────────────────
+    oversized = d.get("oversized_files") or []
+    oversized_total = int(m.get("oversized_files_count") or len(oversized))
+    if oversized:
+        top_big = oversized[:3]
+        _add(
+            axis="energy",
+            playbook_key="energy-architecture-hardener",
+            category="modularize_oversized_files",
+            title=f"Decompose {oversized_total} oversized file(s) (>350 LOC) to cut LLM context tokens",
+            description=(
+                "Split monolithic modules into cohesive, cleanly typed sub-modules so future AI agents "
+                "read 50–70% fewer tokens per task with lower edit-error risk."
+            ),
+            target_paths=[x["path"] for x in top_big],
+            evidence={"oversized_files_count": oversized_total, "oversized_files": oversized[:6], "context_tokens_est": m.get("context_tokens_est")},
+            expected_gain_pct=min(30.0, 8.0 + oversized_total * 2.0),
+            estimated_tokens=20000,
+            fp_key="oversized:" + top_big[0]["path"],
+        )
+
+    if int(m.get("lint_errors") or 0) > 0 or int(m.get("type_errors") or 0) > 0:
+        _add(
+            axis="energy",
+            playbook_key="energy-architecture-hardener",
+            category="zero_lint_type_hygiene",
+            title=f"Eliminate {m.get('type_errors', 0)} type error(s) & {m.get('lint_errors', 0)} lint issue(s)",
+            description="Bring static type/lint error count to zero so future autonomous passes achieve higher first-pass rate.",
+            target_paths=[],
+            evidence={"type_errors": m.get("type_errors"), "lint_errors": m.get("lint_errors")},
+            expected_gain_pct=15.0,
+            estimated_tokens=11000,
+            fp_key="lint_type_zero",
+        )
+
+    opportunities.sort(key=lambda o: float(o["roi_score"]), reverse=True)
+    return opportunities

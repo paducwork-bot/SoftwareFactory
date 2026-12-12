@@ -89,12 +89,23 @@ def safe_relative(value):
     return path
 
 
+class _ApprovedHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    ALLOWED_HOSTS = {'api.github.com', 'raw.githubusercontent.com'}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != 'https' or parsed.netloc not in self.ALLOWED_HOSTS:
+            raise ValueError(f'Unapproved redirect target host: {parsed.netloc}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class PublicReader:
     """Public requests only: no gh token, cookies, shell or repo-provided URLs."""
 
     def __init__(self):
         self.calls = 0
         self.bytes = 0
+        self._opener = urllib.request.build_opener(_ApprovedHostRedirectHandler())
 
     def read(self, url, limit):
         host = urllib.parse.urlsplit(url)
@@ -105,7 +116,7 @@ class PublicReader:
         self.calls += 1
         req = urllib.request.Request(url, headers={'User-Agent': 'SoftwareFactory-SkillPilot/1.0',
                                                    'Accept': 'application/vnd.github+json'})
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with self._opener.open(req, timeout=20) as response:
             body = response.read(limit + 1)
         self.bytes += len(body)
         if len(body) > limit:
@@ -214,7 +225,10 @@ def evaluate(resource, profile, folder, reader):
             continue
         url = f'https://raw.githubusercontent.com/{canonical}/{sha}/{urllib.parse.quote(path, safe="/")}'
         content = reader.read(url, MAX_FILE)
-        text = content.decode('utf-8')
+        if path in selected:
+            text = content.decode('utf-8')
+        else:
+            text = content.decode('utf-8', errors='replace')
         destination = folder / 'source' / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content)
@@ -297,10 +311,12 @@ def run(args):
                  'selection_evidence': 'not_tested; no usage records, usage spread, or manual score',
                  'status': 'selected', 'behavioral_status': 'not_run', 'recommendation_eligible': False}
         if args.fetch:
-            destination = folder / r['id']
-            safe_relative(r['id'])
-            destination.mkdir(exist_ok=False)
             try:
+                rel_id = safe_relative(r['id'])
+                if len(rel_id.parts) != 1:
+                    raise ValueError(f"Resource id must be a single path segment: {r['id']!r}")
+                destination = folder / rel_id
+                destination.mkdir(exist_ok=False)
                 entry.update(evaluate(r, profile, destination, reader))
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
                 entry.update(status='collection_error', error=str(exc))

@@ -1,0 +1,9 @@
+{
+  "id": "mobile-app",
+  "name": "Mobile App (React Native + Expo)",
+  "tier": "phase-2",
+  "runtime": "mobile",
+  "description": "Cross-platform iOS, iPad, and Android apps built with Expo & TypeScript",
+  "tech": ["expo", "react-native", "typescript", "vitest"],
+  "patterns": ["auth-flow"]
+}

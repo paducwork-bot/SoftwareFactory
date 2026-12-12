@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -24,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+logger = logging.getLogger(__name__)
+
 from .contracts import (
     ConcurrencyLimitError,
     DiskHeadroomMode,
@@ -32,6 +35,7 @@ from .contracts import (
     LockConflictError,
     LockMode,
     TERMINAL_EXECUTION_STATUSES,
+    WorkItemStatus,
     get_host_boot_id,
     utc_now_iso,
 )
@@ -128,6 +132,17 @@ def _find_verified_pgid_members(
     return verified
 
 
+def _cleanup_spec_file(log_dir: str | Path | None) -> None:
+    if not log_dir:
+        return
+    try:
+        spec_p = Path(log_dir) / "spec.json"
+        if spec_p.exists():
+            spec_p.unlink()
+    except OSError:
+        pass
+
+
 class RunManager:
     """Manages queued, active, cancelled, and re-attached CLI runs."""
 
@@ -150,6 +165,7 @@ class RunManager:
         self._readiness_check = readiness_check
         self._poll_interval = poll_interval_seconds
         self._dispatch_lock = threading.Lock()
+        self._proc_lock = threading.Lock()
         self._monitors: dict[str, threading.Thread] = {}
         self._spawned_supervisors: dict[str, subprocess.Popen[Any]] = {}
         self._stop_event = threading.Event()
@@ -157,30 +173,294 @@ class RunManager:
         self._stream_waiters: dict[str, threading.Condition] = {}
         self._waiters_lock = threading.Lock()
         self._finalizing_runs: set[str] = set()
-        self.governor.set_external_active_provider(
-            lambda: {r["id"] for r in self._list_non_terminal_active_runs()}
+        self._pending_reconciliation: dict[str, dict[str, Any]] = {}
+        self._recovery_errors: list[dict[str, Any]] = []
+        self.governor.set_external_active_provider(self._active_external_run_ids)
+
+    def _active_external_run_ids(self) -> set[str]:
+        with self._waiters_lock:
+            dead_pending = {
+                rid
+                for rid, info in self._pending_reconciliation.items()
+                if info.get("process_state") == "process_absent_or_dead"
+            }
+        return {
+            r["id"]
+            for r in self._list_non_terminal_active_runs()
+            if r["id"] not in dead_pending
+        }
+
+    def reconcile_pending_recoveries(self) -> list[str]:
+        """Retry DB terminal finalization for any failed-start runs that hit a transient DB error."""
+        with self._waiters_lock:
+            items = list(self._pending_reconciliation.items())
+        healed: list[str] = []
+        for rid, info in items:
+            if info.get("process_state") != "process_absent_or_dead":
+                continue
+            try:
+                run = self.db.get_run(rid)
+                if not run or run["execution_status"] in TERMINAL_EXECUTION_STATUSES:
+                    with self._waiters_lock:
+                        self._pending_reconciliation.pop(rid, None)
+                    healed.append(rid)
+                    continue
+                self.db.transition_run_execution(
+                    rid,
+                    ExecutionStatus.FAILED.value,
+                    fields={
+                        "error_family": "configuration",
+                        "error_message": str(info.get("primary_error") or "Recovered failed start")[:300],
+                    },
+                    event_payload={"recovered_from_secondary_db_error": True},
+                )
+                with self._waiters_lock:
+                    self._pending_reconciliation.pop(rid, None)
+                healed.append(rid)
+            except Exception as exc:
+                logger.warning("Pending recovery retry for run %s still failing: %s", rid, exc)
+        return healed
+
+    def get_pending_reconciliation(self) -> dict[str, dict[str, Any]]:
+        with self._waiters_lock:
+            return {k: dict(v) for k, v in self._pending_reconciliation.items()}
+
+    def get_recovery_errors(self) -> list[dict[str, Any]]:
+        with self._waiters_lock:
+            return [dict(x) for x in self._recovery_errors]
+
+    def _clear_work_item_active_run_if_owner(self, work_item_id: str | None, run_id: str) -> int:
+        if not work_item_id or not run_id:
+            return 0
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            res = conn.execute(
+                """
+                UPDATE work_items
+                   SET active_run_id = NULL, updated_at = ?
+                 WHERE id = ? AND active_run_id = ?
+                """,
+                (now, work_item_id, run_id),
+            )
+            return int(res.rowcount)
+
+    def _has_live_or_unknown_process(self, run_id: str, log_dir: str | Path | None) -> tuple[bool, str]:
+        """Return `(is_live_or_uncertain, reason)` to prevent releasing locks while a supervisor may be alive."""
+        with self._proc_lock:
+            sup_proc = self._spawned_supervisors.get(run_id)
+        if sup_proc is not None and sup_proc.poll() is None:
+            return True, f"spawned_supervisor_alive:pid={sup_proc.pid}"
+
+        if log_dir:
+            log_path = Path(log_dir)
+            meta_path = log_path / "meta.json"
+            exit_path = log_path / "exit.json"
+            if meta_path.is_file() and not exit_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    return True, "meta_json_unreadable_uncertain"
+                if isinstance(meta, dict) and not meta.get("spawn_error"):
+                    sup_pid = meta.get("supervisor_pid")
+                    sup_sig = meta.get("supervisor_start_sig")
+                    if sup_pid and _pid_is_alive(int(sup_pid)):
+                        if not sup_sig or _sig_matches(str(sup_sig), get_process_start_sig(int(sup_pid))):
+                            return True, f"meta_supervisor_alive:pid={sup_pid}"
+                    elif sup_pid is None:
+                        return True, "meta_missing_supervisor_pid_uncertain"
+
+        try:
+            if self.is_run_supervisor_alive(run_id):
+                return True, "db_supervisor_alive"
+        except Exception as exc:
+            # If DB cannot be queried, only assume process is absent if neither Popen nor meta.json ever existed.
+            if sup_proc is not None:
+                return True, f"db_check_failed_with_spawned_proc:{type(exc).__name__}"
+
+        return False, "process_absent_or_dead"
+
+    def _record_recovery_error(
+        self,
+        run_id: str,
+        *,
+        stage: str,
+        lock_id: str | None = None,
+        primary_exc: Exception | None = None,
+        secondary_exc: Exception | None = None,
+        process_state: str = "",
+        needs_reconciliation: bool = False,
+    ) -> dict[str, Any]:
+        rec = {
+            "run_id": run_id,
+            "stage": stage,
+            "lock_id": lock_id,
+            "primary_error": f"{type(primary_exc).__name__}: {str(primary_exc)[:240]}" if primary_exc else "",
+            "secondary_error": f"{type(secondary_exc).__name__}: {str(secondary_exc)[:240]}" if secondary_exc else "",
+            "process_state": process_state,
+            "needs_reconciliation": bool(needs_reconciliation),
+            "recorded_at": utc_now_iso(),
+        }
+        with self._waiters_lock:
+            self._recovery_errors.append(rec)
+            if len(self._recovery_errors) > 100:
+                self._recovery_errors = self._recovery_errors[-100:]
+            if needs_reconciliation:
+                self._pending_reconciliation[run_id] = dict(rec)
+        return rec
+
+    def _recover_failed_start(
+        self,
+        run: dict[str, Any],
+        *,
+        lease_id: str,
+        lock_id: str,
+        primary_exc: Exception,
+    ) -> None:
+        """Ownership-checked, process-safe recovery when `_start_claimed_run()` raises an exception."""
+        rid = run["id"]
+        proc_live, proc_reason = self._has_live_or_unknown_process(rid, run.get("log_dir"))
+        if proc_live:
+            logger.error(
+                "Run %s failed after supervisor may have started (%s); preserving lock %s for reconciliation: %s",
+                rid,
+                proc_reason,
+                lock_id,
+                primary_exc,
+            )
+            self._record_recovery_error(
+                rid,
+                stage="start_claimed_run_live_process",
+                lock_id=lock_id,
+                primary_exc=primary_exc,
+                process_state=proc_reason,
+                needs_reconciliation=True,
+            )
+            try:
+                self.db.append_run_event(
+                    rid,
+                    "error",
+                    {
+                        "stage": "start_claimed_run_recovery",
+                        "action": "deferred_to_reconciliation",
+                        "process_state": proc_reason,
+                        "lock_id": lock_id,
+                        "error": str(primary_exc)[:300],
+                    },
+                )
+            except Exception as ev_exc:
+                logger.warning("Failed to append reconciliation event for run %s: %s", rid, ev_exc)
+            self.notify_run_update(rid)
+            return
+
+        # Process definitely never started or is confirmed dead -> safe to release slot lease and fail run
+        self.governor.release_slot(lease_id)
+        _cleanup_spec_file(run.get("log_dir"))
+
+        transition_ok = False
+        try:
+            self.db.transition_run_execution(
+                rid,
+                ExecutionStatus.FAILED.value,
+                fields={"error_family": "configuration", "error_message": str(primary_exc)[:300]},
+            )
+            transition_ok = True
+        except Exception as sec_exc:
+            logger.error(
+                "Secondary DB error transitioning failed start run %s to FAILED (primary=%r, secondary=%r); "
+                "executing ownership-checked recovery",
+                rid,
+                primary_exc,
+                sec_exc,
+            )
+            self._record_recovery_error(
+                rid,
+                stage="transition_to_failed",
+                lock_id=lock_id,
+                primary_exc=primary_exc,
+                secondary_exc=sec_exc,
+                process_state=proc_reason,
+                needs_reconciliation=True,
+            )
+            # Ownership-checked recovery: NEVER release a lock or work_item owned by another run!
+            try:
+                self.db.release_execution_lock(lock_id=lock_id, owner_run_id=rid)
+            except Exception as lock_exc:
+                logger.error(
+                    "Recovery release_execution_lock failed for run %s (lock_id=%s): %s",
+                    rid,
+                    lock_id,
+                    lock_exc,
+                )
+            try:
+                self._clear_work_item_active_run_if_owner(run.get("work_item_id"), rid)
+            except Exception as wi_exc:
+                logger.error(
+                    "Recovery work_item active_run_id cleanup failed for run %s: %s",
+                    rid,
+                    wi_exc,
+                )
+
+        if transition_ok:
+            # Ensure lock is not left behind even if run was already terminal before transition
+            try:
+                self.db.release_execution_lock(lock_id=lock_id, owner_run_id=rid)
+            except Exception as lock_exc:
+                logger.warning("Post-FAILED ownership lock check failed for run %s: %s", rid, lock_exc)
+            with self._waiters_lock:
+                self._pending_reconciliation.pop(rid, None)
+
+        self._update_work_item_status_if_non_terminal(
+            run.get("work_item_id"), WorkItemStatus.BLOCKED.value
         )
+        self.notify_run_update(rid)
 
     def is_run_finalizing(self, run_id: str) -> bool:
         with self._waiters_lock:
             return run_id in self._finalizing_runs
 
+    def _update_work_item_status_if_non_terminal(
+        self, work_item_id: str | None, new_status: str
+    ) -> None:
+        if not work_item_id:
+            return
+        now = utc_now_iso()
+        try:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    """
+                    UPDATE work_items
+                       SET status = ?, active_run_id = NULL, updated_at = ?
+                     WHERE id = ? AND status NOT IN ('done', 'cancelled')
+                    """,
+                    (new_status, now, work_item_id),
+                )
+        except Exception:
+            pass
+
     def shutdown(self) -> None:
         """Stop in-process monitor threads cleanly WITHOUT killing detached supervisors."""
+        if self._stop_event.is_set():
+            return
         self._stop_event.set()
-        for t in list(self._monitors.values()):
+        with self._proc_lock:
+            monitors = list(self._monitors.values())
+            self._monitors.clear()
+            procs = list(self._spawned_supervisors.values())
+            self._spawned_supervisors.clear()
+        for t in monitors:
             t.join(timeout=2.0)
-        self._monitors.clear()
         # Reap already-finished supervisor handles; intentionally detach still-running ones
-        for proc in list(self._spawned_supervisors.values()):
+        for proc in procs:
             if proc.poll() is None:
                 proc._child_created = False  # Intentional detach so server restart keeps supervisor alive
-        self._spawned_supervisors.clear()
 
     def get_run_condition(self, run_id: str) -> threading.Condition:
         with self._waiters_lock:
             cond = self._stream_waiters.get(run_id)
             if cond is None:
+                if len(self._stream_waiters) >= 128:
+                    # Evict oldest entry to prevent unbounded Condition growth for historical terminal runs
+                    self._stream_waiters.pop(next(iter(self._stream_waiters)), None)
                 cond = threading.Condition()
                 self._stream_waiters[run_id] = cond
             return cond
@@ -193,6 +473,10 @@ class RunManager:
                 cond.notify_all()
 
     def is_run_supervisor_alive(self, run_id: str) -> bool:
+        with self._proc_lock:
+            sup_proc = self._spawned_supervisors.get(run_id)
+        if sup_proc is not None and sup_proc.poll() is not None:
+            return False
         run = self.db.get_run(run_id)
         if not run:
             return False
@@ -250,6 +534,8 @@ class RunManager:
         dispatch_immediately: bool = True,
     ) -> dict[str, Any]:
         """Create Work Item (if needed), persist Run + Replay Snapshot, and trigger dispatch."""
+        if self._stop_event.is_set():
+            raise RuntimeError("RunManager is shutting down")
         self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
 
         if work_item_id is None:
@@ -343,16 +629,22 @@ class RunManager:
         }
         self._launch_specs[run_id] = launch_cfg
 
-        if dispatch_immediately:
+        if dispatch_immediately and not self._stop_event.is_set():
             self.dispatch_queued()
 
         return self.db.get_run(run_id) or run
 
     def dispatch_queued(self) -> list[str]:
         """Claim and start queued runs up to ResourceGovernor's unified dynamic concurrency limit."""
+        if self._stop_event.is_set():
+            return []
         started_ids: list[str] = []
         with self._dispatch_lock:
-            slots, _gov = self.governor.available_slots(persist=True)
+            if self._stop_event.is_set():
+                return started_ids
+            if self._pending_reconciliation:
+                self.reconcile_pending_recoveries()
+            slots, _gov = self.governor.available_slots(kind="cp_run", persist=True)
             if slots <= 0:
                 return started_ids
 
@@ -360,7 +652,7 @@ class RunManager:
             queued.reverse()  # FIFO oldest first
 
             for run in queued:
-                if slots <= 0:
+                if slots <= 0 or self._stop_event.is_set():
                     break
                 rid = run["id"]
                 if rid not in self._launch_specs:
@@ -401,19 +693,50 @@ class RunManager:
                 except LockConflictError:
                     self.governor.release_slot(lease["lease_id"])
                     continue
-
-                try:
-                    self._start_claimed_run(run, lock_rec["id"])
-                    started_ids.append(rid)
-                    slots -= 1
                 except Exception as exc:
                     self.governor.release_slot(lease["lease_id"])
-                    self.db.transition_run_execution(
+                    logger.warning(
+                        "Execution lock acquisition failed for queued run %s (project=%s, feature=%s); "
+                        "keeping QUEUED for retry: %s",
                         rid,
-                        ExecutionStatus.FAILED.value,
-                        fields={"error_family": "configuration", "error_message": str(exc)[:300]},
+                        run.get("project_id"),
+                        run.get("feature_id"),
+                        exc,
                     )
-                    self.notify_run_update(rid)
+                    self._record_recovery_error(
+                        rid,
+                        stage="acquire_execution_lock",
+                        primary_exc=exc,
+                        process_state="queued_not_started",
+                        needs_reconciliation=False,
+                    )
+                    try:
+                        self.db.append_run_event(
+                            rid,
+                            "error",
+                            {
+                                "stage": "acquire_execution_lock",
+                                "action": "keep_queued_and_release_lease",
+                                "error_type": type(exc).__name__,
+                                "error": str(exc)[:300],
+                            },
+                        )
+                    except Exception:
+                        pass
+                    break
+
+                try:
+                    started = self._start_claimed_run(run, lock_rec["id"])
+                    if started:
+                        started_ids.append(rid)
+                        slots -= 1
+                except Exception as exc:
+                    self._recover_failed_start(
+                        run,
+                        lease_id=lease["lease_id"],
+                        lock_id=lock_rec["id"],
+                        primary_exc=exc,
+                    )
 
         return started_ids
 
@@ -424,7 +747,7 @@ class RunManager:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def _start_claimed_run(self, run: dict[str, Any], lock_id: str) -> None:
+    def _start_claimed_run(self, run: dict[str, Any], lock_id: str) -> bool:
         rid = run["id"]
         cfg = self._launch_specs.pop(rid)
         self.db.transition_run_execution(rid, ExecutionStatus.CLAIMED.value)
@@ -486,7 +809,8 @@ class RunManager:
             stderr=subprocess.DEVNULL,
             start_new_session=True,  # Independent Supervisor process!
         )
-        self._spawned_supervisors[rid] = sup_proc
+        with self._proc_lock:
+            self._spawned_supervisors[rid] = sup_proc
 
         # Wait briefly for supervisor to emit meta.json
         meta_path = log_dir / "meta.json"
@@ -504,16 +828,41 @@ class RunManager:
             time.sleep(0.02)
 
         if not meta:
+            with self._proc_lock:
+                proc_ref = self._spawned_supervisors.pop(rid, None)
+            if proc_ref is not None:
+                if proc_ref.poll() is None:
+                    try:
+                        proc_ref.terminate()
+                        proc_ref.wait(timeout=1.0)
+                    except Exception:
+                        try:
+                            proc_ref.kill()
+                            proc_ref.wait(timeout=0.5)
+                        except Exception:
+                            proc_ref._child_created = False
+            _cleanup_spec_file(log_dir)
             self.governor.release_slot(f"cp_run:{rid}")
             self.db.transition_run_execution(
                 rid,
                 ExecutionStatus.FAILED.value,
                 fields={"error_family": "configuration", "error_message": "Supervisor failed to emit meta.json"},
             )
+            self._update_work_item_status_if_non_terminal(
+                run.get("work_item_id"), WorkItemStatus.BLOCKED.value
+            )
             self.notify_run_update(rid)
-            return
+            return False
 
         if meta.get("spawn_error"):
+            with self._proc_lock:
+                proc_ref = self._spawned_supervisors.pop(rid, None)
+            if proc_ref is not None:
+                try:
+                    proc_ref.wait(timeout=1.0)
+                except Exception:
+                    proc_ref._child_created = False
+            _cleanup_spec_file(log_dir)
             self.governor.release_slot(f"cp_run:{rid}")
             self.db.transition_run_execution(
                 rid,
@@ -526,10 +875,13 @@ class RunManager:
                     "error_message": str(meta["spawn_error"])[:300],
                 },
             )
+            self._update_work_item_status_if_non_terminal(
+                run.get("work_item_id"), WorkItemStatus.BLOCKED.value
+            )
             self.notify_run_update(rid)
-            return
+            return False
 
-        self.db.transition_run_execution(
+        updated_run = self.db.transition_run_execution(
             rid,
             ExecutionStatus.RUNNING.value,
             fields={
@@ -545,17 +897,38 @@ class RunManager:
         self.notify_run_update(rid)
         self._spawn_monitor(rid, lock_id)
 
+        # Cancel-startup race guard: if cancel_requested_at was set before spawn completed, signal supervisor now
+        if updated_run.get("cancel_requested_at"):
+            sup_pid = updated_run.get("supervisor_pid")
+            if (
+                sup_pid
+                and updated_run.get("host_boot_id") == get_host_boot_id()
+                and _pid_is_alive(sup_pid)
+                and _sig_matches(
+                    updated_run.get("supervisor_start_sig"),
+                    get_process_start_sig(int(sup_pid)),
+                )
+            ):
+                try:
+                    os.kill(int(sup_pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        return True
+
     def _spawn_monitor(self, run_id: str, lock_id: str | None) -> None:
-        if run_id in self._monitors and self._monitors[run_id].is_alive():
-            return
-        t = threading.Thread(
-            target=self._monitor_loop,
-            args=(run_id, lock_id),
-            daemon=True,
-            name=f"RunMonitor-{run_id}",
-        )
-        self._monitors[run_id] = t
-        t.start()
+        with self._proc_lock:
+            if self._stop_event.is_set():
+                return
+            if run_id in self._monitors and self._monitors[run_id].is_alive():
+                return
+            t = threading.Thread(
+                target=self._monitor_loop,
+                args=(run_id, lock_id),
+                daemon=True,
+                name=f"RunMonitor-{run_id}",
+            )
+            self._monitors[run_id] = t
+            t.start()
 
     def _monitor_loop(self, run_id: str, lock_id: str | None) -> None:
         last_renew = time.monotonic()
@@ -580,9 +953,20 @@ class RunManager:
                 self.db.renew_execution_lock(lock_id, run_id, lease_seconds=90)
                 last_renew = time.monotonic()
 
-            # Detect abnormal supervisor death (e.g., SIGKILL / OOM on supervisor)
+            # Detect abnormal supervisor death (including zombie subprocesses and PID reuse)
             sup_pid = run.get("supervisor_pid")
-            if sup_pid and not _pid_is_alive(sup_pid):
+            with self._proc_lock:
+                sup_proc = self._spawned_supervisors.get(run_id)
+            sup_dead = False
+            if sup_proc is not None and sup_proc.poll() is not None:
+                sup_dead = True
+            elif sup_pid:
+                if not _pid_is_alive(sup_pid) or not _sig_matches(
+                    run.get("supervisor_start_sig"),
+                    get_process_start_sig(int(sup_pid)),
+                ):
+                    sup_dead = True
+            if sup_dead:
                 # Re-check exit.json once to avoid race right as supervisor exits cleanly
                 time.sleep(0.05)
                 if exit_path.is_file():
@@ -607,10 +991,12 @@ class RunManager:
                 last_err_size = cur_err
                 self.notify_run_update(run_id)
 
-            time.sleep(self._poll_interval)
+            if self._stop_event.wait(timeout=self._poll_interval):
+                break
 
         # Reap local Popen handle if spawned by this process (avoids zombie supervisor)
-        sup_handle = self._spawned_supervisors.pop(run_id, None)
+        with self._proc_lock:
+            sup_handle = self._spawned_supervisors.pop(run_id, None)
         if sup_handle is not None:
             try:
                 sup_handle.wait(timeout=1.0)
@@ -622,12 +1008,7 @@ class RunManager:
             run_final = self.db.get_run(run_id)
             if run_final and run_final["execution_status"] in TERMINAL_EXECUTION_STATUSES:
                 self.governor.release_slot(f"cp_run:{run_id}")
-                spec_p = Path(run_final["log_dir"]) / "spec.json"
-                try:
-                    if spec_p.exists():
-                        spec_p.unlink()
-                except OSError:
-                    pass
+                _cleanup_spec_file(run_final.get("log_dir"))
                 if self._on_run_finished:
                     try:
                         self._on_run_finished(run_id)
@@ -640,7 +1021,8 @@ class RunManager:
             with self._waiters_lock:
                 self._finalizing_runs.discard(run_id)
             self.notify_run_update(run_id)
-            self._monitors.pop(run_id, None)
+            with self._proc_lock:
+                self._monitors.pop(run_id, None)
             # Evict stale stream waiter conditions to prevent unbounded memory growth
             with self._waiters_lock:
                 if len(self._stream_waiters) > 128:
@@ -762,51 +1144,65 @@ class RunManager:
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         """Cancel a queued or running run gracefully via Supervisor SIGTERM."""
-        run = self.db.get_run(run_id)
-        if not run:
-            raise ValueError(f"Run not found: {run_id}")
-        status = run["execution_status"]
-        if status in TERMINAL_EXECUTION_STATUSES:
-            return run
+        needs_dead_cleanup = False
+        with self._dispatch_lock:
+            run = self.db.get_run(run_id)
+            if not run:
+                raise ValueError(f"Run not found: {run_id}")
+            status = run["execution_status"]
+            if status in TERMINAL_EXECUTION_STATUSES:
+                return run
 
-        if status == ExecutionStatus.QUEUED.value:
-            self._launch_specs.pop(run_id, None)
-            updated = self.db.transition_run_execution(
-                run_id,
-                ExecutionStatus.CANCELLED.value,
-                fields={"cancel_requested_at": utc_now_iso(), "error_family": "cancelled", "error_message": "Cancelled while queued"},
-            )
-            self.notify_run_update(run_id)
-            return updated
+            if status == ExecutionStatus.QUEUED.value:
+                self._launch_specs.pop(run_id, None)
+                _cleanup_spec_file(run.get("log_dir"))
+                updated = self.db.transition_run_execution(
+                    run_id,
+                    ExecutionStatus.CANCELLED.value,
+                    fields={
+                        "cancel_requested_at": utc_now_iso(),
+                        "error_family": "cancelled",
+                        "error_message": "Cancelled while queued",
+                    },
+                )
+                self._update_work_item_status_if_non_terminal(
+                    run.get("work_item_id"), WorkItemStatus.CANCELLED.value
+                )
+                self.notify_run_update(run_id)
+                return updated
 
-        now = utc_now_iso()
-        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            conn.execute(
-                "UPDATE runs SET cancel_requested_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, run_id),
-            )
-        self.db.append_run_event(run_id, "lifecycle", {"action": "cancel_requested"})
+            now = utc_now_iso()
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE runs SET cancel_requested_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, run_id),
+                )
+            self.db.append_run_event(run_id, "lifecycle", {"action": "cancel_requested"})
+
+            sup_pid = run.get("supervisor_pid")
+            if (
+                sup_pid
+                and run.get("host_boot_id") == get_host_boot_id()
+                and _pid_is_alive(sup_pid)
+                and _sig_matches(run.get("supervisor_start_sig"), get_process_start_sig(int(sup_pid)))
+            ):
+                # Signal ONLY Supervisor PID (NOT killpg!) so Supervisor executes its SIGTERM handler cleanly
+                try:
+                    os.kill(int(sup_pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    needs_dead_cleanup = True
+            else:
+                needs_dead_cleanup = True
+
         self.notify_run_update(run_id)
-
-        sup_pid = run.get("supervisor_pid")
-        if (
-            sup_pid
-            and run.get("host_boot_id") == get_host_boot_id()
-            and _pid_is_alive(sup_pid)
-            and _sig_matches(run.get("supervisor_start_sig"), get_process_start_sig(int(sup_pid)))
-        ):
-            # Signal ONLY Supervisor PID (NOT killpg!) so Supervisor executes its SIGTERM handler cleanly
-            try:
-                os.kill(int(sup_pid), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        else:
+        if needs_dead_cleanup:
             # Supervisor already gone -> run dead-supervisor cleanup
             exit_path = Path(run["log_dir"]) / "exit.json"
             if exit_path.is_file():
                 self._finalize_from_exit_file(run, exit_path)
             else:
                 self._handle_dead_supervisor(run)
+            _cleanup_spec_file(run.get("log_dir"))
 
         return self.db.get_run(run_id) or run
 
@@ -828,6 +1224,12 @@ class RunManager:
             # 1) Finished cleanly while server was offline
             if exit_path.is_file():
                 self._finalize_from_exit_file(run, exit_path)
+                _cleanup_spec_file(log_dir)
+                if self._on_run_finished:
+                    try:
+                        self._on_run_finished(rid)
+                    except Exception:
+                        pass
                 report["finalized"].append(rid)
                 continue
 
@@ -841,6 +1243,10 @@ class RunManager:
                         "error_message": f"Host rebooted ({run.get('host_boot_id')} -> {current_boot})",
                     },
                     event_payload={"reason": "host_rebooted"},
+                )
+                _cleanup_spec_file(log_dir)
+                self._update_work_item_status_if_non_terminal(
+                    run.get("work_item_id"), WorkItemStatus.BLOCKED.value
                 )
                 report["interrupted"].append(rid)
                 continue
@@ -865,6 +1271,47 @@ class RunManager:
 
             # 4) Dead supervisor without exit.json -> verified orphan descendant cleanup
             self._handle_dead_supervisor(run)
+            _cleanup_spec_file(log_dir)
+            self._update_work_item_status_if_non_terminal(
+                run.get("work_item_id"), WorkItemStatus.BLOCKED.value
+            )
             report["interrupted"].append(rid)
+
+        # 5) Orphaned queued runs whose in-memory _launch_specs were lost across restart
+        queued_runs = self.db.list_runs(execution_status=ExecutionStatus.QUEUED.value, limit=200)
+        for run in queued_runs:
+            rid = run["id"]
+            if rid in self._launch_specs:
+                continue
+            self.db.transition_run_execution(
+                rid,
+                ExecutionStatus.INTERRUPTED.value,
+                fields={
+                    "error_family": "interrupted",
+                    "error_message": "Server restarted while run was queued (launch spec unavailable)",
+                },
+                event_payload={"reason": "queued_orphaned_on_restart"},
+            )
+            _cleanup_spec_file(run.get("log_dir"))
+            self._update_work_item_status_if_non_terminal(
+                run.get("work_item_id"), WorkItemStatus.BLOCKED.value
+            )
+            report["interrupted"].append(rid)
+
+        # 6) Reconcile any orphaned execution_locks whose owning run is already terminal
+        released_orphan_locks: list[str] = []
+        for lk in self.db.list_active_locks():
+            owner_rid = str(lk.get("owner_run_id") or "")
+            if not owner_rid:
+                continue
+            owner_run = self.db.get_run(owner_rid)
+            if owner_run is None or owner_run["execution_status"] in TERMINAL_EXECUTION_STATUSES:
+                released = self.db.release_execution_lock(lock_id=lk["id"], owner_run_id=owner_rid)
+                if released:
+                    released_orphan_locks.append(lk["id"])
+        if released_orphan_locks:
+            report["released_orphan_locks"] = released_orphan_locks
+        with self._waiters_lock:
+            self._pending_reconciliation.clear()
 
         return report

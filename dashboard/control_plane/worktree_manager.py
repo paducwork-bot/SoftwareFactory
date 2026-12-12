@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -134,44 +135,80 @@ def compute_worktree_diff_manifest(
 
     raw_entries = parse_porcelain_z(status_proc.stdout)
 
-    # Also capture committed changes between base_commit and HEAD (if agent made local commits)
-    committed_files: dict[str, str] = {}
+    # Also capture committed changes between base_commit and HEAD using -z (safe for non-ASCII & renames)
+    committed_files: dict[str, tuple[str, str]] = {}
     if base_commit and head_commit and base_commit != head_commit:
-        ns = run_git(wt, ["diff", "--name-status", base_commit, head_commit])
-        if ns.returncode == 0:
-            for line in ns.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    st = parts[0].strip()
-                    p = parts[-1].strip()
-                    committed_files[p] = st
+        ns_proc = subprocess.run(
+            [git, "-C", str(wt), "diff", "--name-status", "-z", base_commit, head_commit],
+            capture_output=True,
+            timeout=20,
+        )
+        if ns_proc.returncode == 0:
+            toks = ns_proc.stdout.split(b"\x00")
+            idx = 0
+            while idx < len(toks):
+                st_b = toks[idx]
+                idx += 1
+                if not st_b:
+                    continue
+                st = st_b.decode("utf-8", errors="surrogateescape").strip()
+                if st.startswith(("R", "C")) and idx + 1 < len(toks):
+                    orig_p = toks[idx].decode("utf-8", errors="surrogateescape")
+                    new_p = toks[idx + 1].decode("utf-8", errors="surrogateescape")
+                    idx += 2
+                    committed_files[new_p] = (st, orig_p)
+                elif idx < len(toks):
+                    p = toks[idx].decode("utf-8", errors="surrogateescape")
+                    idx += 1
+                    committed_files[p] = (st, "")
 
-    # Numstat for unstaged + staged + committed vs base
+    # Numstat for unstaged + staged + committed vs base using -z (handles non-ASCII & renames accurately)
     numstat: dict[str, tuple[int, int]] = {}
-    diff_refs: list[list[str]] = [["diff", "--numstat"], ["diff", "--cached", "--numstat"]]
+    diff_refs: list[list[str]] = [["diff", "--numstat", "-z"], ["diff", "--cached", "--numstat", "-z"]]
     if base_commit and head_commit and base_commit != head_commit:
-        diff_refs.append(["diff", "--numstat", base_commit, head_commit])
+        diff_refs.append(["diff", "--numstat", "-z", base_commit, head_commit])
 
     for args in diff_refs:
-        ns_res = run_git(wt, args)
-        if ns_res.returncode == 0:
-            for line in ns_res.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) >= 3:
-                    add_s, del_s, fpath = parts[0], parts[1], parts[-1]
-                    a = int(add_s) if add_s.isdigit() else 0
-                    d = int(del_s) if del_s.isdigit() else 0
-                    prev_a, prev_d = numstat.get(fpath, (0, 0))
-                    numstat[fpath] = (max(prev_a, a), max(prev_d, d))
+        ns_proc = subprocess.run(
+            [git, "-C", str(wt), *args],
+            capture_output=True,
+            timeout=20,
+        )
+        if ns_proc.returncode == 0:
+            toks = ns_proc.stdout.split(b"\x00")
+            idx = 0
+            while idx < len(toks):
+                tok = toks[idx]
+                idx += 1
+                if not tok:
+                    continue
+                decoded = tok.decode("utf-8", errors="surrogateescape")
+                parts = decoded.split("\t", 2)
+                if len(parts) < 3:
+                    continue
+                add_s, del_s, fpath = parts[0], parts[1], parts[2]
+                if fpath == "":
+                    # Rename/copy in --numstat -z: <add>\t<del>\t\0<orig_path>\0<new_path>\0
+                    if idx + 1 < len(toks):
+                        _orig_p = toks[idx].decode("utf-8", errors="surrogateescape")
+                        fpath = toks[idx + 1].decode("utf-8", errors="surrogateescape")
+                        idx += 2
+                    else:
+                        continue
+                a = int(add_s) if add_s.isdigit() else 0
+                d = int(del_s) if del_s.isdigit() else 0
+                prev_a, prev_d = numstat.get(fpath, (0, 0))
+                numstat[fpath] = (max(prev_a, a), max(prev_d, d))
+
+    from .path_policy import is_sensitive_path
 
     changed_map: dict[str, dict[str, Any]] = {}
-    for p, st in committed_files.items():
-        if _is_benign_build_path(p):
-            continue
+    for p, (st, orig_p) in committed_files.items():
+        # NEVER skip committed changes (even under build dirs!)
         a, d = numstat.get(p, (0, 0))
         changed_map[p] = {
             "path": p,
-            "orig_path": "",
+            "orig_path": orig_p,
             "status": f"committed:{st}",
             "lines_added": a,
             "lines_deleted": d,
@@ -179,9 +216,11 @@ def compute_worktree_diff_manifest(
 
     for entry in raw_entries:
         p = entry["path"]
-        if _is_benign_build_path(p):
-            continue
         xy = entry["xy"]
+        orig_p = entry["orig_path"]
+        # Only skip untracked ('??') non-sensitive benign build artifacts!
+        if xy == "??" and not orig_p and not is_sensitive_path(p) and _is_benign_build_path(p):
+            continue
         a, d = numstat.get(p, (0, 0))
         if xy == "??":
             fp = wt / p
@@ -192,7 +231,7 @@ def compute_worktree_diff_manifest(
                     pass
         changed_map[p] = {
             "path": p,
-            "orig_path": entry["orig_path"],
+            "orig_path": orig_p,
             "status": xy.strip() or "M",
             "lines_added": a,
             "lines_deleted": d,
@@ -360,7 +399,14 @@ class WorktreeManager:
 
         return not wt.exists()
 
-    def sweep_orphan_worktrees(self, *, active_worktree_paths: set[str]) -> list[str]:
+    def sweep_orphan_worktrees(
+        self,
+        *,
+        active_worktree_paths: set[str],
+        only_project_ids: set[str] | None = None,
+        skip_project_ids: set[str] | None = None,
+        min_age_seconds: float = 600.0,
+    ) -> list[str]:
         """Remove orphaned worktree directories under `worktrees_dir` not tied to active runs."""
         self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
         root = self.guard.config.worktrees_dir
@@ -369,8 +415,14 @@ class WorktreeManager:
         active_norm = {str(Path(p).resolve()) for p in active_worktree_paths if p}
         removed: list[str] = []
         pruned_git_roots: set[Path] = set()
+        now_ts = time.time()
+        min_age = max(0.0, float(min_age_seconds))
         for proj_dir in sorted(root.iterdir()):
             if not proj_dir.is_dir():
+                continue
+            if only_project_ids is not None and proj_dir.name not in only_project_ids:
+                continue
+            if skip_project_ids and proj_dir.name in skip_project_ids:
                 continue
             for wt_dir in sorted(proj_dir.iterdir()):
                 if not wt_dir.is_dir():
@@ -378,6 +430,12 @@ class WorktreeManager:
                 resolved = str(wt_dir.resolve())
                 if resolved in active_norm:
                     continue
+                if min_age > 0:
+                    try:
+                        if (now_ts - wt_dir.stat().st_mtime) < min_age:
+                            continue
+                    except OSError:
+                        continue
                 self.guard.assert_volume_identity(wt_dir, require_writable=True)
                 # Discover owning repo & temporary `sf/*` branch BEFORE deleting dir so git metadata doesn't leak
                 git_file = wt_dir / ".git"

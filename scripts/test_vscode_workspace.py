@@ -79,7 +79,9 @@ def _make_git_project(root: Path) -> Path:
     (proj / "src").mkdir()
     (proj / "src" / "app.ts").write_text("export function greet(name: string) {\n  return `Hi ${name}`;\n}\n", encoding="utf-8")
     (proj / ".env").write_text("SECRET_TOKEN=supersecret\n", encoding="utf-8")
+    (proj / ".env.local").write_text("LOCAL_KEY=localonly\n", encoding="utf-8")
     (proj / ".env.example").write_text("SECRET_TOKEN=\n", encoding="utf-8")
+    (proj / "private.key").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
     (proj / "node_modules").mkdir()
     (proj / "node_modules" / "pkg.js").write_text("module.exports = 1;\n", encoding="utf-8")
     (proj / "bin.dat").write_bytes(b"\x00\x01\x02binary")
@@ -108,14 +110,26 @@ class TestWorkspaceApiUnit(unittest.TestCase):
         escape_link = self.proj / "escape.txt"
         os.symlink(outside, escape_link)
 
-        for bad in ("../outside.txt", "/etc/passwd", "escape.txt", ".env", ".git/config", "src/../../outside.txt"):
+        for bad in ("../outside.txt", "/etc/passwd", "escape.txt", "private.key", ".git/config", "src/../../outside.txt"):
             res = workspace_api.workspace_read_file(self.proj, bad)
             self.assertFalse(res.get("ok"), f"Expected blocked read for {bad}: {res}")
 
-        # .env.example should be readable
-        ok_env = workspace_api.workspace_read_file(self.proj, ".env.example")
-        self.assertTrue(ok_env.get("ok"), ok_env)
-        self.assertIn("SECRET_TOKEN=", ok_env["content"])
+        # .env, .env.local, and .env.example should be readable & editable like VS Code
+        for env_name, expected_frag in (
+            (".env", "SECRET_TOKEN=supersecret"),
+            (".env.local", "LOCAL_KEY=localonly"),
+            (".env.example", "SECRET_TOKEN="),
+        ):
+            ok_env = workspace_api.workspace_read_file(self.proj, env_name)
+            self.assertTrue(ok_env.get("ok"), f"Expected readable {env_name}: {ok_env}")
+            self.assertEqual(ok_env["language"], "dotenv")
+            self.assertIn(expected_frag, ok_env["content"])
+
+        saved_env = workspace_api.workspace_save_file(
+            self.proj, ".env.local", "LOCAL_KEY=updated_local\n"
+        )
+        self.assertTrue(saved_env.get("ok"), saved_env)
+        self.assertEqual((self.proj / ".env.local").read_text(encoding="utf-8"), "LOCAL_KEY=updated_local\n")
 
     def test_tree_listing_sorting_and_git_flags(self):
         (self.proj / "README.md").write_text("# Demo Project\n\nModified line\n", encoding="utf-8")
@@ -123,6 +137,7 @@ class TestWorkspaceApiUnit(unittest.TestCase):
 
         res = workspace_api.workspace_tree(self.proj, "", depth=2)
         self.assertTrue(res["ok"])
+        self.assertEqual(res["root_path"], str(self.proj.resolve()))
         names = [e["name"] for e in res["entries"]]
         # Folders come before files; .git hidden
         self.assertNotIn(".git", names)
@@ -130,7 +145,10 @@ class TestWorkspaceApiUnit(unittest.TestCase):
 
         by_path = {e["path"]: e for e in res["entries"]}
         self.assertTrue(by_path["node_modules"]["ignored"])
-        self.assertTrue(by_path[".env"]["protected"])
+        self.assertFalse(by_path[".env"]["protected"])
+        self.assertTrue(by_path[".env"]["sensitive"])
+        self.assertFalse(by_path[".env.example"]["sensitive"])
+        self.assertTrue(by_path["private.key"]["protected"])
         self.assertEqual(by_path["README.md"]["git"], "M")
         self.assertEqual(by_path["notes.md"]["git"], "U")
 
@@ -174,6 +192,31 @@ class TestWorkspaceApiUnit(unittest.TestCase):
         self.assertTrue(dl["ok"])
         self.assertFalse((self.proj / "docs" / "manual.md").exists())
 
+        # Copy / duplicate file & folder (including dotfiles + self-copy & protected guards)
+        cp1 = workspace_api.workspace_copy_entry(self.proj, "src/app.ts", dest_dir="src")
+        self.assertTrue(cp1["ok"], cp1)
+        self.assertEqual(cp1["new_path"], "src/app copy.ts")
+        self.assertTrue((self.proj / "src" / "app copy.ts").is_file())
+
+        cp2 = workspace_api.workspace_copy_entry(self.proj, "src/app.ts", dest_dir="src")
+        self.assertTrue(cp2["ok"], cp2)
+        self.assertEqual(cp2["new_path"], "src/app copy 2.ts")
+
+        cp_env = workspace_api.workspace_copy_entry(self.proj, ".env.local", dest_dir="")
+        self.assertTrue(cp_env["ok"], cp_env)
+        self.assertEqual(cp_env["new_path"], ".env.local copy")
+
+        cp_dir = workspace_api.workspace_copy_entry(self.proj, "src", dest_dir="")
+        self.assertTrue(cp_dir["ok"], cp_dir)
+        self.assertEqual(cp_dir["new_path"], "src copy")
+        self.assertTrue((self.proj / "src copy" / "app.ts").is_file())
+
+        # Cannot copy folder into itself or copy protected key
+        bad_self = workspace_api.workspace_copy_entry(self.proj, "src", dest_dir="src")
+        self.assertFalse(bad_self["ok"])
+        bad_key = workspace_api.workspace_copy_entry(self.proj, "private.key", dest_dir="")
+        self.assertFalse(bad_key["ok"])
+
         # Deleting project root is refused
         bad_del = workspace_api.workspace_delete_entry(self.proj, "")
         self.assertFalse(bad_del["ok"])
@@ -183,10 +226,15 @@ class TestWorkspaceApiUnit(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertTrue(any(m["path"] == "src/app.ts" for m in res["matches"]))
 
-        # Secrets in .env must never leak via search
+        # Secrets in .env must never leak via search (both rg and Python fallback)
         sec = workspace_api.workspace_search(self.proj, "supersecret")
         self.assertTrue(sec["ok"])
         self.assertEqual(sec["matches"], [])
+
+        with mock.patch.object(workspace_api.shutil, "which", return_value=None):
+            sec_py = workspace_api.workspace_search(self.proj, "supersecret")
+            self.assertTrue(sec_py["ok"])
+            self.assertEqual(sec_py["matches"], [])
 
     def test_git_status_diff_and_log(self):
         (self.proj / "README.md").write_text("# Demo Project\n\nUpdated!\n", encoding="utf-8")
@@ -260,12 +308,32 @@ class TestWorkspaceServerRoutes(unittest.TestCase):
                 self.assertTrue(data["ok"])
                 self.assertTrue(any(e["path"] == "README.md" for e in data["entries"]))
 
-                # 3) Authenticated GET file -> 200
+                # 3) Authenticated GET file -> 200 (including .env)
                 st, _, body = _dispatch_handler(
                     dash_server.DashboardHandler, "GET", "/api/workspace/demo-proj/file?path=README.md", headers=auth_headers
                 )
                 self.assertEqual(st, 200, body)
                 self.assertEqual(json.loads(body)["language"], "markdown")
+
+                st, _, body = _dispatch_handler(
+                    dash_server.DashboardHandler, "GET", "/api/workspace/demo-proj/file?path=.env", headers=auth_headers
+                )
+                self.assertEqual(st, 200, body)
+                self.assertEqual(json.loads(body)["language"], "dotenv")
+
+                # 3b) /api/projects/<slug>/files hides .env by default, includes with include_env=1
+                st, _, body = _dispatch_handler(
+                    dash_server.DashboardHandler, "GET", "/api/projects/demo-proj/files?limit=50", headers=auth_headers
+                )
+                self.assertEqual(st, 200, body)
+                self.assertNotIn(".env", json.loads(body)["files"])
+
+                st, _, body = _dispatch_handler(
+                    dash_server.DashboardHandler, "GET", "/api/projects/demo-proj/files?limit=50&include_env=1", headers=auth_headers
+                )
+                self.assertEqual(st, 200, body)
+                self.assertIn(".env", json.loads(body)["files"])
+                self.assertNotIn("private.key", json.loads(body)["files"])
 
                 # 4) Authenticated GET search & git -> 200
                 st, _, body = _dispatch_handler(
@@ -302,6 +370,20 @@ class TestWorkspaceServerRoutes(unittest.TestCase):
                 self.assertEqual(st, 200, body)
                 self.assertTrue(json.loads(body)["ok"])
                 self.assertEqual((proj / "README.md").read_text(encoding="utf-8"), "# Updated via HTTP\n")
+
+                # 6b) POST copy WITH CSRF header -> 201
+                st, _, body = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    "/api/workspace/demo-proj/file/copy",
+                    headers=auth_headers,
+                    body=json.dumps({"old_path": "README.md", "dest_dir": ""}).encode(),
+                )
+                self.assertEqual(st, 201, body)
+                cp_data = json.loads(body)
+                self.assertTrue(cp_data["ok"])
+                self.assertEqual(cp_data["new_path"], "README copy.md")
+                self.assertTrue((proj / "README copy.md").is_file())
 
                 # 7) POST terminal exec WITH CSRF -> 200
                 st, _, body = _dispatch_handler(

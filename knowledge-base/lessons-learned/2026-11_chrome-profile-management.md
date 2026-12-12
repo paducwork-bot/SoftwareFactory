@@ -27,19 +27,21 @@ Mỗi dự án tạo Chrome profile riêng:
 
 ## Solution
 
-Factory centralized chrome profiles at `shared/chrome-profiles/`:
+Factory centralizes all persistent Chrome profiles under `shared/chrome-profiles/` (registered in `factory.yaml`), with **zero Chrome profile folders stored inside individual projects**:
 
 ```
 shared/chrome-profiles/
-├── default/      # Main profile — đã login sẵn
-├── testing/      # Clean profile cho testing
-└── automation/   # Profile cho bots — headless compatible
+├── language-extension/   # OnlyDict web + extension QA (port 9224, --use-mock-keychain)
+└── feedcontrolbot/       # FeedControlBot crawler sessions (port 9222, --use-mock-keychain)
 ```
 
-Projects link via symlink:
+Projects resolve their canonical profile path directly (never via project-local copies or symlinks), and SoftwareFactory manages them centrally:
 ```bash
-sf chrome use automation
-# → Creates: .chrome-profile → ../../shared/chrome-profiles/automation
+sf chrome list
+sf chrome path language-extension
+sf chrome open feedcontrolbot
+sf chrome close feedcontrolbot
+sf chrome verify
 ```
 
 ## Rules Learned
@@ -49,6 +51,15 @@ sf chrome use automation
 3. **Backup profiles trước khi thay đổi lớn** — khó recreate login sessions
 4. **Mỗi profile type có mục đích rõ** — default (interactive), testing (clean), automation (headless)
 5. **Login sessions là tài sản** — treat Chrome profiles như credentials
+6. **Đồng nhất Keychain mode 100% trên cùng 1 profile** — trên macOS, nếu dùng `--use-mock-keychain` (cần cho `launchd`/automation để tránh popup Keychain) thì **mọi** entrypoint kể cả script mở tay để login (`open-chrome-profile.sh`, dashboard, debug script) đều phải truyền `--use-mock-keychain` và `--profile-directory=Default`. Trộn lẫn Keychain thật và mock keychain sẽ làm hỏng giải mã `Cookies`/`token_service` (`Failed to decrypt token for service`) và mất sạch session.
+7. **Không bao giờ kill ngang Chrome hoặc bắn `SIGTERM` vào helper process (`--type=*`)** — luôn đóng qua CDP `Browser.close` (hoặc `Cmd+Q`) và đợi Chrome flush `SQLitePersistentCookieStore` xuống đĩa; nếu fallback `SIGTERM`, chỉ nhắm đúng main browser PID.
+8. **Tái sử dụng Chrome đang mở qua CDP thay vì spawn/kill từng job** — kiểm tra main Chrome process đang chạy trên profile; nếu có sẵn thì mở tab tạm qua CDP (`Target.createTarget`) và chỉ đóng đúng tab đó (`Target.closeTarget`) như chuẩn của `language-extension` và `feedcontrolbot`.
+9. **Khi profile đã lệch `OSCrypt` (`v10`/`v11`) hoặc đọng hàng trăm file crash `.com.google.Chrome.*`** — backup profile cũ ra `/Volumes/WD_BLACK/System/Temp/...`, tạo thư mục profile sạch mới, rồi login lại bằng đúng script chuẩn.
+
+## Related Postmortem & Pattern
+
+- `knowledge-base/patterns/chrome-automation.md`
+- `knowledge-base/postmortems/2026-11-30_chrome-session-loss-feedcontrolbot.md`
 
 ## Impact
 

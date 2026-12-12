@@ -33,19 +33,28 @@ SoftwareFactory/
 ├── dashboard/                        # Zero-dependency local Web Dashboard (port 3456)
 │   ├── index.html
 │   ├── server.py
+│   ├── adapters/                     # AI CLI output parsers & direct HTTP provider engine
+│   ├── connectors/                   # MCP stdio/HTTP/Telegram probe runners
+│   ├── control_plane/                # Persistent control plane, governance, sandbox & orchestration
+│   ├── mcp_servers/                  # Built-in MCP servers (e.g. Telegram MTProto)
+│   ├── routes/                       # Modular HTTP/SSE route handlers (chat, control plane, projects)
+│   ├── static/                       # Frontend ES modules & stylesheets
 │   ├── data/                         # Auto-generated runtime JSONs (gitignored)
 │   └── scripts/
 ├── scripts/                          # Factory CLI, scanners, validators, & trial runners
 │   ├── factory-cli.sh                # `sf` shell command (Bash & Zsh compatible)
+│   ├── factory_health.py             # Unified health, G0–G4 gates, manifest & scaffolder engine
 │   ├── new-project.sh                # Project scaffolder wrapper
-│   ├── scan-factory.sh               # Registry & health JSON generator
+│   ├── scan-factory.sh               # Registry & health JSON generator (delegates to factory_health.py)
 │   ├── scan-resources.py             # Read-only resource auto-discovery
 │   ├── enrich-registry.py            # Concurrent GitHub/npm/PyPI metric enrichment
 │   ├── prepare-agent-skill-trial.py  # Bounded, source-only agent skill evaluator
 │   ├── validate-feature-map.py       # project-os feature map validator
+│   ├── web_qa_flow.py                # URL-only Black-Box Chrome Auto Login/Signup/Explore CLI (`sf webqa`)
 │   ├── cleanup.sh                    # Artifact & node_modules audit
 │   ├── backup-to-google-drive.sh     # Encrypted off-host backup replication (rclone)
-│   └── test_agent_skill_trial.py     # Unit tests (Python unittest)
+│   ├── test_agent_skill_trial.py     # Unit tests for agent skill trial runner
+│   └── test_factory_health.py        # Unit tests for unified health & quality gate engine
 ├── shared/
 │   ├── agent-config/
 │   │   ├── base-project-os/          # Canonical project-os starter template
@@ -100,11 +109,12 @@ sf health
 ### 3. Create Your First Project
 
 ```bash
-sf new my-app --category products --template nextjs-app
-sf lint my-app
+sf templates
+sf new my-app --category products --template web-app
+sf check my-app --gate G0
 ```
 
-This scaffolds `projects/products/my-app` with `project-os/` (including `verification/feature-index.json`), `README.md`, and `.gitignore`. Register it in your local `factory.yaml` to track its status and tech stack.
+This scaffolds `projects/products/my-app` with `project-os/` (including `verification/feature-index.json`), `README.md`, and `.gitignore`, and automatically registers it in your local `factory.yaml`.
 
 ### 4. Launch the Web Dashboard
 
@@ -120,18 +130,21 @@ Open [http://localhost:3456](http://localhost:3456) to inspect projects, run qua
 
 | Command | Description |
 |---|---|
+| `sf templates [--json]` | List all 7 starter templates (Phase 1 & Phase 2) |
 | `sf new <name> [-c <cat>] [-t <tpl>]` | Scaffold a new project with `project-os` & standards |
 | `sf list [--active\|--paused\|--archived\|--all]` | List projects filtered by lifecycle status |
 | `sf status [<project>]` | Show git, disk, `project-os`, and feature-map status |
 | `sf activate <project>` / `sf pause <project>` | Update project status in `factory.yaml` |
 | `sf archive <project>` | Move project into `archive/<YYYY-Q#>/` |
 | `sf config init` / `sf config sync` | Initialize or diff `project-os/` against base template |
-| `sf lint [<project>]` / `sf check [<project>]` | Run structural & quality gate checks |
-| `sf scan` | Regenerate `dashboard/data/` registry and health reports |
-| `sf health` | Print factory-wide health & disk summary |
+| `sf lint [<project>]` / `sf check [<project>] [--gate G0..G4\|all]` | Run structural/secret lint or full G0–G4 quality gate checks |
+| `sf scan [all\|registry\|health]` | Regenerate `dashboard/data/` registry and health reports |
+| `sf health [--json]` | Print unified factory-wide & active-project health summary |
 | `sf learn [<keyword>]` / `sf pattern <name>` | Search knowledge base or inspect/create a pattern |
-| `sf chrome list` / `sf chrome use <profile>` | Manage shared Chrome profile symlinks |
-| `sf dashboard` | Open the dashboard UI |
+| `sf chrome list\|status\|path\|open\|close\|create\|doctor` | Manage centralized Chrome profiles (`shared` + per-project dedicated profiles) |
+| `sf webqa discover\|signup\|login\|explore\|run <url>` | Run 100% URL-only Black-Box Chrome auto-register, auto-login (+ Google OAuth / Gmail OTP) & UI QA flow |
+| `sf webqa gmail-status\|gmail-setup\|mail-check\|accounts` | Manage Gmail OAuth profile setup, OTP reader & redacted local test-account vault |
+| `sf dashboard` | Start `dashboard/server.py` (if needed) & open `http://127.0.0.1:3456` |
 
 ---
 

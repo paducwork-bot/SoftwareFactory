@@ -1,0 +1,135 @@
+# Spec: Zero-Human Autonomous Kaizen Loop (Phase 10)
+
+## Objective
+
+Evolve SoftwareFactory from human-initiated missions into a **Zero-Human, Continuously Self-Optimizing Engineering Factory** running an unbounded Kaizen loop (`Observe → Prioritize → Spawn → Execute in Worktree → Immutable Verify → Pareto Ratchet + >80% Council → Auto-Merge/Rollback → Distill & Janitor`) across all active projects while strictly honoring Mac mini M4 24GB RAM and `WD_BLACK`-only storage guardrails.
+
+---
+
+## 1. Three-Axis Fitness Functions (Space · Time · Energy)
+
+Every active project registered in `factory.yaml` is evaluated continuously along three orthogonal axes:
+
+1. **Space (`subtractive-code-surgeon`) — Dung lượng & Độ gọn:**
+   - Metrics: `effective_loc`, `source_files_count`, `duplicate_lines_est`, `dead_export_candidates`, `dependency_count`, `bundle_size_kb`, `client_js_kb`, `css_kb`.
+   - Goal: Aggressively eliminate dead code, redundant abstractions, unused exports/CSS, and bloated dependencies (targeting 30–50%+ reduction where possible) with **zero loss of features or UX**.
+2. **Time (`turbo-speed-optimizer`) — Tốc độ sản phẩm & Tốc độ phát triển:**
+   - Metrics: `http_ttfb_ms`, `http_p95_ms`, `typecheck_ms`, `test_ms`, `build_ms`, `symbol_index_ms`, static performance hotspots (waterfall `await` loops, synchronous I/O in routes, `SELECT *` / unindexed queries, uncached read endpoints).
+   - Goal: Drive orders-of-magnitude product speedup (10x–100x over bloated baselines) while keeping agent analysis/fix latency minimal via pre-indexed `project-os/symbol-index.json`.
+3. **Energy (`energy-architecture-hardener`) — Năng lượng, Token & Độ sạch kiến trúc:**
+   - Metrics: `context_tokens_est`, `lint_errors`, `type_errors`, `test_passed`, `test_failed`, `first_pass_rate`, `cache_hit_rate`, `tokens_per_improvement`.
+   - Goal: Maximize output quality per token via Zero-Token-First static tools, AST/symbol context slicing, strict linting/typing, and reusable verification kits (`shared/test-kits/`).
+
+---
+
+## 2. Full Zero-Human Merge Policy & Five Anti-Runaway Guardrails
+
+The default pilot policy (`merge_policy = "auto_merge_main"`) allows **Full Zero-Human Auto-Merge directly into `main`**, strictly protected by five non-negotiable guardrails:
+
+1. **Immutable Verification Harness Guard (`path_policy.py`):**
+   - Optimizing agents are hard-blocked from modifying, deleting, renaming, or skipping files under `tests/`, `__tests__/`, `e2e/`, `*.test.*`, `*.spec.*`, `project-os/verification/`, or project-declared `immutable_test_globs`.
+   - Any weakening or deletion of the `"test"` / `"typecheck"` scripts in `package.json` triggers an automatic `test_script_tampering` rejection.
+2. **3D Pareto Frontier Ratchet (`kaizen_pareto.py`):**
+   - Prevents oscillation (e.g., speed pass adding cache code vs. space pass deleting it) and diminishing-returns churn.
+   - A candidate is accepted **only if**:
+     - `immutable_guard.ok == True`
+     - `test_failed == 0` and `test_passed >= baseline.test_passed`
+     - `type_errors <= baseline.type_errors`
+     - Target axis improves by `>= min_improvement_pct`
+     - Non-target axes do not regress beyond configured `tolerances` (`max_space_regression_pct`, `max_time_regression_pct`, `max_energy_regression_pct`).
+3. **Asymmetric Multi-CLI Adversarial Council (`agy_local` Executes · External CLIs Critique `> 80%`):**
+   - **Primary Execution Engine (`agy_local`)**: All code-writing and optimization execution roles (`code_surgeon`, `turbo_perf_engineer`, `architect_hardener`, `backend_architect`, `frontend_builder`) always prefer `agy_local` to minimize token cost.
+   - **Plug-and-Play External Critics (`claude_local`, `deepseek_api`, `codex_local`, etc.)**: Any additional CLI/API provider verified in SoftwareFactory is automatically assigned strictly to **READ-ONLY review, critique, and adversarial voting** — invoked **ONLY AFTER** the candidate passes 0-token Immutable Harness + 3D Pareto Ratchet (compact diff pack, zero wasted tokens on failing candidates).
+   - **Critique Feedback Loop**: Concrete `next_optimization_suggestions` returned by external critics are automatically ingested into `kaizen_opportunities` so `agy_local` implements them in subsequent cycles.
+   - **Full Director Autonomy**: `FactoryMetaDirector.tick_once()` runs the entire cycle (active project discovery, 3D observation, daily GitHub scout + arena + anti-entropy pruning, optimization, review, auto-merge/rollback, distillation) automatically without human CLI commands.
+4. **Post-Merge H1 Verification + Automatic Rollback (`git reset --hard`):**
+   - Before merging onto `main`, the Director records `pre_head = git rev-parse HEAD` and refuses to overwrite a dirty live working tree (falling back to exporting `kaizen/<cycle_id>` branch).
+   - Immediately after merging onto `main`, the Director runs `verify_command` on the live repository. If it fails for any reason, `git reset --hard <pre_head>` restores `main` immediately, marks the cycle `rolled_back`, applies cooldown to the opportunity, and sends a redacted Telegram exception alert.
+5. **Resource, Storage & Daily Energy Budget Governance:**
+   - Every cycle checks `ResourceGovernor` (24GB RAM headroom, heavy Chrome/Docker/FFmpeg workloads), `StorageGuard` (`WD_BLACK` only — zero leaks on internal SSD), Global Kill-Switch (`kaizen_director_state.enabled`), and `daily_token_cap` / `max_cycles_per_day`.
+   - Temporary git worktrees are always destroyed immediately after merge, discard, or rollback (**Instant Janitor**).
+
+---
+
+## 3. Architecture & File Layout
+
+```text
+dashboard/control_plane/
+├── migrations/011_phase10_autonomous_kaizen.sql   # 5 Kaizen tables + indexes
+├── path_policy.py                                 # Immutable Verification Harness Guard
+├── kaizen_benchmark.py                            # Zero-Token 3D Benchmark Engine + Opportunity Scanner
+├── kaizen_pareto.py                               # 3D Pareto Ratchet Gate evaluator
+├── mission_playbooks.py                           # Playbooks Key #2/#3/#4 + Kaizen dynamic org generator
+├── autonomous_director.py                         # FactoryMetaDirector + Infinite Loop Scheduler + Auto-Distiller
+├── runtime.py                                     # Mounts `runtime.kaizen` + lifecycle hooks
+dashboard/routes/
+├── control_plane.py                               # `/api/kaizen/*` REST routes (Auth + CSRF)
+dashboard/static/
+├── kaizen-control.js                              # Autonomous Kaizen UI panel on `/control-plane`
+├── control-plane-pages.js                         # Integrates Kaizen panel & status KPI
+scripts/
+├── benchmark_3d.py                                # CLI runner for zero-token 3D project benchmarks
+├── test_autonomous_kaizen.py                      # Comprehensive Phase 10A/10B unit & integration tests
+```
+
+---
+
+## 4. Pilot Configuration (`bottradeforex-clone`)
+
+- **Project**: `projects/products/bottradeforex-clone` (Next.js 15 + TypeScript + SQLite)
+- **Reference Oracle URL**: `https://trade.mexxai.com`
+- **Merge Policy**: `auto_merge_main` (Full Zero-Human with Post-Merge H1 auto-rollback)
+- **Verify Command**: `npm run typecheck && npm test`
+- **Immutable Globs**: `["tests/**", "project-os/verification/**"]`
+
+---
+
+## 5. Commands & Verification
+
+```bash
+# Run zero-token 3D benchmark + opportunity discovery on pilot project
+python3 scripts/benchmark_3d.py --project bottradeforex-clone
+
+# Run one bounded Meta-Director heartbeat tick (CLI / Prefect bridge)
+python3 -m control_plane.autonomous_director --tick
+
+# Run Phase 10 test suite
+python3 -m unittest scripts/test_autonomous_kaizen.py -v
+
+# Run full SoftwareFactory regression suite
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+# Verify zero internal SSD storage leaks
+/Volumes/WD_BLACK/System/Scripts/audit_storage_guard.sh
+```
+
+---
+
+## 6. Replaceable Capability Slots, Daily GitHub Scout & Anti-Entropy Policy (Phase 10C)
+
+SoftwareFactory enforces a strict **Zero-Bloat / Anti-Entropy Principle**:
+- **No permanent hardcoded tools**: Initial suggestions like `morluto/rea`, `Manish-Tamang/dittu`, and `perfectclone` are ONLY replaceable incumbent champions inside `capability_slots`. Any faster, leaner, verified challenger that beats an incumbent head-to-head replaces it automatically.
+- **2-Track Daily GitHub Triage** (`dashboard/control_plane/github_scout.py` + `shared/resource-registry/query-profiles.json`):
+  - **Track A (`direct_code`)**: Directly upgrades an active Capability Slot → mandatory Zero-Trust Static Safety Audit → isolated `WD_BLACK` shallow clone → **real zero-credential execution + head-to-head Arena vs. current Champion** (`DETHRONE_MARGIN = +5.0`, `runnable_pass == True` mandatory) → winner becomes `primary`, losers deleted immediately with 60-day cooldown.
+  - **Track B (`idea_watchlist`)**: Interesting off-track projects → **NEVER cloned or installed**; recorded concisely in `knowledge-base/tech-radar/github-watchlist.md` (capped at top 50, auto-pruned after 90 days if stale) with `why_useful` and `future_trigger`.
+- **Hard Slot Cap**: Every Capability Slot allows **at most 1 `primary` + 1 `fallback`**. Overflow is automatically retired (`replaced_by` recorded) and sandbox clones are swept immediately (`scripts/discover-github.py --prune`).
+
+## 7. Next Evolution (Phase 10D)
+
+- **Phase 10D**: External Website Differential Oracle (using whichever champion currently holds `web-reverse-engineering` & `visual-parity-diff` slots to benchmark functional/UX parity & `speedup_vs_reference`) + `shared/test-kits/` reusable verification library.
+
+---
+
+## 8. Factory-First 24/7 Self-Optimization & Unlimited Director Budget (Phase 14)
+
+- **Factory-First Focus Policy (`focus_mode = "factory_first"` default; also supports `factory_only` and `all_projects`)**:
+  - The 24/7 Meta-Director prioritizes optimizing **SoftwareFactory (`factory`) itself first** before spending autonomous cycles on downstream projects.
+  - Non-`factory` projects are NOT auto-enrolled for autonomous Kaizen loops under `factory_first` / `factory_only`; instead, their sessions, errors, findings, and website-rebuild missions act as telemetry inputs to harden Factory's own pipelines (web-app build & website-rebuild-by-link flow, error-checking & project-optimization flow, and core Control Plane reliability).
+- **Unlimited Director Token & Cycle Budget**:
+  - `daily_token_cap = 0` and `max_cycles_per_day = 0` represent **unlimited** Director execution (no artificial daily token ceiling; explicit positive caps remain supported if ever configured). Safety remains enforced via physical RAM admission (`> 4 GB` / `> 4096 MB` free = all tasks run uncapped, ignoring inactive macOS Swap & background Chrome automation; `<= 4 GB` blocks new runs as `critical`), WD_BLACK disk headroom, SQLite execution leases, Immutable Verification Harness Guard, GPT-6.3-Astra adversarial critique, and `auto_branch` human merge approval.
+- **Multi-Source Signal Mining & Multi-Agent Self-Audit (`factory_self_optimizer.py`)**:
+  - Zero-token signal mining across `conversations` / `chat_messages` / `chat_jobs`, human feedback (rejected Kaizen branches, mission directives/reopens, review overrides), operational errors (`runs`, `findings`, `kaizen_cycles`), and website-rebuild missions (`missions`, `mission_events`, `mission_iterations`, `mission_obligations`).
+  - Periodic READ-ONLY Multi-Agent Self-Audit (Critic `gpt-6.3-astra` + Pragmatist/Architect synthesis) logged to `knowledge-base/lessons-learned/factory-self-audit-log.md` and queued into `kaizen_opportunities` (`GET /api/kaizen/signals`, `POST /api/kaizen/self-audit`).
+- **Clean Factory Scope & Live Overlay Worktrees**:
+  - `kaizen_benchmark.py` strictly skips `projects/`, `archive/`, `releases/`, `sandbox/`, `.tmp/`, `.plasmo/`, and `.gitignore`d files so `factory` benchmarks only measure real Factory core code.
+  - When a repository has uncommitted live development files, `run_cycle()` mirrors them as an ephemeral base commit inside the isolated worktree (leaving the live tree untouched) and `approve_merge_cycle()` cherry-picks only the verified optimization commit onto `main`.

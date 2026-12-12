@@ -252,9 +252,16 @@ def build_allowlisted_env(
     env["NPM_CONFIG_PREFIX"] = str(sys_dir / "Environments" / "npm-global")
     env["NPM_CONFIG_CACHE"] = str(sys_dir / "Caches" / "npm_cache")
     env["PNPM_HOME"] = str(sys_dir / "Environments" / "pnpm")
+    env["PNPM_STORE_DIR"] = str(vol / ".pnpm-store")
     env["OLLAMA_MODELS"] = str(sys_dir / "Caches" / "ollama")
     env["PIP_CACHE_DIR"] = str(sys_dir / "Caches" / "pip_cache")
     env["UV_CACHE_DIR"] = str(sys_dir / "Caches" / "uv")
+    env["CARGO_HOME"] = str(sys_dir / "Environments" / "cargo")
+    env["RUSTUP_HOME"] = str(sys_dir / "Environments" / "rustup")
+    env["GOPATH"] = str(sys_dir / "Environments" / "go")
+    env["GOMODCACHE"] = str(sys_dir / "Caches" / "go-mod")
+    env["GOCACHE"] = str(sys_dir / "Caches" / "go-build")
+    env["BUN_INSTALL"] = str(sys_dir / "Environments" / "bun")
 
     if adapter_id == "gemini_local":
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
@@ -283,12 +290,21 @@ def _terminate_pgid(pgid: int, *, grace_seconds: float, child: subprocess.Popen[
         return sig_used
 
     deadline = time.monotonic() + max(0.2, grace_seconds)
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if child is not None and child.poll() is None:
+            try:
+                child.wait(timeout=min(0.25, remaining))
+            except subprocess.TimeoutExpired:
+                pass
         child_done = child is None or child.poll() is not None
         members = list_pgid_pids(pgid)
         if child_done and not members:
             return sig_used
-        time.sleep(0.05)
+        if child_done:
+            time.sleep(min(0.1, max(0.02, deadline - time.monotonic())))
 
     # Grace elapsed: escalate to SIGKILL on remaining group members
     if list_pgid_pids(pgid) or (child is not None and child.poll() is None):
@@ -524,7 +540,10 @@ def run_supervisor(spec_path: Path) -> int:
                     exit_code = int(child.wait())
                     break
 
-                time.sleep(0.05)
+                try:
+                    child.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
 
             # Condition #2: Even after CLI parent exits/dies, check for surviving descendants in child_pgid!
             remaining = list_pgid_pids(child_pgid)

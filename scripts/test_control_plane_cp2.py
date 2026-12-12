@@ -141,28 +141,33 @@ class TestCheckpoint2ControlPlane(unittest.TestCase):
         self.assertNotIn("abcdefghijklmnopqrstuv", redacted)
 
     def test_ac04_dynamic_resource_governor_and_queue_gating(self) -> None:
-        # Normal -> admitted 2
+        # Normal (>= 4 GB RAM) -> unlimited concurrency (no fixed slot cap)
         ev_norm = self.governor.evaluate(active_agent_runs=0, persist=True)
         self.assertEqual(ev_norm["ram_pressure_level"], "normal")
-        self.assertEqual(ev_norm["admitted_concurrency"], 2)
+        self.assertIsNone(ev_norm["admitted_concurrency"])
+        self.assertTrue(ev_norm["unlimited_concurrency"])
 
-        # Heavy Chrome workload -> warn -> admitted 1
+        # Heavy Chrome workload & Swap while physical RAM > 4 GB -> normal & uncapped
         self.probe_state["heavy_workloads"] = ["chrome-automation"]
-        ev_warn = self.governor.evaluate(active_agent_runs=1, persist=True)
-        self.assertEqual(ev_warn["ram_pressure_level"], "warn")
-        self.assertEqual(ev_warn["admitted_concurrency"], 1)
+        self.probe_state["swap_used_mb"] = 5072
+        ev_heavy = self.governor.evaluate(active_agent_runs=5, persist=True)
+        self.assertEqual(ev_heavy["ram_pressure_level"], "normal")
+        self.assertIsNone(ev_heavy["admitted_concurrency"])
+        self.assertIsNone(ev_heavy["admitted_background_concurrency"])
+        self.assertTrue(ev_heavy["unlimited_concurrency"])
 
-        # Critical RAM -> admitted 0 -> submitted run MUST remain queued
-        self.probe_state["ram_available_mb"] = 1024
+        # RAM <= 4 GB (4096 MB or below) -> critical -> admitted 0 -> submitted run MUST remain queued
+        self.probe_state["ram_available_mb"] = 3800
         ev_crit = self.governor.evaluate(active_agent_runs=0, persist=True)
         self.assertEqual(ev_crit["ram_pressure_level"], "critical")
         self.assertEqual(ev_crit["admitted_concurrency"], 0)
+        self.assertFalse(ev_crit["unlimited_concurrency"])
 
         run = self.rm.submit_run(
             project_id="proj_lang",
             feature_id="chat.response",
             execution_profile="review",
-            title="Queued under critical RAM",
+            title="Queued under <=4GB RAM",
             adapter_id="codex_local",
             cmd=[sys.executable, "-c", "print('hello')"],
             repo_root=str(self.vol),
@@ -171,8 +176,8 @@ class TestCheckpoint2ControlPlane(unittest.TestCase):
         )
         self.assertEqual(run["execution_status"], ExecutionStatus.QUEUED.value)
 
-        # Recover RAM -> dispatch runs queued job cleanly to succeeded
-        self.probe_state["ram_available_mb"] = 10000
+        # Recover physical RAM (> 4096 MB) -> dispatch runs queued job cleanly to succeeded
+        self.probe_state["ram_available_mb"] = 4097
         self.probe_state["heavy_workloads"] = []
         started = self.rm.dispatch_queued()
         self.assertEqual(started, [run["id"]])

@@ -4,8 +4,280 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
+
+
+_PERM_DENIED_SUBSTRINGS = (
+    "permission that headless mode cannot prompt",
+    "headless mode cannot prompt",
+    "auto-denied",
+    "permission check failed",
+    "user denied permission",
+    "denied permission to run",
+    "denied by permission policy",
+    "denied by policy",
+    "not allowed in read-only",
+    "requires approval in non-interactive",
+    "requires permission in headless",
+)
+_REQ_PERM_RE = re.compile(r'required\s+the\s+["\']?([a-zA-Z0-9_.:-]+)["\']?\s+permission', re.IGNORECASE)
+_SAFE_CMD_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:-]+$")
+
+
+def _is_permission_denial_text(text: str) -> bool:
+    low = (text or "").lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _PERM_DENIED_SUBSTRINGS):
+        return True
+    if "permissions.allow" in low and ("denied" in low or "permission" in low):
+        return True
+    if "--dangerously-skip-permissions" in low and ("denied" in low or "permission" in low or "no output produced" in low):
+        return True
+    return False
+
+
+def _extract_required_permission_names(text: str) -> list[str]:
+    out: list[str] = []
+    for m in _REQ_PERM_RE.finditer(text or ""):
+        name = m.group(1).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _extract_denied_tool_from_step(su: dict[str, Any]) -> dict[str, str] | None:
+    if str(su.get("step_type") or "").lower() != "tool":
+        return None
+    if str(su.get("state") or "").upper() != "ERROR":
+        return None
+    tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+    raw_err = tool_info.get("error")
+    err_msg = ""
+    if isinstance(raw_err, dict):
+        err_msg = str(raw_err.get("message") or raw_err.get("error") or "").strip()
+    elif isinstance(raw_err, str):
+        err_msg = raw_err.strip()
+    if not _is_permission_denial_text(err_msg):
+        return None
+    tname = str(su.get("tool_name") or tool_info.get("name") or "").strip()
+    params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
+    cmd = str(params.get("CommandLine") or params.get("command") or params.get("cmd") or "").strip()
+    target = cmd or str(
+        params.get("Path")
+        or params.get("path")
+        or params.get("file_path")
+        or params.get("TargetFile")
+        or params.get("DirectoryPath")
+        or ""
+    ).strip()
+    first_line = err_msg.splitlines()[0].strip()[:280] if err_msg else ""
+    return {
+        "tool_name": tname,
+        "command": cmd,
+        "target": target,
+        "reason": first_line,
+    }
+
+
+def _extract_permission_denials_from_list(raw_items: Any) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    """Normalize agy `denied_actions` and claude `permission_denials` arrays."""
+    perms: list[str] = []
+    displays: list[str] = []
+    tools: list[dict[str, str]] = []
+    if not isinstance(raw_items, list):
+        return perms, displays, tools
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "").strip()
+        disp = str(item.get("display_name") or item.get("displayName") or "").strip()
+        if action and action not in perms:
+            perms.append(action)
+        if disp and disp not in displays:
+            displays.append(disp)
+        # Claude Code `permission_denials`: {tool_name, tool_input: {command/file_path/...}}
+        tname = str(item.get("tool_name") or item.get("toolName") or "").strip()
+        tinput = item.get("tool_input") if isinstance(item.get("tool_input"), dict) else {}
+        if tname:
+            if not disp and tname not in displays:
+                displays.append(tname)
+            cmd = str(tinput.get("command") or tinput.get("CommandLine") or tinput.get("cmd") or "").strip()
+            target = cmd or str(tinput.get("file_path") or tinput.get("path") or tinput.get("Path") or "").strip()
+            if cmd and "command" not in perms:
+                perms.append("command")
+            elif not perms:
+                perms.append(tname.lower())
+            tools.append({
+                "tool_name": tname,
+                "command": cmd,
+                "target": target,
+                "reason": str(item.get("reason") or "").strip()[:280],
+            })
+    return perms, displays, tools
+
+
+def _suggest_settings_allow_rule(permissions: list[str], blocked_tools: list[dict[str, str]]) -> str:
+    for item in blocked_tools:
+        cmd = str(item.get("command") or "").strip()
+        if not cmd:
+            continue
+        first_line = cmd.splitlines()[0].strip()
+        # Strip chained shell segments for a safe prefix rule suggestion
+        for sep in ("&&", "||", ";", "|"):
+            if sep in first_line:
+                first_line = first_line.split(sep, 1)[0].strip()
+        try:
+            tokens = shlex.split(first_line)
+        except ValueError:
+            tokens = first_line.split()
+        # Drop leading VAR=value env prefixes
+        while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        exe = tokens[0]
+        if not _SAFE_CMD_TOKEN_RE.match(exe):
+            continue
+        rule_tokens = [exe]
+        if len(tokens) > 1 and not tokens[1].startswith("-") and _SAFE_CMD_TOKEN_RE.match(tokens[1]):
+            rule_tokens.append(tokens[1])
+        return f"command({' '.join(rule_tokens)})"
+    if "command" in permissions:
+        return "command(<lệnh>)"
+    if permissions:
+        return f"{permissions[0]}(<target>)"
+    return ""
+
+
+def _build_permission_denial_payload(
+    *,
+    permissions: list[str],
+    display_names: list[str],
+    blocked_tools: list[dict[str, str]],
+    raw_message: str = "",
+) -> dict[str, Any]:
+    dedup_perms: list[str] = []
+    for p in permissions:
+        ps = str(p or "").strip()
+        if ps and ps not in dedup_perms:
+            dedup_perms.append(ps)
+    dedup_displays: list[str] = []
+    for d in display_names:
+        ds = str(d or "").strip()
+        if ds and ds not in dedup_displays:
+            dedup_displays.append(ds)
+    dedup_tools: list[dict[str, str]] = []
+    seen_tool_keys: set[tuple[str, str]] = set()
+    for t in blocked_tools:
+        if not isinstance(t, dict):
+            continue
+        key = (str(t.get("tool_name") or ""), str(t.get("target") or t.get("command") or ""))
+        if key in seen_tool_keys:
+            continue
+        seen_tool_keys.add(key)
+        dedup_tools.append({
+            "tool_name": str(t.get("tool_name") or ""),
+            "command": str(t.get("command") or ""),
+            "target": str(t.get("target") or ""),
+            "reason": str(t.get("reason") or ""),
+        })
+    if not dedup_perms and any(t.get("command") for t in dedup_tools):
+        dedup_perms.append("command")
+    return {
+        "permissions": dedup_perms,
+        "display_names": dedup_displays,
+        "blocked_tools": dedup_tools,
+        "settings_hint": _suggest_settings_allow_rule(dedup_perms, dedup_tools),
+        "raw_message": str(raw_message or "").strip()[:800],
+    }
+
+
+def extract_permission_denial_info(run: dict[str, Any]) -> dict[str, Any] | None:
+    """Detect headless/tool permission-denied failures from a CLI run record (structured or raw)."""
+    if not isinstance(run, dict) or run.get("ok") or run.get("timed_out") or run.get("cancelled"):
+        return None
+
+    existing = run.get("permission_denied")
+    perms: list[str] = []
+    displays: list[str] = []
+    blocked_tools: list[dict[str, str]] = []
+    raw_message = ""
+    found = False
+
+    if isinstance(existing, dict) and existing:
+        found = True
+        perms.extend(str(p) for p in (existing.get("permissions") or []) if p)
+        displays.extend(str(d) for d in (existing.get("display_names") or []) if d)
+        blocked_tools.extend(t for t in (existing.get("blocked_tools") or []) if isinstance(t, dict))
+        raw_message = str(existing.get("raw_message") or "").strip()
+
+    err_text = str(run.get("error") or "").strip()
+    stderr_text = str(run.get("raw_stderr") or "").strip()
+    stdout_text = str(run.get("raw_stdout") or "").strip()
+
+    for line in reversed(stderr_text.splitlines()):
+        if _is_permission_denial_text(line):
+            found = True
+            if not raw_message or len(line.strip()) > len(raw_message):
+                raw_message = line.strip()
+            perms.extend(_extract_required_permission_names(line))
+            break
+
+    if _is_permission_denial_text(err_text):
+        found = True
+        if not raw_message or len(err_text) > len(raw_message):
+            raw_message = err_text
+        perms.extend(_extract_required_permission_names(err_text))
+
+    # Inspect raw_stdout stream-json / json if we haven't already extracted blocked tool details
+    if stdout_text and (not blocked_tools or not found):
+        for line in stdout_text.splitlines():
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_event = str(ev.get("event") or "").lower()
+            if ev_event == "step_update" and isinstance(ev.get("step_update"), dict):
+                dt = _extract_denied_tool_from_step(ev["step_update"])
+                if dt:
+                    found = True
+                    blocked_tools.append(dt)
+            elif ev_event == "result":
+                res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+                p1, d1, t1 = _extract_permission_denials_from_list(
+                    res_obj.get("denied_actions") or res_obj.get("permission_denials")
+                )
+                if p1 or d1 or t1:
+                    found = True
+                    perms.extend(p1)
+                    displays.extend(d1)
+                    blocked_tools.extend(t1)
+            else:
+                p2, d2, t2 = _extract_permission_denials_from_list(
+                    ev.get("denied_actions") or ev.get("permission_denials")
+                )
+                if p2 or d2 or t2:
+                    found = True
+                    perms.extend(p2)
+                    displays.extend(d2)
+                    blocked_tools.extend(t2)
+
+    if not found:
+        return None
+    return _build_permission_denial_payload(
+        permissions=perms,
+        display_names=displays,
+        blocked_tools=blocked_tools,
+        raw_message=raw_message or err_text,
+    )
 
 
 def _extract_text_from_obj(obj: dict[str, Any]) -> str:
@@ -29,22 +301,46 @@ def _extract_text_from_obj(obj: dict[str, Any]) -> str:
     return ""
 
 
+def _first_not_none(d: dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def _safe_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _extract_usage_from_obj(obj: dict[str, Any]) -> dict[str, Any]:
     usage: dict[str, Any] = {}
-    src = obj.get("usage") or obj.get("stats") or {}
-    if isinstance(src, dict):
+    raw_usage = obj.get("usage")
+    raw_stats = obj.get("stats")
+    src: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else (raw_stats if isinstance(raw_stats, dict) else {})
+    if src:
         # Gemini CLI stats shape: {models: {...}} or flat tokens
-        in_tok = src.get("input_tokens") or src.get("inputTokens") or src.get("prompt_tokens")
-        out_tok = src.get("output_tokens") or src.get("outputTokens") or src.get("completion_tokens")
-        tot_tok = src.get("total_tokens") or src.get("totalTokens")
-        think_tok = src.get("thinking_tokens") or src.get("thinkingTokens")
-        cache_tok = src.get("cache_read_tokens") or src.get("cacheReadTokens")
+        in_tok = _safe_int(_first_not_none(src, "input_tokens", "inputTokens", "prompt_tokens"))
+        out_tok = _safe_int(_first_not_none(src, "output_tokens", "outputTokens", "completion_tokens"))
+        tot_tok = _safe_int(_first_not_none(src, "total_tokens", "totalTokens"))
+        think_tok = _safe_int(
+            _first_not_none(src, "thinking_tokens", "thinkingTokens", "reasoning_output_tokens", "reasoning_tokens")
+        )
+        cache_tok = _safe_int(
+            _first_not_none(src, "cache_read_tokens", "cacheReadTokens", "cached_input_tokens", "cache_read_input_tokens")
+        )
         if in_tok is not None:
             usage["input_tokens"] = in_tok
         if out_tok is not None:
             usage["output_tokens"] = out_tok
         if tot_tok is not None:
             usage["total_tokens"] = tot_tok
+        elif in_tok is not None or out_tok is not None:
+            usage["total_tokens"] = (in_tok or 0) + (out_tok or 0)
         if think_tok is not None:
             usage["thinking_tokens"] = think_tok
         if cache_tok is not None:
@@ -52,19 +348,32 @@ def _extract_usage_from_obj(obj: dict[str, Any]) -> dict[str, Any]:
         if isinstance(src.get("models"), dict) and not usage:
             total_in = 0
             total_out = 0
+            saw_any = False
             for mdata in src["models"].values():
                 if isinstance(mdata, dict):
-                    toks = mdata.get("tokens") or {}
-                    total_in += int(toks.get("prompt", 0) or toks.get("input", 0) or 0)
-                    total_out += int(toks.get("candidates", 0) or toks.get("output", 0) or 0)
-            if total_in or total_out:
+                    toks = mdata.get("tokens")
+                    if isinstance(toks, dict):
+                        pi = _safe_int(_first_not_none(toks, "prompt", "input"))
+                        po = _safe_int(_first_not_none(toks, "candidates", "output"))
+                        if pi is not None:
+                            total_in += pi
+                            saw_any = True
+                        if po is not None:
+                            total_out += po
+                            saw_any = True
+            if saw_any:
                 usage["input_tokens"] = total_in
                 usage["output_tokens"] = total_out
                 usage["total_tokens"] = total_in + total_out
 
-    cost = obj.get("total_cost_usd") or obj.get("cost_usd") or (src.get("cost_usd") if isinstance(src, dict) else None)
-    if cost is not None:
-        usage["cost_usd"] = round(float(cost), 6)
+    cost = _first_not_none(obj, "total_cost_usd", "cost_usd")
+    if cost is None and src:
+        cost = _first_not_none(src, "total_cost_usd", "cost_usd")
+    if cost is not None and not isinstance(cost, bool):
+        try:
+            usage["cost_usd"] = round(float(cost), 6)
+        except (TypeError, ValueError):
+            pass
     return usage
 
 
@@ -82,6 +391,26 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
         "parsed_format": "text",
     }
     if not raw:
+        if stderr:
+            for raw_err_line in reversed(stderr.strip().splitlines()):
+                low_err = raw_err_line.strip().lower()
+                if any(
+                    tok in low_err
+                    for tok in (
+                        "quota", "rate limit", "rate_limit", "429", "resource_exhausted",
+                        "insufficient_quota", "usage limit", "limit reached", "overloaded",
+                        "capacity", "unauthorized", "401", "403", "no output produced", "auto-denied",
+                    )
+                ):
+                    result["error"] = raw_err_line.strip()[:800]
+                    if _is_permission_denial_text(raw_err_line):
+                        result["permission_denied"] = _build_permission_denial_payload(
+                            permissions=_extract_required_permission_names(raw_err_line),
+                            display_names=[],
+                            blocked_tools=[],
+                            raw_message=raw_err_line.strip(),
+                        )
+                    break
         return result
 
     # 1) Try whole-payload JSON (claude/gemini/agy --output-format json)
@@ -100,7 +429,45 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
             )
             result["model_used"] = str(obj.get("model") or obj.get("model_name") or "")
             result["usage"] = _extract_usage_from_obj(obj)
+            is_err = bool(obj.get("is_error")) or str(obj.get("status") or "").upper() == "ERROR"
+            raw_err = obj.get("error")
+            err_str = ""
+            if isinstance(raw_err, dict):
+                err_str = str(raw_err.get("message") or raw_err.get("error") or raw_err.get("type") or raw_err).strip()
+            elif isinstance(raw_err, str) and raw_err.strip():
+                err_str = raw_err.strip()
+            elif is_err:
+                err_str = result["reply"] or "CLI returned an error response"
+            if err_str or is_err:
+                result["error"] = err_str or "CLI returned an error response"
+                if is_err and result["reply"] == result["error"]:
+                    result["reply"] = ""
+                return result
             if result["reply"]:
+                return result
+            # Whole-payload JSON returned no reply but reported denied_actions / permission_denials
+            jp, jd, jt = _extract_permission_denials_from_list(
+                obj.get("denied_actions") or obj.get("permission_denials")
+            )
+            if jp or jd or jt:
+                raw_perm_line = ""
+                if stderr:
+                    for raw_err_line in reversed(stderr.strip().splitlines()):
+                        if _is_permission_denial_text(raw_err_line):
+                            raw_perm_line = raw_err_line.strip()[:800]
+                            jp.extend(_extract_required_permission_names(raw_perm_line))
+                            break
+                perm_payload = _build_permission_denial_payload(
+                    permissions=jp,
+                    display_names=jd,
+                    blocked_tools=jt,
+                    raw_message=raw_perm_line,
+                )
+                result["permission_denied"] = perm_payload
+                perm_label = ", ".join(perm_payload["permissions"]) or "tool"
+                result["error"] = raw_perm_line or (
+                    f'Permission denied in headless mode: required "{perm_label}" permission (auto-denied).'
+                )
                 return result
     except Exception:
         pass
@@ -113,6 +480,9 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
     authoritative_usage: dict[str, Any] = {}
     fallback_usage: dict[str, Any] = {}
     stream_error = ""
+    denied_perms: list[str] = []
+    denied_displays: list[str] = []
+    denied_tools: list[dict[str, str]] = []
     for line in raw.splitlines():
         line = line.strip()
         if not line or not line.startswith("{"):
@@ -142,6 +512,14 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
         if ev_event == "init":
             saw_protocol_event = True
             init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+            init_sid = (
+                init_obj.get("conversation_id")
+                or init_obj.get("conversationId")
+                or init_obj.get("session_id")
+                or init_obj.get("sessionId")
+            )
+            if init_sid and not result["session_id"]:
+                result["session_id"] = str(init_sid)
             if init_obj.get("model") and not result["model_used"]:
                 result["model_used"] = str(init_obj["model"])
             continue
@@ -154,6 +532,9 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
             st_type = str(su.get("step_type") or "").lower()
             if st_type == "tool":
                 saw_tool_since_msg = True
+                dt = _extract_denied_tool_from_step(su)
+                if dt:
+                    denied_tools.append(dt)
             elif st_type == "agent_response":
                 delta = su.get("text_delta")
                 if isinstance(delta, str) and delta:
@@ -179,6 +560,13 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
                 authoritative_usage = res_u
             if str(res_obj.get("status") or "").upper() == "ERROR" and res_obj.get("error"):
                 stream_error = str(res_obj["error"]).strip()
+            rp, rd, rt = _extract_permission_denials_from_list(
+                res_obj.get("denied_actions") or res_obj.get("permission_denials")
+            )
+            if rp or rd or rt:
+                denied_perms.extend(rp)
+                denied_displays.extend(rd)
+                denied_tools.extend(rt)
             txt = _extract_text_from_obj(res_obj)
             if txt:
                 chunks = [txt]
@@ -193,17 +581,42 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
         if ev_type:
             saw_protocol_event = True
         if ev_type == "message" and ev.get("role") == "assistant" and ev.get("content"):
-            txt = str(ev["content"])
-            if saw_tool_since_msg and txt.strip():
-                chunks = [txt]
-                saw_tool_since_msg = False
-            else:
-                chunks.append(txt)
+            raw_content = ev.get("content")
+            txt = raw_content if isinstance(raw_content, str) else _extract_text_from_obj(ev)
+            if txt:
+                if saw_tool_since_msg and txt.strip():
+                    chunks = [txt]
+                    saw_tool_since_msg = False
+                else:
+                    chunks.append(txt)
         elif ev_type in ("result", "final", "turn.completed"):
+            ep, ed, et = _extract_permission_denials_from_list(
+                ev.get("denied_actions") or ev.get("permission_denials")
+            )
+            if ep or ed or et:
+                denied_perms.extend(ep)
+                denied_displays.extend(ed)
+                denied_tools.extend(et)
             txt = _extract_text_from_obj(ev)
             if txt:
                 chunks = [txt]
                 saw_tool_since_msg = False
+        elif ev_type == "error":
+            raw_err_obj = ev.get("error")
+            if isinstance(raw_err_obj, dict):
+                err_m = str(raw_err_obj.get("message") or ev.get("message") or "").strip()
+            else:
+                err_m = str(ev.get("message") or raw_err_obj or "").strip()
+            if err_m:
+                stream_error = err_m
+        elif ev_type == "turn.failed":
+            raw_err_obj = ev.get("error")
+            if isinstance(raw_err_obj, dict):
+                err_m = str(raw_err_obj.get("message") or ev.get("message") or "").strip()
+            else:
+                err_m = str(raw_err_obj or ev.get("message") or "").strip()
+            if err_m:
+                stream_error = err_m
         elif ev_type == "item.completed" and isinstance(ev.get("item"), dict):
             item = ev["item"]
             item_type = str(item.get("type") or "").lower()
@@ -217,7 +630,7 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
                         chunks.append(txt)
             elif item_type in ("command_execution", "file_change", "mcp_tool_call", "function_call", "tool_call", "tool_use"):
                 saw_tool_since_msg = True
-        elif ev_type == "text" and ev.get("part", {}).get("text"):
+        elif ev_type == "text" and isinstance(ev.get("part"), dict) and ev["part"].get("text"):
             chunks.append(str(ev["part"]["text"]))
         elif not ev_type and isinstance(ev.get("response"), str) and ev["response"].strip():
             chunks = [ev["response"].strip()]
@@ -236,6 +649,38 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
             result["reply"] = sep.join(chunks).strip()
             return result
         if saw_protocol_event:
+            if not result.get("error") and stderr:
+                for raw_err_line in reversed(stderr.strip().splitlines()):
+                    low_err = raw_err_line.strip().lower()
+                    if any(
+                        tok in low_err
+                        for tok in (
+                            "no output produced", "auto-denied", "quota", "rate limit",
+                            "rate_limit", "429", "resource_exhausted", "insufficient_quota",
+                            "usage limit", "limit reached", "overloaded", "capacity",
+                        )
+                    ):
+                        result["error"] = raw_err_line.strip()[:800]
+                        break
+            has_perm_denial = bool(denied_perms or denied_displays or denied_tools) or _is_permission_denial_text(
+                result.get("error") or ""
+            )
+            if has_perm_denial:
+                raw_perm_msg = str(result.get("error") or "").strip()
+                if raw_perm_msg:
+                    denied_perms.extend(_extract_required_permission_names(raw_perm_msg))
+                perm_payload = _build_permission_denial_payload(
+                    permissions=denied_perms,
+                    display_names=denied_displays,
+                    blocked_tools=denied_tools,
+                    raw_message=raw_perm_msg,
+                )
+                result["permission_denied"] = perm_payload
+                if not result.get("error"):
+                    perm_label = ", ".join(perm_payload["permissions"]) or "tool"
+                    result["error"] = (
+                        f'Permission denied in headless mode: required "{perm_label}" permission (auto-denied).'
+                    )
             return result
 
     # 3) Fallback: plain text (strip ANSI escape codes)
@@ -273,8 +718,16 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
     tname = str(su.get("tool_name") or tool_info.get("name") or "").strip()
     params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
     state = str(su.get("state") or "").upper()
-    is_active = state != "DONE"
+    is_error = state == "ERROR"
+    is_active = state not in ("DONE", "ERROR")
     step_idx = su.get("step_index")
+    raw_tool_err = tool_info.get("error")
+    tool_err_msg = (
+        str(raw_tool_err.get("message") or raw_tool_err.get("error") or "").strip()
+        if isinstance(raw_tool_err, dict)
+        else str(raw_tool_err or "").strip()
+    )
+    is_perm_err = is_error and _is_permission_denial_text(tool_err_msg)
 
     if tname in ("read_file", "view_file", "list_dir"):
         raw_path = str(
@@ -302,7 +755,18 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
     if tname == "run_command":
         cmd_str = str(params.get("CommandLine") or params.get("command") or "").strip().strip('"')
         short_cmd = cmd_str.replace("\n", " ").strip()[:65]
-        verb = "Đang chạy lệnh" if is_active else "Vừa chạy xong"
+        if is_perm_err:
+            verb = "Bị chặn quyền chạy lệnh"
+            ev_state = "error"
+        elif is_error:
+            verb = "Lỗi chạy lệnh"
+            ev_state = "error"
+        elif is_active:
+            verb = "Đang chạy lệnh"
+            ev_state = "running"
+        else:
+            verb = "Vừa chạy xong"
+            ev_state = "done"
         label = f"{verb}: {short_cmd}" if short_cmd else verb
         return {
             "stage": label,
@@ -310,7 +774,7 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             "tool_event": {
                 "id": f"step-{step_idx}" if step_idx is not None else tname,
                 "name": tname,
-                "state": "running" if is_active else "done",
+                "state": ev_state,
                 "label": label,
                 "detail": short_cmd,
             },
@@ -338,7 +802,18 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
-    verb = "Đang dùng tool" if is_active else "Đã xong tool"
+    if is_perm_err:
+        verb = "Bị chặn quyền tool"
+        ev_state = "error"
+    elif is_error:
+        verb = "Lỗi tool"
+        ev_state = "error"
+    elif is_active:
+        verb = "Đang dùng tool"
+        ev_state = "running"
+    else:
+        verb = "Đã xong tool"
+        ev_state = "done"
     label = f"{verb}: {tname}" if tname else f"{verb}..."
     return {
         "stage": label,
@@ -346,7 +821,7 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
         "tool_event": {
             "id": f"step-{step_idx}" if step_idx is not None else (tname or "tool"),
             "name": tname or "tool",
-            "state": "running" if is_active else "done",
+            "state": ev_state,
             "label": label,
             "detail": "",
         },

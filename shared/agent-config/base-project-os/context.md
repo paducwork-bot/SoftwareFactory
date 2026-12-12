@@ -38,6 +38,6 @@
 
 ## Factory Context
 
-- **Shared resources used**: [chrome-profiles/automation, libs/deploy-utils, etc.]
+- **Shared resources used**: [chrome-profiles/shared (or dedicated via `sf chrome create`), libs/chrome-manager, etc.]
 - **Related projects**: [other factory projects this connects to]
 - **Knowledge base entries**: [relevant lessons/patterns]

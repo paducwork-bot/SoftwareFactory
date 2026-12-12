@@ -1,0 +1,151 @@
+# Chrome Profile & Session Lifecycle Standard — Software Factory
+
+> Quy chuẩn bắt buộc quản lý Chrome profile, bảo toàn session/cookies, quy trình tắt/mở êm và delay/rate-limit trên toàn bộ hệ sinh thái SoftwareFactory.
+
+---
+
+## 1. Nguyên tắc tập trung (Centralized Only)
+
+1. **100% Chrome profile nằm tại `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/`** và được khai báo tập trung trong `factory.yaml` (`shared.chrome_profiles`).
+2. **Tuyệt đối không lưu thư mục Chrome profile bên trong repo dự án** (không `.chrome-test-profile/`, `.chrome-feedcontrol-profile/`, `.chrome-profile-run/`, không tạo symlink `.chrome-profile` lồng ghép trong dự án).
+3. **Không commit, không đọc/in nội dung bí mật**: Chrome profile chứa `Cookies`, OAuth tokens, `Login Data`, IndexedDB. Chỉ được kiểm tra metadata (tồn tại, kích thước, timestamp, số file tạm crash, trạng thái lock/CDP).
+
+---
+
+## 2. Mô hình phân tách: Profile Dùng Chung (`shared`) vs Profile Riêng (`dedicated`)
+
+| Profile | Phạm vi (`scope`) | Dự án sử dụng | CDP Port | Keychain Mode | Mục đích |
+|---|---|---|---|---|---|
+| `shared` | `shared` (mặc định) | Mọi dự án khác (`*`) | `9220` | `mock` | QA nhanh, duyệt web/test thủ công, automation nhẹ không yêu cầu cô lập session |
+| `feedcontrolbot` | `dedicated` | `projects/automation/feedcontrolbot` | `9222` | `mock` | Crawl social media dài hạn (TikTok, Douyin, YouTube, Bilibili) + `launchd` poller |
+| `language-extension` | `dedicated` | `projects/learning/language-extension` | `9224` | `mock` | OnlyDict web + Manifest V3 extension QA & Playwright CDP verification |
+
+### Khi nào dùng `shared` vs khi nào tạo profile riêng?
+
+- **Dùng `shared` (port `9220`)** khi:
+  - Dự án chỉ cần mở trình duyệt QA thủ công, kiểm tra UI/Playwright ad-hoc, hoặc tác vụ ngắn không chạy nền định kỳ.
+  - Không cần cài bộ Chrome extension riêng xung đột với dự án khác.
+- **Tạo profile riêng (`sf chrome create <tên-dự-án>`)** khi thoả **bất kỳ** điều kiện nào sau đây:
+  1. Dự án chạy lịch tự động (`launchd` / cron / Prefect / daemon) có nguy cơ mở Chrome nền định kỳ.
+  2. Dự án giữ phiên đăng nhập dài hạn nhạy cảm (social media, tài khoản nền tảng riêng, OAuth/cookie cần tách biệt để tránh đăng xuất chéo).
+  3. Dự án phát triển/load unpacked Chrome Extension riêng hoặc cần cấu hình trình duyệt riêng biệt.
+  4. Dự án có nguy cơ chạy song song với dự án khác cần trình duyệt cùng lúc.
+
+---
+
+## 3. Quy trình chuẩn để dự án tạo profile riêng
+
+### Bước 1: Khởi tạo & đăng ký tập trung bằng `sf chrome create`
+
+```bash
+# Tạo profile riêng, tự cấp phát CDP port duy nhất (9226, 9228, ...),
+# tự đăng ký vào factory.yaml, và (tuỳ chọn) sinh sẵn script launcher chuẩn:
+sf chrome create <project-name> \
+  --project projects/<category>/<project-name> \
+  --description "Dedicated Chrome profile for <project-name>" \
+  --url "about:blank" \
+  --write-launcher projects/<category>/<project-name>/bin/open-chrome-profile.sh
+```
+
+Lệnh này tự động đảm bảo:
+- Thư mục nằm đúng tại `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/<project-name>/`.
+- Port CDP không trùng với `9220` (`shared`), `9222` (`feedcontrolbot`), `9224` (`language-extension`), hay bất kỳ profile nào khác.
+- Khoá cứng `profile_directory: Default` và `keychain_mode: mock`.
+
+### Bước 2: Tích hợp vào dự án
+
+- **Python**: ưu tiên dùng trực tiếp `shared/libs/chrome-manager/chrome_session.py` (`ManagedChromeSession("<project-name>")` + `PacingController`), hoặc resolve động đường dẫn `shared/chrome-profiles/<project-name>` qua biến môi trường `CHROME_PROFILE_DIR` / `SF_ROOT`.
+- **Node.js / Playwright**: mở Chrome bằng `sf chrome open <project-name> --wait-ready` (hoặc script launcher vừa tạo), sau đó kết nối bằng `chromium.connectOverCDP("http://127.0.0.1:<port>")`, mở `newContext()` và chỉ đóng context của mình (không kill Chrome).
+- **Đăng nhập lần đầu**: luôn mở bằng `sf chrome open <project-name>` hoặc launcher chuẩn vừa sinh ra (đảm bảo dùng `--use-mock-keychain` ngay từ lần đầu).
+
+### Bước 3: Kiểm tra tuân thủ
+
+```bash
+sf chrome doctor
+sf health
+```
+
+---
+
+## 4. Quy tắc bắt buộc để duy trì session & tắt/mở Chrome đúng cách
+
+Áp dụng cho **mọi** profile (`shared` và tất cả profile `dedicated`), đúc kết từ postmortem `2026-11-30_chrome-session-loss-feedcontrolbot.md`:
+
+### 4.1. Nhất quán Keychain & bộ cờ khởi chạy 100%
+
+Mọi điểm mở Chrome (mở tay để login, Dashboard, runner tự động, debug script) **bắt buộc dùng chung 1 bộ cờ**:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --user-data-dir="/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/<profile>" \
+  --profile-directory=Default \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="<unique-port>" \
+  --use-mock-keychain \
+  --no-first-run \
+  --no-default-browser-check \
+  --new-window "<start-url>"
+```
+
+- **Cấm tuyệt đối** mở cùng 1 `--user-data-dir` lúc có `--use-mock-keychain`, lúc không có: macOS sẽ lệch khóa giải mã `OSCrypt` (`v10`/`v11`), gây `Failed to decrypt token for service` và mất sạch cookie/login session.
+
+### 4.2. Attach-First & Tách Window Theo Task/Dự Án (1 Process Chrome = 1 Logo Dock)
+
+- Trước khi spawn Chrome, luôn kiểm tra main process + DevTools endpoint `http://127.0.0.1:<port>/json/version`.
+- Nếu Chrome của profile đó đã mở sẵn (dù do người dùng mở, dự án khác đang chạy, hay 1 task khác của cùng dự án đang chạy):
+  - **Không bao giờ** spawn tiến trình Chrome thứ 2 vào cùng `--user-data-dir` (tránh lỗi lock & tránh hiện 2 logo Chrome dưới macOS Dock).
+  - Dùng **short lifecycle lock + session lease & idle-window pool (`ProfileLeaseRegistry`)** trong `/Volumes/WD_BLACK/System/Temp/sf-chrome-state/leases/<profile>/`:
+    - **Cùng 1 session mở nhiều tab**: giữ tất cả trong **đúng 1 window** của session đó (không đẻ window mới cho mỗi tab).
+    - **Chạy tuần tự (task trước đã xong, không có task nào khác đang chạy)**: **tái sử dụng window/tab đang rảnh** của task vừa xong (`idle_windows`) thay vì mở thêm window mới.
+    - **2+ task chạy song song cùng lúc**: mới tự tách sang **window riêng** bằng CDP `Target.createTarget(..., newWindow=True)` để 2 task đang chạy không bao giờ đụng chung 1 window.
+  - Xong việc chỉ đóng đúng tab/window của mình (`Target.closeTarget`) — hoặc đưa window vào `idle_windows` nếu `keep_open=True` — và chỉ gọi `close_profile()` khi **lease cuối cùng** thoát và Chrome vốn do automation tự khởi chạy (`auto_launched=True`, `keep_open=False`).
+- Mở thủ công qua `sf chrome open <profile> [url]` hoặc Dashboard: mặc định chế độ `if_busy` (tách window mới khi có task khác đang chạy, dùng lại window rảnh khi không có task chạy; truyền `--new-window` nếu luôn muốn mở thêm cửa sổ).
+
+### 4.3. Tắt êm (Graceful Shutdown) & cửa sổ flush Cookie
+
+Chromium `SQLitePersistentCookieStore` flush cookie theo chu kỳ (~30s) hoặc khi thoát êm. Khi script tự mở Chrome (`owned=True`):
+
+1. **Cookie flush settle delay (`cookie_flush_settle_seconds: 3.0s`)**: sau thao tác cuối (đặc biệt sau login hoặc thao tác cập nhật cookie/localStorage), chờ tối thiểu `3.0s` trước khi ra lệnh đóng Chrome — không bao giờ đóng ngay sau 0–1s.
+2. **Bước 1 — CDP `Browser.close` (timeout `15.0s`)**: dò lần lượt port thực tế của main process (`--remote-debugging-port`), `DevToolsActivePort`, rồi `factory.yaml`; gửi `Browser.close` qua browser WebSocket (tự bỏ qua hộp thoại `beforeunload`) và chờ Chrome + Network Service ghi sạch SQLite `Cookies`/`Local State` và tự xoá `SingletonLock`.
+3. **Bước 2 (macOS) — AppKit `NSRunningApplication.terminate()` (tương đương `Cmd+Q`, timeout `10.0s`)**: nếu CDP không phản hồi, gửi yêu cầu thoát chuẩn macOS cho main Chrome PID (có kiểm tra bundle identifier là Chrome/Chromium). Khác với `SIGTERM`, AppKit terminate ghi `exit_type: "Normal"` và xoá sạch `Singleton*` locks.
+4. **Bước 3 — `SIGTERM` chỉ cho main browser PID (timeout `10.0s`)**: chỉ dùng khi cả CDP lẫn AppKit đều không đóng được (lưu ý trên macOS Chrome `SIGTERM` ghi `exit_type: "SessionEnded"`). Lọc bỏ toàn bộ helper chứa `--type=*` như `--type=utility`, `--type=renderer`, `--type=gpu-process`.
+5. **Bước 4 — `SIGKILL` (phương án cuối)**: chỉ dùng sau khi `SIGTERM` main PID đã timeout.
+6. **Chờ helper flush & gỡ kẹt sticky-crash**: sau khi main PID đã thoát, chờ thụ động tối đa ~`3s` cho các helper (`NetworkService`/`StorageService`) tự kết thúc. Chỉ khi đóng êm thành công (Bước 1 hoặc Bước 2, 0 main PID còn sống), chuẩn hoá lại `Default/Preferences` (`profile.exit_type: "Normal"`) nếu phiên trước bị dính cờ Chromium `waiting_for_user_to_ack_crash`.
+7. **Dọn stale lock an toàn**: chỉ xoá `SingletonLock`/`SingletonSocket`/`SingletonCookie`/`DevToolsActivePort` sau khi xác nhận **0 main Chrome process** còn sống trên profile đó.
+8. **Restart cooldown (`restart_cooldown_seconds: 2.5s`)**: sau khi đóng profile, chờ tối thiểu `2.5s` trước khi mở lại cùng profile để tránh race lock SQLite/OS.
+
+---
+
+## 5. Quy tắc Delay, Pacing & Bảo vệ tài nguyên
+
+Mọi giá trị mặc định được quản lý tại `factory.yaml` → `shared.chrome_profiles.lifecycle_policy` và thực thi tự động qua `shared/libs/chrome-manager/chrome_session.py`:
+
+| Thông số | Mặc định chuẩn | Mục đích |
+|---|---|---|
+| `request_delay_min_seconds` – `max` | `1.5s – 3.5s` | Jitter ngẫu nhiên giữa các thao tác API/DOM/tab — cấm vòng lặp `0ms` |
+| `target_delay_min_seconds` – `max` | `3.0s – 7.0s` | Jitter ngẫu nhiên giữa các trang/tài khoản/target khác nhau |
+| `chunk_size` | `20` target/batch | Chia nhỏ batch xử lý để không gây spike request hoặc nghẽn RAM |
+| `chunk_pause_min_seconds` – `max` | `20.0s – 30.0s` | Nghỉ bắt buộc giữa các batch |
+| `risk_failure_threshold` | `3` lỗi liên tiếp | Circuit breaker tự dừng ngay khi gặp `429`, login expired, hoặc challenge |
+| `risk_cooldown_seconds` | `900s` (15 phút) | Thời gian nghỉ tối thiểu khi circuit breaker mở; chuyển sang login tay qua `sf chrome open <profile>` |
+
+- **Điều phối đồng thời theo profile (`ProfileLeaseRegistry` + short lifecycle lock)**: nhiều dự án hoặc nhiều task chạy song song trên cùng 1 profile được tách thành các window riêng (`newWindow: true`) trong cùng 1 process Chrome (1 logo Dock). Truyền `exclusive=True` vào `ManagedChromeSession` chỉ khi tác vụ thực sự cần khoá độc quyền cả profile (`ProfileLock`).
+- **Giới hạn RAM (24 GB Mac mini M4)**: hạn chế mở đồng thời nhiều phiên Chrome nặng cùng lúc với Docker build / render video / ASR ML.
+
+---
+
+## 6. Kiểm tra sức khoẻ & xử lý sự cố (`sf chrome doctor`)
+
+Chạy định kỳ hoặc sau bất kỳ lỗi bất thường nào:
+
+```bash
+sf chrome doctor
+sf chrome status
+```
+
+Các dấu hiệu cảnh báo sớm profile bị lỗi session:
+- `orphaned_crash_temp_files > 0`: tồn đọng file `.com.google.Chrome.*` trong `Default/` → có tiến trình bị kill ngang chưa qua `Browser.close`.
+- `cookies_mtime_lag_hours > 24`: `Local State` mới hơn `Default/Cookies` quá 24 giờ dù vẫn chạy Chrome → kiểm tra lại cờ `--use-mock-keychain` và log `Failed to decrypt token for service`.
+- `stale_lock_files`: tồn tại `SingletonLock` khi Chrome không chạy → cần kiểm tra quy trình shutdown của script vừa chạy.
+
+> Khi profile bị hỏng mã hoá keychain, **tuyệt đối không tự ý xoá mất dữ liệu**: sao lưu ra `/Volumes/WD_BLACK/System/Temp/<profile>-bak-<YYYYMMDD>`, tạo lại thư mục sạch, rồi mở bằng `sf chrome open <profile>` để đăng nhập lại 1 lần duy nhất.

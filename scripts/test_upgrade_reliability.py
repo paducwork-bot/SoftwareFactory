@@ -593,6 +593,117 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
         self.assertLessEqual(in_flight2["peak"], 2, "Normal mode (2 slots) must never run 3 parallel agents simultaneously")
         self.assertEqual(self.cp.governor.active_slot_count(), 0)
 
+    def test_05b_default_ram_gate_allows_10_concurrent_sessions_above_4gb_and_blocks_below_4gb(self) -> None:
+        """Default ResourceGovernor policy: uncapped sessions when RAM >= 4 GB (even with chrome-automation), hard block < 4 GB."""
+        prev_gov = self.cp.governor
+        default_gov = ResourceGovernor(
+            self.cp.db,
+            self.guard,
+            thresholds=GovernorThresholds(),
+            host_probe=lambda: dict(self.probe_state),
+        )
+        self.cp.governor = default_gov
+        self.cp.run_manager.governor = default_gov
+        self.cp.chat.governor = default_gov
+        default_gov.set_external_active_provider(
+            lambda: {r["id"] for r in self.cp.run_manager._list_non_terminal_active_runs()}
+        )
+
+        # Even with chrome-automation active, RAM = 8 GB (>= 4 GB) MUST allow 10+ concurrent chat sessions!
+        self.probe_state["ram_available_mb"] = 8192
+        self.probe_state["heavy_workloads"] = ["chrome-automation"]
+        convs = [
+            self.cp.chat.create_conversation(project_id="proj_factory", title=f"RAM Gate Conv {i}")["id"]
+            for i in range(11)
+        ]
+
+        entered_events = {cid: threading.Event() for cid in convs[:10]}
+        release_all = threading.Event()
+        active_counter = {"cur": 0, "peak": 0}
+        cnt_lock = threading.Lock()
+
+        def _slow_send(**kwargs):
+            cid = kwargs["conversation_id"]
+            with cnt_lock:
+                active_counter["cur"] += 1
+                active_counter["peak"] = max(active_counter["peak"], active_counter["cur"])
+            try:
+                if cid in entered_events:
+                    entered_events[cid].set()
+                    release_all.wait(timeout=5.0)
+                return {"ok": True, "route_mode": "auto", "execution_mode": "auto", "model": "gpt-test"}
+            finally:
+                with cnt_lock:
+                    active_counter["cur"] -= 1
+
+        prev_override = dash_server.DashboardHandler._control_plane_override
+        dash_server.DashboardHandler._control_plane_override = self.cp
+        csrf = {"X-SF-Requested-With": "SoftwareFactory", "Content-Type": "application/json"}
+        job_ids: list[tuple[str, str]] = []
+        try:
+            with (
+                mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")),
+                mock.patch.object(self.cp.chat, "send_message", side_effect=_slow_send),
+            ):
+                for idx, cid in enumerate(convs[:10]):
+                    st, _, body = _dispatch_handler(
+                        dash_server.DashboardHandler,
+                        "POST",
+                        f"/api/conversations/{cid}/messages",
+                        headers=csrf,
+                        body=json.dumps({"content": f"Session {idx}", "mode": "auto", "async": True, "live_cli": False}).encode(),
+                    )
+                    self.assertEqual(st, 202, f"Session {idx} should be admitted when RAM >= 4 GB: {body}")
+                    job_ids.append((cid, json.loads(body)["job"]["job_id"]))
+
+                for cid, ev in entered_events.items():
+                    self.assertTrue(ev.wait(timeout=3.0), f"Session {cid} did not start concurrently")
+                self.assertEqual(default_gov.active_slot_count(), 10)
+                self.assertEqual(active_counter["peak"], 10)
+
+                # Drop RAM below 4 GB -> 11th session MUST be blocked (503) while existing 10 stay running!
+                self.probe_state["ram_available_mb"] = 3900
+                st_low, _, b_low = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    f"/api/conversations/{convs[10]}/messages",
+                    headers=csrf,
+                    body=json.dumps({"content": "Blocked under 4GB", "mode": "auto", "async": True, "live_cli": False}).encode(),
+                )
+                self.assertEqual(st_low, 503, b_low)
+                plow = json.loads(b_low)
+                self.assertTrue(plow["backpressure"])
+                self.assertEqual(plow["pressure_level"], "critical")
+                self.assertEqual(plow["admitted_slots"], 0)
+                self.assertIn("4.0 GB", plow["error"])
+                self.assertEqual(default_gov.active_slot_count(), 10)
+
+                # Recover RAM to exact 4.0 GB (4096 MB) -> 11th session MUST succeed immediately!
+                self.probe_state["ram_available_mb"] = 4096
+                st_ok, _, b_ok = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    f"/api/conversations/{convs[10]}/messages",
+                    headers=csrf,
+                    body=json.dumps({"content": "Admitted at 4GB", "mode": "auto", "async": True, "live_cli": False}).encode(),
+                )
+                self.assertEqual(st_ok, 202, b_ok)
+                j11_id = json.loads(b_ok)["job"]["job_id"]
+
+                release_all.set()
+                for cid, jid in job_ids:
+                    fin = _wait_chat_job_terminal(cid, jid)
+                    self.assertEqual(fin["status"], "completed")
+                fin11 = _wait_chat_job_terminal(convs[10], j11_id)
+                self.assertEqual(fin11["status"], "completed")
+                self.assertEqual(default_gov.active_slot_count(), 0)
+        finally:
+            release_all.set()
+            dash_server.DashboardHandler._control_plane_override = prev_override
+            self.cp.governor = prev_gov
+            self.cp.run_manager.governor = prev_gov
+            self.cp.chat.governor = prev_gov
+
     # ── 5. Storage Guard Telemetry & SandboxGate Fail-Closed Verification ────
 
     def test_06_storage_guard_telemetry_distinguishes_unverified_and_warnings(self) -> None:
@@ -793,9 +904,12 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
         try:
             applied_v7 = mig_cp.db.initialize(max_version=7)
             self.assertIn(7, applied_v7)
-            applied_v8 = mig_cp.db.migrate()
+            applied_v8 = mig_cp.db.migrate(max_version=8)
             self.assertEqual(applied_v8, [8])
-            # Re-running migrate() must be a clean no-op
+            # Re-running migrate(max_version=8) must be a clean no-op
+            self.assertEqual(mig_cp.db.migrate(max_version=8), [])
+            # And advancing to latest applies any newer migrations idempotently
+            mig_cp.db.migrate()
             self.assertEqual(mig_cp.db.migrate(), [])
         finally:
             mig_cp.shutdown()

@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
-from .contracts import SandboxGateError, utc_now_iso
+from .contracts import LockConflictError, SandboxGateError, utc_now_iso
 from .db import ControlPlaneDB
 from .governance_store import GovernanceStore
 from .proactive_observer import ProactiveObserver
@@ -54,17 +54,46 @@ class TelegramExceptionNotifier:
         chat_id: str | None = None,
         http_post: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
         cooldown_seconds: float = 1800.0,
+        config_resolver: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
+        self._explicit = (bot_token is not None) or (chat_id is not None)
         self._bot_token = (bot_token if bot_token is not None else os.environ.get("SF_TELEGRAM_BOT_TOKEN", "")).strip()
         self._chat_id = (chat_id if chat_id is not None else os.environ.get("SF_TELEGRAM_CHAT_ID", "")).strip()
+        self._config_resolver = config_resolver
         self._http_post = http_post or self._default_post
         self._cooldown_seconds = float(cooldown_seconds)
         self._sent_lock = threading.Lock()
         self._last_sent: dict[tuple[str, str, str], float] = {}
 
+    def _resolve_credentials(self) -> tuple[str, str]:
+        if self._explicit:
+            return self._bot_token, self._chat_id
+        env_tok = os.environ.get("SF_TELEGRAM_BOT_TOKEN", "").strip() or self._bot_token
+        env_chat = os.environ.get("SF_TELEGRAM_CHAT_ID", "").strip() or self._chat_id
+        if env_tok and env_chat:
+            return env_tok, env_chat
+        resolver = self._config_resolver
+        if resolver is None:
+            try:
+                import tool_connectors  # noqa: E402
+                resolver = tool_connectors.resolve_factory_telegram_agent_config
+            except Exception:
+                return env_tok, env_chat
+        try:
+            cfg = resolver() or {}
+            if cfg.get("configured") and cfg.get("enabled") and cfg.get("allow_write", True):
+                tok = str(cfg.get("bot_token") or "").strip()
+                cid = str(cfg.get("chat_id") or ((cfg.get("admin_ids") or [""])[0])).strip()
+                if tok and cid:
+                    return tok, cid
+        except Exception:
+            pass
+        return env_tok, env_chat
+
     @property
     def configured(self) -> bool:
-        return bool(self._bot_token and self._chat_id)
+        tok, cid = self._resolve_credentials()
+        return bool(tok and cid)
 
     @staticmethod
     def _default_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -87,6 +116,7 @@ class TelegramExceptionNotifier:
         details: str,
         feature_id: str | None = None,
         run_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a redacted Telegram alert ONLY for recognized Human Exception categories."""
         if category not in HUMAN_EXCEPTION_CATEGORIES:
@@ -100,7 +130,8 @@ class TelegramExceptionNotifier:
             meta += f" · Run: {run_id}"
         message_text = f"{header}\n{meta}\n{safe_title}\n\n{safe_details}".strip()
 
-        if not self.configured:
+        tok, cid = self._resolve_credentials()
+        if not (tok and cid):
             return {
                 "sent": False,
                 "skipped": True,
@@ -122,16 +153,25 @@ class TelegramExceptionNotifier:
                         "formatted_message": message_text,
                     }
 
-        url = f"https://api.telegram.org/bot{self._bot_token}/sendMessage"
-        payload = {
-            "chat_id": self._chat_id,
+        url = f"https://api.telegram.org/bot{tok}/sendMessage"
+        payload: dict[str, Any] = {
+            "chat_id": cid,
             "text": message_text,
             "disable_web_page_preview": True,
         }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         try:
             resp = self._http_post(url, payload)
             with self._sent_lock:
                 self._last_sent[cd_key] = now_m
+                if len(self._last_sent) > 512:
+                    cutoff = now_m - max(60.0, self._cooldown_seconds)
+                    stale = [k for k, ts in self._last_sent.items() if ts < cutoff]
+                    for k in stale:
+                        self._last_sent.pop(k, None)
+                    while len(self._last_sent) > 512:
+                        self._last_sent.pop(next(iter(self._last_sent)), None)
             return {"sent": True, "formatted_message": message_text, "response": resp}
         except Exception as exc:
             return {"sent": False, "error": redact_secrets(str(exc)), "formatted_message": message_text}
@@ -176,7 +216,7 @@ class RoutineRunner:
         pressure = gov_eval.get("ram_pressure_level", "normal")
         heavy = gov_eval.get("heavy_workloads") or []
 
-        if not force and (pressure != "normal" or heavy):
+        if not force and pressure != "normal":
             return {
                 "ok": True,
                 "deferred": True,
@@ -219,7 +259,7 @@ class RoutineRunner:
                         open_findings = self.gov.list_findings(project_id=pid, status="open", limit=10)
                         for fnd in open_findings:
                             fid = str(fnd.get("feature_id") or "").strip()
-                            if not fid or fnd.get("linked_work_item_id"):
+                            if not fid or fnd.get("work_item_id"):
                                 continue
                             if fnd.get("category") not in ("review_needs_fix", "review_blocked"):
                                 continue
@@ -236,6 +276,9 @@ class RoutineRunner:
                                 )
                                 dispatched_repairs.append(run["id"])
                                 break  # Cap to 1 unattended repair per project per cycle
+                            except (LockConflictError, ValueError) as repair_exc:
+                                repair_gate_status = f"repair_skipped: {str(repair_exc)[:140]}"
+                                continue
                             except Exception as repair_exc:
                                 repair_gate_status = f"repair_skipped: {str(repair_exc)[:140]}"
                                 break

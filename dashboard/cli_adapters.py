@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +41,14 @@ _DASHBOARD_DIR = str(Path(__file__).resolve().parent)
 if _DASHBOARD_DIR not in sys.path:
     sys.path.insert(0, _DASHBOARD_DIR)
 
+from adapters.http_provider import (  # noqa: E402, F401
+    SUPPORTED_PROTOCOLS,
+    discover_models as discover_http_models,
+    execute_http_prompt,
+    is_local_base_url,
+    normalize_protocol,
+    validate_base_url,
+)
 from adapters.parsing import (  # noqa: E402, F401
     _extract_progress_event,
     _extract_text_from_obj,
@@ -47,6 +56,7 @@ from adapters.parsing import (  # noqa: E402, F401
     _format_agy_tool_progress,
     _format_timeout_error,
     _is_startup_stderr_noise,
+    extract_permission_denial_info,
     parse_cli_output,
 )
 
@@ -67,16 +77,45 @@ DEFAULT_MAX_WALL_SECONDS = 28800   # 8 hours continuous active runtime ceiling
 MAX_WALL_SECONDS = 86400           # 24 hours absolute ceiling (0 = unlimited via env)
 MAX_STDOUT_CAPTURE_BYTES = 8 * 1024 * 1024  # 8 MiB bounded capture (head + rolling tail)
 MAX_STDERR_CAPTURE_BYTES = 512 * 1024       # 512 KiB bounded rolling tail capture
-SECRET_KEY_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|AUTH|COOKIE)", re.IGNORECASE)
+SECRET_KEY_RE = re.compile(
+    r"(KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|COOKIE|BEARER|CREDENTIAL|PRIVATE|HASH|SESSION|DATABASE_URL|DSN)",
+    re.IGNORECASE,
+)
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+:)([^@\s/]+)(@)")
+_CUSTOM_CLI_PLACEHOLDER_RE = re.compile(r"\{(prompt|model|cwd)\}")
 MASK_SENTINEL = "••••••••"
 SYNTHETIC_SESSION_PREFIXES: tuple[str, ...] = ("sess_", "plan_")
 
 
+def _mask_url_creds(text: str) -> str:
+    return _URL_CRED_RE.sub(r"\1" + MASK_SENTINEL + r"\3", text)
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        s = str(val).strip()
+        return int(s) if s else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float | None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        s = str(val).strip()
+        return float(s) if s else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _sanitize_cli_session_id(session_id: str | None) -> str:
     """Return `session_id` only if it is a real external CLI session ID.
-    Never forward SoftwareFactory synthetic placeholders (`sess_*`, `plan_*`) to CLI flags."""
+    Never forward SoftwareFactory synthetic placeholders (`sess_*`, `plan_*`) or flag-like values to CLI flags."""
     sid = str(session_id or "").strip()
-    if not sid or sid.startswith(SYNTHETIC_SESSION_PREFIXES):
+    if not sid or sid.startswith(SYNTHETIC_SESSION_PREFIXES) or sid.startswith("-"):
         return ""
     return sid
 
@@ -101,6 +140,7 @@ EXTRA_BIN_DIRS = [
 ADAPTER_SPECS: list[dict[str, Any]] = [
     {
         "id": "agy_local",
+        "kind": "cli",
         "label": "Antigravity CLI",
         "icon": "AG",
         "brand_svg": "/assets/brands/antigravity.svg",
@@ -112,6 +152,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "suggested_models": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
         "primary_env_key": "GEMINI_API_KEY",
         "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "base_url_env_key": "",
         "auth_paths": [
             str(HOME_DIR / ".gemini/antigravity"),
             str(HOME_DIR / ".gemini/antigravity-cli"),
@@ -124,6 +165,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "gemini_local",
+        "kind": "cli",
         "label": "Gemini CLI",
         "icon": "GM",
         "brand_svg": "/assets/brands/gemini-color.svg",
@@ -135,6 +177,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "suggested_models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
         "primary_env_key": "GEMINI_API_KEY",
         "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "base_url_env_key": "GOOGLE_GEMINI_BASE_URL",
         "auth_paths": [
             str(HOME_DIR / ".gemini/oauth_creds.json"),
             str(HOME_DIR / ".gemini/google_accounts.json"),
@@ -148,17 +191,19 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "claude_local",
+        "kind": "cli",
         "label": "Claude Code",
         "icon": "CC",
         "brand_svg": "/assets/brands/claude-color.svg",
         "binaries": ["claude"],
         "provider": "Anthropic",
         "short_desc": "Claude subscription or Anthropic API key",
-        "description": "Anthropic Claude Code CLI — headless -p + --output-format json, hỗ trợ --resume & plan mode.",
+        "description": "Anthropic Claude Code CLI — headless -p + --output-format json, hỗ trợ --resume, plan mode & ANTHROPIC_BASE_URL.",
         "default_model": "",
         "suggested_models": ["sonnet", "opus", "haiku"],
         "primary_env_key": "ANTHROPIC_API_KEY",
-        "env_keys": ["ANTHROPIC_API_KEY"],
+        "env_keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        "base_url_env_key": "ANTHROPIC_BASE_URL",
         "auth_paths": [
             str(HOME_DIR / ".claude/.credentials.json"),
             str(HOME_DIR / ".claude.json"),
@@ -172,6 +217,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "codex_local",
+        "kind": "cli",
         "label": "OpenAI Codex",
         "icon": "CX",
         "brand_svg": "/assets/brands/codex-color.svg",
@@ -179,10 +225,11 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "provider": "OpenAI",
         "short_desc": "ChatGPT subscription or OpenAI API key",
         "description": "OpenAI Codex CLI — chạy non-interactive qua `codex exec --json` với sandbox & workspace scoping.",
-        "default_model": "",
-        "suggested_models": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.5"],
+        "default_model": "gpt-6.3-astra",
+        "suggested_models": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"],
         "primary_env_key": "OPENAI_API_KEY",
         "env_keys": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "base_url_env_key": "OPENAI_BASE_URL",
         "auth_paths": [
             str(HOME_DIR / ".codex/auth.json"),
             str(HOME_DIR / ".codex/config.toml"),
@@ -195,6 +242,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "opencode_local",
+        "kind": "cli",
         "label": "OpenCode",
         "icon": "OC",
         "brand_svg": "/assets/brands/opencode-logo-dark-square.svg",
@@ -205,7 +253,8 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "default_model": "",
         "suggested_models": ["anthropic/claude-sonnet-4-5", "openai/gpt-5", "google/gemini-2.5-pro"],
         "primary_env_key": "OPENROUTER_API_KEY",
-        "env_keys": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+        "env_keys": ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        "base_url_env_key": "",
         "auth_paths": [
             str(HOME_DIR / ".local/share/opencode/auth.json"),
             str(HOME_DIR / ".config/opencode"),
@@ -218,6 +267,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "cursor_local",
+        "kind": "cli",
         "label": "Cursor Agent",
         "icon": "CU",
         "brand_svg": "/assets/brands/cursor-dark.svg",
@@ -229,6 +279,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "suggested_models": ["auto", "sonnet-4", "gpt-5"],
         "primary_env_key": "CURSOR_API_KEY",
         "env_keys": ["CURSOR_API_KEY"],
+        "base_url_env_key": "",
         "auth_paths": [
             str(HOME_DIR / ".cursor"),
         ],
@@ -240,6 +291,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "ollama_local",
+        "kind": "cli",
         "label": "Ollama",
         "icon": "OL",
         "brand_svg": "",
@@ -251,6 +303,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "suggested_models": ["qwen2.5-coder:7b", "llama3.2", "deepseek-r1:8b"],
         "primary_env_key": "OLLAMA_HOST",
         "env_keys": ["OLLAMA_HOST"],
+        "base_url_env_key": "OLLAMA_HOST",
         "auth_paths": [],
         "login_cmd": "ollama serve",
         "supports_resume": False,
@@ -260,6 +313,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "custom_cli",
+        "kind": "cli",
         "label": "Custom CLI",
         "icon": "SH",
         "brand_svg": "",
@@ -271,12 +325,330 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
         "suggested_models": [],
         "primary_env_key": "",
         "env_keys": [],
+        "base_url_env_key": "",
         "auth_paths": [],
         "login_cmd": "",
         "supports_resume": False,
         "supports_json": False,
         "install_cmd": "",
         "docs_url": "",
+    },
+    # ── Built-in Direct AI API Providers (API Key / HTTP REST, no local CLI needed) ──
+    {
+        "id": "openai_api",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "label": "OpenAI API",
+        "icon": "OA",
+        "brand_svg": "/assets/brands/codex-color.svg",
+        "binaries": [],
+        "provider": "OpenAI",
+        "short_desc": "Gắn OPENAI_API_KEY (GPT-4.1, GPT-4o, o3, o4-mini)",
+        "description": "Kết nối trực tiếp OpenAI REST API bằng API key — không cần cài CLI trên máy, hỗ trợ streaming & tự lấy danh sách model.",
+        "default_model": "gpt-4.1-mini",
+        "suggested_models": ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini", "o3"],
+        "primary_env_key": "OPENAI_API_KEY",
+        "env_keys": ["OPENAI_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://platform.openai.com/api-keys",
+    },
+    {
+        "id": "anthropic_api",
+        "kind": "api",
+        "protocol": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "label": "Anthropic API",
+        "icon": "AN",
+        "brand_svg": "/assets/brands/claude-color.svg",
+        "binaries": [],
+        "provider": "Anthropic",
+        "short_desc": "Gắn ANTHROPIC_API_KEY (Claude Sonnet / Opus / Haiku)",
+        "description": "Kết nối trực tiếp Anthropic Messages API bằng API key — hỗ trợ streaming, thinking & thống kê token.",
+        "default_model": "claude-sonnet-4-5",
+        "suggested_models": ["claude-sonnet-4-5", "claude-opus-4-1", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
+        "primary_env_key": "ANTHROPIC_API_KEY",
+        "env_keys": ["ANTHROPIC_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://console.anthropic.com/settings/keys",
+    },
+    {
+        "id": "gemini_api",
+        "kind": "api",
+        "protocol": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "label": "Google Gemini API",
+        "icon": "GA",
+        "brand_svg": "/assets/brands/gemini-color.svg",
+        "binaries": [],
+        "provider": "Google AI Studio",
+        "short_desc": "Gắn GEMINI_API_KEY (Gemini 2.5 Pro / Flash)",
+        "description": "Kết nối trực tiếp Google AI Studio / Gemini REST API bằng API key — không cần OAuth CLI.",
+        "default_model": "gemini-2.5-flash",
+        "suggested_models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        "primary_env_key": "GEMINI_API_KEY",
+        "env_keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://aistudio.google.com/apikey",
+    },
+    {
+        "id": "openrouter_api",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://openrouter.ai/api/v1",
+        "label": "OpenRouter",
+        "icon": "OR",
+        "brand_svg": "",
+        "binaries": [],
+        "provider": "OpenRouter (Multi-AI)",
+        "short_desc": "1 API key dùng 200+ model (Claude, GPT, DeepSeek, Qwen…)",
+        "description": "Kết nối OpenRouter gateway — dùng 1 key duy nhất để gọi hầu hết mọi model AI (Claude, GPT, Gemini, DeepSeek, Llama, Qwen).",
+        "default_model": "anthropic/claude-sonnet-4.5",
+        "suggested_models": [
+            "anthropic/claude-sonnet-4.5",
+            "openai/gpt-4.1",
+            "google/gemini-2.5-pro",
+            "deepseek/deepseek-r1",
+            "qwen/qwen3-coder",
+        ],
+        "primary_env_key": "OPENROUTER_API_KEY",
+        "env_keys": ["OPENROUTER_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://openrouter.ai/keys",
+    },
+    {
+        "id": "deepseek_api",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.deepseek.com/v1",
+        "label": "DeepSeek API",
+        "icon": "DS",
+        "brand_svg": "",
+        "binaries": [],
+        "provider": "DeepSeek",
+        "short_desc": "Gắn DEEPSEEK_API_KEY (DeepSeek V3 / R1 Reasoner)",
+        "description": "Kết nối trực tiếp DeepSeek API — hỗ trợ deepseek-chat & deepseek-reasoner (streaming reasoning).",
+        "default_model": "deepseek-chat",
+        "suggested_models": ["deepseek-chat", "deepseek-reasoner"],
+        "primary_env_key": "DEEPSEEK_API_KEY",
+        "env_keys": ["DEEPSEEK_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://platform.deepseek.com/api_keys",
+    },
+    {
+        "id": "groq_api",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.groq.com/openai/v1",
+        "label": "Groq API",
+        "icon": "GQ",
+        "brand_svg": "",
+        "binaries": [],
+        "provider": "Groq",
+        "short_desc": "Gắn GROQ_API_KEY (Llama 3.3, Qwen, DeepSeek siêu nhanh)",
+        "description": "Kết nối Groq Cloud API siêu tốc độ cho các model open-weight (Llama, Qwen, DeepSeek).",
+        "default_model": "llama-3.3-70b-versatile",
+        "suggested_models": ["llama-3.3-70b-versatile", "qwen-qwq-32b", "deepseek-r1-distill-llama-70b"],
+        "primary_env_key": "GROQ_API_KEY",
+        "env_keys": ["GROQ_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://console.groq.com/keys",
+    },
+    {
+        "id": "xai_api",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.x.ai/v1",
+        "label": "xAI (Grok)",
+        "icon": "XA",
+        "brand_svg": "",
+        "binaries": [],
+        "provider": "xAI",
+        "short_desc": "Gắn XAI_API_KEY (Grok 3 / Grok 3 Mini)",
+        "description": "Kết nối trực tiếp xAI API (Grok) bằng API key qua chuẩn OpenAI-compatible.",
+        "default_model": "grok-3-mini",
+        "suggested_models": ["grok-3", "grok-3-mini"],
+        "primary_env_key": "XAI_API_KEY",
+        "env_keys": ["XAI_API_KEY"],
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": True,
+        "install_cmd": "",
+        "docs_url": "https://console.x.ai",
+    },
+]
+
+# Quick presets for the "+ Add AI / API Key" modal (built-in or custom OpenAI/Anthropic/Gemini/Local/CLI)
+API_PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "openai_compat",
+        "label": "OpenAI-Compatible (Custom / Proxy)",
+        "provider": "Custom API",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4.1-mini",
+        "key_placeholder": "sk-...",
+        "docs_url": "",
+        "hint": "Dùng cho LiteLLM, NewAPI, OneAPI, Cloudflare AI Gateway, vLLM, hoặc bất kỳ proxy OpenAI-compatible nào.",
+    },
+    {
+        "id": "anthropic_compat",
+        "label": "Anthropic-Compatible API",
+        "provider": "Anthropic Proxy",
+        "kind": "api",
+        "protocol": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "default_model": "claude-sonnet-4-5",
+        "key_placeholder": "sk-ant-...",
+        "docs_url": "https://docs.anthropic.com",
+        "hint": "Kết nối Claude API hoặc endpoint tương thích Anthropic Messages (/v1/messages).",
+    },
+    {
+        "id": "gemini_compat",
+        "label": "Google Gemini REST API",
+        "provider": "Google Gemini",
+        "kind": "api",
+        "protocol": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "default_model": "gemini-2.5-flash",
+        "key_placeholder": "AIza...",
+        "docs_url": "https://aistudio.google.com/apikey",
+        "hint": "Kết nối Google AI Studio hoặc proxy tương thích Gemini generateContent.",
+    },
+    {
+        "id": "mistral",
+        "label": "Mistral AI",
+        "provider": "Mistral",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.mistral.ai/v1",
+        "default_model": "mistral-large-latest",
+        "key_placeholder": "Mistral API key",
+        "docs_url": "https://console.mistral.ai/api-keys",
+        "hint": "Codestral, Mistral Large, Devstral qua OpenAI-compatible API.",
+    },
+    {
+        "id": "moonshot",
+        "label": "Moonshot / Kimi",
+        "provider": "Moonshot AI",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.moonshot.ai/v1",
+        "default_model": "kimi-k2-0711-preview",
+        "key_placeholder": "sk-...",
+        "docs_url": "https://platform.moonshot.ai",
+        "hint": "Kimi K2 & Moonshot models (có thể đổi sang api.moonshot.cn nếu dùng key CN).",
+    },
+    {
+        "id": "zhipu",
+        "label": "Zhipu / GLM (Z.AI)",
+        "provider": "Zhipu AI",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.z.ai/api/paas/v4",
+        "default_model": "glm-4.5",
+        "key_placeholder": "Zhipu / Z.AI API key",
+        "docs_url": "https://open.bigmodel.cn",
+        "hint": "GLM-4.5 / GLM-4-Plus (có thể đổi sang open.bigmodel.cn/api/paas/v4).",
+    },
+    {
+        "id": "qwen",
+        "label": "Qwen / Alibaba DashScope",
+        "provider": "Alibaba Cloud",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen3-coder-plus",
+        "key_placeholder": "sk-...",
+        "docs_url": "https://dashscope.console.aliyun.com",
+        "hint": "Qwen3 Coder / Qwen Max qua DashScope OpenAI-compatible.",
+    },
+    {
+        "id": "together",
+        "label": "Together AI",
+        "provider": "Together",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.together.xyz/v1",
+        "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "key_placeholder": "Together API key",
+        "docs_url": "https://api.together.ai/settings/api-keys",
+        "hint": "Open-weight models host trên Together AI.",
+    },
+    {
+        "id": "perplexity",
+        "label": "Perplexity (Sonar)",
+        "provider": "Perplexity",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "https://api.perplexity.ai",
+        "default_model": "sonar-pro",
+        "key_placeholder": "pplx-...",
+        "docs_url": "https://www.perplexity.ai/settings/api",
+        "hint": "Sonar & Sonar Pro có tìm kiếm web trực tiếp.",
+    },
+    {
+        "id": "lmstudio",
+        "label": "LM Studio (Local Server)",
+        "provider": "Local / LM Studio",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "default_model": "local-model",
+        "key_placeholder": "(Không bắt buộc cho local)",
+        "docs_url": "https://lmstudio.ai/docs/api",
+        "hint": "Kết nối LM Studio local server trên Mac (API key để trống được).",
+    },
+    {
+        "id": "ollama_openai",
+        "label": "Ollama OpenAI API (Local)",
+        "provider": "Local / Ollama",
+        "kind": "api",
+        "protocol": "openai",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "qwen2.5-coder:7b",
+        "key_placeholder": "(Không bắt buộc cho local)",
+        "docs_url": "https://ollama.com",
+        "hint": "Gọi Ollama qua HTTP `/v1/chat/completions` có streaming & tự fetch model.",
+    },
+    {
+        "id": "custom_local_cli",
+        "label": "Custom Local CLI (aider / qwen / llm / script…)",
+        "provider": "Local CLI",
+        "kind": "cli",
+        "protocol": "",
+        "base_url": "",
+        "default_model": "",
+        "command_template": "llm -m {model} {prompt}",
+        "key_placeholder": "API key (tuỳ chọn)",
+        "docs_url": "",
+        "hint": "Gắn thêm bất kỳ AI CLI nào trên máy bằng command template `{prompt}`, `{model}`, `{cwd}`.",
     },
 ]
 
@@ -287,6 +659,8 @@ ADAPTER_MAP: dict[str, dict[str, Any]] = {a["id"]: a for a in ADAPTER_SPECS}
 
 def _build_env(env_overrides: dict[str, str] | None = None, adapter_id: str = "") -> dict[str, str]:
     env = dict(os.environ)
+    for _secret_var in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
+        env.pop(_secret_var, None)
     existing_path = env.get("PATH", "")
     parts = [p for p in EXTRA_BIN_DIRS if p] + [p for p in existing_path.split(":") if p]
     seen: set[str] = set()
@@ -321,47 +695,253 @@ def _build_env(env_overrides: dict[str, str] | None = None, adapter_id: str = ""
     if env_overrides:
         for k, v in env_overrides.items():
             k_clean = str(k).strip()
+            if k_clean in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
+                continue
             if k_clean and v is not None and v != MASK_SENTINEL:
                 env[k_clean] = str(v)
     return env
 
 
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: dict[str, Any] = {"path": "", "mtime_ns": -1, "size": -1, "data": None}
+_RUNS_CACHE_LOCK = threading.Lock()
+_RUNS_CACHE: dict[str, Any] = {"path": "", "mtime_ns": -1, "size": -1, "data": None}
+_WHICH_CACHE_LOCK = threading.Lock()
+_WHICH_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+_WHICH_CACHE_TTL = 30.0
+_OLLAMA_CACHE_LOCK = threading.Lock()
+_OLLAMA_CACHE: dict[str, tuple[float, bool, list[str]]] = {}
+_OLLAMA_CACHE_TTL = 20.0
+_LIST_ADAPTERS_CACHE_LOCK = threading.Lock()
+_LIST_ADAPTERS_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "cfg_sig": None,
+    "runs_sig": None,
+    "path_env": "",
+    "base_payload": None,
+}
+_LIST_ADAPTERS_CACHE_TTL = 15.0
+
+
+def _invalidate_adapters_cache() -> None:
+    with _LIST_ADAPTERS_CACHE_LOCK:
+        _LIST_ADAPTERS_CACHE["base_payload"] = None
+        _LIST_ADAPTERS_CACHE["ts"] = 0.0
+
+
+def _cached_which(binary: str, path_str: str | None) -> str | None:
+    key = (binary, path_str or "")
+    now = time.monotonic()
+    with _WHICH_CACHE_LOCK:
+        hit = _WHICH_CACHE.get(key)
+        if hit and (now - hit[0]) < _WHICH_CACHE_TTL:
+            return hit[1]
+    found = shutil.which(binary, path=path_str)
+    with _WHICH_CACHE_LOCK:
+        _WHICH_CACHE[key] = (now, found)
+        if len(_WHICH_CACHE) > 256:
+            _WHICH_CACHE.clear()
+    return found
+
+
 def _load_config() -> dict[str, Any]:
-    if CONFIG_PATH.is_file():
+    try:
+        st = CONFIG_PATH.stat()
+    except OSError:
+        return {"default_adapter": "", "adapters": {}, "custom_adapters": []}
+    p_str = str(CONFIG_PATH)
+    with _CONFIG_CACHE_LOCK:
+        if (
+            _CONFIG_CACHE["data"] is not None
+            and _CONFIG_CACHE["path"] == p_str
+            and _CONFIG_CACHE["mtime_ns"] == st.st_mtime_ns
+            and _CONFIG_CACHE["size"] == st.st_size
+        ):
+            return json.loads(_CONFIG_CACHE["raw"])
+    try:
+        raw = CONFIG_PATH.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data.setdefault("adapters", {})
+            data.setdefault("default_adapter", "")
+            if not isinstance(data.get("custom_adapters"), list):
+                data["custom_adapters"] = []
+            norm_raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            with _CONFIG_CACHE_LOCK:
+                _CONFIG_CACHE.update({
+                    "path": p_str,
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "data": True,
+                    "raw": norm_raw,
+                })
+            return data
+    except Exception:
+        pass
+    return {"default_adapter": "", "adapters": {}, "custom_adapters": []}
+
+
+def _normalize_custom_spec(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    aid = str(raw.get("id") or "").strip()
+    if not aid or aid in ADAPTER_MAP:
+        return None
+    kind = "api" if str(raw.get("kind") or "api").strip().lower() == "api" else "cli"
+    label = str(raw.get("label") or aid).strip()[:80]
+    provider = str(raw.get("provider") or ("Custom API" if kind == "api" else "Custom CLI")).strip()[:60]
+    icon = str(raw.get("icon") or (label[:2].upper() if len(label) >= 2 else "AI")).strip()[:3].upper()
+    protocol = normalize_protocol(raw.get("protocol")) if kind == "api" else ""
+    base_url = str(raw.get("base_url") or "").strip().rstrip("/") if kind == "api" else ""
+    primary_env_key = str(raw.get("primary_env_key") or "").strip()
+    env_keys_raw = raw.get("env_keys") if isinstance(raw.get("env_keys"), list) else []
+    env_keys = [str(k).strip() for k in env_keys_raw if str(k).strip()]
+    if primary_env_key and primary_env_key not in env_keys:
+        env_keys.insert(0, primary_env_key)
+    default_model = str(raw.get("default_model") or "").strip()
+    suggested_raw = raw.get("suggested_models") if isinstance(raw.get("suggested_models"), list) else []
+    suggested_models = [str(m).strip() for m in suggested_raw if str(m).strip()]
+    if default_model and default_model not in suggested_models:
+        suggested_models.insert(0, default_model)
+    return {
+        "id": aid,
+        "kind": kind,
+        "custom": True,
+        "protocol": protocol,
+        "base_url": base_url,
+        "label": label,
+        "icon": icon,
+        "brand_svg": str(raw.get("brand_svg") or "").strip(),
+        "binaries": [str(b).strip() for b in (raw.get("binaries") or []) if str(b).strip()],
+        "provider": provider,
+        "short_desc": str(raw.get("short_desc") or (f"{protocol.upper()} API · {base_url}" if kind == "api" else "Custom local AI CLI")).strip(),
+        "description": str(raw.get("description") or (f"Custom {protocol} HTTP AI connection ({base_url})" if kind == "api" else "Custom local CLI adapter")).strip(),
+        "default_model": default_model,
+        "suggested_models": suggested_models,
+        "primary_env_key": primary_env_key,
+        "env_keys": env_keys,
+        "base_url_env_key": str(raw.get("base_url_env_key") or "").strip(),
+        "auth_paths": [],
+        "login_cmd": "",
+        "supports_resume": False,
+        "supports_json": kind == "api",
+        "install_cmd": "",
+        "docs_url": str(raw.get("docs_url") or "").strip(),
+    }
+
+
+def get_all_adapter_specs(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return built-in CLI/API adapters plus all user-created custom adapters."""
+    loaded = cfg if cfg is not None else _load_config()
+    specs: list[dict[str, Any]] = [dict(s, kind=s.get("kind", "cli"), custom=False) for s in ADAPTER_SPECS]
+    seen = {s["id"] for s in specs}
+    for raw in (loaded.get("custom_adapters") or []):
+        norm = _normalize_custom_spec(raw)
+        if norm and norm["id"] not in seen:
+            seen.add(norm["id"])
+            specs.append(norm)
+    return specs
+
+
+def get_adapter_spec(adapter_id: str, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    aid = str(adapter_id or "").strip()
+    if not aid:
+        return None
+    if aid in ADAPTER_MAP:
+        s = ADAPTER_MAP[aid]
+        return dict(s, kind=s.get("kind", "cli"), custom=False)
+    loaded = cfg if cfg is not None else _load_config()
+    for raw in (loaded.get("custom_adapters") or []):
+        if isinstance(raw, dict) and str(raw.get("id") or "").strip() == aid:
+            return _normalize_custom_spec(raw)
+    return None
+
+
+def _resolve_api_credentials(
+    spec: dict[str, Any],
+    adapter_cfg: dict[str, Any],
+    env: dict[str, str],
+) -> tuple[str, str, str, str]:
+    """Return `(protocol, base_url, api_key, key_source)` for a `kind=='api'` adapter."""
+    protocol = normalize_protocol(adapter_cfg.get("protocol") or spec.get("protocol") or "openai")
+    base_url = str(adapter_cfg.get("base_url") or spec.get("base_url") or "").strip().rstrip("/")
+    cfg_key = str(adapter_cfg.get("api_key") or "").strip()
+    if cfg_key and cfg_key != MASK_SENTINEL:
+        return protocol, base_url, cfg_key, "config"
+    # Check env_overrides and host env for spec env_keys
+    env_overrides = adapter_cfg.get("env_overrides") or {}
+    for k in spec.get("env_keys", []):
+        ov = str(env_overrides.get(k) or "").strip()
+        if ov and ov != MASK_SENTINEL:
+            return protocol, base_url, ov, "config"
+    for k in spec.get("env_keys", []):
+        ev = str(env.get(k) or "").strip()
+        if ev and ev != MASK_SENTINEL:
+            return protocol, base_url, ev, "env"
+    if base_url and is_local_base_url(base_url):
+        return protocol, base_url, "", "local"
+    return protocol, base_url, "", ""
+
+
+def _atomic_write_secret_text(target_path: Path, text: str) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target_path.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except Exception:
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("adapters", {})
-                data.setdefault("default_adapter", "")
-                return data
-        except Exception:
+            tmp.unlink(missing_ok=True)
+        except OSError:
             pass
-    return {"default_adapter": "", "adapters": {}}
-
-
-def _save_config(cfg: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        raise
     try:
         os.chmod(tmp, 0o600)
     except OSError:
         pass
-    os.replace(tmp, CONFIG_PATH)
+    os.replace(tmp, target_path)
     try:
-        os.chmod(CONFIG_PATH, 0o600)
+        os.chmod(target_path, 0o600)
     except OSError:
         pass
 
 
+def _save_config(cfg: dict[str, Any]) -> None:
+    _atomic_write_secret_text(CONFIG_PATH, json.dumps(cfg, ensure_ascii=False, indent=2))
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE["data"] = None
+    _invalidate_adapters_cache()
+
+
 def _load_runs() -> list[dict[str, Any]]:
-    if RUNS_PATH.is_file():
-        try:
-            data = json.loads(RUNS_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data[:MAX_RUN_HISTORY]
-        except Exception:
-            pass
+    try:
+        st = RUNS_PATH.stat()
+    except OSError:
+        return []
+    p_str = str(RUNS_PATH)
+    with _RUNS_CACHE_LOCK:
+        if (
+            _RUNS_CACHE["data"] is not None
+            and _RUNS_CACHE["path"] == p_str
+            and _RUNS_CACHE["mtime_ns"] == st.st_mtime_ns
+            and _RUNS_CACHE["size"] == st.st_size
+        ):
+            return list(_RUNS_CACHE["data"])
+    try:
+        data = json.loads(RUNS_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            trimmed = data[:MAX_RUN_HISTORY]
+            with _RUNS_CACHE_LOCK:
+                _RUNS_CACHE.update({
+                    "path": p_str,
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "data": trimmed,
+                })
+            return list(trimmed)
+    except Exception:
+        pass
     return []
 
 
@@ -370,33 +950,63 @@ def _append_run(entry: dict[str, Any]) -> None:
         runs = _load_runs()
         runs.insert(0, entry)
         runs = runs[:MAX_RUN_HISTORY]
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = RUNS_PATH.with_suffix(f".json.tmp.{os.getpid()}.{threading.get_ident()}")
-        tmp.write_text(json.dumps(runs, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, RUNS_PATH)
+        serialized = json.dumps(runs, ensure_ascii=False, separators=(",", ":"))
+        _atomic_write_secret_text(RUNS_PATH, serialized)
+        try:
+            st = RUNS_PATH.stat()
+            with _RUNS_CACHE_LOCK:
+                _RUNS_CACHE.update({
+                    "path": str(RUNS_PATH),
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "data": list(runs),
+                })
+        except OSError:
+            with _RUNS_CACHE_LOCK:
+                _RUNS_CACHE["data"] = None
+    _invalidate_adapters_cache()
 
 
 def _mask_env_dict(env_overrides: dict[str, str] | None) -> dict[str, str]:
     masked: dict[str, str] = {}
     for k, v in (env_overrides or {}).items():
-        if SECRET_KEY_RE.search(k) and v:
+        vs = str(v or "")
+        if SECRET_KEY_RE.search(k) and vs:
             masked[k] = MASK_SENTINEL
+        elif _URL_CRED_RE.search(vs):
+            masked[k] = _mask_url_creds(vs)
         else:
-            masked[k] = str(v)
+            masked[k] = vs
+    return masked
+
+
+def _mask_headers_dict(headers: dict[str, str] | None) -> dict[str, str]:
+    masked: dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        vs = str(v or "")
+        if SECRET_KEY_RE.search(k) and vs:
+            masked[k] = MASK_SENTINEL
+        elif _URL_CRED_RE.search(vs):
+            masked[k] = _mask_url_creds(vs)
+        else:
+            masked[k] = vs
     return masked
 
 
 def _resolve_binary(spec: dict[str, Any], adapter_cfg: dict[str, Any], env: dict[str, str]) -> str | None:
+    if spec.get("kind") == "api":
+        return None
+
     override = (adapter_cfg.get("binary_override") or "").strip()
     if override:
         p = Path(override).expanduser()
         if p.is_file() and os.access(p, os.X_OK):
             return str(p)
-        found = shutil.which(override, path=env.get("PATH"))
+        found = _cached_which(override, env.get("PATH"))
         if found:
             return found
 
-    if spec["id"] == "custom_cli":
+    if spec["id"] == "custom_cli" or (spec.get("custom") and spec.get("kind") == "cli"):
         tpl = (adapter_cfg.get("command_template") or "").strip()
         if tpl:
             try:
@@ -405,13 +1015,13 @@ def _resolve_binary(spec: dict[str, Any], adapter_cfg: dict[str, Any], env: dict
                     p = Path(toks[0]).expanduser()
                     if p.is_file() and os.access(p, os.X_OK):
                         return str(p)
-                    return shutil.which(toks[0], path=env.get("PATH"))
+                    return _cached_which(toks[0], env.get("PATH"))
             except ValueError:
                 return None
         return None
 
     for name in spec.get("binaries", []):
-        found = shutil.which(name, path=env.get("PATH"))
+        found = _cached_which(name, env.get("PATH"))
         if found:
             return found
     return None
@@ -474,26 +1084,61 @@ def _check_ollama_daemon(env: dict[str, str]) -> tuple[bool, list[str]]:
     host = (env.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
     if not host.startswith("http"):
         host = f"http://{host}"
+    now = time.monotonic()
+    with _OLLAMA_CACHE_LOCK:
+        hit = _OLLAMA_CACHE.get(host)
+        if hit and (now - hit[0]) < _OLLAMA_CACHE_TTL:
+            return hit[1], list(hit[2])
+    result: tuple[bool, list[str]] = (False, [])
     try:
         req = urllib.request.Request(f"{host}/api/tags")
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        with urllib.request.urlopen(req, timeout=0.6) as resp:
+            data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
             models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-            return True, models
+            result = (True, models)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
     except Exception:
-        return False, []
+        pass
+    with _OLLAMA_CACHE_LOCK:
+        _OLLAMA_CACHE[host] = (time.monotonic(), result[0], result[1])
+    return result[0], list(result[1])
 
 
-def _check_auth(spec: dict[str, Any], env: dict[str, str]) -> tuple[str, str, str]:
+def _check_auth(
+    spec: dict[str, Any],
+    env: dict[str, str],
+    acfg: dict[str, Any] | None = None,
+) -> tuple[str, str, str]:
     """Inspect auth readiness without exposing secrets. Returns (status, billing_type, details)."""
     aid = spec["id"]
+    if spec.get("kind") == "api":
+        proto, base_url, api_key, key_source = _resolve_api_credentials(spec, acfg or {}, env)
+        if not base_url:
+            return "missing", "unconfigured", "Thiếu Base URL"
+        if key_source == "config":
+            return "ready", "api", f"API key đã gắn ({proto.upper()} · {base_url})"
+        if key_source == "env":
+            key_name = next((k for k in spec.get("env_keys", []) if env.get(k)), "ENV")
+            return "ready", "api", f"API key từ env ({key_name})"
+        if key_source == "local":
+            return "ready", "local", f"Local HTTP endpoint ({base_url})"
+        hint_key = spec.get("primary_env_key") or "API Key"
+        return "missing", "unconfigured", f"Chưa gắn API key ({hint_key})"
+
     if aid == "ollama_local":
         up, models = _check_ollama_daemon(env)
         if up:
             return "ready", "local", f"Ollama daemon active ({len(models)} models)"
         return "missing", "local", "Ollama daemon not running (`ollama serve`)"
 
-    if aid == "custom_cli":
+    if aid == "custom_cli" or (spec.get("custom") and spec.get("kind") == "cli"):
+        env_sources = [k for k in spec.get("env_keys", []) if env.get(k)]
+        if env_sources:
+            return "ready", "api", f"API key ({', '.join(env_sources[:2])})"
         return "unknown", "custom", "Managed by custom CLI command"
 
     env_sources: list[str] = []
@@ -526,11 +1171,22 @@ def _validate_cwd(raw_cwd: str | None) -> Path:
     if not candidate.is_absolute():
         candidate = SF_ROOT / candidate
     resolved = candidate.resolve()
-    root_resolved = SF_ROOT.resolve()
-    try:
-        resolved.relative_to(root_resolved)
-    except ValueError:
-        raise ValueError(f"Working directory must be inside {SF_ROOT}")
+    vol_root = Path(os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK"))
+    allowed_roots = [
+        SF_ROOT.resolve(),
+        (vol_root / "System" / "Temp" / "sf-worktrees").resolve(),
+        (vol_root / "System" / "Temp" / "sf-review-snapshots").resolve(),
+    ]
+    inside_allowed = False
+    for root in allowed_roots:
+        try:
+            resolved.relative_to(root)
+            inside_allowed = True
+            break
+        except ValueError:
+            continue
+    if not inside_allowed:
+        raise ValueError(f"Working directory must be inside {SF_ROOT} or approved WD_BLACK worktrees")
     if not resolved.is_dir():
         raise ValueError(f"Directory does not exist: {resolved}")
     return resolved
@@ -576,8 +1232,13 @@ def build_command(
 ) -> list[str]:
     cfg = adapter_cfg or {}
     extra_raw = (cfg.get("extra_args") or "").strip()
-    extra_args = shlex.split(extra_raw) if extra_raw else []
+    try:
+        extra_args = shlex.split(extra_raw) if extra_raw else []
+    except ValueError as exc:
+        raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
     use_model = (model or cfg.get("default_model") or "").strip()
+    if use_model.startswith("-"):
+        raise ValueError("Invalid model name: must not start with '-'")
     session_id = _sanitize_cli_session_id(session_id)
     eff_mode = normalize_execution_mode(execution_mode, readonly=readonly, probe_mode=probe_mode)
     is_ro = probe_mode or readonly or eff_mode == "review"
@@ -672,13 +1333,15 @@ def build_command(
                 cmd += ["--sandbox", "workspace-write"]
         if "--skip-git-repo-check" not in extra_args and (is_ro or (cwd and not (Path(cwd) / ".git").exists())):
             cmd += ["--skip-git-repo-check"]
-        return cmd + extra_args + [prompt]
+        sep = [] if "--" in extra_args else ["--"]
+        return cmd + extra_args + sep + [prompt]
 
     if adapter_id == "opencode_local":
         cmd = [binary_path, "run", "--format", "json"]
         if use_model:
             cmd += ["-m", use_model]
-        return cmd + extra_args + [prompt]
+        sep = [] if "--" in extra_args else ["--"]
+        return cmd + extra_args + sep + [prompt]
 
     if adapter_id == "cursor_local":
         cmd = [binary_path, "-p", prompt, "--output-format", "json"]
@@ -690,23 +1353,23 @@ def build_command(
         chosen = use_model or "llama3.2"
         return [binary_path, "run", chosen, prompt] + extra_args
 
-    if adapter_id == "custom_cli":
+    if adapter_id == "custom_cli" or adapter_id.startswith("custom_cli_"):
         tpl = (cfg.get("command_template") or "").strip()
         if not tpl:
             raise ValueError("Custom CLI chưa cấu hình Command Template (vd: `llm -m {model} {prompt}`)")
-        tokens = shlex.split(tpl)
+        try:
+            tokens = shlex.split(tpl)
+        except ValueError as exc:
+            raise ValueError(f"Command Template không hợp lệ: {exc}") from exc
         if not tokens:
             raise ValueError("Command Template trống")
         cmd = []
         has_prompt_placeholder = False
+        replacements = {"prompt": prompt, "model": use_model, "cwd": cwd}
         for tok in tokens:
             if "{prompt}" in tok:
                 has_prompt_placeholder = True
-                tok = tok.replace("{prompt}", prompt)
-            if "{model}" in tok:
-                tok = tok.replace("{model}", use_model)
-            if "{cwd}" in tok:
-                tok = tok.replace("{cwd}", cwd)
+            tok = _CUSTOM_CLI_PLACEHOLDER_RE.sub(lambda m: replacements[m.group(1)], tok)
             cmd.append(tok)
         cmd[0] = binary_path
         if not has_prompt_placeholder:
@@ -731,6 +1394,7 @@ def format_command_preview(cmd: list[str], *, max_arg_chars: int = 120, max_tota
             snippet = s[:64].replace("\n", " ").strip()
             s = f"{snippet}... <{len(s)} chars>"
         s = _PREVIEW_SECRET_RE.sub("[REDACTED]", s)
+        s = _mask_url_creds(s)
         parts.append(shlex.quote(s))
     joined = " ".join(parts)
     if len(joined) > max_total_chars:
@@ -764,6 +1428,7 @@ def list_workspaces() -> list[dict[str, str]]:
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _MODEL_CACHE_TTL_SECONDS = 600
+_MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -958,29 +1623,42 @@ def _discover_adapter_models(
     now_mono = time.monotonic()
 
     # 1. Fast in-memory TTL cache
-    if not force_refresh and aid in _MODEL_CACHE:
-        cached = _MODEL_CACHE[aid]
-        if (now_mono - cached.get("_ts", 0.0)) < _MODEL_CACHE_TTL_SECONDS:
+    if not force_refresh:
+        with _MODEL_CACHE_LOCK:
+            cached = _MODEL_CACHE.get(aid)
+        if cached and (now_mono - cached.get("_ts", 0.0)) < _MODEL_CACHE_TTL_SECONDS:
             return cached
 
-    # 2. Disk-persisted CLI model cache (instant cold-start; refreshed explicitly or when empty)
+    # 2. Disk-persisted CLI/API model cache (instant cold-start; refreshed explicitly or when empty)
+    is_api = spec.get("kind") == "api"
     disk_cache = acfg.get("models_cache") if isinstance(acfg.get("models_cache"), dict) else None
-    if not force_refresh and binary_path and disk_cache and disk_cache.get("items"):
+    if not force_refresh and (binary_path or is_api) and disk_cache and disk_cache.get("items"):
         res = {
             "items": disk_cache["items"],
             "models": [it["id"] for it in disk_cache["items"] if isinstance(it, dict) and it.get("id")],
-            "cli_default_model": str(disk_cache.get("cli_default_model") or ""),
-            "source": "cli_cache",
+            "cli_default_model": str(disk_cache.get("cli_default_model") or spec.get("default_model") or ""),
+            "source": "api_cache" if is_api else "cli_cache",
             "synced_at": str(disk_cache.get("synced_at") or ""),
             "_ts": now_mono,
         }
-        _MODEL_CACHE[aid] = res
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[aid] = res
         return res
 
-    # 3. Live discovery from installed CLI
+    # 3. Live discovery from installed CLI or configured HTTP API (API live fetch only on explicit refresh)
     live_items: list[dict[str, Any]] = []
-    cli_default = ""
-    if binary_path:
+    cli_default = str(spec.get("default_model") or "")
+    if is_api and force_refresh:
+        proto, base_url, api_key, key_source = _resolve_api_credentials(spec, acfg, env)
+        if base_url and (api_key or key_source == "local"):
+            live_items, _ = discover_http_models(
+                protocol=proto,
+                base_url=base_url,
+                api_key=api_key,
+                extra_headers=acfg.get("extra_headers"),
+                timeout_seconds=10.0,
+            )
+    elif binary_path:
         if aid == "agy_local":
             live_items, cli_default = _discover_agy_models(binary_path, env)
         elif aid == "codex_local":
@@ -996,19 +1674,20 @@ def _discover_adapter_models(
         res = {
             "items": live_items,
             "models": [it["id"] for it in live_items],
-            "cli_default_model": cli_default,
-            "source": "cli_live",
+            "cli_default_model": cli_default or (live_items[0]["id"] if live_items else ""),
+            "source": "api_live" if is_api else "cli_live",
             "synced_at": synced_at,
             "_ts": now_mono,
         }
-        _MODEL_CACHE[aid] = res
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[aid] = res
         try:
             with _LOCK:
                 cfg = _load_config()
                 entry = cfg.setdefault("adapters", {}).setdefault(aid, {})
                 entry["models_cache"] = {
                     "items": live_items,
-                    "cli_default_model": cli_default,
+                    "cli_default_model": res["cli_default_model"],
                     "synced_at": synced_at,
                 }
                 _save_config(cfg)
@@ -1021,65 +1700,139 @@ def _discover_adapter_models(
         res = {
             "items": disk_cache["items"],
             "models": [it["id"] for it in disk_cache["items"] if isinstance(it, dict) and it.get("id")],
-            "cli_default_model": str(disk_cache.get("cli_default_model") or ""),
-            "source": "cli_cache",
+            "cli_default_model": str(disk_cache.get("cli_default_model") or spec.get("default_model") or ""),
+            "source": "api_cache" if is_api else "cli_cache",
             "synced_at": str(disk_cache.get("synced_at") or ""),
             "_ts": now_mono,
         }
-        _MODEL_CACHE[aid] = res
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[aid] = res
         return res
 
     # 5. Static fallback from ADAPTER_SPECS
     fb = [
-        {"id": m, "label": m, "source": "fallback", "is_default": False}
+        {"id": m, "label": m, "source": "fallback", "is_default": bool(m == spec.get("default_model"))}
         for m in spec.get("suggested_models", [])
     ]
     res = {
         "items": fb,
         "models": [it["id"] for it in fb],
-        "cli_default_model": "",
+        "cli_default_model": str(spec.get("default_model") or ""),
         "source": "fallback",
         "synced_at": "",
         "_ts": now_mono,
     }
-    _MODEL_CACHE[aid] = res
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE[aid] = res
     return res
 
 
-def list_adapters(*, refresh_models: bool = False) -> dict[str, Any]:
-    """Discover all local AI CLIs, their status, auth readiness, live models, config, and recent runs."""
-    with _LOCK:
-        cfg = _load_config()
-        runs = _load_runs()
+def list_adapters(*, refresh_models: bool = False, include_runs: bool = True) -> dict[str, Any]:
+    """Discover all local AI CLIs, direct HTTP AI API providers, and user custom connections."""
+    try:
+        cst = CONFIG_PATH.stat()
+        cfg_sig = (str(CONFIG_PATH), cst.st_mtime_ns, cst.st_size)
+    except OSError:
+        cfg_sig = (str(CONFIG_PATH), -1, -1)
+    path_env = os.environ.get("PATH", "")
+
+    if not refresh_models:
+        now = time.monotonic()
+        with _LIST_ADAPTERS_CACHE_LOCK:
+            base = _LIST_ADAPTERS_CACHE.get("base_payload")
+            if (
+                base is not None
+                and _LIST_ADAPTERS_CACHE.get("cfg_sig") == cfg_sig
+                and _LIST_ADAPTERS_CACHE.get("path_env") == path_env
+                and (now - _LIST_ADAPTERS_CACHE.get("ts", 0.0)) < _LIST_ADAPTERS_CACHE_TTL
+            ):
+                runs = _load_runs()[:20] if include_runs else []
+                return {**base, "recent_runs": runs}
+
+    cfg = _load_config()
+    runs = _load_runs() if include_runs else []
 
     default_adapter = cfg.get("default_adapter", "")
-    adapters_out: list[dict[str, Any]] = []
-    installed_ids: list[str] = []
+    specs = get_all_adapter_specs(cfg)
 
-    for spec in ADAPTER_SPECS:
+    # Pre-resolve binaries & env once; run cold --version probes in parallel
+    prepared: list[tuple[dict[str, Any], dict[str, Any], dict[str, str], str | None]] = []
+    probe_targets: list[tuple[str, str, dict[str, str]]] = []
+    for spec in specs:
         aid = spec["id"]
         acfg = cfg.get("adapters", {}).get(aid, {})
         env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
         binary_path = _resolve_binary(spec, acfg, env)
-        installed = bool(binary_path)
+        prepared.append((spec, acfg, env, binary_path))
+        if spec.get("kind", "cli") != "api" and binary_path and aid != "custom_cli" and not spec.get("custom"):
+            probe_targets.append((aid, binary_path, env))
+
+    version_map: dict[str, tuple[str, str]] = {}
+    if len(probe_targets) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as pool:
+            futs = {aid: pool.submit(_probe_version, bp, env) for aid, bp, env in probe_targets}
+            for aid, fut in futs.items():
+                try:
+                    version_map[aid] = fut.result()
+                except Exception as exc:
+                    version_map[aid] = ("", str(exc)[:180])
+    elif len(probe_targets) == 1:
+        aid, bp, env = probe_targets[0]
+        version_map[aid] = _probe_version(bp, env)
+
+    adapters_out: list[dict[str, Any]] = []
+    installed_ids: list[str] = []
+    cli_installed_count = 0
+    api_configured_count = 0
+
+    for spec, acfg, env, binary_path in prepared:
+        aid = spec["id"]
+        kind = spec.get("kind", "cli")
+        is_api = kind == "api"
 
         version = ""
         version_warn = ""
-        if installed and binary_path:
-            installed_ids.append(aid)
-            if aid != "custom_cli":
-                version, version_warn = _probe_version(binary_path, env)
+        protocol = ""
+        base_url = ""
+        api_key_source = ""
+        has_api_key = False
 
-        auth_status, billing_type, auth_details = _check_auth(spec, env)
+        if is_api:
+            protocol, base_url, api_key, api_key_source = _resolve_api_credentials(spec, acfg, env)
+            has_api_key = bool(api_key)
+            installed = bool(base_url and (has_api_key or api_key_source == "local"))
+            if installed:
+                installed_ids.append(aid)
+                api_configured_count += 1
+        else:
+            installed = bool(binary_path)
+            if installed and binary_path:
+                installed_ids.append(aid)
+                cli_installed_count += 1
+                if aid in version_map:
+                    version, version_warn = version_map[aid]
+
+        auth_status, billing_type, auth_details = _check_auth(spec, env, acfg=acfg)
         model_info = _discover_adapter_models(
             spec,
-            binary_path if installed else None,
+            binary_path if (installed and not is_api) else None,
             env,
             acfg,
             force_refresh=refresh_models,
         )
         models = list(model_info.get("models") or [])
         model_items = list(model_info.get("items") or [])
+
+        saved_env = acfg.get("env_overrides") or {}
+        env_key_status = [
+            {
+                "key": k,
+                "has_saved": bool(saved_env.get(k)),
+                "has_host_env": bool(os.environ.get(k)),
+            }
+            for k in spec.get("env_keys", [])
+        ]
 
         last_test = acfg.get("last_test")
         if not installed:
@@ -1093,8 +1846,21 @@ def list_adapters(*, refresh_models: bool = False) -> dict[str, Any]:
         else:
             conn_state = "installed"
 
+        has_saved_api_key = bool((acfg.get("api_key") or "").strip())
+        if not has_saved_api_key and is_api:
+            for k in spec.get("env_keys", []):
+                if (saved_env.get(k) or "").strip():
+                    has_saved_api_key = True
+                    break
+
         adapters_out.append({
             "id": aid,
+            "kind": kind,
+            "custom": bool(spec.get("custom", False)),
+            "protocol": protocol,
+            "base_url": base_url,
+            "default_base_url": spec.get("base_url", ""),
+            "base_url_env_key": spec.get("base_url_env_key", ""),
             "label": spec["label"],
             "icon": spec["icon"],
             "brand_svg": spec.get("brand_svg", ""),
@@ -1103,6 +1869,10 @@ def list_adapters(*, refresh_models: bool = False) -> dict[str, Any]:
             "description": spec["description"],
             "binaries": spec["binaries"],
             "primary_env_key": spec.get("primary_env_key", ""),
+            "env_keys": list(spec.get("env_keys") or []),
+            "env_key_status": env_key_status,
+            "has_api_key": has_api_key,
+            "api_key_source": api_key_source,
             "login_cmd": spec.get("login_cmd", ""),
             "installed": installed,
             "binary_path": binary_path or "",
@@ -1114,7 +1884,7 @@ def list_adapters(*, refresh_models: bool = False) -> dict[str, Any]:
             "connection_state": conn_state,
             "available_models": models,
             "available_model_items": model_items,
-            "cli_default_model": model_info.get("cli_default_model", ""),
+            "cli_default_model": model_info.get("cli_default_model", "") or spec.get("default_model", ""),
             "models_source": model_info.get("source", "fallback"),
             "models_synced_at": model_info.get("synced_at", ""),
             "supports_resume": spec["supports_resume"],
@@ -1126,44 +1896,339 @@ def list_adapters(*, refresh_models: bool = False) -> dict[str, Any]:
                 "binary_override": acfg.get("binary_override", ""),
                 "default_model": acfg.get("default_model", ""),
                 "extra_args": acfg.get("extra_args", ""),
-                "timeout_seconds": int(acfg.get("timeout_seconds") or 90),
+                "timeout_seconds": _safe_int(acfg.get("timeout_seconds"), 90),
                 "mode": acfg.get("mode", ""),
                 "command_template": acfg.get("command_template", ""),
                 "env_overrides": _mask_env_dict(acfg.get("env_overrides")),
+                "protocol": acfg.get("protocol") or spec.get("protocol", ""),
+                "base_url": acfg.get("base_url", ""),
+                "api_key": MASK_SENTINEL if has_saved_api_key else "",
+                "system_prompt": acfg.get("system_prompt", ""),
+                "extra_headers": _mask_headers_dict(acfg.get("extra_headers")),
+                "max_tokens": acfg.get("max_tokens"),
+                "temperature": acfg.get("temperature"),
             },
         })
 
     if not default_adapter or default_adapter not in installed_ids:
         default_adapter = installed_ids[0] if installed_ids else "gemini_local"
 
-    return {
+    base_payload = {
         "ok": True,
         "default_adapter": default_adapter,
         "summary": {
             "total": len(adapters_out),
             "installed": len(installed_ids),
+            "cli_installed": cli_installed_count,
+            "api_configured": api_configured_count,
             "connected": sum(1 for a in adapters_out if a["connection_state"] == "connected"),
             "host": socket.gethostname(),
         },
         "adapters": adapters_out,
+        "api_presets": API_PROVIDER_PRESETS,
         "workspaces": list_workspaces(),
-        "recent_runs": runs[:20],
+    }
+    with _LIST_ADAPTERS_CACHE_LOCK:
+        _LIST_ADAPTERS_CACHE.update({
+            "ts": time.monotonic(),
+            "cfg_sig": cfg_sig,
+            "path_env": path_env,
+            "base_payload": base_payload,
+        })
+    return {
+        **base_payload,
+        "recent_runs": runs[:20] if include_runs else [],
+    }
+
+
+def _slugify_adapter_id(prefix: str, raw_name: str, existing_ids: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", str(raw_name or "").strip().lower()).strip("_")[:28]
+    if not base:
+        base = "ai"
+    cand = f"{prefix}_{base}"
+    if cand not in existing_ids:
+        return cand
+    i = 2
+    while f"{cand}_{i}" in existing_ids:
+        i += 1
+    return f"{cand}_{i}"
+
+
+def _parse_headers_input(raw: Any, prev_headers: dict[str, str] | None = None) -> dict[str, str]:
+    prev = prev_headers or {}
+    out: dict[str, str] = {}
+    items: list[tuple[str, str]] = []
+    if isinstance(raw, dict):
+        items = [(str(k).strip(), str(v or "").strip()) for k, v in raw.items()]
+    elif isinstance(raw, str):
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            sep = ":" if ":" in s else ("=" if "=" in s else "")
+            if not sep:
+                continue
+            k, v = s.split(sep, 1)
+            items.append((k.strip(), v.strip()))
+    for k, v in items:
+        if not k:
+            continue
+        if k in prev and (v == MASK_SENTINEL or v == _mask_url_creds(str(prev[k]))):
+            out[k] = prev[k]
+        elif v:
+            out[k] = v
+    return out
+
+
+def create_custom_adapter(body: dict[str, Any]) -> dict[str, Any]:
+    """Create a user-defined AI connection (direct HTTP API provider or custom local CLI)."""
+    label = str(body.get("label") or body.get("name") or "").strip()
+    if not label:
+        return {"ok": False, "error": "Vui lòng nhập tên kết nối AI (vd: DeepSeek Proxy, LM Studio, Kimi K2)"}
+
+    kind = "cli" if str(body.get("kind") or "api").strip().lower() == "cli" else "api"
+    provider = str(body.get("provider") or ("Custom API" if kind == "api" else "Custom CLI")).strip()[:60]
+    default_model = str(body.get("default_model") or "").strip()
+    docs_url = str(body.get("docs_url") or "").strip()
+
+    with _LOCK:
+        cfg = _load_config()
+        existing_ids = {s["id"] for s in get_all_adapter_specs(cfg)}
+        requested_id = str(body.get("id") or "").strip().lower()
+        if requested_id and re.match(r"^[a-z0-9][a-z0-9_-]{1,40}$", requested_id) and requested_id not in existing_ids:
+            aid = requested_id
+        else:
+            aid = _slugify_adapter_id("custom_api" if kind == "api" else "custom_cli", label, existing_ids)
+
+        default_model = str(body.get("default_model") or "").strip()
+        if default_model.startswith("-"):
+            return {"ok": False, "error": "Invalid default_model: must not start with '-'"}
+        acfg: dict[str, Any] = {
+            "default_model": default_model,
+            "timeout_seconds": max(MIN_TIMEOUT_SECONDS, min(MAX_TIMEOUT_SECONDS, _safe_int(body.get("timeout_seconds"), 90))),
+        }
+
+        if kind == "api":
+            protocol = normalize_protocol(body.get("protocol") or "openai")
+            try:
+                base_url = validate_base_url(body.get("base_url"))
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+            api_key = str(body.get("api_key") or "").strip()
+            env_key_name = str(body.get("primary_env_key") or "").strip()
+            extra_headers = _parse_headers_input(body.get("extra_headers"))
+
+            custom_spec = {
+                "id": aid,
+                "kind": "api",
+                "custom": True,
+                "protocol": protocol,
+                "base_url": base_url,
+                "label": label[:80],
+                "icon": str(body.get("icon") or label[:2]).strip()[:3].upper() or "AI",
+                "provider": provider,
+                "short_desc": f"{protocol.upper()} API · {base_url}",
+                "description": str(body.get("description") or f"Kết nối {protocol.upper()} HTTP AI ({base_url})").strip(),
+                "default_model": default_model,
+                "suggested_models": [default_model] if default_model else [],
+                "primary_env_key": env_key_name or "API_KEY",
+                "env_keys": [env_key_name] if env_key_name else [],
+                "docs_url": docs_url,
+            }
+            acfg["protocol"] = protocol
+            acfg["base_url"] = base_url
+            if api_key and api_key != MASK_SENTINEL:
+                acfg["api_key"] = api_key
+            if extra_headers:
+                acfg["extra_headers"] = extra_headers
+            if body.get("system_prompt"):
+                acfg["system_prompt"] = str(body.get("system_prompt") or "").strip()
+        else:
+            tpl = str(body.get("command_template") or "").strip()
+            if not tpl:
+                return {"ok": False, "error": "Vui lòng nhập Command Template (vd: `llm -m {model} {prompt}`)"}
+            try:
+                shlex.split(tpl)
+            except ValueError as exc:
+                return {"ok": False, "error": f"Command Template không hợp lệ: {exc}"}
+
+            env_key_name = str(body.get("primary_env_key") or "").strip()
+            api_key = str(body.get("api_key") or "").strip()
+            env_overrides: dict[str, str] = {}
+            if isinstance(body.get("env_overrides"), dict):
+                for k, v in body["env_overrides"].items():
+                    kk, vv = str(k).strip(), str(v or "").strip()
+                    if kk and vv and vv != MASK_SENTINEL:
+                        env_overrides[kk] = vv
+            if env_key_name and api_key and api_key != MASK_SENTINEL:
+                env_overrides[env_key_name] = api_key
+
+            custom_spec = {
+                "id": aid,
+                "kind": "cli",
+                "custom": True,
+                "label": label[:80],
+                "icon": str(body.get("icon") or label[:2]).strip()[:3].upper() or "SH",
+                "provider": provider,
+                "short_desc": f"Custom CLI · {tpl[:48]}",
+                "description": str(body.get("description") or f"Custom local CLI: {tpl}").strip(),
+                "default_model": default_model,
+                "suggested_models": [default_model] if default_model else [],
+                "primary_env_key": env_key_name,
+                "env_keys": [env_key_name] if env_key_name else [],
+                "docs_url": docs_url,
+            }
+            acfg["command_template"] = tpl
+            if body.get("binary_override"):
+                acfg["binary_override"] = str(body.get("binary_override") or "").strip()
+            if body.get("extra_args"):
+                raw_extra = str(body.get("extra_args") or "").strip()
+                try:
+                    shlex.split(raw_extra)
+                except ValueError as exc:
+                    return {"ok": False, "error": f"Invalid extra_args syntax: {exc}"}
+                acfg["extra_args"] = raw_extra
+            if env_overrides:
+                acfg["env_overrides"] = env_overrides
+
+        cfg.setdefault("custom_adapters", []).append(custom_spec)
+        cfg.setdefault("adapters", {})[aid] = acfg
+        _save_config(cfg)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.pop(aid, None)
+
+    return {"ok": True, "adapter_id": aid, "adapter": custom_spec}
+
+
+def delete_custom_adapter(adapter_id: str) -> dict[str, Any]:
+    aid = str(adapter_id or "").strip()
+    if not aid:
+        return {"ok": False, "error": "adapter_id is required"}
+    if aid in ADAPTER_MAP:
+        return {"ok": False, "error": f"Không thể xoá adapter mặc định ({aid})"}
+
+    with _LOCK:
+        cfg = _load_config()
+        customs = cfg.get("custom_adapters") or []
+        kept = [c for c in customs if not (isinstance(c, dict) and str(c.get("id") or "").strip() == aid)]
+        if len(kept) == len(customs):
+            return {"ok": False, "error": f"Custom adapter not found: {aid}"}
+        cfg["custom_adapters"] = kept
+        cfg.get("adapters", {}).pop(aid, None)
+        if cfg.get("default_adapter") == aid:
+            cfg["default_adapter"] = ""
+        _save_config(cfg)
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.pop(aid, None)
+
+    return {"ok": True, "adapter_id": aid}
+
+
+def fetch_adapter_models(body: dict[str, Any]) -> dict[str, Any]:
+    """Fetch live model list for a single adapter (API `/models` or CLI model discovery)."""
+    aid = str(body.get("adapter_id") or "").strip()
+    with _LOCK:
+        cfg = _load_config()
+        spec = get_adapter_spec(aid, cfg) if aid else None
+        acfg = dict(cfg.get("adapters", {}).get(aid, {})) if aid else {}
+
+    # Allow previewing `/models` directly inside the Add Connection modal before saving
+    if spec is None and body.get("base_url"):
+        proto = normalize_protocol(body.get("protocol") or "openai")
+        api_key = str(body.get("api_key") or "").strip()
+        extra_headers = _parse_headers_input(body.get("extra_headers"))
+        items, err = discover_http_models(
+            protocol=proto,
+            base_url=str(body.get("base_url") or ""),
+            api_key=api_key,
+            extra_headers=extra_headers,
+            timeout_seconds=12.0,
+        )
+        if err and not items:
+            return {"ok": False, "error": err, "models": [], "items": []}
+        return {"ok": True, "models": [it["id"] for it in items], "items": items, "count": len(items)}
+
+    if spec is None:
+        return {"ok": False, "error": f"Unknown adapter: {aid}"}
+
+    env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
+    if spec.get("kind") == "api":
+        proto, base_url, api_key, key_source = _resolve_api_credentials(spec, acfg, env)
+        if body.get("protocol"):
+            proto = normalize_protocol(body.get("protocol"))
+        if body.get("base_url"):
+            base_url = str(body.get("base_url")).strip().rstrip("/")
+        inline_key = str(body.get("api_key") or "").strip()
+        if inline_key and inline_key != MASK_SENTINEL:
+            api_key = inline_key
+        extra_headers = acfg.get("extra_headers")
+        if "extra_headers" in body:
+            extra_headers = _parse_headers_input(body.get("extra_headers"), acfg.get("extra_headers"))
+
+        items, err = discover_http_models(
+            protocol=proto,
+            base_url=base_url,
+            api_key=api_key,
+            extra_headers=extra_headers,
+            timeout_seconds=12.0,
+        )
+        if err and not items:
+            return {"ok": False, "adapter_id": aid, "error": err, "models": [], "items": []}
+        synced_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cache_entry = {
+            "items": items,
+            "models": [it["id"] for it in items],
+            "cli_default_model": acfg.get("default_model") or spec.get("default_model") or (items[0]["id"] if items else ""),
+            "source": "api_live",
+            "synced_at": synced_at,
+            "_ts": time.monotonic(),
+        }
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE[aid] = cache_entry
+        try:
+            with _LOCK:
+                c2 = _load_config()
+                entry = c2.setdefault("adapters", {}).setdefault(aid, {})
+                entry["models_cache"] = {
+                    "items": items,
+                    "cli_default_model": cache_entry["cli_default_model"],
+                    "synced_at": synced_at,
+                }
+                _save_config(c2)
+        except Exception:
+            pass
+        return {"ok": True, "adapter_id": aid, "models": [it["id"] for it in items], "items": items, "count": len(items)}
+
+    binary_path = _resolve_binary(spec, acfg, env)
+    info = _discover_adapter_models(spec, binary_path, env, acfg, force_refresh=True)
+    return {
+        "ok": True,
+        "adapter_id": aid,
+        "models": info.get("models") or [],
+        "items": info.get("items") or [],
+        "count": len(info.get("models") or []),
     }
 
 
 def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
     aid = (body.get("adapter_id") or "").strip()
-    if aid not in ADAPTER_MAP:
-        return {"ok": False, "error": f"Unknown adapter: {aid}"}
 
     with _LOCK:
         cfg = _load_config()
+        spec = get_adapter_spec(aid, cfg)
+        if spec is None:
+            return {"ok": False, "error": f"Unknown adapter: {aid}"}
+
         existing = cfg.setdefault("adapters", {}).get(aid, {})
 
         if "binary_override" in body:
             existing["binary_override"] = str(body.get("binary_override") or "").strip()
         if "default_model" in body:
-            existing["default_model"] = str(body.get("default_model") or "").strip()
+            dm = str(body.get("default_model") or "").strip()
+            if dm.startswith("-"):
+                return {"ok": False, "error": "Invalid default_model: must not start with '-'"}
+            existing["default_model"] = dm
         if "extra_args" in body:
             raw_extra = str(body.get("extra_args") or "").strip()
             try:
@@ -1187,6 +2252,52 @@ def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
                 except ValueError as exc:
                     return {"ok": False, "error": f"Invalid command_template syntax: {exc}"}
             existing["command_template"] = tpl
+        if "protocol" in body and spec.get("kind") == "api":
+            existing["protocol"] = normalize_protocol(body.get("protocol"))
+        if "base_url" in body and spec.get("kind") == "api":
+            raw_url = str(body.get("base_url") or "").strip()
+            if raw_url:
+                try:
+                    existing["base_url"] = validate_base_url(raw_url)
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+            else:
+                existing["base_url"] = ""
+        if body.get("clear_api_key"):
+            existing.pop("api_key", None)
+            if isinstance(existing.get("env_overrides"), dict):
+                for k in spec.get("env_keys", []):
+                    existing["env_overrides"].pop(k, None)
+        elif "api_key" in body:
+            raw_key = str(body.get("api_key") or "").strip()
+            if raw_key == MASK_SENTINEL:
+                pass  # preserve existing stored secret
+            elif raw_key:
+                existing["api_key"] = raw_key
+            else:
+                existing.pop("api_key", None)
+        if "system_prompt" in body:
+            existing["system_prompt"] = str(body.get("system_prompt") or "").strip()
+        if "extra_headers" in body:
+            existing["extra_headers"] = _parse_headers_input(body.get("extra_headers"), existing.get("extra_headers"))
+        if "max_tokens" in body:
+            raw_mt = body.get("max_tokens")
+            if raw_mt in (None, ""):
+                existing.pop("max_tokens", None)
+            else:
+                try:
+                    existing["max_tokens"] = max(64, min(262144, int(raw_mt)))
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "max_tokens must be an integer"}
+        if "temperature" in body:
+            raw_temp = body.get("temperature")
+            if raw_temp in (None, ""):
+                existing.pop("temperature", None)
+            else:
+                try:
+                    existing["temperature"] = max(0.0, min(2.0, float(raw_temp)))
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "temperature must be a number (0–2)"}
         if "env_overrides" in body and isinstance(body["env_overrides"], dict):
             prev_env = existing.get("env_overrides") or {}
             merged: dict[str, str] = {}
@@ -1195,42 +2306,177 @@ def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
                 if not k_clean:
                     continue
                 v_str = str(v or "")
-                if v_str == MASK_SENTINEL and k_clean in prev_env:
+                if k_clean in prev_env and (v_str == MASK_SENTINEL or v_str == _mask_url_creds(str(prev_env[k_clean]))):
                     merged[k_clean] = prev_env[k_clean]
                 elif v_str:
                     merged[k_clean] = v_str
             existing["env_overrides"] = merged
 
+        # Allow updating label/provider/base_url on user custom adapters
+        if spec.get("custom"):
+            for cspec in (cfg.get("custom_adapters") or []):
+                if isinstance(cspec, dict) and str(cspec.get("id") or "").strip() == aid:
+                    if body.get("label"):
+                        cspec["label"] = str(body["label"]).strip()[:80]
+                    if body.get("provider"):
+                        cspec["provider"] = str(body["provider"]).strip()[:60]
+                    if "protocol" in body and spec.get("kind") == "api":
+                        cspec["protocol"] = existing.get("protocol") or cspec.get("protocol", "openai")
+                    if "base_url" in body and spec.get("kind") == "api" and existing.get("base_url"):
+                        cspec["base_url"] = existing["base_url"]
+                        cspec["short_desc"] = f"{str(cspec.get('protocol', 'openai')).upper()} API · {existing['base_url']}"
+                    if "default_model" in body:
+                        cspec["default_model"] = existing.get("default_model", "")
+                    break
+
         cfg["adapters"][aid] = existing
         if body.get("set_as_default"):
             cfg["default_adapter"] = aid
         _save_config(cfg)
+        default_adapter_out = cfg.get("default_adapter", "")
 
-    return {"ok": True, "adapter_id": aid, "default_adapter": cfg.get("default_adapter", "")}
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.pop(aid, None)
+    if aid == "agy_local":
+        _AGY_POOL.shutdown()
+
+    return {"ok": True, "adapter_id": aid, "default_adapter": default_adapter_out}
 
 
 def test_environment(body: dict[str, Any]) -> dict[str, Any]:
     """
     Paperclip-style `testEnvironment()` preflight + optional live Hello Probe.
-    Checks: binary -> cwd -> auth -> live prompt ("Reply with exactly: PONG").
+    Supports both local CLI adapters and direct HTTP AI API providers.
     """
     aid = (body.get("adapter_id") or "").strip()
-    if aid not in ADAPTER_MAP:
-        return {"ok": False, "error": f"Unknown adapter: {aid}"}
-
-    spec = ADAPTER_MAP[aid]
     run_probe = bool(body.get("run_probe", True))
     model = (body.get("model") or "").strip()
-    timeout_seconds = max(10, min(180, int(body.get("timeout_seconds") or 45)))
+    timeout_seconds = max(10, min(180, _safe_int(body.get("timeout_seconds"), 45)))
 
     with _LOCK:
         cfg = _load_config()
+        spec = get_adapter_spec(aid, cfg)
+        if spec is None:
+            return {"ok": False, "error": f"Unknown adapter: {aid}"}
         acfg = cfg.get("adapters", {}).get(aid, {})
 
     env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
     checks: list[dict[str, Any]] = []
 
-    # 1. Binary check
+    if spec.get("kind") == "api":
+        proto, base_url, api_key, key_source = _resolve_api_credentials(spec, acfg, env)
+        try:
+            clean_url = validate_base_url(base_url)
+            checks.append({
+                "code": "endpoint_ok",
+                "level": "info",
+                "message": f"Endpoint ({proto.upper()}): {clean_url}",
+                "hint": "",
+            })
+        except ValueError as exc:
+            checks.append({
+                "code": "endpoint_invalid",
+                "level": "error",
+                "message": str(exc),
+                "hint": "Kiểm tra lại Base URL trong tab Connection & Auth.",
+            })
+            return _record_test_result(aid, "fail", checks, None)
+
+        if api_key:
+            src_label = "đã lưu trong Dashboard" if key_source == "config" else "từ biến môi trường host"
+            checks.append({
+                "code": "auth_ready",
+                "level": "info",
+                "message": f"API Key: sẵn sàng ({src_label})",
+                "hint": "",
+            })
+        elif key_source == "local":
+            checks.append({
+                "code": "auth_local",
+                "level": "info",
+                "message": "Local HTTP server — không yêu cầu API key",
+                "hint": "",
+            })
+        else:
+            checks.append({
+                "code": "auth_missing",
+                "level": "error",
+                "message": f"Chưa gắn API Key ({spec.get('primary_env_key') or 'API Key'}).",
+                "hint": "Mở tab Connection & Auth để dán API key rồi bấm Save.",
+            })
+            return _record_test_result(aid, "fail", checks, None)
+
+        chosen_model = model or str(acfg.get("default_model") or spec.get("default_model") or "").strip()
+        if chosen_model:
+            checks.append({
+                "code": "model_ok",
+                "level": "info",
+                "message": f"Model: {chosen_model}",
+                "hint": "",
+            })
+        else:
+            checks.append({
+                "code": "model_missing",
+                "level": "warn",
+                "message": "Chưa chọn Default Model.",
+                "hint": "Bấm Fetch Models hoặc nhập tên model trước khi gửi prompt.",
+            })
+
+        probe_run = None
+        if run_probe:
+            probe_run = execute_prompt({
+                "adapter_id": aid,
+                "prompt": "Reply with exactly one word: PONG",
+                "model": chosen_model,
+                "timeout_seconds": timeout_seconds,
+                "_probe_mode": True,
+            })
+            if probe_run.get("ok"):
+                reply_preview = (probe_run.get("reply") or "").strip().replace("\n", " ")[:120]
+                checks.append({
+                    "code": "hello_probe_ok",
+                    "level": "info",
+                    "message": f"Live Probe OK ({probe_run.get('duration_ms')}ms): {reply_preview or '(empty reply)'}",
+                    "hint": "",
+                })
+                overall_status = "pass"
+            else:
+                err_msg = probe_run.get("error") or "HTTP API probe failed"
+                checks.append({
+                    "code": "hello_probe_failed",
+                    "level": "error",
+                    "message": f"Live Probe failed: {err_msg}",
+                    "hint": "Kiểm tra lại API Key, Base URL và tên Model trong tab Connection & Auth.",
+                })
+                overall_status = "fail"
+        else:
+            # Preflight: attempt lightweight /models check
+            m_items, m_err = discover_http_models(
+                protocol=proto,
+                base_url=clean_url,
+                api_key=api_key,
+                extra_headers=acfg.get("extra_headers"),
+                timeout_seconds=8.0,
+            )
+            if m_items:
+                checks.append({
+                    "code": "models_ok",
+                    "level": "info",
+                    "message": f"Đã kết nối /models ({len(m_items)} model khả dụng)",
+                    "hint": "",
+                })
+                overall_status = "pass" if chosen_model else "warn"
+            else:
+                checks.append({
+                    "code": "models_warn",
+                    "level": "warn",
+                    "message": f"Không lấy được /models ({m_err or 'endpoint không hỗ trợ /models'})",
+                    "hint": "Một số proxy không bật /models; hãy bấm Run test để kiểm tra trực tiếp bằng PONG.",
+                })
+                overall_status = "warn"
+        return _record_test_result(aid, overall_status, checks, probe_run)
+
+    # 1. Binary check (Local CLI)
     binary_path = _resolve_binary(spec, acfg, env)
     if not binary_path:
         checks.append({
@@ -1259,7 +2505,7 @@ def test_environment(body: dict[str, Any]) -> dict[str, Any]:
         return _record_test_result(aid, "fail", checks, None)
 
     # 3. Auth check
-    auth_status, billing_type, auth_details = _check_auth(spec, env)
+    auth_status, billing_type, auth_details = _check_auth(spec, env, acfg=acfg)
     checks.append({
         "code": f"auth_{auth_status}",
         "level": "info" if auth_status == "ready" else "warn",
@@ -1371,6 +2617,7 @@ class _BoundedStreamCapture:
     def __init__(self, *, max_bytes: int = MAX_STDOUT_CAPTURE_BYTES, keep_head_lines: int = 16) -> None:
         self.max_bytes = max(1024, int(max_bytes))
         self.keep_head_lines = max(0, int(keep_head_lines))
+        self._lock = threading.Lock()
         self._head: list[str] = []
         self._tail: collections.deque[str] = collections.deque()
         self._tail_bytes = 0
@@ -1378,25 +2625,28 @@ class _BoundedStreamCapture:
         self.truncated = False
 
     def append(self, line: str) -> None:
-        self.line_count += 1
-        if len(self._head) < self.keep_head_lines:
-            self._head.append(line)
-            return
-        b = len(line.encode("utf-8", errors="replace"))
-        self._tail.append(line)
-        self._tail_bytes += b
-        while self._tail and self._tail_bytes > self.max_bytes and len(self._tail) > 1:
-            dropped = self._tail.popleft()
-            self._tail_bytes -= len(dropped.encode("utf-8", errors="replace"))
-            self.truncated = True
+        with self._lock:
+            self.line_count += 1
+            if len(self._head) < self.keep_head_lines:
+                self._head.append(line)
+                return
+            b = len(line.encode("utf-8", errors="replace"))
+            self._tail.append(line)
+            self._tail_bytes += b
+            while self._tail and self._tail_bytes > self.max_bytes and len(self._tail) > 1:
+                dropped = self._tail.popleft()
+                self._tail_bytes -= len(dropped.encode("utf-8", errors="replace"))
+                self.truncated = True
 
     def getvalue(self) -> str:
-        if not self._tail:
-            return "".join(self._head)
-        return "".join(self._head) + "".join(self._tail)
+        with self._lock:
+            if not self._tail:
+                return "".join(self._head)
+            return "".join(self._head) + "".join(self._tail)
 
     def __bool__(self) -> bool:
-        return self.line_count > 0
+        with self._lock:
+            return self.line_count > 0
 
 
 def _resolve_default_max_wall_seconds() -> float | None:
@@ -1426,11 +2676,19 @@ def _compute_timeout_bounds(
     as the inactivity/stall timeout and allow actively working sessions to run up to
     DEFAULT_MAX_WALL_SECONDS (8 hours, configurable via SF_CLI_MAX_WALL_SECONDS, 0=unlimited).
     """
-    idle = max(0.05, float(timeout_seconds))
+    try:
+        idle = max(0.05, float(timeout_seconds))
+    except (TypeError, ValueError):
+        idle = 90.0
     if max_wall_seconds is not None:
-        if float(max_wall_seconds) <= 0:
-            return idle, None
-        return idle, max(idle, min(float(MAX_WALL_SECONDS), float(max_wall_seconds)))
+        try:
+            mw = float(max_wall_seconds)
+        except (TypeError, ValueError):
+            mw = None
+        if mw is not None:
+            if mw <= 0:
+                return idle, None
+            return idle, max(idle, min(float(MAX_WALL_SECONDS), mw))
     if probe_mode or idle <= 60.0:
         return idle, idle
     default_wall = _resolve_default_max_wall_seconds()
@@ -1510,12 +2768,13 @@ _AGY_PERSISTENT_IDLE_TTL = 300.0
 
 
 class _WarmAgyWorker:
-    def __init__(self, key: tuple[str, str, str, bool], cmd: list[str], cwd: str, env: dict[str, str]) -> None:
+    def __init__(self, key: tuple[str, str, str, str], cmd: list[str], cwd: str, env: dict[str, str]) -> None:
         self.key = key
         self.cmd = cmd
         self.cwd = cwd
         self.env = env
         self.lock = threading.Lock()
+        self._stderr_lock = threading.Lock()
         self.last_used = time.monotonic()
         self.session_id = ""
         self.stderr_buf: collections.deque[tuple[int, str]] = collections.deque(maxlen=400)
@@ -1556,10 +2815,13 @@ class _WarmAgyWorker:
             return
         try:
             for line in self.proc.stderr:
-                self.stderr_seq += 1
-                self.stderr_buf.append((self.stderr_seq, line))
-                if not _is_startup_stderr_noise(line):
-                    self.stderr_last_activity = time.monotonic()
+                now_t = time.monotonic()
+                is_noise = _is_startup_stderr_noise(line)
+                with self._stderr_lock:
+                    self.stderr_seq += 1
+                    self.stderr_buf.append((self.stderr_seq, line))
+                    if not is_noise:
+                        self.stderr_last_activity = now_t
         except Exception:
             pass
 
@@ -1567,14 +2829,28 @@ class _WarmAgyWorker:
         return self.proc.poll() is None and self.proc.stdin is not None and self.proc.stdout is not None
 
     def close(self) -> None:
-        for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            if s is not None:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-        if self.proc.poll() is None:
-            _terminate_proc_group(self.proc, grace_seconds=1.5)
+        if self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+        _terminate_proc_group(self.proc, grace_seconds=1.5)
+        for t in (self._stdout_thread, self._stderr_thread):
+            try:
+                if t.is_alive():
+                    t.join(timeout=1.0)
+            except Exception:
+                pass
+        if self.proc.stdout is not None and not self._stdout_thread.is_alive():
+            try:
+                self.proc.stdout.close()
+            except Exception:
+                pass
+        if self.proc.stderr is not None and not self._stderr_thread.is_alive():
+            try:
+                self.proc.stderr.close()
+            except Exception:
+                pass
 
 
 class PersistentAgySessionPool:
@@ -1585,17 +2861,43 @@ class PersistentAgySessionPool:
         self._workers: dict[tuple[str, str, str, str], _WarmAgyWorker] = {}
         self._max_workers = max_workers
         self._idle_ttl = idle_ttl
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: threading.Thread | None = None
 
-    def _evict_locked(self) -> None:
+    def _ensure_reaper_started(self) -> None:
+        if self._reaper_thread is not None and self._reaper_thread.is_alive():
+            return
+        self._reaper_stop.clear()
+
+        def _reaper_loop() -> None:
+            interval = max(15.0, min(60.0, self._idle_ttl / 2.0))
+            while not self._reaper_stop.wait(interval):
+                with self._lock:
+                    if not self._workers:
+                        continue
+                    evicted = self._evict_locked()
+                for w in evicted:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_reaper_loop, daemon=True, name="AgyPoolIdleReaper")
+        t.start()
+        self._reaper_thread = t
+
+    def _evict_locked(self) -> list[_WarmAgyWorker]:
         now = time.monotonic()
+        evicted: list[_WarmAgyWorker] = []
         dead_keys = [
             k for k, w in self._workers.items()
-            if (not w.is_alive()) or ((now - w.last_used) > self._idle_ttl and not w.lock.locked())
+            if (not w.is_alive() and not w.lock.locked())
+            or ((now - w.last_used) > self._idle_ttl and not w.lock.locked())
         ]
         for k in dead_keys:
             w = self._workers.pop(k, None)
             if w is not None:
-                w.close()
+                evicted.append(w)
         while len(self._workers) >= self._max_workers:
             idle_candidates = [(w.last_used, k) for k, w in self._workers.items() if not w.lock.locked()]
             if not idle_candidates:
@@ -1604,7 +2906,8 @@ class PersistentAgySessionPool:
             _, oldest_k = idle_candidates[0]
             w = self._workers.pop(oldest_k, None)
             if w is not None:
-                w.close()
+                evicted.append(w)
+        return evicted
 
     def build_persistent_cmd(
         self,
@@ -1618,15 +2921,21 @@ class PersistentAgySessionPool:
     ) -> list[str]:
         cfg = adapter_cfg or {}
         extra_raw = (cfg.get("extra_args") or "").strip()
-        extra_args = shlex.split(extra_raw) if extra_raw else []
+        try:
+            extra_args = shlex.split(extra_raw) if extra_raw else []
+        except ValueError:
+            extra_args = []
+        clean_model = str(model or "").strip()
+        if clean_model.startswith("-"):
+            raise ValueError("Invalid model name: must not start with '-'")
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly)
         has_mode_flag = any(a == "--mode" or a.startswith("--mode=") for a in extra_args)
         has_skip_perm = "--dangerously-skip-permissions" in extra_args
         has_disable_slash = "--disable-slash-commands" in extra_args
         cmd = [binary_path, "--input-format", "stream-json", "--output-format", "stream-json"]
         session_id = _sanitize_cli_session_id(session_id)
-        if model:
-            cmd += ["--model", model]
+        if clean_model:
+            cmd += ["--model", clean_model]
         if session_id:
             cmd += ["--conversation", session_id]
         if eff_mode == "review":
@@ -1669,235 +2978,278 @@ class PersistentAgySessionPool:
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly) or "auto"
         session_id = _sanitize_cli_session_id(session_id)
         key = (conv_key, cwd, model, eff_mode)
+        to_close: list[_WarmAgyWorker] = []
+        worker: _WarmAgyWorker | None = None
+        busy_fallback = False
+
         with self._lock:
-            self._evict_locked()
+            to_close.extend(self._evict_locked())
             worker = self._workers.get(key)
-            # If caller requested a different explicit session_id than the warm worker holds, recycle it
+            # If caller requested a different explicit session_id than the warm worker holds, recycle it ONLY if idle
             if worker is not None and session_id and worker.session_id and worker.session_id != session_id:
-                self._workers.pop(key, None)
-                worker.close()
-                worker = None
-            if worker is None or not worker.is_alive():
-                cmd = self.build_persistent_cmd(
-                    binary_path,
-                    model=model,
-                    session_id=session_id,
-                    readonly=readonly,
-                    execution_mode=eff_mode,
-                    adapter_cfg=adapter_cfg,
-                )
+                if worker.lock.locked():
+                    busy_fallback = True
+                    worker = None
+                else:
+                    self._workers.pop(key, None)
+                    to_close.append(worker)
+                    worker = None
+            if not busy_fallback and (worker is None or not worker.is_alive()):
+                if worker is not None and not worker.lock.locked():
+                    self._workers.pop(key, None)
+                    to_close.append(worker)
+                    worker = None
+                elif worker is not None:
+                    busy_fallback = True
+                    worker = None
+            if not busy_fallback and worker is None:
                 try:
+                    cmd = self.build_persistent_cmd(
+                        binary_path,
+                        model=model,
+                        session_id=session_id,
+                        readonly=readonly,
+                        execution_mode=eff_mode,
+                        adapter_cfg=adapter_cfg,
+                    )
                     worker = _WarmAgyWorker(key, cmd, cwd, env)
+                    self._workers[key] = worker
+                    self._ensure_reaper_started()
                 except Exception:
-                    return None
-                self._workers[key] = worker
+                    worker = None
+
+        for stale_w in to_close:
+            stale_w.close()
+
+        if busy_fallback or worker is None:
+            return None
 
         if not worker.lock.acquire(blocking=False):
             return None
 
-        started = time.monotonic()
-        idle_timeout, max_wall = _compute_timeout_bounds(
-            timeout_seconds, probe_mode=False, max_wall_seconds=max_wall_seconds
-        )
-        last_activity = started
-        saw_output = False
-        timeout_reason = ""
-        last_liveness_probe = started
-        last_pg_cpu: float | None = None
-        child_io_grace_start: float | None = None
-        last_heartbeat_emit = 0.0
-        stdout_capture = _BoundedStreamCapture(max_bytes=MAX_STDOUT_CAPTURE_BYTES, keep_head_lines=16)
-        stderr_start_seq = worker.stderr_seq
-        timed_out = False
-        cancelled = False
-        saw_result = False
-        last_stage = ""
-        broken_pipe = False
-
+        should_evict = False
         try:
-            assert worker.proc.stdin is not None and worker.proc.stdout is not None
-            frame = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
-            worker.proc.stdin.write(frame)
-            worker.proc.stdin.flush()
+            if not worker.is_alive():
+                should_evict = True
+                return None
 
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancelled = True
-                    break
-                now_m = time.monotonic()
-                if worker.stderr_last_activity > last_activity:
-                    last_activity = worker.stderr_last_activity
-                    saw_output = True
-                idle_elapsed = now_m - last_activity
-                wall_elapsed = now_m - started
+            started = time.monotonic()
+            idle_timeout, max_wall = _compute_timeout_bounds(
+                timeout_seconds, probe_mode=False, max_wall_seconds=max_wall_seconds
+            )
+            last_activity = started
+            saw_output = False
+            timeout_reason = ""
+            last_liveness_probe = started
+            last_pg_cpu: float | None = None
+            child_io_grace_start: float | None = None
+            last_heartbeat_emit = 0.0
+            stdout_capture = _BoundedStreamCapture(max_bytes=MAX_STDOUT_CAPTURE_BYTES, keep_head_lines=16)
+            with worker._stderr_lock:
+                stderr_start_seq = worker.stderr_seq
+            timed_out = False
+            cancelled = False
+            saw_result = False
+            last_stage = ""
+            broken_pipe = False
 
-                if max_wall is not None and wall_elapsed >= max_wall:
-                    timed_out = True
-                    timeout_reason = "wall"
-                    break
+            try:
+                assert worker.proc.stdin is not None and worker.proc.stdout is not None
+                frame = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                worker.proc.stdin.write(frame)
+                worker.proc.stdin.flush()
 
-                effective_idle_limit = idle_timeout
-                liveness_check_after = min(idle_timeout * 0.5, 30.0)
-                liveness_interval = min(15.0, max(0.2, idle_timeout * 0.25))
-                if (max_wall is None or max_wall > idle_timeout) and idle_elapsed >= liveness_check_after:
-                    if (now_m - last_liveness_probe) >= liveness_interval:
-                        pg = _probe_process_group_liveness(worker.proc.pid)
-                        last_liveness_probe = now_m
-                        if pg is not None:
-                            proc_count, total_cpu = pg
-                            if last_pg_cpu is not None and (total_cpu - last_pg_cpu) >= 0.05:
-                                last_activity = now_m
-                                idle_elapsed = 0.0
-                                saw_output = True
-                                child_io_grace_start = None
-                                if on_progress is not None and (now_m - last_heartbeat_emit) >= 30.0 and wall_elapsed >= 30.0:
-                                    last_heartbeat_emit = now_m
-                                    try:
-                                        on_progress({"stage": "Đang chạy tác vụ nền (tiến trình CLI vẫn đang hoạt động)...", "step": False})
-                                    except Exception:
-                                        pass
-                            elif proc_count > 1:
-                                if child_io_grace_start is None:
-                                    child_io_grace_start = now_m
-                                if (now_m - child_io_grace_start) < idle_timeout:
-                                    effective_idle_limit = idle_timeout * 2.0
-                            else:
-                                child_io_grace_start = None
-                            last_pg_cpu = total_cpu
-                    elif child_io_grace_start is not None and (now_m - child_io_grace_start) < idle_timeout:
-                        effective_idle_limit = idle_timeout * 2.0
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    now_m = time.monotonic()
+                    with worker._stderr_lock:
+                        err_act = worker.stderr_last_activity
+                    if err_act > last_activity:
+                        last_activity = err_act
+                        saw_output = True
+                    idle_elapsed = now_m - last_activity
+                    wall_elapsed = now_m - started
 
-                idle_rem = (last_activity + effective_idle_limit) - now_m
-                wall_rem = ((started + max_wall) - now_m) if max_wall is not None else idle_rem
-                remaining = min(idle_rem, wall_rem)
-                if remaining <= 0:
-                    timed_out = True
-                    if max_wall is not None and wall_rem <= 0 and idle_rem > 0:
+                    if max_wall is not None and wall_elapsed >= max_wall:
+                        timed_out = True
                         timeout_reason = "wall"
-                    elif saw_output and (max_wall is None or max_wall > idle_timeout):
-                        timeout_reason = "idle"
-                    else:
-                        timeout_reason = "silent"
-                    break
-                try:
-                    line = worker.stdout_queue.get(timeout=min(0.08, remaining))
-                except queue.Empty:
-                    if worker.proc.poll() is not None and worker.stdout_queue.empty():
+                        break
+
+                    effective_idle_limit = idle_timeout
+                    liveness_check_after = min(idle_timeout * 0.5, 30.0)
+                    liveness_interval = min(15.0, max(0.2, idle_timeout * 0.25))
+                    if (max_wall is None or max_wall > idle_timeout) and idle_elapsed >= liveness_check_after:
+                        if (now_m - last_liveness_probe) >= liveness_interval:
+                            pg = _probe_process_group_liveness(worker.proc.pid)
+                            last_liveness_probe = now_m
+                            if pg is not None:
+                                proc_count, total_cpu = pg
+                                if last_pg_cpu is not None and (total_cpu - last_pg_cpu) >= 0.05:
+                                    last_activity = now_m
+                                    idle_elapsed = 0.0
+                                    saw_output = True
+                                    child_io_grace_start = None
+                                    if on_progress is not None and (now_m - last_heartbeat_emit) >= 30.0 and wall_elapsed >= 30.0:
+                                        last_heartbeat_emit = now_m
+                                        try:
+                                            on_progress({"stage": "Đang chạy tác vụ nền (tiến trình CLI vẫn đang hoạt động)...", "step": False})
+                                        except Exception:
+                                            pass
+                                elif proc_count > 1:
+                                    if child_io_grace_start is None:
+                                        child_io_grace_start = now_m
+                                    if (now_m - child_io_grace_start) < idle_timeout:
+                                        effective_idle_limit = idle_timeout * 2.0
+                                else:
+                                    child_io_grace_start = None
+                                last_pg_cpu = total_cpu
+                        elif child_io_grace_start is not None and (now_m - child_io_grace_start) < idle_timeout:
+                            effective_idle_limit = idle_timeout * 2.0
+
+                    idle_rem = (last_activity + effective_idle_limit) - now_m
+                    wall_rem = ((started + max_wall) - now_m) if max_wall is not None else idle_rem
+                    remaining = min(idle_rem, wall_rem)
+                    if remaining <= 0:
+                        timed_out = True
+                        if max_wall is not None and wall_rem <= 0 and idle_rem > 0:
+                            timeout_reason = "wall"
+                        elif saw_output and (max_wall is None or max_wall > idle_timeout):
+                            timeout_reason = "idle"
+                        else:
+                            timeout_reason = "silent"
+                        break
+                    try:
+                        line = worker.stdout_queue.get(timeout=min(0.08, remaining))
+                    except queue.Empty:
+                        if worker.proc.poll() is not None and worker.stdout_queue.empty():
+                            broken_pipe = True
+                            break
+                        continue
+                    if line is None:
                         broken_pipe = True
                         break
-                    continue
-                if line is None:
-                    broken_pipe = True
-                    break
-                stdout_capture.append(line)
-                if line.strip():
-                    last_activity = time.monotonic()
-                    saw_output = True
-                    child_io_grace_start = None
-                if on_progress is not None:
-                    prog = _extract_progress_event("agy_local", line)
-                    if prog:
-                        stage_val = str(prog.get("stage") or "")
-                        has_rich = bool(
-                            prog.get("text_delta")
-                            or prog.get("thought_delta")
-                            or prog.get("tool_event")
-                            or prog.get("step")
-                            or prog.get("preview")
-                        )
-                        if has_rich or stage_val != last_stage:
-                            last_stage = stage_val
-                            try:
-                                on_progress(prog)
-                            except Exception:
-                                pass
-                # Detect end-of-turn `{"event": "result", ...}` frame
-                stripped = line.strip()
-                if stripped.startswith("{"):
-                    try:
-                        ev = json.loads(stripped)
-                        if isinstance(ev, dict) and str(ev.get("event") or "").lower() == "result":
-                            saw_result = True
-                            break
-                    except json.JSONDecodeError:
-                        pass
-        except (BrokenPipeError, OSError):
-            broken_pipe = True
+                    stdout_capture.append(line)
+                    if line.strip():
+                        last_activity = time.monotonic()
+                        saw_output = True
+                        child_io_grace_start = None
+                    if on_progress is not None:
+                        prog = _extract_progress_event("agy_local", line)
+                        if prog:
+                            stage_val = str(prog.get("stage") or "")
+                            has_rich = bool(
+                                prog.get("text_delta")
+                                or prog.get("thought_delta")
+                                or prog.get("tool_event")
+                                or prog.get("step")
+                                or prog.get("preview")
+                            )
+                            if has_rich or stage_val != last_stage:
+                                last_stage = stage_val
+                                try:
+                                    on_progress(prog)
+                                except Exception:
+                                    pass
+                    # Detect end-of-turn `{"event": "result", ...}` frame
+                    stripped = line.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            ev = json.loads(stripped)
+                            if isinstance(ev, dict) and str(ev.get("event") or "").lower() == "result":
+                                saw_result = True
+                                break
+                        except json.JSONDecodeError:
+                            pass
+            except (BrokenPipeError, OSError):
+                broken_pipe = True
+
+            if cancelled or timed_out or broken_pipe or not saw_result:
+                should_evict = True
+
+            if broken_pipe and not stdout_capture and not cancelled and not timed_out:
+                # Startup/protocol failure before emitting anything -> cleanly fall back to one-shot `agy -p`
+                return None
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            stdout_text = stdout_capture.getvalue()
+            with worker._stderr_lock:
+                stderr_text = "".join(ln for sq, ln in worker.stderr_buf if sq > stderr_start_seq)
+            parsed = parse_cli_output("agy_local", stdout_text, stderr_text)
+            if parsed.get("session_id") and not parsed.get("error"):
+                worker.session_id = parsed["session_id"]
+
+            ok = (not timed_out) and (not cancelled) and saw_result and not parsed.get("error")
+            if parsed.get("error"):
+                # Evict errored warm worker (e.g., stale `--conversation` not found) so it is never reused
+                should_evict = True
+
+            err_msg = ""
+            if cancelled:
+                err_msg = "Đã dừng theo yêu cầu người dùng"
+            elif timed_out:
+                err_msg = _format_timeout_error(timeout_reason, idle_timeout, max_wall, duration_ms / 1000.0)
+            elif parsed.get("error"):
+                err_msg = str(parsed["error"])[:600]
+            elif not saw_result:
+                err_msg = (stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "Warm session disconnected before result")[:600]
+
+            run_res = {
+                "id": f"run-{int(time.time() * 1000)}",
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "adapter_id": "agy_local",
+                "adapter_label": ADAPTER_MAP["agy_local"]["label"],
+                "is_probe": False,
+                "persistent_session": True,
+                "ok": ok,
+                "exit_code": 0 if ok else (-15 if (cancelled or timed_out) else 1),
+                "timed_out": timed_out,
+                "cancelled": cancelled,
+                "duration_ms": duration_ms,
+                "model": parsed.get("model_used") or model or "(default)",
+                "cwd": cwd,
+                "prompt": prompt[:500],
+                "reply": (parsed.get("reply") or "")[:MAX_OUTPUT_CHARS],
+                "session_id": parsed.get("session_id") or worker.session_id or session_id,
+                "usage": parsed.get("usage") or {},
+                "parsed_format": parsed.get("parsed_format", "stream-json"),
+                "command_preview": format_command_preview(worker.cmd),
+                "error": err_msg,
+                "raw_stdout": _truncate_head_tail(stdout_text, 20_000),
+                "raw_stderr": _truncate_head_tail(stderr_text, 20_000),
+            }
+            if parsed.get("permission_denied"):
+                run_res["permission_denied"] = parsed["permission_denied"]
+                if not ok:
+                    run_res["error_kind"] = "permission_denied"
+            return run_res
         finally:
             worker.last_used = time.monotonic()
-            if cancelled or timed_out or broken_pipe or not saw_result:
+            if should_evict:
                 with self._lock:
                     if self._workers.get(key) is worker:
                         self._workers.pop(key, None)
                 worker.close()
             worker.lock.release()
 
-        if broken_pipe and not stdout_capture and not cancelled and not timed_out:
-            # Startup/protocol failure before emitting anything -> cleanly fall back to one-shot `agy -p`
-            return None
-
-        duration_ms = int((time.monotonic() - started) * 1000)
-        stdout_text = stdout_capture.getvalue()
-        stderr_text = "".join(ln for sq, ln in list(worker.stderr_buf) if sq > stderr_start_seq)
-        parsed = parse_cli_output("agy_local", stdout_text, stderr_text)
-        if parsed.get("session_id") and not parsed.get("error"):
-            worker.session_id = parsed["session_id"]
-
-        ok = (not timed_out) and (not cancelled) and saw_result and not parsed.get("error")
-        if parsed.get("error"):
-            # Evict errored warm worker (e.g., stale `--conversation` not found) so it is never reused
-            with self._lock:
-                if self._workers.get(key) is worker:
-                    self._workers.pop(key, None)
-            worker.close()
-        err_msg = ""
-        if cancelled:
-            err_msg = "Đã dừng theo yêu cầu người dùng"
-        elif timed_out:
-            err_msg = _format_timeout_error(timeout_reason, idle_timeout, max_wall, duration_ms / 1000.0)
-        elif parsed.get("error"):
-            err_msg = str(parsed["error"])[:260]
-        elif not saw_result:
-            err_msg = (stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "Warm session disconnected before result")[:260]
-
-        return {
-            "id": f"run-{int(time.time() * 1000)}",
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "adapter_id": "agy_local",
-            "adapter_label": ADAPTER_MAP["agy_local"]["label"],
-            "is_probe": False,
-            "persistent_session": True,
-            "ok": ok,
-            "exit_code": 0 if ok else (-15 if (cancelled or timed_out) else 1),
-            "timed_out": timed_out,
-            "cancelled": cancelled,
-            "duration_ms": duration_ms,
-            "model": parsed.get("model_used") or model or "(default)",
-            "cwd": cwd,
-            "prompt": prompt[:500],
-            "reply": (parsed.get("reply") or "")[:MAX_OUTPUT_CHARS],
-            "session_id": parsed.get("session_id") or session_id,
-            "usage": parsed.get("usage") or {},
-            "parsed_format": parsed.get("parsed_format", "stream-json"),
-            "command_preview": format_command_preview(worker.cmd),
-            "error": err_msg,
-            "raw_stdout": _truncate_head_tail(stdout_text, 20_000),
-            "raw_stderr": _truncate_head_tail(stderr_text, 20_000),
-        }
-
     def close_conversation(self, conv_key: str) -> None:
+        to_close: list[_WarmAgyWorker] = []
         with self._lock:
-            to_close = [k for k in self._workers if k[0] == conv_key]
-            for k in to_close:
+            keys = [k for k in self._workers if k[0] == conv_key]
+            for k in keys:
                 w = self._workers.pop(k, None)
                 if w is not None:
-                    w.close()
+                    to_close.append(w)
+        for w in to_close:
+            w.close()
 
     def shutdown(self) -> None:
         with self._lock:
-            for w in list(self._workers.values()):
-                w.close()
+            to_close = list(self._workers.values())
             self._workers.clear()
+        for w in to_close:
+            w.close()
 
 
 _AGY_POOL = PersistentAgySessionPool()
@@ -1910,8 +3262,8 @@ def shutdown_persistent_sessions() -> None:
 def compact_agy_conversation(session_id: str) -> dict[str, Any]:
     """Run `agy conversations compact` for a saved native Antigravity session."""
     sid = _sanitize_cli_session_id(session_id)
-    if not sid:
-        return {"ok": False, "error": "Không có native Antigravity conversation ID để compact"}
+    if not sid or sid.startswith("-"):
+        return {"ok": False, "error": "Không có native Antigravity conversation ID hợp lệ để compact"}
     with _LOCK:
         cfg = _load_config()
         acfg = cfg.get("adapters", {}).get("agy_local", {})
@@ -1946,11 +3298,11 @@ def _terminate_proc_group(proc: subprocess.Popen[Any], grace_seconds: float = 3.
             proc.terminate()
     except OSError:
         pass
-    deadline = time.monotonic() + max(0.2, grace_seconds)
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.05)
+    try:
+        proc.wait(timeout=max(0.2, grace_seconds))
+        return
+    except subprocess.TimeoutExpired:
+        pass
     try:
         if pgid and pgid > 0:
             os.killpg(pgid, signal.SIGKILL)
@@ -2007,25 +3359,77 @@ def _execute_prompt_core(
 ) -> dict[str, Any]:
     aid = (body.get("adapter_id") or "").strip()
     prompt = (body.get("prompt") or "").strip()
-    if aid not in ADAPTER_MAP:
-        return {"ok": False, "error": f"Unknown adapter: {aid}"}
     if not prompt:
         return {"ok": False, "error": "Prompt is required"}
 
-    spec = ADAPTER_MAP[aid]
+    with _LOCK:
+        cfg = _load_config()
+        spec = get_adapter_spec(aid, cfg)
+        if spec is None:
+            return {"ok": False, "error": f"Unknown adapter: {aid}"}
+        acfg = cfg.get("adapters", {}).get(aid, {})
+
     probe_mode = bool(body.get("_probe_mode", False))
     readonly_mode = bool(body.get("readonly", False))
     raw_exec_mode = str(body.get("execution_mode") or "").strip()
     eff_exec_mode = normalize_execution_mode(raw_exec_mode, readonly=readonly_mode, probe_mode=probe_mode)
 
-    with _LOCK:
-        cfg = _load_config()
-        acfg = cfg.get("adapters", {}).get(aid, {})
-
     try:
         cwd_path = _validate_cwd(body.get("cwd"))
     except ValueError as exc:
         return {"ok": False, "adapter_id": aid, "error": str(exc)}
+
+    # ── Direct HTTP AI API Provider Execution Path ──
+    if spec.get("kind") == "api":
+        env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
+        proto, base_url, api_key, _ = _resolve_api_credentials(spec, acfg, env)
+        chosen_model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
+        default_timeout = _safe_int(acfg.get("timeout_seconds"), 90)
+        req_timeout = _safe_float(body.get("timeout_seconds"), float(default_timeout))
+        if req_timeout is None:
+            req_timeout = float(default_timeout)
+        timeout_seconds = max(float(MIN_TIMEOUT_SECONDS), min(float(MAX_TIMEOUT_SECONDS), req_timeout))
+
+        http_res = execute_http_prompt(
+            protocol=proto,
+            base_url=base_url,
+            api_key=api_key,
+            model=chosen_model,
+            prompt=prompt,
+            system_prompt=str(body.get("system_prompt") or acfg.get("system_prompt") or "").strip(),
+            temperature=acfg.get("temperature"),
+            max_tokens=acfg.get("max_tokens"),
+            extra_headers=acfg.get("extra_headers"),
+            timeout_seconds=timeout_seconds,
+            stream=not probe_mode,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        run_record = {
+            "id": f"run-{int(time.time() * 1000)}",
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "adapter_id": aid,
+            "adapter_label": spec["label"],
+            "is_probe": probe_mode,
+            "ok": bool(http_res.get("ok")),
+            "exit_code": int(http_res.get("exit_code", 1)),
+            "timed_out": bool(http_res.get("timed_out")),
+            "cancelled": bool(http_res.get("cancelled")),
+            "duration_ms": int(http_res.get("duration_ms") or 0),
+            "model": http_res.get("model") or chosen_model or "(default)",
+            "cwd": str(cwd_path),
+            "prompt": prompt[:500],
+            "reply": (http_res.get("reply") or "")[:MAX_OUTPUT_CHARS],
+            "session_id": "",
+            "usage": http_res.get("usage") or {},
+            "parsed_format": http_res.get("parsed_format", f"http-{proto}"),
+            "command_preview": http_res.get("command_preview", f"POST {base_url}"),
+            "error": http_res.get("error", ""),
+            "raw_stdout": _truncate_head_tail(http_res.get("raw_stdout") or "", 20_000),
+            "raw_stderr": _truncate_head_tail(http_res.get("raw_stderr") or "", 20_000),
+        }
+        _append_run(run_record)
+        return run_record
 
     project_slug = str(body.get("project_slug") or "").strip()
     if not project_slug:
@@ -2053,15 +3457,15 @@ def _execute_prompt_core(
             "error": f"CLI binary không tìm thấy trên máy ({', '.join(spec['binaries']) or 'custom'}).",
         }
 
-    model = (body.get("model") or acfg.get("default_model") or "").strip()
+    model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
     session_id = _sanitize_cli_session_id(body.get("session_id"))
     conv_key = str(body.get("conversation_id") or "").strip()
-    default_timeout = int(acfg.get("timeout_seconds") or 90)
-    raw_req_timeout = body.get("timeout_seconds")
-    req_timeout = float(raw_req_timeout) if raw_req_timeout is not None and str(raw_req_timeout).strip() != "" else float(default_timeout)
+    default_timeout = _safe_int(acfg.get("timeout_seconds"), 90)
+    req_timeout = _safe_float(body.get("timeout_seconds"), float(default_timeout))
+    if req_timeout is None:
+        req_timeout = float(default_timeout)
     timeout_seconds = max(float(MIN_TIMEOUT_SECONDS), min(float(MAX_TIMEOUT_SECONDS), req_timeout))
-    raw_max_wall = body.get("max_wall_seconds")
-    req_max_wall = float(raw_max_wall) if raw_max_wall is not None and str(raw_max_wall).strip() != "" else None
+    req_max_wall = _safe_float(body.get("max_wall_seconds"), None)
     idle_timeout, max_wall = _compute_timeout_bounds(
         timeout_seconds,
         probe_mode=probe_mode,
@@ -2257,9 +3661,12 @@ def _execute_prompt_core(
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         try:
-            if proc.stdout:
+            if proc.stdout and not t_out.is_alive():
                 proc.stdout.close()
-            if proc.stderr:
+        except Exception:
+            pass
+        try:
+            if proc.stderr and not t_err.is_alive():
                 proc.stderr.close()
         except Exception:
             pass
@@ -2279,7 +3686,8 @@ def _execute_prompt_core(
 
     # Parse the COMPLETE stdout/stderr before capping raw previews!
     parsed = parse_cli_output(aid, stdout_text, stderr_text)
-    ok = (not timed_out) and (not cancelled) and (exit_code == 0)
+    parsed_err = str(parsed.get("error") or "").strip()
+    ok = (not timed_out) and (not cancelled) and (exit_code == 0) and (not parsed_err)
 
     error_msg = ""
     if cancelled:
@@ -2287,15 +3695,16 @@ def _execute_prompt_core(
     elif timed_out:
         error_msg = _format_timeout_error(timeout_reason, idle_timeout, max_wall, duration_ms / 1000.0)
     elif exit_code != 0:
-        parsed_err = str(parsed.get("error") or "").strip()
-        if stderr_text.strip():
+        if parsed_err:
+            error_msg = parsed_err[:600]
+        elif stderr_text.strip():
             err_snippet = stderr_text.strip().splitlines()
-            error_msg = err_snippet[-1][:260]
-        elif parsed_err:
-            error_msg = parsed_err[:260]
+            error_msg = err_snippet[-1][:600]
         else:
             err_snippet = stdout_text.strip().splitlines()
-            error_msg = (err_snippet[-1] if err_snippet else f"Exited with code {exit_code}")[:260]
+            error_msg = (err_snippet[-1] if err_snippet else f"Exited with code {exit_code}")[:600]
+    elif parsed_err:
+        error_msg = parsed_err[:600]
 
     run_record = {
         "id": f"run-{int(time.time() * 1000)}",
@@ -2320,6 +3729,10 @@ def _execute_prompt_core(
         "raw_stdout": _truncate_head_tail(stdout_text, 20_000),
         "raw_stderr": _truncate_head_tail(stderr_text, 20_000),
     }
+    if parsed.get("permission_denied"):
+        run_record["permission_denied"] = parsed["permission_denied"]
+        if not ok:
+            run_record["error_kind"] = "permission_denied"
 
     _append_run(run_record)
     return run_record

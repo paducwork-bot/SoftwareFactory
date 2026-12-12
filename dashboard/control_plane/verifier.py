@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -85,9 +86,40 @@ def _build_verifier_env(worktree_path: Path, volume_root: Path) -> dict[str, str
         "UV_CACHE_DIR": str(sys_dir / "Caches" / "uv"),
         "PLAYWRIGHT_BROWSERS_PATH": str(sys_dir / "Caches" / "playwright"),
         "OLLAMA_MODELS": str(sys_dir / "Caches" / "ollama"),
+        "CARGO_HOME": str(sys_dir / "Environments" / "cargo"),
+        "RUSTUP_HOME": str(sys_dir / "Environments" / "rustup"),
+        "GOPATH": str(sys_dir / "Environments" / "go"),
+        "GOMODCACHE": str(sys_dir / "Caches" / "go-mod"),
+        "GOCACHE": str(sys_dir / "Caches" / "go-build"),
+        "BUN_INSTALL": str(sys_dir / "Environments" / "bun"),
         "SF_VERIFIER_CWD": str(worktree_path),
     }
     return env
+
+
+_SHELL_META_RE = re.compile(r"(?:;|&&|\|\||\||`|\$\(|>|<|\n|\r)")
+_SAFE_FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _coerce_safe_argv(cmd: list[str] | str | None) -> tuple[list[str] | None, str]:
+    """Convert a command to a safe argv list for `shell=False` execution, rejecting shell metacharacters."""
+    if not cmd:
+        return None, ""
+    if isinstance(cmd, str):
+        raw = cmd.strip()
+        if not raw:
+            return None, ""
+        if _SHELL_META_RE.search(raw):
+            return None, "Rejected unsafe shell metacharacters in verification command"
+        try:
+            argv = shlex.split(raw)
+        except ValueError as exc:
+            return None, f"Invalid command syntax: {exc}"
+        return (argv, "") if argv else (None, "Empty verification command")
+    if isinstance(cmd, (list, tuple)):
+        argv = [str(part) for part in cmd if part is not None and str(part) != ""]
+        return (argv, "") if argv else (None, "Empty verification command")
+    return None, f"Unsupported command type: {type(cmd).__name__}"
 
 
 def run_h1_test_command(
@@ -109,15 +141,24 @@ def run_h1_test_command(
         }
 
     env = _build_verifier_env(wt, Path(volume_root))
-    use_shell = isinstance(test_command, str)
-    cmd_str = test_command if isinstance(test_command, str) else " ".join(test_command)
+    argv, argv_err = _coerce_safe_argv(test_command)
+    cmd_str = test_command if isinstance(test_command, str) else " ".join(str(x) for x in test_command)
+    if not argv:
+        err_msg = argv_err or "No deterministic test_command declared for H1 verification"
+        return {
+            "passed": False,
+            "exit_code": 126 if argv_err else None,
+            "command_str": cmd_str,
+            "output_tail": err_msg,
+            "error_fingerprint": compute_error_fingerprint(f"unsafe_h1|{err_msg}"),
+        }
 
     try:
         res = subprocess.run(
-            test_command,
+            argv,
             cwd=str(wt),
             env=env,
-            shell=use_shell,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
@@ -194,28 +235,37 @@ def run_h2_security_and_lint(
     lint_exit: int | None = None
     lint_tail = ""
     if lint_command:
-        env = _build_verifier_env(wt, Path(volume_root))
-        try:
-            res = subprocess.run(
-                lint_command,
-                cwd=str(wt),
-                env=env,
-                shell=isinstance(lint_command, str),
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-            )
-            lint_exit = int(res.returncode)
-            lint_tail = redact_secrets(((res.stdout or "") + "\n" + (res.stderr or "")).strip()[-2000:])
-            if res.returncode != 0:
-                violations.append({
-                    "code": "h2_lint_failed",
-                    "path": "",
-                    "message": f"Lint/typecheck exited {res.returncode}: {lint_tail[:300]}",
-                })
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            lint_exit = 124
-            violations.append({"code": "h2_lint_error", "path": "", "message": str(exc)[:240]})
+        lint_argv, lint_err = _coerce_safe_argv(lint_command)
+        if not lint_argv:
+            lint_exit = 126
+            violations.append({
+                "code": "h2_unsafe_lint_command",
+                "path": "",
+                "message": lint_err or "Invalid lint command",
+            })
+        else:
+            env = _build_verifier_env(wt, Path(volume_root))
+            try:
+                res = subprocess.run(
+                    lint_argv,
+                    cwd=str(wt),
+                    env=env,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                )
+                lint_exit = int(res.returncode)
+                lint_tail = redact_secrets(((res.stdout or "") + "\n" + (res.stderr or "")).strip()[-2000:])
+                if res.returncode != 0:
+                    violations.append({
+                        "code": "h2_lint_failed",
+                        "path": "",
+                        "message": f"Lint/typecheck exited {res.returncode}: {lint_tail[:300]}",
+                    })
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                lint_exit = 124
+                violations.append({"code": "h2_lint_error", "path": "", "message": str(exc)[:240]})
 
     passed = len(violations) == 0
     return {
@@ -252,16 +302,15 @@ def verify_worktree(
         declared_test_paths=declared_test_paths,
         base_commit=base_commit,
     )
-    h2 = run_h2_security_and_lint(
-        worktree_path=wt,
-        changed_files=diff_manifest["changed_files"],
-        lint_command=lint_command,
-        volume_root=volume_root,
-        timeout_seconds=min(120, timeout_seconds),
-    )
-
-    # Always run H1 unless H3 already failed (do not execute untrusted tampered test files!)
+    # Check H3 BEFORE running any untrusted worktree lint_command or H1 test_command!
     if not h3["ok"]:
+        h2 = run_h2_security_and_lint(
+            worktree_path=wt,
+            changed_files=diff_manifest["changed_files"],
+            lint_command=None,
+            volume_root=volume_root,
+            timeout_seconds=min(120, timeout_seconds),
+        )
         h1 = {
             "passed": False,
             "exit_code": None,
@@ -270,9 +319,16 @@ def verify_worktree(
             "error_fingerprint": compute_error_fingerprint("h3_blocked_h1"),
         }
     else:
+        h2 = run_h2_security_and_lint(
+            worktree_path=wt,
+            changed_files=diff_manifest["changed_files"],
+            lint_command=lint_command,
+            volume_root=volume_root,
+            timeout_seconds=min(120, timeout_seconds),
+        )
         h1 = run_h1_test_command(
             cwd=wt,
-            test_command=test_command or "",
+            test_command=test_command or [],
             volume_root=volume_root,
             timeout_seconds=timeout_seconds,
         )
@@ -323,19 +379,22 @@ def _load_feature_spec_safe(project_dir: Path, feature_id: str | None) -> dict[s
         return {}
 
 
-def _infer_default_test_command(project_dir: Path, spec: dict[str, Any]) -> list[str] | str:
-    """Infer deterministic H1 command from feature spec / project package.json / Python / Rust / Go / Workers."""
+def _infer_default_test_command(project_dir: Path, spec: dict[str, Any]) -> list[str]:
+    """Infer deterministic H1 argv command from feature spec / project package.json / Python / Rust / Go."""
     if spec.get("testCommand"):
-        return spec["testCommand"]
+        argv, _err = _coerce_safe_argv(spec["testCommand"])
+        return argv or []
+    raw_fid = str(spec.get("id") or "").strip()
+    clean_fid = raw_fid if (raw_fid and _SAFE_FEATURE_ID_RE.match(raw_fid) and ".." not in raw_fid) else ""
     pkg_app = project_dir / "app" / "package.json"
     if pkg_app.is_file():
         try:
             pkg = json.loads(pkg_app.read_text(encoding="utf-8"))
             scripts = pkg.get("scripts") or {}
-            if spec.get("id") and "verify:feature" in scripts:
-                return f"pnpm --dir app run verify:feature -- {spec['id']}"
+            if clean_fid and "verify:feature" in scripts:
+                return ["pnpm", "--dir", "app", "run", "verify:feature", "--", clean_fid]
             if "test" in scripts:
-                return "pnpm --dir app test"
+                return ["pnpm", "--dir", "app", "test"]
         except (OSError, json.JSONDecodeError):
             pass
     pkg_root = project_dir / "package.json"
@@ -343,10 +402,10 @@ def _infer_default_test_command(project_dir: Path, spec: dict[str, Any]) -> list
         try:
             pkg = json.loads(pkg_root.read_text(encoding="utf-8"))
             scripts = pkg.get("scripts") or {}
-            if spec.get("id") and "verify:feature" in scripts:
-                return f"pnpm run verify:feature -- {spec['id']}"
+            if clean_fid and "verify:feature" in scripts:
+                return ["pnpm", "run", "verify:feature", "--", clean_fid]
             if "test" in scripts:
-                return "pnpm test"
+                return ["pnpm", "test"]
         except (OSError, json.JSONDecodeError):
             pass
     if (project_dir / "scripts").is_dir() and list((project_dir / "scripts").glob("test_*.py")):
@@ -357,7 +416,7 @@ def _infer_default_test_command(project_dir: Path, spec: dict[str, Any]) -> list
         return ["cargo", "test"]
     if (project_dir / "go.mod").is_file():
         return ["go", "test", "./..."]
-    return ""
+    return []
 
 
 class FixRunner:
@@ -433,6 +492,7 @@ class FixRunner:
         existing_worktree_branch: str | None = None,
         existing_base_commit: str | None = None,
         resumed_from_run_id: str | None = None,
+        base_instructions: str | None = None,
         dispatch_immediately: bool = True,
     ) -> dict[str, Any]:
         """Start an isolated `fix` or `build` run in a dedicated WD_BLACK git worktree."""
@@ -491,7 +551,7 @@ class FixRunner:
             require_structured=False,
         )
         adapter_id = adapter_rec["adapter_id"]
-        adapter_spec = cli_adapters.ADAPTER_MAP.get(adapter_id, {"env_keys": []})
+        adapter_spec = cli_adapters.get_adapter_spec(adapter_id) or {"env_keys": []}
         cli_cfg = cli_adapters._load_config().get("adapters", {}).get(adapter_id, {})
 
         # Create/get active FeatureDelivery so all retries/work items roll up to 1 delivery (P0 #5)
@@ -504,6 +564,7 @@ class FixRunner:
             delivery_id = delivery["id"]
 
         # Create isolated git worktree on WD_BLACK (or reuse existing worktree for repair loop attempt)
+        created_wt = False
         if existing_worktree_path and Path(existing_worktree_path).is_dir():
             wt_path = existing_worktree_path
             wt_branch = existing_worktree_branch or ""
@@ -519,110 +580,125 @@ class FixRunner:
             wt_path = wt_info["worktree_path"]
             wt_branch = wt_info["worktree_branch"]
             base_commit = wt_info["base_git_commit"]
+            created_wt = True
 
-        prompt = self._build_fix_prompt(
-            project_slug=project_slug,
-            feature_id=feature_id,
-            execution_profile=execution_profile,
-            repair_paths=repair_paths + allowed_override,
-            instructions=instructions,
-        )
-
-        attempt_hint = 1
-        if work_item_id:
-            with self.db.connection() as conn:
-                wrow = conn.execute("SELECT attempt_count FROM work_items WHERE id = ?", (work_item_id,)).fetchone()
-                if wrow:
-                    attempt_hint = int(wrow["attempt_count"]) + 1
-
-        if custom_cmd_builder is not None:
-            cmd = custom_cmd_builder(Path(wt_path), attempt_hint, instructions)
-            extra_read: list[str] = []
-        else:
-            binary_path = adapter_rec["binary_path"] or cli_adapters._resolve_binary(
-                adapter_spec, cli_cfg, cli_adapters._build_env(cli_cfg.get("env_overrides"), adapter_id=adapter_id)
+        try:
+            prompt = self._build_fix_prompt(
+                project_slug=project_slug,
+                feature_id=feature_id,
+                execution_profile=execution_profile,
+                repair_paths=repair_paths + allowed_override,
+                instructions=instructions,
             )
-            if not binary_path:
-                raise RuntimeError(f"Adapter binary unavailable for {adapter_id}")
-            cmd = cli_adapters.build_command(
-                adapter_id,
-                binary_path,
-                prompt,
-                model=model,
-                cwd=wt_path,
+
+            attempt_hint = 1
+            if work_item_id:
+                with self.db.connection() as conn:
+                    wrow = conn.execute("SELECT attempt_count FROM work_items WHERE id = ?", (work_item_id,)).fetchone()
+                    if wrow:
+                        attempt_hint = int(wrow["attempt_count"]) + 1
+
+            if custom_cmd_builder is not None:
+                cmd = custom_cmd_builder(Path(wt_path), attempt_hint, instructions)
+                extra_read: list[str] = []
+            else:
+                binary_path = adapter_rec["binary_path"] or cli_adapters._resolve_binary(
+                    adapter_spec, cli_cfg, cli_adapters._build_env(cli_cfg.get("env_overrides"), adapter_id=adapter_id)
+                )
+                if not binary_path:
+                    raise RuntimeError(f"Adapter binary unavailable for {adapter_id}")
+                cmd = cli_adapters.build_command(
+                    adapter_id,
+                    binary_path,
+                    prompt,
+                    model=model,
+                    cwd=wt_path,
+                    timeout_seconds=timeout_seconds,
+                    adapter_cfg=cli_cfg,
+                    probe_mode=False,
+                )
+                extra_read = [str(Path(binary_path).resolve().parent)]
+
+            # Worktree sandbox: writable ONLY inside wt_path + scratch, hard-denying live repo_root & secrets!
+            net_policy = str((policy.get("env_network_policy") or {}).get("network_policy") or "adapter_only")
+            extra_deny = [str(project_dir.resolve())]
+            # Ensure git common dir (.git) metadata for worktree operations stays readable only if needed
+            # while live working tree remains protected.
+
+            raw_max_repair = policy.get("max_repair_attempts")
+            max_attempts = max(0, 3 if raw_max_repair is None else int(raw_max_repair))
+            run = self.rm.submit_run(
+                project_id=proj["project_id"],
+                feature_id=feature_id,
+                execution_profile=execution_profile,
+                title=f"{execution_profile.capitalize()}: {feature_id}",
+                adapter_id=adapter_id,
+                cmd=cmd,
+                repo_root=str(project_dir),
+                execution_cwd=wt_path,
+                rendered_prompt=prompt,
+                adapter_env_keys=list(adapter_spec.get("env_keys") or []),
+                env_overrides=cli_cfg.get("env_overrides"),
+                model=model or str(cli_cfg.get("default_model") or ""),
+                base_git_commit=base_commit,
+                origin_surface=origin_surface,
                 timeout_seconds=timeout_seconds,
-                adapter_cfg=cli_cfg,
-                probe_mode=False,
+                use_sandbox=self.use_sandbox and custom_cmd_builder is None,
+                readonly_workspace=False,
+                sandbox_extra_read_paths=extra_read,
+                sandbox_extra_deny_paths=extra_deny,
+                sandbox_network_policy=net_policy,
+                work_item_id=work_item_id,
+                delivery_id=delivery_id,
+                finding_id=finding_id,
+                conversation_id=conversation_id,
+                worktree_path=wt_path,
+                worktree_branch=wt_branch,
+                resumed_from_run_id=resumed_from_run_id,
+                max_attempts=max_attempts,
+                policy_snapshot={
+                    "phase": 2,
+                    "approval_mode": policy["approval_mode"],
+                    "autonomy_repair": policy["autonomy_repair"],
+                    "autonomy_integrate": policy["autonomy_integrate"],
+                    "max_repair_attempts": max_attempts,
+                },
+                dispatch_immediately=False,
             )
-            extra_read = [str(Path(binary_path).resolve().parent)]
 
-        # Worktree sandbox: writable ONLY inside wt_path + scratch, hard-denying live repo_root & secrets!
-        net_policy = str((policy.get("env_network_policy") or {}).get("network_policy") or "adapter_only")
-        extra_deny = [str(project_dir.resolve())]
-        # Ensure git common dir (.git) metadata for worktree operations stays readable only if needed
-        # while live working tree remains protected.
-
-        max_attempts = max(1, int(policy.get("max_repair_attempts") or 3))
-        run = self.rm.submit_run(
-            project_id=proj["project_id"],
-            feature_id=feature_id,
-            execution_profile=execution_profile,
-            title=f"{execution_profile.capitalize()}: {feature_id}",
-            adapter_id=adapter_id,
-            cmd=cmd,
-            repo_root=str(project_dir),
-            execution_cwd=wt_path,
-            rendered_prompt=prompt,
-            adapter_env_keys=list(adapter_spec.get("env_keys") or []),
-            env_overrides=cli_cfg.get("env_overrides"),
-            model=model or str(cli_cfg.get("default_model") or ""),
-            base_git_commit=base_commit,
-            origin_surface=origin_surface,
-            timeout_seconds=timeout_seconds,
-            use_sandbox=self.use_sandbox and custom_cmd_builder is None,
-            readonly_workspace=False,
-            sandbox_extra_read_paths=extra_read,
-            sandbox_extra_deny_paths=extra_deny,
-            sandbox_network_policy=net_policy,
-            work_item_id=work_item_id,
-            delivery_id=delivery_id,
-            finding_id=finding_id,
-            conversation_id=conversation_id,
-            worktree_path=wt_path,
-            worktree_branch=wt_branch,
-            resumed_from_run_id=resumed_from_run_id,
-            max_attempts=max_attempts,
-            policy_snapshot={
-                "phase": 2,
-                "approval_mode": policy["approval_mode"],
-                "autonomy_repair": policy["autonomy_repair"],
-                "autonomy_integrate": policy["autonomy_integrate"],
-                "max_repair_attempts": max_attempts,
-            },
-            dispatch_immediately=False,
-        )
-
-        # Register verification config in memory AND persist to SQLite BEFORE dispatching
-        # so reattached runs after server restarts never lose H3 repair_paths or H1 test_command!
-        base_instr = instructions
-        verify_cfg = {
-            "project_slug": project_slug,
-            "feature_id": feature_id,
-            "repair_paths": repair_paths,
-            "allowed_repair_override": allowed_override,
-            "declared_test_paths": test_paths,
-            "test_command": resolved_test_cmd,
-            "lint_command": lint_command,
-            "instructions": instructions,
-            "base_instructions": base_instr,
-            "custom_cmd_builder": custom_cmd_builder,
-            "adapter_override": adapter_override,
-            "model": model,
-            "timeout_seconds": timeout_seconds,
-            "origin_surface": origin_surface,
-        }
-        self._run_verify_cfg[run["id"]] = verify_cfg
-        self.db.save_run_verify_cfg(run["id"], verify_cfg)
+            # Register verification config in memory AND persist to SQLite BEFORE dispatching
+            # so reattached runs after server restarts never lose H3 repair_paths or H1 test_command!
+            base_instr = base_instructions if base_instructions is not None else instructions
+            verify_cfg = {
+                "project_slug": project_slug,
+                "feature_id": feature_id,
+                "repair_paths": repair_paths,
+                "allowed_repair_override": allowed_override,
+                "declared_test_paths": test_paths,
+                "test_command": resolved_test_cmd,
+                "lint_command": lint_command,
+                "instructions": instructions,
+                "base_instructions": base_instr,
+                "custom_cmd_builder": custom_cmd_builder,
+                "adapter_override": adapter_override,
+                "model": model,
+                "timeout_seconds": timeout_seconds,
+                "origin_surface": origin_surface,
+            }
+            self._run_verify_cfg[run["id"]] = verify_cfg
+            self.db.save_run_verify_cfg(run["id"], verify_cfg)
+        except Exception:
+            if created_wt:
+                try:
+                    self.wt.remove_worktree(
+                        project_dir=project_dir,
+                        worktree_path=wt_path,
+                        branch_name=wt_branch,
+                        delete_branch=True,
+                    )
+                except Exception:
+                    pass
+            raise
 
         if finding_id:
             try:
@@ -668,6 +744,24 @@ class FixRunner:
             return None
         if run["verification_status"] != VerificationStatus.NOT_RUN.value:
             return None
+
+        # Atomically claim verification ('not_run' -> 'running') to prevent duplicate verification/retry races
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            claim_res = conn.execute(
+                """
+                UPDATE runs
+                   SET verification_status = ?, updated_at = ?
+                 WHERE id = ? AND verification_status = ?
+                """,
+                (
+                    VerificationStatus.RUNNING.value,
+                    utc_now_iso(),
+                    run_id,
+                    VerificationStatus.NOT_RUN.value,
+                ),
+            )
+            if claim_res.rowcount != 1:
+                return None
 
         wi = detail["work_item"]
         # Pop from in-memory dict (prevents leak) and fall back to persisted SQLite verify_cfg_json after restart!
@@ -819,7 +913,9 @@ class FixRunner:
 
         # ── Path C: H1/H2 Failed, H3 Passed -> Bounded Repair Loop ─────────────
         policy = self.gov.get_or_create_project_policy(run["project_id"])
-        max_attempts = min(int(wi["max_attempts"]), int(policy.get("max_repair_attempts") or 3))
+        raw_max_repair = policy.get("max_repair_attempts")
+        policy_max_repair = 3 if raw_max_repair is None else max(0, int(raw_max_repair))
+        max_attempts = min(int(wi["max_attempts"]), policy_max_repair)
         cur_attempt = int(run["attempt_number"])
 
         # Check circuit breaker: identical error_fingerprint on consecutive attempts!
@@ -883,12 +979,9 @@ class FixRunner:
             existing_worktree_branch=run.get("worktree_branch"),
             existing_base_commit=run.get("base_git_commit"),
             resumed_from_run_id=run_id,
+            base_instructions=base_instr,
             dispatch_immediately=True,
         )
-        # Preserve original base_instructions on the next attempt's persisted verify_cfg
-        if next_run["id"] in self._run_verify_cfg:
-            self._run_verify_cfg[next_run["id"]]["base_instructions"] = base_instr
-            self.db.save_run_verify_cfg(next_run["id"], self._run_verify_cfg[next_run["id"]])
         self.db.append_run_event(
             run_id,
             "lifecycle",

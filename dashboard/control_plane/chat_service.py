@@ -207,13 +207,32 @@ class ChatService:
         with self.db.connection() as conn:
             rows = conn.execute(
                 f"""
+                WITH target_convs AS (
+                    SELECT c.*
+                      FROM conversations c
+                     WHERE {' AND '.join(clauses)}
+                     ORDER BY c.updated_at DESC
+                     LIMIT ?
+                ),
+                msg_counts AS (
+                    SELECT conversation_id, COUNT(*) AS cnt
+                      FROM chat_messages
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                     GROUP BY conversation_id
+                ),
+                wi_counts AS (
+                    SELECT conversation_id, COUNT(*) AS cnt
+                      FROM work_items
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                     GROUP BY conversation_id
+                )
                 SELECT c.*,
-                       (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id = c.id) AS message_count,
-                       (SELECT COUNT(*) FROM work_items w WHERE w.conversation_id = c.id) AS work_item_count
-                  FROM conversations c
-                 WHERE {' AND '.join(clauses)}
+                       COALESCE(mc.cnt, 0) AS message_count,
+                       COALESCE(wc.cnt, 0) AS work_item_count
+                  FROM target_convs c
+                  LEFT JOIN msg_counts mc ON mc.conversation_id = c.id
+                  LEFT JOIN wi_counts wc ON wc.conversation_id = c.id
                  ORDER BY c.updated_at DESC
-                 LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -237,17 +256,36 @@ class ChatService:
         with self.db.connection() as conn:
             rows = conn.execute(
                 f"""
+                WITH target_convs AS (
+                    SELECT c.*,
+                           p.slug AS project_slug,
+                           p.display_name AS project_display_name,
+                           p.status AS project_status
+                      FROM conversations c
+                      JOIN projects_ref p ON p.project_id = c.project_id
+                     WHERE {' AND '.join(clauses)}
+                     ORDER BY c.updated_at DESC
+                     LIMIT ?
+                ),
+                msg_counts AS (
+                    SELECT conversation_id, COUNT(*) AS cnt
+                      FROM chat_messages
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                     GROUP BY conversation_id
+                ),
+                wi_counts AS (
+                    SELECT conversation_id, COUNT(*) AS cnt
+                      FROM work_items
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                     GROUP BY conversation_id
+                )
                 SELECT c.*,
-                       p.slug AS project_slug,
-                       p.display_name AS project_display_name,
-                       p.status AS project_status,
-                       (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id = c.id) AS message_count,
-                       (SELECT COUNT(*) FROM work_items w WHERE w.conversation_id = c.id) AS work_item_count
-                  FROM conversations c
-                  JOIN projects_ref p ON p.project_id = c.project_id
-                 WHERE {' AND '.join(clauses)}
+                       COALESCE(mc.cnt, 0) AS message_count,
+                       COALESCE(wc.cnt, 0) AS work_item_count
+                  FROM target_convs c
+                  LEFT JOIN msg_counts mc ON mc.conversation_id = c.id
+                  LEFT JOIN wi_counts wc ON wc.conversation_id = c.id
                  ORDER BY c.updated_at DESC
-                 LIMIT ?
                 """,
                 params,
             ).fetchall()
@@ -279,6 +317,31 @@ class ChatService:
                 return None
             row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
             return _hydrate_conversation(row) if row else None
+
+    def delete_empty_conversation(self, conversation_id: str) -> bool:
+        """Safely delete an orphan conversation ONLY if it has zero messages, jobs, sessions, and work items."""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return False
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            exists = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone()
+            if not exists:
+                return False
+            for tbl in ("chat_messages", "conversation_adapter_sessions", "work_items"):
+                cnt = conn.execute(f"SELECT COUNT(*) AS c FROM {tbl} WHERE conversation_id = ?", (cid,)).fetchone()
+                if cnt and int(cnt["c"] or 0) > 0:
+                    return False
+            has_chat_jobs = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_jobs'"
+            ).fetchone()
+            if has_chat_jobs:
+                cnt_jobs = conn.execute(
+                    "SELECT COUNT(*) AS c FROM chat_jobs WHERE conversation_id = ?", (cid,)
+                ).fetchone()
+                if cnt_jobs and int(cnt_jobs["c"] or 0) > 0:
+                    return False
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (cid,))
+            return cur.rowcount > 0
 
     def get_conversation_detail(self, conversation_id: str) -> dict[str, Any] | None:
         with self.db.connection() as conn:
@@ -409,6 +472,7 @@ class ChatService:
         feature_id: str | None = None,
         token_budget: int = 6000,
         agent_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        execution_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         governor: Any = None,
@@ -422,6 +486,7 @@ class ChatService:
             feature_id=feature_id,
             token_budget=token_budget,
             agent_responder=agent_responder,
+            execution_responder=execution_responder,
             cancel_event=cancel_event,
             on_event=on_event,
             governor=governor if governor is not None else self.governor,
@@ -443,6 +508,7 @@ class ChatService:
         work_item_executor: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         planning_config: dict[str, Any] | None = None,
         planning_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        execution_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         cancel_event: threading.Event | None = None,
         on_planning_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -457,6 +523,7 @@ class ChatService:
                 feature_id=feature_id,
                 token_budget=token_budget,
                 agent_responder=planning_responder,
+                execution_responder=execution_responder,
                 cancel_event=cancel_event,
                 on_event=on_planning_event,
             )
@@ -539,8 +606,9 @@ class ChatService:
             else ""
         )
         newer_other_msgs = [
-            m for m in all_messages[:-1]
-            if sess_last_used
+            m for m in all_messages
+            if m.get("id") != human_msg["id"]
+            and sess_last_used
             and str(m.get("created_at") or "") > sess_last_used
             and (
                 m.get("sender") == "human"
@@ -562,6 +630,7 @@ class ChatService:
         if can_native_resume:
             context_mode = "native_resume"
             native_session_id = existing_sid
+            handoff_native_session_id = existing_sid
             # Optimization (P1-B): when native CLI session is warm & real, skip redundant disk + host-CLI context scan!
             if has_real_cli_session and qa_responder is not None and not is_explicit_work_item:
                 from .context_compiler import estimate_tokens as _est_tok
@@ -587,11 +656,8 @@ class ChatService:
                 )
         else:
             context_mode = "context_compiler_reconstructed"
-            native_session_id = (
-                existing_sid
-                if existing_sid
-                else new_id(f"sess_{adapter_id}")
-            )
+            handoff_native_session_id = ""
+            native_session_id = new_id(f"sess_{adapter_id}")
             compiled = self.compiler.compile_context(
                 project_dir=proj["canonical_path"],
                 project_slug=proj["slug"],
@@ -620,7 +686,7 @@ class ChatService:
             "adapter": selected,
             "adapter_id": adapter_id,
             "model": (model or "").strip(),
-            "native_session_id": native_session_id,
+            "native_session_id": handoff_native_session_id,
             "context_mode": context_mode,
             "switched_adapter": switched_adapter,
             "compiled_context": compiled,
@@ -633,15 +699,21 @@ class ChatService:
         # 4) Direct interactive CLI execution (Request Review / Auto / Turbo)
         if not is_explicit_work_item:
             model_used = (model or "").strip()
+            skip_session_upsert = False
+            msg_metadata: dict[str, Any] = {"execution_mode": exec_mode}
             if qa_responder is not None:
                 resp = qa_responder(handoff_ctx)
                 reply_text = str(resp.get("reply") or "")
                 resp_sid = str(resp.get("native_session_id") or "").strip()
-                if resp.get("reset_session") and not is_real_cli_session_id(resp_sid):
-                    native_session_id = new_id(f"sess_{adapter_id}")
-                elif resp_sid:
-                    native_session_id = resp_sid
+                skip_session_upsert = bool(resp.get("cancelled")) or bool(resp.get("interrupted")) or (resp.get("ok") is False)
+                if not skip_session_upsert:
+                    if resp.get("reset_session") and not is_real_cli_session_id(resp_sid):
+                        native_session_id = new_id(f"sess_{adapter_id}")
+                    elif resp_sid:
+                        native_session_id = resp_sid
                 model_used = str(resp.get("model") or model_used)
+                if isinstance(resp.get("metadata"), dict):
+                    msg_metadata.update(resp["metadata"])
             else:
                 reply_text = (
                     f"[{adapter_id} · {exec_mode} · {context_mode}] Compiled context ready "
@@ -654,14 +726,17 @@ class ChatService:
                 content=reply_text,
                 adapter_id=adapter_id,
                 model=model_used,
-                metadata={"execution_mode": exec_mode},
+                metadata=msg_metadata,
             )
-            sess_row = self._upsert_adapter_session(
-                conversation_id=conversation_id,
-                adapter_id=adapter_id,
-                native_session_id=native_session_id,
-                context_digest=compiled["context_digest"],
-            )
+            if skip_session_upsert:
+                sess_row = existing_sess
+            else:
+                sess_row = self._upsert_adapter_session(
+                    conversation_id=conversation_id,
+                    adapter_id=adapter_id,
+                    native_session_id=native_session_id,
+                    context_digest=compiled["context_digest"],
+                )
             return {
                 "ok": True,
                 "route_mode": route_mode,

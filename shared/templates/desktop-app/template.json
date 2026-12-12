@@ -1,0 +1,9 @@
+{
+  "id": "desktop-app",
+  "name": "Desktop App (Tauri v2 + React + Rust)",
+  "tier": "phase-2",
+  "runtime": "desktop",
+  "description": "Local-first desktop applications (editors, tools, offline apps) packaged per OS via Tauri v2",
+  "tech": ["tauri", "rust", "react", "typescript", "vite", "vitest"],
+  "patterns": ["deploy-pipeline"]
+}

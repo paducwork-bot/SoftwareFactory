@@ -20,10 +20,11 @@
 
 ## Chrome Profile Safety
 
-- Chrome profiles in `shared/chrome-profiles/` may contain login sessions.
+- All Chrome profiles live centrally under `shared/chrome-profiles/` (default shared profile `shared` on port `9220`, or dedicated per-project profiles via `sf chrome create <name>`). Never create Chrome profile directories inside a project repo.
+- Follow `standards/chrome-profile-standard.md`: always launch with `--profile-directory=Default` + `--use-mock-keychain`, attach via CDP when already running, wait cookie-flush settle delay before graceful CDP `Browser.close` (never kill `--type=*` helpers), and enforce jittered pacing/circuit-breaker via `shared/libs/chrome-manager/chrome_session.py`.
 - Do not commit Chrome profiles to git.
 - Do not inspect or print cookies, tokens, `Login Data`, or session data.
-- Safe checks: existence, timestamps, sizes, tab titles/URLs, visible UI state.
+- Safe checks: existence, timestamps, sizes, crash temp count, tab titles/URLs, visible UI state.
 - Do not delete/reset/replace profiles unless explicitly asked.
 
 ## Database Safety

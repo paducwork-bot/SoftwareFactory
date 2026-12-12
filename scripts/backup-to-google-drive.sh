@@ -31,8 +31,12 @@ local_file="$BACKUP_DIR/$latest"
 echo "Uploading $latest to $REMOTE"
 rclone copyto "$local_file" "$REMOTE/$latest" --immutable
 
-tmp_verify="$(mktemp "$TMPDIR/sf-drive-check.XXXXXX")"
-trap 'rm -f "$tmp_verify"' EXIT
+[[ -d "$STORAGE_VOL/System" ]] || fail "Storage volume is not mounted: $STORAGE_VOL (refusing internal SSD temp write)"
+TEMP_ROOT="$STORAGE_VOL/System/Temp"
+mkdir -p "$TEMP_ROOT"
+tmp_dir="$(mktemp -d "$TEMP_ROOT/sf-drive-check.XXXXXX")"
+trap 'rm -rf "$tmp_dir"' EXIT
+tmp_verify="$tmp_dir/verify.dump.enc"
 rclone copyto "$REMOTE/$latest" "$tmp_verify" --immutable
 cmp -s "$local_file" "$tmp_verify" || fail "Remote verification failed: downloaded copy differs"
 

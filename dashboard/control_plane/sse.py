@@ -28,28 +28,38 @@ MAX_RAW_LOG_STREAM_BYTES = 20 * 1024 * 1024  # 20 MB cap per stream
 
 
 def trim_incomplete_utf8(raw: bytes) -> bytes:
-    """Trim 1..3 trailing bytes if `raw` ends mid-UTF-8 codepoint so partial chunks decode cleanly."""
+    """Trim 1..3 trailing bytes if `raw` ends mid-UTF-8 codepoint so partial chunks decode cleanly.
+    Inspects only the final <= 4 bytes in O(1) instead of decoding the entire buffer up to 4 times."""
     if not raw:
         return b""
-    # Inspect at most the last 4 bytes
     n = len(raw)
-    check = min(4, n)
-    for cut in range(0, check):
-        candidate = raw[: n - cut] if cut else raw
-        try:
-            candidate.decode("utf-8")
-            return candidate
-        except UnicodeDecodeError as exc:
-            # Only trim if error is at the very end (unexpected end of data)
-            if exc.end == len(candidate):
-                continue
-            # Genuine invalid UTF-8 earlier in the stream: decode with replacement cleanly
-            return raw
+    # Fast path: trailing ASCII byte (< 0x80) can never be an incomplete multi-byte UTF-8 sequence
+    if raw[-1] < 0x80:
+        return raw
+    # Find the last UTF-8 lead byte within the final 4 bytes (not a continuation byte 10xxxxxx)
+    start = max(0, n - 4)
+    lead_idx = -1
+    for i in range(n - 1, start - 1, -1):
+        b = raw[i]
+        if (b & 0xC0) != 0x80:
+            lead_idx = i
+            break
+    if lead_idx == -1:
+        return raw
+    lead = raw[lead_idx]
+    if lead < 0xC2:
+        return raw
+    expected_len = 2 if lead < 0xE0 else (3 if lead < 0xF0 else (4 if lead < 0xF5 else 1))
+    actual_len = n - lead_idx
+    if actual_len < expected_len:
+        # Validate that trailing bytes after lead are continuation bytes before trimming
+        if all((raw[j] & 0xC0) == 0x80 for j in range(lead_idx + 1, n)):
+            return raw[:lead_idx]
     return raw
 
 
 def format_sse_frame(cursor: CompositeCursor, event_name: str, data_obj: dict[str, Any]) -> bytes:
-    payload = json.dumps(data_obj, ensure_ascii=False, default=str)
+    payload = json.dumps(data_obj, ensure_ascii=False, separators=(",", ":"), default=str)
     text = f"id: {cursor.format()}\nevent: {event_name}\ndata: {payload}\n\n"
     return text.encode("utf-8")
 
@@ -319,7 +329,11 @@ class SSEStreamProducer:
                     last_activity = now
 
                 if wait_condition is not None:
+                    # Event-driven wait: RunManager signals wait_condition immediately on state/log growth;
+                    # cap wait to remaining heartbeat (max 5s safety ceiling) instead of 120ms blind polling.
+                    remaining_hb = max(0.1, self.heartbeat_seconds - (time.monotonic() - last_activity))
+                    wait_sec = min(5.0, remaining_hb)
                     with wait_condition:
-                        wait_condition.wait(timeout=self.poll_interval)
+                        wait_condition.wait(timeout=wait_sec)
                 else:
                     time.sleep(self.poll_interval)

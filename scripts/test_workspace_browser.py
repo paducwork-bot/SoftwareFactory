@@ -95,6 +95,23 @@ class _DemoLocalAppHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/no-referrer-app":
+            body = (
+                b"<!doctype html><html><head>"
+                b'<meta name="referrer" content="no-referrer" />'
+                b'<link rel="stylesheet" href="/styles.css" referrerpolicy="no-referrer" />'
+                b"</head><body>"
+                b'<img id="pic" src="/api/media/1" referrerpolicy="no-referrer" />'
+                b'<script type="module" src="/app.js" referrerpolicy="strict-origin"></script>'
+                b'<script>const keep = "<img referrerpolicy=\\"no-referrer\\">";</script>'
+                b"</body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/dashboard?tab=1")
@@ -299,6 +316,49 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
                 headers={"Host": "127.0.0.1:3456", "X-SF-Preview-Proxy": "1"},
             )
             self.assertEqual(st_loop, 508)
+
+    def test_proxy_rewrites_no_referrer_header_and_html_tags(self):
+        self.assertEqual(preview_browser._sanitize_proxy_referrer_policy("no-referrer"), "same-origin")
+        self.assertEqual(preview_browser._sanitize_proxy_referrer_policy("origin"), "origin-when-cross-origin")
+        self.assertEqual(
+            preview_browser._sanitize_proxy_referrer_policy("strict-origin"),
+            "strict-origin-when-cross-origin",
+        )
+        self.assertEqual(
+            preview_browser._sanitize_proxy_referrer_policy("no-referrer, strict-origin"),
+            "strict-origin-when-cross-origin",
+        )
+        self.assertEqual(
+            preview_browser._sanitize_proxy_referrer_policy("strict-origin-when-cross-origin"),
+            "strict-origin-when-cross-origin",
+        )
+
+        # Reversed meta attribute order & non-referrer data-* attributes preserved
+        html_in = (
+            b'<meta content="no-referrer" name="referrer">'
+            b'<img data-referrerpolicy="no-referrer" referrerpolicy=\'origin\' src="/a.png">'
+        )
+        html_out = preview_browser._rewrite_html_referrer_policy(html_in)
+        self.assertIn(b'<meta content="same-origin" name="referrer">', html_out)
+        self.assertIn(b'data-referrerpolicy="no-referrer"', html_out)
+        self.assertIn(b"referrerpolicy='origin-when-cross-origin'", html_out)
+
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+            st, hdrs, body = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                f"/api/preview-proxy/{self.demo_port}/no-referrer-app",
+                headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st, 200)
+            low_hdrs = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(low_hdrs.get("referrer-policy"), "same-origin")
+            self.assertIn(b'<meta name="referrer" content="same-origin" />', body)
+            self.assertIn(b'href="/styles.css" referrerpolicy="same-origin"', body)
+            self.assertIn(b'src="/api/media/1" referrerpolicy="same-origin"', body)
+            self.assertIn(b'src="/app.js" referrerpolicy="strict-origin-when-cross-origin"', body)
+            # Inline script literal untouched
+            self.assertIn(b'const keep = "<img referrerpolicy=\\"no-referrer\\">";', body)
 
     def test_referer_subrequest_proxy_and_sf_routes_not_hijacked(self):
         with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):

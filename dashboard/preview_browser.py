@@ -24,19 +24,23 @@ from __future__ import annotations
 
 import atexit
 import base64
+import gzip
 import hashlib
+import html
 import http.client
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import threading
 import time
 import uuid
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -554,6 +558,23 @@ def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
 
 # ── Local Port & Project Extension Discovery ───────────────────────────────────
 
+def _get_blocked_local_ports() -> set[int]:
+    blocked: set[int] = set()
+    try:
+        blocked.add(int(os.environ.get("SF_DASHBOARD_PORT", "3456") or "3456"))
+    except (TypeError, ValueError):
+        blocked.add(3456)
+    mgr = globals().get("_CDP_MANAGER")
+    if mgr is not None:
+        try:
+            cdp_port = mgr.active_debug_port()
+            if cdp_port:
+                blocked.add(int(cdp_port))
+        except Exception:
+            pass
+    return blocked
+
+
 def validate_local_port(port: Any) -> int:
     try:
         p = int(port)
@@ -561,6 +582,8 @@ def validate_local_port(port: Any) -> int:
         raise ValueError("Invalid local port") from exc
     if p < 1024 or p > 65535:
         raise ValueError(f"Port {p} out of allowed local dev range (1024..65535)")
+    if p in _get_blocked_local_ports():
+        raise ValueError(f"Port {p} is reserved and cannot be proxied")
     return p
 
 
@@ -629,12 +652,37 @@ def _probe_single_port(port: int, project_hints: set[int]) -> dict[str, Any] | N
     }
 
 
+_PORTS_CACHE_LOCK = threading.Lock()
+_PORTS_CACHE: dict[tuple[str, tuple[int, ...]], tuple[float, list[dict[str, Any]]]] = {}
+_PORTS_CACHE_TTL = 4.0
+_WS_EXT_CACHE_LOCK = threading.Lock()
+_WS_EXT_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_WS_EXT_CACHE_TTL = 60.0
+_LOCALE_MSG_CACHE: dict[str, dict[str, Any]] = {}
+_CHROME_BIN_CACHED: tuple[bool, str | None] = (False, None)
+
+
+def _xor_mask_fast(payload: bytes, mask: bytes) -> bytes:
+    """Fast C-level big-integer XOR masking (~50-100x faster than Python byte-by-byte loop)."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    full_mask = (mask * ((n + 3) // 4))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")).to_bytes(n, "big")
+
+
 def discover_local_dev_ports(
     project_dir: Path | None = None,
     *,
     exclude_ports: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     excl = exclude_ports or set()
+    cache_key = (str(project_dir) if project_dir else "", tuple(sorted(excl)))
+    now = time.monotonic()
+    with _PORTS_CACHE_LOCK:
+        hit = _PORTS_CACHE.get(cache_key)
+        if hit and (now - hit[0]) < _PORTS_CACHE_TTL:
+            return [dict(item) for item in hit[1]]
     hints = _extract_project_port_hints(project_dir)
     hint_set = set(hints)
     ordered_ports: list[int] = []
@@ -651,11 +699,15 @@ def discover_local_dev_ports(
                 results.append(item)
 
     results.sort(key=lambda r: (not r["from_project"], not r["is_http"], r["port"]))
-    return results
+    with _PORTS_CACHE_LOCK:
+        _PORTS_CACHE[cache_key] = (time.monotonic(), results)
+        if len(_PORTS_CACHE) > 16:
+            _PORTS_CACHE.clear()
+    return [dict(item) for item in results]
 
 
 def _resolve_manifest_msg(ext_dir: Path, raw: str) -> str:
-    """Resolve Chrome i18n placeholder like __MSG_app_name__ from _locales if present."""
+    """Resolve Chrome i18n placeholder like __MSG_app_name__ from _locales if present (cached)."""
     text = str(raw or "").strip()
     m = re.fullmatch(r"__MSG_([A-Za-z0-9_@]+)__", text)
     if not m:
@@ -663,14 +715,25 @@ def _resolve_manifest_msg(ext_dir: Path, raw: str) -> str:
     key = m.group(1)
     for loc in ("en", "en_US", "vi", "zh_CN"):
         loc_file = ext_dir / "_locales" / loc / "messages.json"
-        if loc_file.is_file():
-            try:
-                loc_data = json.loads(loc_file.read_text(encoding="utf-8", errors="ignore")[:128000])
-                entry = loc_data.get(key) or loc_data.get(key.lower())
-                if isinstance(entry, dict) and entry.get("message"):
-                    return str(entry["message"]).strip()
-            except Exception:
-                pass
+        lkey = str(loc_file)
+        loc_data = _LOCALE_MSG_CACHE.get(lkey)
+        if loc_data is None:
+            if loc_file.is_file():
+                try:
+                    loc_data = json.loads(loc_file.read_text(encoding="utf-8", errors="ignore")[:128000])
+                    if not isinstance(loc_data, dict):
+                        loc_data = {}
+                except Exception:
+                    loc_data = {}
+            else:
+                loc_data = {}
+            if len(_LOCALE_MSG_CACHE) > 128:
+                _LOCALE_MSG_CACHE.clear()
+            _LOCALE_MSG_CACHE[lkey] = loc_data
+        if loc_data:
+            entry = loc_data.get(key) or loc_data.get(key.lower())
+            if isinstance(entry, dict) and entry.get("message"):
+                return str(entry["message"]).strip()
     return text
 
 
@@ -778,39 +841,58 @@ def discover_project_extensions(
 
 
 def discover_workspace_extensions(sf_root: Path, current_project: str = "") -> list[dict[str, Any]]:
-    """Discover unpacked Chrome Extensions across all SoftwareFactory projects."""
-    projects_dir = sf_root / "projects"
-    if not projects_dir.is_dir():
-        return []
-    found: list[dict[str, Any]] = []
-    seen_abs: set[str] = set()
-    try:
-        cat_dirs = sorted(p for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
-    except OSError:
-        return []
+    """Discover unpacked Chrome Extensions across all SoftwareFactory projects (parallel + 60s TTL cache)."""
+    cache_key = str(sf_root.resolve())
+    now = time.monotonic()
+    cached_base: list[dict[str, Any]] | None = None
+    with _WS_EXT_CACHE_LOCK:
+        hit = _WS_EXT_CACHE.get(cache_key)
+        if hit and (now - hit[0]) < _WS_EXT_CACHE_TTL:
+            cached_base = hit[1]
 
-    for cat in cat_dirs:
+    if cached_base is None:
+        projects_dir = sf_root / "projects"
+        if not projects_dir.is_dir():
+            return []
+        targets: list[tuple[Path, str, str]] = []
         try:
-            proj_dirs = sorted(p for p in cat.iterdir() if p.is_dir() and not p.name.startswith("."))
+            cat_dirs = sorted(p for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
         except OSError:
-            continue
-        for proj in proj_dirs:
-            exts = discover_project_extensions(proj, project_slug=proj.name, category=cat.name)
-            for ext in exts:
-                ap = ext.get("abs_path") or ""
-                if ap and ap in seen_abs:
-                    continue
-                if ap:
-                    seen_abs.add(ap)
-                ext["from_current_project"] = bool(current_project and proj.name == current_project)
-                found.append(ext)
-                if len(found) >= 40:
-                    break
-            if len(found) >= 40:
-                break
-        if len(found) >= 40:
-            break
+            return []
+        for cat in cat_dirs:
+            try:
+                for proj in sorted(p for p in cat.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                    targets.append((proj, proj.name, cat.name))
+            except OSError:
+                continue
+        raw_found: list[dict[str, Any]] = []
+        seen_abs: set[str] = set()
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+                futs = [
+                    pool.submit(discover_project_extensions, proj, project_slug=slug, category=cat_name)
+                    for proj, slug, cat_name in targets
+                ]
+                for fut in futs:
+                    for ext in fut.result():
+                        ap = ext.get("abs_path") or ""
+                        if ap and ap in seen_abs:
+                            continue
+                        if ap:
+                            seen_abs.add(ap)
+                        raw_found.append(ext)
+                        if len(raw_found) >= 40:
+                            break
+                    if len(raw_found) >= 40:
+                        break
+        cached_base = raw_found
+        with _WS_EXT_CACHE_LOCK:
+            _WS_EXT_CACHE[cache_key] = (time.monotonic(), cached_base)
 
+    found = [
+        {**ext, "from_current_project": bool(current_project and ext.get("project") == current_project)}
+        for ext in cached_base
+    ]
     found.sort(
         key=lambda x: (
             not x.get("from_current_project", False),
@@ -910,6 +992,111 @@ def _strip_csp_frame_ancestors(csp_value: str) -> str:
     return "; ".join(kept)
 
 
+_REFERRER_POLICY_REWRITE = {
+    "no-referrer": "same-origin",
+    "never": "same-origin",
+    "none": "same-origin",
+    "origin": "origin-when-cross-origin",
+    "strict-origin": "strict-origin-when-cross-origin",
+}
+
+_VALID_REFERRER_POLICIES = frozenset({
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "origin",
+    "origin-when-cross-origin",
+    "same-origin",
+    "strict-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+    "never",
+    "none",
+    "default",
+    "always",
+})
+
+_SCRIPT_STYLE_BLOCK_RE = re.compile(
+    r"(<script\b[^>]*>)([\s\S]*?)(</script>)|(<style\b[^>]*>)([\s\S]*?)(</style>)",
+    re.IGNORECASE,
+)
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+_META_NAME_REFERRER_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])name\s*=\s*(?:"referrer"|'referrer'|referrer(?=\s|/|>))""",
+    re.IGNORECASE,
+)
+_META_CONTENT_RE = re.compile(
+    r"""((?<![A-Za-z0-9_-])content\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+_TAG_REFERRERPOLICY_RE = re.compile(
+    r"""(<(?:img|link|script|iframe|source)\b[^>]*?(?<![A-Za-z0-9_-])referrerpolicy\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_proxy_referrer_policy(value: str) -> str:
+    """
+    Fast Preview Proxy routes root-relative subrequests (/styles.css, /app.js, /api/*)
+    using the same-origin Referer path (`/api/preview-proxy/<port>/...`).
+    Policies that strip same-origin Referer or its path (`no-referrer`, `origin`,
+    `strict-origin`) break proxied assets/APIs. Rewrite them to the closest policy
+    that keeps full same-origin Referer while preserving cross-origin privacy.
+    """
+    tokens = [t.strip().lower() for t in (value or "").split(",") if t.strip()]
+    effective = ""
+    for tok in tokens:
+        if tok in _VALID_REFERRER_POLICIES:
+            effective = tok
+    if not effective:
+        return "same-origin"
+    return _REFERRER_POLICY_REWRITE.get(effective, effective)
+
+
+def _replace_policy_attr_match(m: re.Match[str]) -> str:
+    prefix = m.group(1)
+    if m.group(2) is not None:
+        raw_val, quote = m.group(2), '"'
+    elif m.group(3) is not None:
+        raw_val, quote = m.group(3), "'"
+    else:
+        raw_val, quote = m.group(4) or "", ""
+    sanitized = _sanitize_proxy_referrer_policy(raw_val)
+    if sanitized == raw_val.strip().lower():
+        return m.group(0)
+    return f"{prefix}{quote}{sanitized}{quote}"
+
+
+def _rewrite_html_chunk_referrer_policy(chunk: str) -> str:
+    def _rewrite_meta(m: re.Match[str]) -> str:
+        tag = m.group(0)
+        if not _META_NAME_REFERRER_RE.search(tag):
+            return tag
+        return _META_CONTENT_RE.sub(_replace_policy_attr_match, tag, count=1)
+
+    chunk = _META_TAG_RE.sub(_rewrite_meta, chunk)
+    return _TAG_REFERRERPOLICY_RE.sub(_replace_policy_attr_match, chunk)
+
+
+def _rewrite_html_referrer_policy(html_bytes: bytes) -> bytes:
+    if b"referrer" not in html_bytes.lower():
+        return html_bytes
+    text = html_bytes.decode("utf-8", errors="surrogateescape")
+    parts: list[str] = []
+    pos = 0
+    for m in _SCRIPT_STYLE_BLOCK_RE.finditer(text):
+        if m.start() > pos:
+            parts.append(_rewrite_html_chunk_referrer_policy(text[pos:m.start()]))
+        if m.group(1) is not None:
+            open_tag = _TAG_REFERRERPOLICY_RE.sub(_replace_policy_attr_match, m.group(1))
+            parts.append(open_tag + m.group(2) + m.group(3))
+        else:
+            parts.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        parts.append(_rewrite_html_chunk_referrer_policy(text[pos:]))
+    return "".join(parts).encode("utf-8", errors="surrogateescape")
+
+
 def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int) -> bytes:
     script_tag = build_inspector_bridge_script(proxy_port, f"http://127.0.0.1:{proxy_port}").encode("utf-8")
     lower = html_bytes.lower()
@@ -971,9 +1158,15 @@ def proxy_local_http(
     }
     for k, v in req_headers.items():
         kl = k.lower()
-        if kl in HOP_BY_HOP_HEADERS or kl in (
-            "host", "accept-encoding", "content-length", "cookie", "origin", "referer",
-            "x-sf-requested-with", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+        if (
+            kl in HOP_BY_HOP_HEADERS
+            or kl in (
+                "host", "accept-encoding", "content-length", "cookie", "origin", "referer",
+                "authorization", "x-api-key",
+                "x-sf-requested-with", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+            )
+            or kl.startswith("proxy-")
+            or kl.startswith("cf-")
         ):
             continue
         out_headers[k] = v
@@ -998,7 +1191,7 @@ def proxy_local_http(
             "code{background:#111;padding:2px 6px;border-radius:4px;color:#79c0ff}"
             "</style></head><body><div class='card'>"
             f"<h3>Không thể kết nối tới <code>127.0.0.1:{valid_port}</code></h3>"
-            f"<p>{str(exc)}</p>"
+            f"<p>{html.escape(str(exc))}</p>"
             "<p>Hãy chắc chắn dev server đang chạy trên cổng này (ví dụ mở Terminal bên dưới chạy <code>npm run dev</code>), rồi bấm Reload.</p>"
             "</div></body></html>"
         ).encode("utf-8")
@@ -1010,15 +1203,22 @@ def proxy_local_http(
             pass
 
     ctype = ""
+    content_encoding = ""
     out_resp_headers: list[tuple[str, str]] = []
     for k, v in raw_headers:
         kl = k.lower()
-        if kl in HOP_BY_HOP_HEADERS or kl in STRIP_FRAME_HEADERS or kl in ("content-length", "content-encoding"):
+        if kl == "content-encoding":
+            content_encoding = v.strip().lower()
+            continue
+        if kl in HOP_BY_HOP_HEADERS or kl in STRIP_FRAME_HEADERS or kl == "content-length":
             continue
         if kl == "content-security-policy":
             cleaned_csp = _strip_csp_frame_ancestors(v)
             if cleaned_csp:
                 out_resp_headers.append((k, cleaned_csp))
+            continue
+        if kl == "referrer-policy":
+            out_resp_headers.append((k, _sanitize_proxy_referrer_policy(v)))
             continue
         if kl == "location" and status in (301, 302, 303, 307, 308):
             out_resp_headers.append((k, _rewrite_proxy_location(v, valid_port)))
@@ -1030,15 +1230,35 @@ def proxy_local_http(
             ctype = v.lower()
         out_resp_headers.append((k, v))
 
+    if raw_body and clean_method != "HEAD" and content_encoding:
+        if "gzip" in content_encoding:
+            try:
+                raw_body = gzip.decompress(raw_body)
+            except Exception:
+                pass
+        elif "deflate" in content_encoding:
+            try:
+                raw_body = zlib.decompress(raw_body)
+            except zlib.error:
+                try:
+                    raw_body = zlib.decompress(raw_body, -zlib.MAX_WBITS)
+                except Exception:
+                    pass
+
     final_body = raw_body
-    if inject_inspector and clean_method != "HEAD" and "text/html" in ctype:
-        final_body = _inject_inspector_into_html(raw_body, valid_port)
-        out_resp_headers.append(("Cache-Control", "no-store"))
+    if clean_method != "HEAD" and "text/html" in ctype:
+        final_body = _rewrite_html_referrer_policy(raw_body)
+        if inject_inspector:
+            final_body = _inject_inspector_into_html(final_body, valid_port)
+            out_resp_headers.append(("Cache-Control", "no-store"))
 
     return status, out_resp_headers, final_body
 
 
 # ── Minimal Pure-Stdlib RFC 6455 WebSocket Client (for Chrome DevTools Protocol) ──
+
+_MAX_WS_FRAME_BYTES = 64 * 1024 * 1024
+
 
 class _SimpleWSClient:
     """Thread-safe minimal RFC 6455 client for local Chrome CDP JSON-RPC over loopback."""
@@ -1051,13 +1271,21 @@ class _SimpleWSClient:
         self.port = u.port or 80
         self.path = u.path + (f"?{u.query}" if u.query else "")
         self._sock = socket.create_connection((self.host, self.port), timeout=timeout)
-        self._sock.settimeout(None)
+        self._sock.settimeout(timeout)
         self._send_lock = threading.Lock()
         self._closed = False
-        self._handshake()
+        try:
+            self._handshake()
+            self._sock.settimeout(None)
+        except Exception:
+            self.close()
+            raise
 
     def _handshake(self) -> None:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
         req = (
             f"GET {self.path} HTTP/1.1\r\n"
             f"Host: {self.host}:{self.port}\r\n"
@@ -1077,9 +1305,19 @@ class _SimpleWSClient:
             if len(buf) > 65536:
                 raise ConnectionError("WebSocket handshake header too large")
         head, leftover = buf.split(b"\r\n\r\n", 1)
-        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+        lines = head.split(b"\r\n")
+        status_line = lines[0].decode("latin1", errors="ignore")
         if " 101 " not in status_line:
             raise ConnectionError(f"WebSocket handshake rejected: {status_line}")
+        accept_hdr = ""
+        for hline in lines[1:]:
+            if b":" in hline:
+                hk, hv = hline.split(b":", 1)
+                if hk.strip().lower() == b"sec-websocket-accept":
+                    accept_hdr = hv.strip().decode("latin1", errors="ignore")
+                    break
+        if accept_hdr != expected_accept:
+            raise ConnectionError("WebSocket handshake Sec-WebSocket-Accept mismatch")
         self._rx_buf = bytearray(leftover)
 
     def _recv_exact(self, n: int) -> bytes:
@@ -1106,7 +1344,7 @@ class _SimpleWSClient:
             header.append(0x80 | 127)
             header.extend(struct.pack("!Q", length))
         header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        masked = _xor_mask_fast(payload, mask)
         with self._send_lock:
             if self._closed:
                 raise ConnectionError("WebSocket already closed")
@@ -1117,6 +1355,8 @@ class _SimpleWSClient:
 
     def recv_text(self) -> str | None:
         chunks: list[bytes] = []
+        total_bytes = 0
+        expect_continuation = False
         while True:
             b1, b2 = self._recv_exact(2)
             fin = bool(b1 & 0x80)
@@ -1127,10 +1367,13 @@ class _SimpleWSClient:
                 length = struct.unpack("!H", self._recv_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._recv_exact(8))[0]
+            if length > _MAX_WS_FRAME_BYTES:
+                self.close()
+                raise ConnectionError(f"WebSocket frame too large ({length} bytes)")
             mask_key = self._recv_exact(4) if masked else b""
             payload = self._recv_exact(length) if length else b""
             if masked:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                payload = _xor_mask_fast(payload, mask_key)
 
             if opcode == 0x8:  # Close
                 self.close()
@@ -1143,22 +1386,37 @@ class _SimpleWSClient:
                 continue
             if opcode == 0xA:  # Pong
                 continue
+            if opcode not in (0x0, 0x1):
+                self.close()
+                raise ConnectionError(f"Unsupported WebSocket opcode: 0x{opcode:x}")
+            if expect_continuation and opcode != 0x0:
+                self.close()
+                raise ConnectionError("Expected WebSocket continuation frame")
+            if not expect_continuation and opcode == 0x0:
+                self.close()
+                raise ConnectionError("Unexpected WebSocket continuation frame")
+            total_bytes += len(payload)
+            if total_bytes > _MAX_WS_FRAME_BYTES:
+                self.close()
+                raise ConnectionError("WebSocket fragmented message exceeds 64 MiB limit")
             chunks.append(payload)
             if fin:
                 return b"".join(chunks).decode("utf-8", errors="replace")
+            expect_continuation = True
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)
-        except Exception:
-            pass
-        try:
-            self._sock.close()
-        except Exception:
-            pass
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except Exception:
+                pass
 
 
 class _CDPConnection:
@@ -1200,18 +1458,22 @@ class _CDPConnection:
         except Exception:
             pass
         finally:
-            self._alive = False
             with self._lock:
+                self._alive = False
                 for ev, box in self._pending.values():
                     box["error"] = "CDP connection closed"
                     ev.set()
                 self._pending.clear()
+            try:
+                self._ws.close()
+            except Exception:
+                pass
 
     def send_async(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Fire-and-forget CDP command (used for screencast ACK & low-latency input events)."""
-        if not self._alive:
-            return
         with self._lock:
+            if not self._alive:
+                return
             mid = self._next_id
             self._next_id += 1
         payload: dict[str, Any] = {"id": mid, "method": method}
@@ -1223,18 +1485,23 @@ class _CDPConnection:
             pass
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 12.0) -> dict[str, Any]:
-        if not self._alive:
-            raise RuntimeError("CDP connection is closed")
         ev = threading.Event()
         box: dict[str, Any] = {}
         with self._lock:
+            if not self._alive:
+                raise RuntimeError("CDP connection is closed")
             mid = self._next_id
             self._next_id += 1
             self._pending[mid] = (ev, box)
-        payload = {"id": mid, "method": method}
+        payload: dict[str, Any] = {"id": mid, "method": method}
         if params is not None:
             payload["params"] = params
-        self._ws.send_text(json.dumps(payload))
+        try:
+            self._ws.send_text(json.dumps(payload))
+        except Exception:
+            with self._lock:
+                self._pending.pop(mid, None)
+            raise
         if not ev.wait(timeout):
             with self._lock:
                 self._pending.pop(mid, None)
@@ -1248,7 +1515,8 @@ class _CDPConnection:
         return msg.get("result") or {}
 
     def close(self) -> None:
-        self._alive = False
+        with self._lock:
+            self._alive = False
         self._ws.close()
 
 
@@ -1628,6 +1896,7 @@ class CDPBrowserSession:
         self.current_url = validate_preview_url(url)
         self.title = ""
         self.console_errors: list[dict[str, Any]] = []
+        self._console_lock = threading.Lock()
         self.loaded_extensions: list[dict[str, Any]] = []
         self.extension_id = ""
         self.extension_name = (extension_meta or {}).get("name", "")
@@ -1635,28 +1904,50 @@ class CDPBrowserSession:
         self.extension_warning = ""
         self._ext_view: _ExtViewPanel | None = None
         self.main_page_target_id = ""
+        self.debug_port: int | None = None
         self.last_activity = time.monotonic()
         self._lock = threading.Lock()
+        self._title_refresh_lock = threading.Lock()
+        self._title_refresh_running = False
+        self._title_refresh_pending = False
         self._frame_cond = threading.Condition()
         self._frame_seq = 0
         self._latest_frame: bytes = b""
         self._last_png: bytes = b""
         self._closed = False
+        self._stderr_fh: Any = None
+        self._stderr_path: Path | None = None
 
         chrome_bin = find_chrome_binary()
         if not chrome_bin:
             raise RuntimeError("Google Chrome / Chromium binary not found on host.")
 
         self.profile_dir, self.is_persistent_profile = _ensure_wd_black_profile_dir(persistent_profile_key)
+        # Remove stale DevToolsActivePort from any prior crashed/persistent Chrome run before launch
+        try:
+            (self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        chrome_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("SF_DASHBOARD_")
+        }
+        if WD_BLACK_TEMP.is_dir():
+            chrome_env["TMPDIR"] = str(WD_BLACK_TEMP)
+
+        cache_dir = self.profile_dir / "Cache"
         args = [
             chrome_bin,
             "--headless=new",
             "--remote-debugging-port=0",
             "--remote-allow-origins=*",
             f"--user-data-dir={self.profile_dir}",
+            f"--disk-cache-dir={cache_dir}",
             f"--window-size={self.width},{self.height}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-crash-reporter",
             "--disable-background-networking",
             "--disable-sync",
             "--disable-default-apps",
@@ -1666,12 +1957,24 @@ class CDPBrowserSession:
             "--enable-unsafe-extension-debugging",
             "about:blank",
         ]
-        self._proc = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=False,
-        )
+        self._stderr_path = self.profile_dir / "chrome-stderr.log"
+        self._stderr_fh = open(self._stderr_path, "wb")
+        try:
+            self._proc = subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=self._stderr_fh,
+                text=False,
+                env=chrome_env,
+                start_new_session=True,
+            )
+        except Exception:
+            try:
+                self._stderr_fh.close()
+            except Exception:
+                pass
+            self._stderr_fh = None
+            raise
         self._page_cdp: _CDPConnection | None = None
         self._browser_cdp: _CDPConnection | None = None
 
@@ -1711,7 +2014,10 @@ class CDPBrowserSession:
             if self._proc.poll() is not None:
                 stderr_out = ""
                 try:
-                    stderr_out = (self._proc.stderr.read() or b"").decode("utf-8", errors="ignore")[:400]
+                    if self._stderr_fh is not None:
+                        self._stderr_fh.flush()
+                    if self._stderr_path and self._stderr_path.is_file():
+                        stderr_out = self._stderr_path.read_bytes()[-2048:].decode("utf-8", errors="ignore")[:400]
                 except Exception:
                     pass
                 raise RuntimeError(f"Chrome exited unexpectedly (code {self._proc.returncode}): {stderr_out}")
@@ -1753,14 +2059,15 @@ class CDPBrowserSession:
             self.extension_popup_url = ""
 
     def _append_console_error(self, msg: str, url: str) -> None:
-        self.console_errors.append({
-            "level": "error",
-            "message": msg[:600],
-            "url": url,
-            "ts": int(time.time() * 1000),
-        })
-        if len(self.console_errors) > 50:
-            del self.console_errors[: len(self.console_errors) - 40]
+        with self._console_lock:
+            self.console_errors.append({
+                "level": "error",
+                "message": msg[:600],
+                "url": url,
+                "ts": int(time.time() * 1000),
+            })
+            if len(self.console_errors) > 50:
+                del self.console_errors[: len(self.console_errors) - 40]
 
     def _load_unpacked_extension(self, ext_dir: Path, meta: dict[str, Any] | None = None) -> dict[str, Any] | None:
         if not self._browser_cdp or not self._browser_cdp._alive:
@@ -1872,10 +2179,11 @@ class CDPBrowserSession:
         if not ext_dir.is_dir():
             raise ValueError(f"Extension directory no longer exists: {ext_dir}")
         reopen_kind = ""
-        if self._ext_view and self._ext_view.extension_id == eid and self._ext_view.is_alive():
-            reopen_kind = self._ext_view.kind
-            self._ext_view.close(self._browser_cdp)
-            self._ext_view = None
+        with self._lock:
+            if self._ext_view and self._ext_view.extension_id == eid and self._ext_view.is_alive():
+                reopen_kind = self._ext_view.kind
+                self._ext_view.close(self._browser_cdp)
+                self._ext_view = None
         result = self.load_extension(
             ext_dir,
             {"path": existing.get("path"), "project": existing.get("project")},
@@ -2084,11 +2392,12 @@ class CDPBrowserSession:
             return {"triggered": triggered, "view_opened": False, **self.status_dict()}
 
     def get_extension_view(self) -> _ExtViewPanel | None:
-        v = self._ext_view
-        if v is not None and not v.is_alive():
-            self._ext_view = None
-            return None
-        return v
+        with self._lock:
+            v = self._ext_view
+            if v is not None and not v.is_alive():
+                self._ext_view = None
+                return None
+            return v
 
     def close_extension_view(self) -> dict[str, Any]:
         self._touch()
@@ -2097,6 +2406,17 @@ class CDPBrowserSession:
                 self._ext_view.close(self._browser_cdp)
                 self._ext_view = None
         return self.status_dict()
+
+    def _schedule_title_refresh(self) -> None:
+        with self._title_refresh_lock:
+            if self._closed:
+                return
+            if self._title_refresh_running:
+                self._title_refresh_pending = True
+                return
+            self._title_refresh_running = True
+            self._title_refresh_pending = False
+        threading.Thread(target=self._refresh_title_bg, daemon=True).start()
 
     def _handle_cdp_event(self, method: str, params: dict[str, Any]) -> None:
         if method == "Page.screencastFrame":
@@ -2117,13 +2437,13 @@ class CDPBrowserSession:
             frame = params.get("frame") or {}
             if not frame.get("parentId") and frame.get("url"):
                 self.current_url = str(frame["url"])
-                threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+                self._schedule_title_refresh()
         elif method == "Page.navigatedWithinDocument":
             if params.get("url"):
                 self.current_url = str(params["url"])
-                threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+                self._schedule_title_refresh()
         elif method == "Page.loadEventFired":
-            threading.Thread(target=self._refresh_title_bg, daemon=True).start()
+            self._schedule_title_refresh()
         elif method == "Runtime.consoleAPICalled":
             ctype = str(params.get("type") or "")
             if ctype in ("error", "assert"):
@@ -2135,45 +2455,41 @@ class CDPBrowserSession:
                     elif "description" in a:
                         parts.append(str(a["description"]))
                 msg = " ".join(parts).strip()[:600] or "console.error"
-                self.console_errors.append({
-                    "level": "error",
-                    "message": msg,
-                    "url": self.current_url,
-                    "ts": int(time.time() * 1000),
-                })
-                if len(self.console_errors) > 50:
-                    del self.console_errors[: len(self.console_errors) - 40]
+                self._append_console_error(msg, self.current_url)
         elif method == "Runtime.exceptionThrown":
             det = params.get("exceptionDetails") or {}
             exc_obj = det.get("exception") or {}
             msg = str(exc_obj.get("description") or det.get("text") or "Uncaught Exception")[:600]
-            self.console_errors.append({
-                "level": "error",
-                "message": msg,
-                "url": str(det.get("url") or self.current_url),
-                "ts": int(time.time() * 1000),
-            })
-            if len(self.console_errors) > 50:
-                del self.console_errors[: len(self.console_errors) - 40]
+            self._append_console_error(msg, str(det.get("url") or self.current_url))
 
     def _refresh_title_bg(self) -> None:
-        cdp = self._page_cdp
-        if not cdp or not cdp._alive:
-            return
         try:
-            meta = cdp.call(
-                "Runtime.evaluate",
-                {"expression": "({url: location.href, title: document.title})", "returnByValue": True},
-                timeout=2.0,
-            )
-            val = (meta.get("result") or {}).get("value")
-            if isinstance(val, dict):
-                if val.get("url"):
-                    self.current_url = str(val["url"])
-                if "title" in val:
-                    self.title = str(val["title"] or "")
-        except Exception:
-            pass
+            while True:
+                cdp = self._page_cdp
+                if not cdp or not cdp._alive or self._closed:
+                    return
+                try:
+                    meta = cdp.call(
+                        "Runtime.evaluate",
+                        {"expression": "({url: location.href, title: document.title})", "returnByValue": True},
+                        timeout=2.0,
+                    )
+                    val = (meta.get("result") or {}).get("value")
+                    if isinstance(val, dict):
+                        if val.get("url"):
+                            self.current_url = str(val["url"])
+                        if "title" in val:
+                            self.title = str(val["title"] or "")
+                except Exception:
+                    pass
+                with self._title_refresh_lock:
+                    if not self._title_refresh_pending or self._closed:
+                        self._title_refresh_running = False
+                        return
+                    self._title_refresh_pending = False
+        finally:
+            with self._title_refresh_lock:
+                self._title_refresh_running = False
 
     def _apply_viewport_locked(self) -> None:
         if not self._page_cdp:
@@ -2204,6 +2520,8 @@ class CDPBrowserSession:
 
     def status_dict(self) -> dict[str, Any]:
         ev = self.get_extension_view()
+        with self._console_lock:
+            recent_errors = list(self.console_errors[-25:])
         return {
             "running": self.is_alive(),
             "session_id": self.session_id,
@@ -2218,7 +2536,7 @@ class CDPBrowserSession:
             "extensions": list(self.loaded_extensions),
             "ext_view": ev.status_dict() if ev else None,
             "persistent_profile": self.is_persistent_profile,
-            "console_errors": self.console_errors[-25:],
+            "console_errors": recent_errors,
         }
 
     def is_alive(self) -> bool:
@@ -2422,10 +2740,12 @@ class CDPBrowserSession:
         self._closed = True
         with self._frame_cond:
             self._frame_cond.notify_all()
+        with self._lock:
+            ev = self._ext_view
+            self._ext_view = None
         try:
-            if self._ext_view:
-                self._ext_view.close(self._browser_cdp)
-                self._ext_view = None
+            if ev is not None:
+                ev.close(self._browser_cdp)
         except Exception:
             pass
         try:
@@ -2442,13 +2762,44 @@ class CDPBrowserSession:
         self._browser_cdp = None
         try:
             if self._proc.poll() is None:
-                self._proc.terminate()
+                try:
+                    pgid = os.getpgid(self._proc.pid)
+                except OSError:
+                    pgid = None
+                try:
+                    if pgid and pgid > 0:
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        self._proc.terminate()
+                except OSError:
+                    pass
                 try:
                     self._proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    self._proc.kill()
+                    try:
+                        if pgid and pgid > 0:
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            self._proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self._proc.wait(timeout=0.5)
+                except Exception:
+                    pass
         except Exception:
             pass
+        if self._stderr_fh is not None:
+            try:
+                self._stderr_fh.close()
+            except Exception:
+                pass
+            self._stderr_fh = None
         try:
             if (
                 not self.is_persistent_profile
@@ -2467,24 +2818,33 @@ class CDPBrowserManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._session: CDPBrowserSession | None = None
         self._reaper = threading.Thread(target=self._reaper_loop, daemon=True, name="PreviewCDPReaper")
         self._reaper.start()
         atexit.register(self.stop_session)
 
+    def active_debug_port(self) -> int | None:
+        with self._lock:
+            sess = self._session
+            return getattr(sess, "debug_port", None) if sess is not None else None
+
     def _reaper_loop(self) -> None:
         while True:
             time.sleep(30.0)
+            to_close: CDPBrowserSession | None = None
             with self._lock:
                 sess = self._session
                 if sess is not None and (
                     not sess.is_alive() or (time.monotonic() - sess.last_activity) > self.IDLE_TIMEOUT_SECONDS
                 ):
                     self._session = None
-                    try:
-                        sess.close()
-                    except Exception:
-                        pass
+                    to_close = sess
+            if to_close is not None:
+                try:
+                    to_close.close()
+                except Exception:
+                    pass
 
     def start_session(
         self,
@@ -2497,35 +2857,52 @@ class CDPBrowserManager:
         extension_dirs: list[tuple[Path, dict[str, Any]]] | None = None,
         persistent_profile_key: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
-            old = self._session
-            self._session = None
-        if old is not None:
-            old.close()
-        sess = CDPBrowserSession(
-            url=url,
-            width=width,
-            height=height,
-            extension_dir=extension_dir,
-            extension_meta=extension_meta,
-            extension_dirs=extension_dirs,
-            persistent_profile_key=persistent_profile_key,
-        )
-        with self._lock:
-            self._session = sess
-        return sess.status_dict()
-
-    def get_session(self) -> CDPBrowserSession | None:
-        with self._lock:
-            if self._session is not None and not self._session.is_alive():
+        with self._lifecycle_lock:
+            with self._lock:
                 old = self._session
                 self._session = None
+            if old is not None:
                 old.close()
-            return self._session
+            sess = CDPBrowserSession(
+                url=url,
+                width=width,
+                height=height,
+                extension_dir=extension_dir,
+                extension_meta=extension_meta,
+                extension_dirs=extension_dirs,
+                persistent_profile_key=persistent_profile_key,
+            )
+            displaced: CDPBrowserSession | None = None
+            with self._lock:
+                displaced = self._session
+                self._session = sess
+            if displaced is not None and displaced is not sess:
+                try:
+                    displaced.close()
+                except Exception:
+                    pass
+            return sess.status_dict()
+
+    def get_session(self) -> CDPBrowserSession | None:
+        dead: CDPBrowserSession | None = None
+        with self._lock:
+            if self._session is not None and not self._session.is_alive():
+                dead = self._session
+                self._session = None
+            sess = self._session
+        if dead is not None:
+            try:
+                dead.close()
+            except Exception:
+                pass
+        return sess
 
     def status(self) -> dict[str, Any]:
+        global _CHROME_BIN_CACHED
         sess = self.get_session()
-        chrome_bin = find_chrome_binary()
+        if not _CHROME_BIN_CACHED[0]:
+            _CHROME_BIN_CACHED = (True, find_chrome_binary())
+        chrome_bin = _CHROME_BIN_CACHED[1]
         if not sess:
             return {
                 "ok": True,
@@ -2541,12 +2918,13 @@ class CDPBrowserManager:
         }
 
     def stop_session(self) -> dict[str, Any]:
-        with self._lock:
-            old = self._session
-            self._session = None
-        if old is not None:
-            old.close()
-        return {"ok": True, "running": False}
+        with self._lifecycle_lock:
+            with self._lock:
+                old = self._session
+                self._session = None
+            if old is not None:
+                old.close()
+            return {"ok": True, "running": False}
 
 
 _CDP_MANAGER = CDPBrowserManager()

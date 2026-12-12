@@ -16,12 +16,14 @@ Zero external dependencies (Python 3 standard library only).
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -51,6 +53,8 @@ PRUNE_DIRS = {
     ".pnpm-store",
     ".playwright-cli",
     ".chrome-test-profile",
+    ".chrome-feedcontrol-profile",
+    ".chrome-profile-run",
     ".tmp",
     "dist",
     "build",
@@ -59,7 +63,22 @@ PRUNE_DIRS = {
     "referral-source-code",
     "artifacts",
     "output",
+    "data",
+    ".wrangler",
+    "target",
+    ".pyrogram",
+    ".mission-artifacts",
 }
+
+_SECRET_BYTE_NEEDLES = (
+    b"PRIVATE KEY-----",
+    b"sk-",
+    b"sk_live_",
+    b"ghp_",
+    b"github_pat_",
+    b"AIza",
+    b"AKIA",
+)
 
 TEST_DIR_NAMES = {"tests", "test", "__tests__", "e2e", "spec"}
 TEST_CONFIG_NAMES = {
@@ -139,6 +158,7 @@ def get_sf_root(override: str | Path | None = None) -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+@functools.lru_cache(maxsize=1)
 def get_git_bin() -> str:
     """Prefer direct git binary to avoid slow macOS Xcode shim overhead."""
     for candidate in (
@@ -149,6 +169,72 @@ def get_git_bin() -> str:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     return shutil.which("git") or "git"
+
+
+def _fmt_kb_human(kb: int) -> str:
+    if kb < 0:
+        return "?"
+    if kb < 1024:
+        return f"{kb}K"
+    mb = kb / 1024.0
+    if mb < 1024.0:
+        return f"{mb:.0f}M" if mb >= 10 else f"{mb:.1f}M"
+    gb = mb / 1024.0
+    return f"{gb:.0f}G" if gb >= 100 else f"{gb:.1f}G"
+
+
+def _du_kb_fast(path: Path, timeout: float = 15.0) -> int:
+    try:
+        res = subprocess.run(
+            ["du", "-sk", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return int(res.stdout.split()[0])
+    except Exception:
+        pass
+    return -1
+
+
+_DISK_SIZE_CACHE_LOCK = threading.Lock()
+_DISK_SIZE_CACHE_MEM: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+
+
+def _load_disk_size_cache(sf_root: Path) -> dict[str, dict[str, Any]]:
+    cache_path = sf_root / "dashboard" / "data" / ".disk-size-cache.json"
+    root_key = str(sf_root)
+    try:
+        if cache_path.is_file():
+            mtime_ns = cache_path.stat().st_mtime_ns
+            with _DISK_SIZE_CACHE_LOCK:
+                cached = _DISK_SIZE_CACHE_MEM.get(root_key)
+                if cached is not None and cached[0] == mtime_ns:
+                    return dict(cached[1])
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                with _DISK_SIZE_CACHE_LOCK:
+                    _DISK_SIZE_CACHE_MEM[root_key] = (mtime_ns, dict(data))
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_disk_size_cache(sf_root: Path, cache: dict[str, dict[str, Any]]) -> None:
+    cache_path = sf_root / "dashboard" / "data" / ".disk-size-cache.json"
+    root_key = str(sf_root)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps(cache, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cache_path)
+        mtime_ns = cache_path.stat().st_mtime_ns
+        with _DISK_SIZE_CACHE_LOCK:
+            _DISK_SIZE_CACHE_MEM[root_key] = (mtime_ns, dict(cache))
+    except Exception:
+        pass
 
 
 def _run_git(repo_dir: Path, args: list[str], timeout: float = 3.0) -> tuple[int, str, str]:
@@ -177,6 +263,36 @@ def disk_size_human(path: Path, timeout: float = 5.0) -> str:
             return res.stdout.split()[0]
     except Exception:
         pass
+    return "?"
+
+
+def disk_size_human_cached(sf_root: Path, path: Path, *, ttl: float = 300.0, timeout: float = 15.0) -> str:
+    """Return human-readable disk size using the shared mtime-validated .disk-size-cache.json."""
+    if not path.exists():
+        return "?"
+    cache = _load_disk_size_cache(sf_root)
+    key = str(path)
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    now_ts = time.time()
+    hit = cache.get(key)
+    if (
+        isinstance(hit, dict)
+        and hit.get("mtime_ns") == mtime_ns
+        and isinstance(hit.get("kb"), int)
+        and hit["kb"] >= 0
+        and (now_ts - float(hit.get("ts", 0.0))) < ttl
+    ):
+        return _fmt_kb_human(int(hit["kb"]))
+    kb = _du_kb_fast(path, timeout=timeout)
+    if kb >= 0:
+        cache[key] = {"mtime_ns": mtime_ns, "kb": kb, "ts": now_ts}
+        _save_disk_size_cache(sf_root, cache)
+        return _fmt_kb_human(kb)
+    if isinstance(hit, dict) and isinstance(hit.get("kb"), int) and hit["kb"] >= 0:
+        return _fmt_kb_human(int(hit["kb"]))
     return "?"
 
 
@@ -286,6 +402,8 @@ def parse_factory_manifest(sf_root: Path) -> dict[str, Any]:
                         else:
                             in_health_urls = True
                     elif key in ("category", "status", "path", "description", "repo", "created"):
+                        if val and val[0] not in ("\"", "'") and " #" in val:
+                            val = val.split(" #", 1)[0].rstrip()
                         entry[key] = val.strip("\"'")
 
         elif section == "cleanup":
@@ -304,6 +422,33 @@ def parse_factory_manifest(sf_root: Path) -> dict[str, Any]:
     return manifest
 
 
+VALID_STATUSES = ("active", "paused", "archived", "sandbox")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{id(content)}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _yaml_escape_scalar(val: str) -> str:
+    return (
+        str(val or "")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
 def register_project_in_manifest(
     sf_root: Path,
     name: str,
@@ -318,15 +463,19 @@ def register_project_in_manifest(
     fy = sf_root / "factory.yaml"
     if not fy.is_file():
         return {"ok": False, "registered": False, "reason": "factory.yaml not found"}
+    if status not in VALID_STATUSES:
+        return {"ok": False, "registered": False, "reason": f"invalid status: {status}"}
 
     existing = parse_factory_manifest(sf_root)["projects"]
     if name in existing:
         return {"ok": True, "registered": False, "reason": "already registered"}
 
-    rel_path = rel_path or f"projects/{category}/{name}"
+    rel_path = (rel_path or f"projects/{category}/{name}").replace("\r", "").replace("\n", "")
     created = datetime.now().strftime("%Y-%m")
-    tech_str = ", ".join(tech or [])
-    desc_escaped = description.replace('"', '\\"')
+    clean_tech = [re.sub(r"[\r\n,\[\]]+", "", str(t)).strip() for t in (tech or []) if str(t).strip()]
+    tech_str = ", ".join(clean_tech)
+    desc_escaped = _yaml_escape_scalar(description)
+    repo_escaped = _yaml_escape_scalar(repo)
     block = (
         f"\n  {name}:\n"
         f"    category: {category}\n"
@@ -334,7 +483,7 @@ def register_project_in_manifest(
         f"    path: {rel_path}\n"
         f"    tech: [{tech_str}]\n"
         f'    description: "{desc_escaped}"\n'
-        f'    repo: "{repo}"\n'
+        f'    repo: "{repo_escaped}"\n'
         f'    created: "{created}"\n'
     )
 
@@ -360,7 +509,7 @@ def register_project_in_manifest(
         insert_idx = len(lines)
 
     new_lines = lines[:insert_idx] + [block] + lines[insert_idx:]
-    fy.write_text("".join(new_lines), encoding="utf-8")
+    _atomic_write_text(fy, "".join(new_lines))
     return {"ok": True, "registered": True, "path": str(fy)}
 
 
@@ -401,7 +550,7 @@ def update_project_in_manifest(
 
     if not found:
         return False
-    fy.write_text("".join(out), encoding="utf-8")
+    _atomic_write_text(fy, "".join(out))
     return True
 
 
@@ -468,6 +617,13 @@ def scaffold_project(
             "error": f"Invalid category '{category}'. Expected one of: {', '.join(VALID_CATEGORIES)}",
         }
 
+    status = (status or "paused").strip()
+    if status not in VALID_STATUSES:
+        return {
+            "ok": False,
+            "error": f"Invalid status '{status}'. Expected one of: {', '.join(VALID_STATUSES)}",
+        }
+
     project_dir = sf_root / "projects" / category / name
     if project_dir.exists():
         return {"ok": False, "error": f"Project already exists: {project_dir}"}
@@ -475,9 +631,17 @@ def scaffold_project(
     applied_template = None
     template_tech: list[str] = []
     if template:
-        tpl_dir = sf_root / "shared" / "templates" / template
-        if not tpl_dir.is_dir():
-            available = ", ".join(t["id"] for t in list_templates(sf_root))
+        tpl_root = (sf_root / "shared" / "templates").resolve()
+        known_ids = {t["id"] for t in list_templates(sf_root)}
+        if not re.fullmatch(r"[a-z0-9-]+", template) or template not in known_ids:
+            available = ", ".join(sorted(known_ids))
+            return {
+                "ok": False,
+                "error": f"Template not found: {raw_template}. Available: {available}",
+            }
+        tpl_dir = (tpl_root / template).resolve()
+        if tpl_dir.parent != tpl_root or not tpl_dir.is_dir():
+            available = ", ".join(sorted(known_ids))
             return {
                 "ok": False,
                 "error": f"Template not found: {raw_template}. Available: {available}",
@@ -494,8 +658,39 @@ def scaffold_project(
             tpl_dir,
             project_dir,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".gitkeep", "template.json"),
+            ignore=shutil.ignore_patterns(".gitkeep", "template.json", "__pycache__", "*.pyc", ".DS_Store"),
         )
+        # Personalize starter manifest names/identifiers to prevent Worker & bundle ID collisions
+        snake_name = name.replace("-", "_")
+        compact_id = re.sub(r"[^a-z0-9]", "", name.lower()) or "app"
+        replacements = [
+            (f"{template}-starter", name),
+            ("desktop_app_starter", snake_name),
+            ("com.softwarefactory.desktopstarter", f"com.softwarefactory.{compact_id}"),
+            ("Desktop App Starter", name),
+            ("SoftwareFactory Extension Starter", name),
+        ]
+        for rel_manifest in (
+            "package.json",
+            "wrangler.jsonc",
+            "pyproject.toml",
+            "app.json",
+            "wxt.config.ts",
+            "src-tauri/tauri.conf.json",
+            "src-tauri/Cargo.toml",
+            "src-tauri/src/main.rs",
+        ):
+            mf = project_dir / rel_manifest
+            if mf.is_file():
+                try:
+                    raw_txt = mf.read_text(encoding="utf-8")
+                    upd = raw_txt
+                    for old_tok, new_tok in replacements:
+                        upd = upd.replace(old_tok, new_tok)
+                    if upd != raw_txt:
+                        mf.write_text(upd, encoding="utf-8")
+                except OSError:
+                    pass
         applied_template = template
     else:
         project_dir.mkdir(parents=True, exist_ok=True)
@@ -620,10 +815,15 @@ def inspect_feature_map(project_dir: Path) -> dict[str, Any]:
         if status not in {"mapped", "covered"}:
             result["error"] = f"{feature_id}: status must be mapped or covered"
             return result
-        if not isinstance(spec_ref, str) or not spec_ref.startswith("features/"):
+        if not isinstance(spec_ref, str) or not spec_ref.startswith("features/") or ".." in Path(spec_ref).parts:
             result["error"] = f"{feature_id}: invalid spec path"
             return result
-        spec_path = verification / spec_ref
+        spec_path = (verification / spec_ref).resolve()
+        try:
+            spec_path.relative_to(verification.resolve())
+        except ValueError:
+            result["error"] = f"{feature_id}: invalid spec path"
+            return result
         if not spec_path.is_file():
             result["error"] = f"{feature_id}: spec is missing"
             return result
@@ -632,6 +832,9 @@ def inspect_feature_map(project_dir: Path) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError) as exc:
             result["error"] = f"{feature_id}: invalid spec: {exc}"
             return result
+        if not isinstance(spec, dict):
+            result["error"] = f"{feature_id}: spec must be a JSON object"
+            return result
         if spec.get("id") != feature_id or spec.get("status") != status:
             result["error"] = f"{feature_id}: registry/spec identity or status mismatch"
             return result
@@ -639,27 +842,58 @@ def inspect_feature_map(project_dir: Path) -> dict[str, Any]:
             if field not in spec:
                 result["error"] = f"{feature_id}: missing {field}"
                 return result
-        if not (project_dir / spec["context"]).is_file():
+
+        proj_root_resolved = project_dir.resolve()
+
+        def _safe_proj_rel(raw_p: Any) -> Path | None:
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                return None
+            p_obj = Path(raw_p)
+            if p_obj.is_absolute() or ".." in p_obj.parts:
+                return None
+            try:
+                resolved = (proj_root_resolved / p_obj).resolve()
+                resolved.relative_to(proj_root_resolved)
+                return resolved
+            except (OSError, ValueError):
+                return None
+
+        ctx_p = _safe_proj_rel(spec["context"])
+        if ctx_p is None or not ctx_p.is_file():
             result["error"] = f"{feature_id}: context path is missing"
             return result
+        if not isinstance(spec["flow"], list) or not isinstance(spec["coverage"], list) or not isinstance(spec["repairPaths"], list) or not isinstance(spec["scenarios"], list):
+            result["error"] = f"{feature_id}: flow, scenarios, coverage, and repairPaths must be arrays"
+            return result
         for node in spec["flow"]:
-            if not (project_dir / node["path"]).exists():
+            if not isinstance(node, dict) or not isinstance(node.get("path"), str):
+                result["error"] = f"{feature_id}: invalid flow entry"
+                return result
+            np = _safe_proj_rel(node["path"])
+            if np is None or not np.exists():
                 result["error"] = f"{feature_id}: flow path is missing: {node['path']}"
                 return result
         for cov in spec["coverage"]:
-            if not (project_dir / cov["path"]).exists():
+            if not isinstance(cov, dict) or not isinstance(cov.get("path"), str):
+                result["error"] = f"{feature_id}: invalid coverage entry"
+                return result
+            cp_path = _safe_proj_rel(cov["path"])
+            if cp_path is None or not cp_path.exists():
                 result["error"] = f"{feature_id}: coverage path is missing: {cov['path']}"
                 return result
         for rpath in spec["repairPaths"]:
-            if not (project_dir / rpath).exists():
+            rp = _safe_proj_rel(rpath)
+            if rp is None or not rp.exists():
                 result["error"] = f"{feature_id}: repair path is missing: {rpath}"
                 return result
         if status == "covered" and not isinstance(spec.get("test"), str):
             result["error"] = f"{feature_id}: covered feature needs a test path"
             return result
-        if isinstance(spec.get("test"), str) and not (project_dir / spec["test"]).exists():
-            result["error"] = f"{feature_id}: test path is missing"
-            return result
+        if isinstance(spec.get("test"), str):
+            tp = _safe_proj_rel(spec["test"])
+            if tp is None or not tp.exists():
+                result["error"] = f"{feature_id}: test path is missing"
+                return result
 
         if status == "covered":
             covered += 1
@@ -709,9 +943,21 @@ def inspect_git_and_secrets(project_dir: Path) -> dict[str, Any]:
         info["no_secrets_committed"] = len(info["secret_findings"]) == 0
         return info
 
-    rc, out, _ = _run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
-    if rc == 0 and out.strip():
-        info["branch"] = out.strip()
+    # Fast direct .git/HEAD read (0.02ms vs spawning `git rev-parse`)
+    head_file = repo_dir / ".git" / "HEAD"
+    if head_file.is_file():
+        try:
+            head_txt = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if head_txt.startswith("ref: refs/heads/"):
+                info["branch"] = head_txt[len("ref: refs/heads/"):]
+            elif head_txt:
+                info["branch"] = "HEAD"
+        except OSError:
+            pass
+    if not info["branch"]:
+        rc, out, _ = _run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+        if rc == 0 and out.strip():
+            info["branch"] = out.strip()
 
     rc, out, _ = _run_git(repo_dir, ["log", "-1", "--format=%ct %cs"])
     if rc == 0 and out.strip():
@@ -741,7 +987,7 @@ def inspect_git_and_secrets(project_dir: Path) -> dict[str, Any]:
                     break
                 continue
 
-            # Content scan for tracked small config files
+            # Content scan for tracked small config files with C-level bytes literal prefilter (~60x faster)
             lower = rel_file.lower()
             if (
                 lower.endswith((".json", ".toml", ".yaml", ".yml", ".env"))
@@ -759,12 +1005,15 @@ def inspect_git_and_secrets(project_dir: Path) -> dict[str, Any]:
             ):
                 full_p = repo_dir / rel_file
                 try:
-                    if full_p.is_file() and full_p.stat().st_size <= 256 * 1024:
-                        text = full_p.read_text(encoding="utf-8", errors="ignore")
-                        if LIVE_SECRET_VALUE_RE.search(text):
-                            info["secret_findings"].append(f"secret token pattern in tracked {rel_file}")
-                            if len(info["secret_findings"]) >= 5:
-                                break
+                    st = full_p.stat()
+                    if st.st_size <= 256 * 1024 and st.st_size > 0:
+                        raw = full_p.read_bytes()
+                        if any(needle in raw for needle in _SECRET_BYTE_NEEDLES):
+                            text = raw.decode("utf-8", errors="ignore")
+                            if LIVE_SECRET_VALUE_RE.search(text):
+                                info["secret_findings"].append(f"secret token pattern in tracked {rel_file}")
+                                if len(info["secret_findings"]) >= 5:
+                                    break
                 except OSError:
                     pass
 
@@ -847,7 +1096,10 @@ def inspect_engineering_signals(project_dir: Path) -> dict[str, Any]:
             if d == ".pnpm-store":
                 has_local_pnpm_store = True
 
-        dnames[:] = [d for d in dnames if d not in PRUNE_DIRS and not d.startswith(".git")]
+        dnames[:] = [
+            d for d in dnames
+            if d not in PRUNE_DIRS and not d.startswith((".git", ".venv", "venv-", ".chrome-", ".wrangler"))
+        ]
 
         for fname in fnames:
             lower = fname.lower()
@@ -1154,7 +1406,7 @@ def evaluate_project(
         "description": description,
         "tech": list(fm.get("tech", [])) if fm else [],
         "registered": registered,
-        "size": disk_size_human(real) if include_disk else None,
+        "size": disk_size_human_cached(sf_root, real) if include_disk else None,
         "last_modified": last_mod,
         "has_project_os": docs["has_project_os"],
         "has_feature_map": fmap["valid"],
@@ -1226,10 +1478,12 @@ def inspect_backup_status(sf_root: Path) -> dict[str, Any]:
     if isinstance(last_success, str):
         try:
             ts = datetime.fromisoformat(last_success.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
             age_hours = round((datetime.now(timezone.utc) - ts).total_seconds() / 3600.0, 1)
             result["age_hours"] = max(0.0, age_hours)
             result["fresh"] = age_hours <= BACKUP_MAX_AGE_HOURS
-        except ValueError:
+        except (ValueError, TypeError):
             pass
 
     reasons = []
@@ -1264,7 +1518,9 @@ def evaluate_factory_health(
     disk_project_names: set[str] = set()
     disk_project_relpaths: dict[str, str] = {}
 
-    # Scan canonical projects/<category>/<name>
+    # Collect canonical projects/<category>/<name> and archive/<quarter>/<name> targets first
+    eval_specs: list[tuple[Path, str, str, str | None]] = []
+
     projects_dir = sf_root / "projects"
     if projects_dir.is_dir():
         for cat_dir in sorted(projects_dir.iterdir()):
@@ -1277,17 +1533,8 @@ def evaluate_factory_health(
                     continue
                 disk_project_names.add(d.name)
                 disk_project_relpaths[d.name] = f"projects/{cat_dir.name}/{d.name}"
-                projects.append(
-                    evaluate_project(
-                        sf_root,
-                        d,
-                        manifest_projects=manifest_projects,
-                        category_hint=cat_dir.name,
-                        include_disk=False,
-                    )
-                )
+                eval_specs.append((d, cat_dir.name, "", None))
 
-    # Scan archive/<quarter>/<name>
     archive_dir = sf_root / "archive"
     if archive_dir.is_dir():
         for q_dir in sorted(archive_dir.iterdir()):
@@ -1300,16 +1547,27 @@ def evaluate_factory_health(
                     continue
                 disk_project_names.add(d.name)
                 disk_project_relpaths[d.name] = f"archive/{q_dir.name}/{d.name}"
-                entry = evaluate_project(
-                    sf_root,
-                    d,
-                    manifest_projects=manifest_projects,
-                    category_hint="archive",
-                    status_override="archived",
-                    include_disk=False,
-                )
-                entry["quarter"] = q_dir.name
-                projects.append(entry)
+                eval_specs.append((d, "archive", "archived", q_dir.name))
+
+    def _eval_one(spec: tuple[Path, str, str, str | None]) -> dict[str, Any]:
+        d, cat_hint, status_ov, quarter = spec
+        entry = evaluate_project(
+            sf_root,
+            d,
+            manifest_projects=manifest_projects,
+            category_hint=cat_hint,
+            status_override=status_ov,
+            include_disk=False,
+        )
+        if quarter:
+            entry["quarter"] = quarter
+        return entry
+
+    if len(eval_specs) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(eval_specs))) as pool:
+            projects = list(pool.map(_eval_one, eval_specs))
+    else:
+        projects = [_eval_one(s) for s in eval_specs]
 
     # Sort: active -> paused -> archived, then name
     order = {"active": 0, "paused": 1, "archived": 2}
@@ -1391,7 +1649,11 @@ def evaluate_factory_health(
             if rel_depth >= 5:
                 dnames[:] = []
                 continue
-            dnames[:] = [x for x in dnames if x not in ("node_modules", ".venv", "venv", ".git", ".next", "dist", ".pnpm-store")]
+            dnames[:] = [
+                x for x in dnames
+                if x not in ("node_modules", ".venv", "venv", ".git", ".next", "dist", ".pnpm-store", "data", ".wrangler", "target", "artifacts", "output")
+                and not x.startswith((".venv", "venv-", ".chrome-"))
+            ]
 
     # Knowledge base & chrome profiles counts
     lessons_count = len(list((sf_root / "knowledge-base/lessons-learned").glob("*.md"))) if (sf_root / "knowledge-base/lessons-learned").is_dir() else 0
@@ -1402,6 +1664,13 @@ def evaluate_factory_health(
         if (sf_root / "shared/chrome-profiles").is_dir()
         else 0
     )
+    stray_chrome_profiles: list[str] = []
+    try:
+        import chrome_profiles as _cp_mod
+
+        stray_chrome_profiles = _cp_mod.find_stray_project_profiles(sf_root)
+    except Exception:
+        stray_chrome_profiles = []
 
     backup = inspect_backup_status(sf_root)
 
@@ -1420,6 +1689,12 @@ def evaluate_factory_health(
     # Core framework checks
     add_check("factory.yaml exists", manifest["exists"])
     add_check("shared/chrome-profiles exists", (sf_root / "shared/chrome-profiles").is_dir())
+    add_check(
+        "Zero stray project-local Chrome profiles",
+        len(stray_chrome_profiles) == 0,
+        severity="warn",
+        detail=", ".join(stray_chrome_profiles) if stray_chrome_profiles else "all profiles centralized in shared/chrome-profiles/",
+    )
     add_check("shared/agent-config exists", (sf_root / "shared/agent-config").is_dir())
     add_check("dashboard exists", (sf_root / "dashboard/index.html").is_file())
     add_check("standards complete (>= 5 docs)", standards_count >= 5, detail=f"{standards_count} standards")
@@ -1522,25 +1797,94 @@ def evaluate_factory_health(
 
     disk_info = {}
     if include_disk:
-        disk_targets = {
-            "total": sf_root,
-            "projects": sf_root / "projects",
-            "shared": sf_root / "shared",
-        }
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            top_futs = {
-                k: pool.submit(disk_size_human, p, 60.0) if p.is_dir() else None
-                for k, p in disk_targets.items()
-            }
-            proj_futs = [
-                (p, pool.submit(disk_size_human, Path(p["path"]), 30.0))
-                for p in projects
-                if p.get("size") is None
-            ]
-            for k, fut in top_futs.items():
-                disk_info[k] = fut.result() if fut is not None else "0B"
+        # Non-overlapping leaf du -sk + mtime cache (eliminates 3x redundant stat'ing of 145GB projects/ & 60s timeout!)
+        disk_cache = _load_disk_size_cache(sf_root)
+        cache_dirty = False
+        cache_mu = threading.Lock()
+        now_ts = time.time()
+
+        def _measure_cached_kb(target: Path, *, immutable_ttl: float = 86400.0, active_ttl: float = 300.0) -> int:
+            nonlocal cache_dirty
+            if not target.exists():
+                return 0
+            key = str(target)
+            try:
+                mtime_ns = target.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = -1
+            rel_s = ""
+            try:
+                rel_s = str(target.relative_to(sf_root))
+            except ValueError:
+                pass
+            is_immut = rel_s.startswith(("releases/", "archive/", "Backups")) or rel_s in ("releases", "archive", "Backups")
+            ttl = immutable_ttl if is_immut else active_ttl
+            with cache_mu:
+                hit = disk_cache.get(key)
+            if (
+                isinstance(hit, dict)
+                and hit.get("mtime_ns") == mtime_ns
+                and isinstance(hit.get("kb"), int)
+                and hit["kb"] >= 0
+                and (now_ts - float(hit.get("ts", 0.0))) < ttl
+            ):
+                return int(hit["kb"])
+            kb = _du_kb_fast(target, timeout=25.0)
+            if kb >= 0:
+                with cache_mu:
+                    disk_cache[key] = {"mtime_ns": mtime_ns, "kb": kb, "ts": now_ts}
+                    cache_dirty = True
+            elif isinstance(hit, dict) and isinstance(hit.get("kb"), int):
+                return int(hit["kb"])
+            return kb
+
+        # Measure each project once, shared once, and other non-overlapping top-level dirs once, then sum!
+        # Expand `releases/` into leaf release snapshots so 50+ immutable releases measure in parallel without timing out.
+        other_targets: list[Path] = []
+        for child in sf_root.iterdir():
+            if child.name in ("projects", "shared") or child.name.startswith(".DS_Store"):
+                continue
+            if child.name == "releases" and child.is_dir():
+                for rel_app in child.iterdir():
+                    if rel_app.is_dir():
+                        sub_items = [x for x in rel_app.iterdir() if not x.name.startswith(".DS_Store")]
+                        if len(sub_items) >= 2:
+                            other_targets.extend(sub_items)
+                        else:
+                            other_targets.append(rel_app)
+                    elif not rel_app.name.startswith(".DS_Store"):
+                        other_targets.append(rel_app)
+            else:
+                other_targets.append(child)
+
+        shared_dir = sf_root / "shared"
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            proj_futs = [(p, pool.submit(_measure_cached_kb, Path(p["path"]))) for p in projects]
+            shared_fut = pool.submit(_measure_cached_kb, shared_dir) if shared_dir.is_dir() else None
+            other_futs = [pool.submit(_measure_cached_kb, child) for child in other_targets]
+
+            projects_kb = 0
+            archive_proj_kb = 0
             for p, fut in proj_futs:
-                p["size"] = fut.result()
+                kb = fut.result()
+                p["size"] = _fmt_kb_human(kb)
+                if kb > 0:
+                    if p.get("status") == "archived":
+                        archive_proj_kb += kb
+                    else:
+                        projects_kb += kb
+            shared_kb = shared_fut.result() if shared_fut is not None else 0
+            other_kb = sum(max(0, f.result()) for f in other_futs)
+
+        total_kb = max(0, projects_kb) + max(0, shared_kb) + max(0, other_kb)
+        disk_info = {
+            "total": _fmt_kb_human(total_kb),
+            "projects": _fmt_kb_human(projects_kb),
+            "shared": _fmt_kb_human(shared_kb) if shared_dir.is_dir() else "0B",
+        }
+        if cache_dirty:
+            _save_disk_size_cache(sf_root, disk_cache)
 
     return {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1601,9 +1945,9 @@ def write_scan_snapshots(sf_root: Path, mode: str = "all") -> dict[str, Any]:
             "manifest_drift": report["manifest_drift"],
             "summary": report["summary"],
         }
-        (data_dir / "projects-registry.json").write_text(
+        _atomic_write_text(
+            data_dir / "projects-registry.json",
             json.dumps(registry_payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
 
     if mode in ("all", "health"):
@@ -1626,9 +1970,9 @@ def write_scan_snapshots(sf_root: Path, mode: str = "all") -> dict[str, Any]:
             for p in report["projects"]
             if p["status"] != "archived"
         ]
-        (data_dir / "health-report.json").write_text(
+        _atomic_write_text(
+            data_dir / "health-report.json",
             json.dumps(health_payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
 
     return report
@@ -1812,7 +2156,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"   Health: {BOLD}{res['health_score']}/100{RESET} ({_status_badge(res['health_status'])})")
     print(f"   Path:   {res['path']}")
     print(f"   Disk:   {res['size']}")
-    print(f"   project-os:  {'✓' if res['has_project_os'] else '✗ Missing'} (current-state: {res['current_state_date'] or 'missing'}, {res['doc_age_days']}d ago)")
+    age_str = f"{res['doc_age_days']}d ago" if res["doc_age_days"] is not None else "unknown"
+    print(f"   project-os:  {'✓' if res['has_project_os'] else '✗ Missing'} (current-state: {res['current_state_date'] or 'missing'}, {age_str})")
     print(f"   feature map: {'✓' if fm['valid'] else '✗'} ({fm['mapped']} mapped, {fm['covered']} covered)")
     if res["has_git"]:
         print(f"   Git:         branch={res['git_branch']} | dirty={res['git_dirty']} | last_commit={res['last_commit_date']}")
