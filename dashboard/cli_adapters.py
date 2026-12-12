@@ -156,12 +156,17 @@ def _sanitize_cli_session_id(session_id: str | None) -> str:
     return sid
 
 
-def _sanitize_agy_model(model: str | None) -> str:
-    """Strip SoftwareFactory's `(default)` display placeholder for `agy_local` execution."""
+def _sanitize_model_name(model: str | None) -> str:
+    """Strip SoftwareFactory's `(default)` display placeholder across all adapters."""
     m = str(model or "").strip()
     if not m or m.lower() == _DEFAULT_MODEL_SENTINEL:
         return ""
     return m
+
+
+def _sanitize_agy_model(model: str | None) -> str:
+    """Strip SoftwareFactory's `(default)` display placeholder for `agy_local` execution."""
+    return _sanitize_model_name(model)
 
 
 def _parse_agy_extra_args(extra_args: list[str]) -> tuple[list[str], str]:
@@ -933,9 +938,9 @@ def _normalize_custom_spec(raw: dict[str, Any]) -> dict[str, Any] | None:
     env_keys = [str(k).strip() for k in env_keys_raw if str(k).strip()]
     if primary_env_key and primary_env_key not in env_keys:
         env_keys.insert(0, primary_env_key)
-    default_model = str(raw.get("default_model") or "").strip()
+    default_model = _sanitize_model_name(raw.get("default_model"))
     suggested_raw = raw.get("suggested_models") if isinstance(raw.get("suggested_models"), list) else []
-    suggested_models = [str(m).strip() for m in suggested_raw if str(m).strip()]
+    suggested_models = [m for m in (_sanitize_model_name(x) for x in suggested_raw) if m]
     if default_model and default_model not in suggested_models:
         suggested_models.insert(0, default_model)
     return {
@@ -1378,7 +1383,7 @@ def build_command(
             extra_args = shlex.split(extra_raw) if extra_raw else []
         except ValueError as exc:
             raise ValueError(f"Invalid extra_args syntax: {exc}") from exc
-        use_model = (model or cfg.get("default_model") or "").strip()
+        use_model = _sanitize_model_name(model) or _sanitize_model_name(cfg.get("default_model"))
     if use_model.startswith("-"):
         raise ValueError("Invalid model name: must not start with '-'")
     session_id = _sanitize_cli_session_id(session_id)
@@ -2130,7 +2135,7 @@ def create_custom_adapter(body: dict[str, Any]) -> dict[str, Any]:
 
     kind = "cli" if str(body.get("kind") or "api").strip().lower() == "cli" else "api"
     provider = str(body.get("provider") or ("Custom API" if kind == "api" else "Custom CLI")).strip()[:60]
-    default_model = str(body.get("default_model") or "").strip()
+    default_model = _sanitize_model_name(body.get("default_model"))
     docs_url = str(body.get("docs_url") or "").strip()
 
     with _LOCK:
@@ -2142,7 +2147,6 @@ def create_custom_adapter(body: dict[str, Any]) -> dict[str, Any]:
         else:
             aid = _slugify_adapter_id("custom_api" if kind == "api" else "custom_cli", label, existing_ids)
 
-        default_model = str(body.get("default_model") or "").strip()
         if default_model.startswith("-"):
             return {"ok": False, "error": "Invalid default_model: must not start with '-'"}
         acfg: dict[str, Any] = {
@@ -2367,7 +2371,7 @@ def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
         if "binary_override" in body:
             existing["binary_override"] = str(body.get("binary_override") or "").strip()
         if "default_model" in body:
-            dm = str(body.get("default_model") or "").strip()
+            dm = _sanitize_model_name(body.get("default_model"))
             if dm.startswith("-"):
                 return {"ok": False, "error": "Invalid default_model: must not start with '-'"}
             existing["default_model"] = dm
@@ -2492,7 +2496,7 @@ def test_environment(body: dict[str, Any]) -> dict[str, Any]:
     """
     aid = (body.get("adapter_id") or "").strip()
     run_probe = bool(body.get("run_probe", True))
-    model = (body.get("model") or "").strip()
+    model = _sanitize_model_name(body.get("model"))
     timeout_seconds = max(10, min(180, _safe_int(body.get("timeout_seconds"), 45)))
 
     with _LOCK:
@@ -2548,7 +2552,19 @@ def test_environment(body: dict[str, Any]) -> dict[str, Any]:
             })
             return _record_test_result(aid, "fail", checks, None)
 
-        chosen_model = model or str(acfg.get("default_model") or spec.get("default_model") or "").strip()
+        chosen_model = (
+            model
+            or _sanitize_model_name(acfg.get("default_model"))
+            or _sanitize_model_name(spec.get("default_model"))
+        )
+        if chosen_model.startswith("-"):
+            checks.append({
+                "code": "model_invalid",
+                "level": "error",
+                "message": "Invalid model name: must not start with '-'",
+                "hint": "Chọn hoặc nhập tên model hợp lệ (không bắt đầu bằng dấu '-').",
+            })
+            return _record_test_result(aid, "fail", checks, None)
         if chosen_model:
             checks.append({
                 "code": "model_ok",
@@ -2654,6 +2670,24 @@ def test_environment(body: dict[str, Any]) -> dict[str, Any]:
         "message": f"Auth ({billing_type}): {auth_details}",
         "hint": "" if auth_status == "ready" else "Đăng nhập CLI trên terminal hoặc cấu hình API Key trong tab Connection & Auth.",
     })
+
+    chosen_cli_model = (
+        _resolve_agy_execution_model(model, acfg, spec.get("default_model"))
+        if aid == "agy_local"
+        else (
+            model
+            or _sanitize_model_name(acfg.get("default_model"))
+            or _sanitize_model_name(spec.get("default_model"))
+        )
+    )
+    if chosen_cli_model.startswith("-"):
+        checks.append({
+            "code": "model_invalid",
+            "level": "error",
+            "message": "Invalid model name: must not start with '-'",
+            "hint": "Chọn hoặc nhập tên model hợp lệ (không bắt đầu bằng dấu '-').",
+        })
+        return _record_test_result(aid, "fail", checks, None)
 
     # 4. Live Hello Probe
     probe_run = None
@@ -3119,6 +3153,8 @@ class PersistentAgySessionPool:
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly) or "auto"
         session_id = _sanitize_cli_session_id(session_id)
         resolved_model = _resolve_agy_execution_model(model, adapter_cfg)
+        if resolved_model.startswith("-"):
+            return None
         key = (conv_key, cwd, resolved_model, eff_mode)
         to_close: list[_WarmAgyWorker] = []
         worker: _WarmAgyWorker | None = None
@@ -3523,9 +3559,15 @@ def _execute_prompt_core(
 
     # ── Direct HTTP AI API Provider Execution Path ──
     if spec.get("kind") == "api":
+        chosen_model = (
+            _sanitize_model_name(body.get("model"))
+            or _sanitize_model_name(acfg.get("default_model"))
+            or _sanitize_model_name(spec.get("default_model"))
+        )
+        if chosen_model.startswith("-"):
+            return {"ok": False, "adapter_id": aid, "error": "Invalid model name: must not start with '-'"}
         env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
         proto, base_url, api_key, _ = _resolve_api_credentials(spec, acfg, env)
-        chosen_model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
         default_timeout = _safe_int(acfg.get("timeout_seconds"), 90)
         req_timeout = _safe_float(body.get("timeout_seconds"), float(default_timeout))
         if req_timeout is None:
@@ -3573,6 +3615,17 @@ def _execute_prompt_core(
         _append_run(run_record)
         return run_record
 
+    if aid == "agy_local":
+        model = _resolve_agy_execution_model(body.get("model"), acfg, spec.get("default_model"))
+    else:
+        model = (
+            _sanitize_model_name(body.get("model"))
+            or _sanitize_model_name(acfg.get("default_model"))
+            or _sanitize_model_name(spec.get("default_model"))
+        )
+    if model.startswith("-"):
+        return {"ok": False, "adapter_id": aid, "error": "Invalid model name: must not start with '-'"}
+
     project_slug = str(body.get("project_slug") or "").strip()
     if not project_slug:
         try:
@@ -3599,10 +3652,6 @@ def _execute_prompt_core(
             "error": f"CLI binary không tìm thấy trên máy ({', '.join(spec['binaries']) or 'custom'}).",
         }
 
-    if aid == "agy_local":
-        model = _resolve_agy_execution_model(body.get("model"), acfg, spec.get("default_model"))
-    else:
-        model = (body.get("model") or acfg.get("default_model") or spec.get("default_model") or "").strip()
     session_id = _sanitize_cli_session_id(body.get("session_id"))
     conv_key = str(body.get("conversation_id") or "").strip()
     default_timeout = _safe_int(acfg.get("timeout_seconds"), 90)
