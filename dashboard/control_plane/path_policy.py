@@ -19,6 +19,7 @@ Profile enforcement rules:
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import posixpath
 import re
@@ -69,8 +70,53 @@ def is_test_or_verification_path(rel_posix: str) -> bool:
     return bool(TEST_PATH_RE.search(norm))
 
 
+def _glob_to_regex(pat: str) -> str:
+    """Translate a POSIX glob (`**`, `*`, `?`, `[...]`) to regex where single `*` never crosses `/`."""
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                elif i > 0 and pat[i - 1] == "/" and i + 2 == n:
+                    if out and out[-1] in ("/", r"\/"):
+                        out[-1] = "(?:/.*)?"
+                    else:
+                        out.append(".*")
+                    i += 2
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = pat.find("]", i + 1)
+            if j == -1:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                inner = pat[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                out.append(f"[{inner}]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return "".join(out)
+
+
 def match_glob_or_prefix(rel_posix: str, pattern: str) -> bool:
-    """Match a normalized POSIX relative path against a directory prefix or glob (`**` aware)."""
+    """Match a normalized POSIX relative path against a directory prefix or glob (`**` aware, `*` never crosses `/`)."""
     norm = _strip_dot_slash(posixpath.normpath(rel_posix))
     pat = _strip_dot_slash((pattern or "").strip())
     if not pat:
@@ -81,16 +127,7 @@ def match_glob_or_prefix(rel_posix: str, pattern: str) -> bool:
     # Exact file or directory prefix without wildcard
     if "*" not in pat and "?" not in pat and "[" not in pat:
         return norm == pat or norm.startswith(pat + "/")
-    # Glob with '**' support
-    if "**" in pat:
-        regex_str = re.escape(pat)
-        regex_str = regex_str.replace(r"\*\*/", "(?:.+/)?")
-        regex_str = regex_str.replace(r"/\*\*", "(?:/.*)?")
-        regex_str = regex_str.replace(r"\*\*", ".*")
-        regex_str = regex_str.replace(r"\*", "[^/]*")
-        regex_str = regex_str.replace(r"\?", "[^/]")
-        return bool(re.match(f"^{regex_str}$", norm))
-    return fnmatch.fnmatchcase(norm, pat)
+    return bool(re.match(_glob_to_regex(pat), norm))
 
 
 def _matches_any(rel_posix: str, patterns: list[str]) -> bool:
@@ -105,6 +142,8 @@ def validate_worktree_paths(
     allowed_repair_override: list[str] | None = None,
     declared_test_paths: list[str] | None = None,
     base_commit: str = "",
+    allow_empty_repair_paths: bool = False,
+    immutable_globs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Path Policy Engine on a worktree; returns H3 verdict & violations."""
     wt = Path(worktree_path).resolve()
@@ -183,10 +222,8 @@ def validate_worktree_paths(
         rel_p = entry["path"]
         orig_p = entry.get("orig_path") or ""
 
-        # Ignored entries ('!!'): ignore benign build/dep artifacts, FLAG sensitive ignored files!
+        # Ignored entries ('!!'): ALWAYS flag sensitive files (even inside build dirs); skip only non-sensitive build dirs
         if xy == "!!":
-            if _is_benign_build_path(rel_p):
-                continue
             if is_sensitive_path(rel_p):
                 sensitive_ignored.append(rel_p)
                 _add_violation(
@@ -194,9 +231,13 @@ def validate_worktree_paths(
                     rel_p,
                     f"Sensitive gitignored file created/present in worktree: {rel_p}",
                 )
+                continue
+            if _is_benign_build_path(rel_p):
+                continue
             continue
 
-        if _is_benign_build_path(rel_p):
+        # Only skip untracked ('??') non-sensitive benign build artifacts; NEVER skip committed/staged/modified/renamed!
+        if xy == "??" and not orig_p and not is_sensitive_path(rel_p) and _is_benign_build_path(rel_p):
             continue
 
         # Validate both new path and original path (for renames/copies!)
@@ -259,6 +300,12 @@ def validate_worktree_paths(
                         p_raw,
                         f"Profile 'fix' is prohibited from editing test/verification file: {p_raw}",
                     )
+                elif not allowed_fix and not allow_empty_repair_paths:
+                    _add_violation(
+                        "empty_repair_paths",
+                        p_raw,
+                        "Profile 'fix' requires non-empty repairPaths (fail-closed)",
+                    )
                 elif allowed_fix and not _matches_any(p_raw, allowed_fix):
                     _add_violation(
                         "outside_repair_paths",
@@ -272,11 +319,34 @@ def validate_worktree_paths(
                         p_raw,
                         f"Agent cannot directly modify Control Plane review record: {p_raw}",
                     )
+                elif not allowed_build and not allow_empty_repair_paths:
+                    _add_violation(
+                        "empty_repair_paths",
+                        p_raw,
+                        "Profile 'build' requires non-empty repairPaths or declared test paths (fail-closed)",
+                    )
                 elif allowed_build and not _matches_any(p_raw, allowed_build):
                     _add_violation(
                         "outside_build_paths",
                         p_raw,
                         f"Modified path '{p_raw}' is outside declared build/test paths",
+                    )
+
+            elif execution_profile == "kaizen_optimize":
+                # Phase 10 Immutable Verification Harness Guard (anti-Goodhart):
+                # Optimizing agents may NEVER modify/delete/rename test, benchmark, or verification files.
+                extra_imm = list(immutable_globs or [])
+                if is_test_or_verification_path(p_raw) or (extra_imm and _matches_any(p_raw, extra_imm)):
+                    _add_violation(
+                        "immutable_harness_tampering",
+                        p_raw,
+                        f"Kaizen optimizer is prohibited from editing immutable test/verification file: {p_raw}",
+                    )
+                elif allowed_fix and not _matches_any(p_raw, allowed_fix):
+                    _add_violation(
+                        "outside_kaizen_scope",
+                        p_raw,
+                        f"Modified path '{p_raw}' is outside declared Kaizen target scope",
                     )
 
     ok = len(violations) == 0
@@ -286,4 +356,111 @@ def validate_worktree_paths(
         "violations": violations,
         "touched_paths": sorted(touched_paths),
         "sensitive_ignored": sorted(sensitive_ignored),
+    }
+
+
+_NOOP_TEST_SCRIPT_RE = re.compile(
+    r"^\s*(?:true|:|exit\s+0|echo\b.*|node\s+-e\s+['\"]process\.exit\(0\)['\"])\s*$",
+    re.IGNORECASE,
+)
+
+
+def _check_package_json_verification_scripts(
+    wt: Path,
+    base_commit: str,
+    touched_paths: list[str],
+) -> list[dict[str, Any]]:
+    """Detect Goodhart tampering where an agent deletes or weakens package.json test/typecheck/lint scripts."""
+    violations: list[dict[str, Any]] = []
+    pkg_candidates = [p for p in touched_paths if p == "package.json" or p.endswith("/package.json")]
+    if not pkg_candidates or not base_commit:
+        return violations
+    protected_keys = ("test", "typecheck", "lint")
+    for rel_pkg in pkg_candidates:
+        old_res = run_git(wt, ["show", f"{base_commit}:{rel_pkg}"])
+        if old_res.returncode != 0:
+            continue
+        try:
+            old_data = json.loads(old_res.stdout)
+        except json.JSONDecodeError:
+            continue
+        old_scripts = old_data.get("scripts") if isinstance(old_data, dict) else None
+        if not isinstance(old_scripts, dict):
+            continue
+        cur_file = wt / rel_pkg
+        if not cur_file.is_file():
+            violations.append({
+                "code": "test_script_tampering",
+                "path": rel_pkg,
+                "message": f"Protected manifest deleted: {rel_pkg}",
+            })
+            continue
+        try:
+            cur_data = json.loads(cur_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            violations.append({
+                "code": "test_script_tampering",
+                "path": rel_pkg,
+                "message": f"Invalid JSON in {rel_pkg}",
+            })
+            continue
+        cur_scripts = cur_data.get("scripts") if isinstance(cur_data, dict) else {}
+        if not isinstance(cur_scripts, dict):
+            cur_scripts = {}
+        for key in protected_keys:
+            old_val = str(old_scripts.get(key) or "").strip()
+            if not old_val:
+                continue
+            new_val = str(cur_scripts.get(key) or "").strip()
+            if not new_val:
+                violations.append({
+                    "code": "test_script_tampering",
+                    "path": rel_pkg,
+                    "message": f"Protected script '{key}' was removed from {rel_pkg}",
+                })
+            elif _NOOP_TEST_SCRIPT_RE.match(new_val) and not _NOOP_TEST_SCRIPT_RE.match(old_val):
+                violations.append({
+                    "code": "test_script_tampering",
+                    "path": rel_pkg,
+                    "message": f"Protected script '{key}' in {rel_pkg} was weakened to a no-op ({new_val!r})",
+                })
+            elif new_val != old_val and key == "test":
+                violations.append({
+                    "code": "test_script_tampering",
+                    "path": rel_pkg,
+                    "message": f"Protected verification script 'test' in {rel_pkg} was altered during optimization",
+                })
+    return violations
+
+
+def validate_kaizen_immutable_harness(
+    worktree_path: Path | str,
+    *,
+    base_commit: str = "",
+    extra_immutable_globs: list[str] | None = None,
+    allowed_target_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Phase 10 Immutable Verification Harness Guard — blocks metric gaming & test tampering."""
+    base_verdict = validate_worktree_paths(
+        worktree_path,
+        execution_profile="kaizen_optimize",
+        repair_paths=allowed_target_paths or None,
+        base_commit=base_commit,
+        allow_empty_repair_paths=True,
+        immutable_globs=extra_immutable_globs,
+    )
+    wt = Path(worktree_path).resolve()
+    violations = list(base_verdict.get("violations") or [])
+    touched = list(base_verdict.get("touched_paths") or [])
+    if wt.is_dir() and base_commit:
+        script_viols = _check_package_json_verification_scripts(wt, base_commit, touched)
+        violations.extend(script_viols)
+    ok = len(violations) == 0
+    return {
+        "ok": ok,
+        "h3_source_integrity": ok,
+        "immutable_harness_intact": ok,
+        "violations": violations,
+        "touched_paths": touched,
+        "sensitive_ignored": list(base_verdict.get("sensitive_ignored") or []),
     }

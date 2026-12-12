@@ -26,6 +26,16 @@ from .governance_store import GovernanceStore  # noqa: E402
 from .worktree_manager import run_git  # noqa: E402
 
 
+OBSERVER_MANAGED_CATEGORIES: frozenset[str] = frozenset({
+    "feature_map_invalid",
+    "security_secret_tracked",
+    "quality_gate_gap",
+    "review_blocked",
+    "review_needs_fix",
+    "doc_stale",
+})
+
+
 def _fingerprint(*parts: str) -> str:
     raw = "|".join(str(p or "").strip() for p in parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -137,6 +147,7 @@ class ProactiveObserver:
         )
 
         emitted: list[dict[str, Any]] = []
+        active_fps: set[str] = set()
 
         def _emit(
             *,
@@ -146,6 +157,8 @@ class ProactiveObserver:
             fp_key: str,
             evidence: dict[str, Any],
         ) -> None:
+            fp = _fingerprint(category, feature_id or "__project__", fp_key)
+            active_fps.add(fp)
             idem = f"{trigger_idempotency_key}:{category}:{fp_key}" if trigger_idempotency_key else None
             res = self.gov.upsert_finding(
                 project_id=proj["project_id"],
@@ -154,7 +167,7 @@ class ProactiveObserver:
                 category=category,
                 severity=severity,
                 evidence=evidence,
-                fingerprint=_fingerprint(category, feature_id or "__project__", fp_key),
+                fingerprint=fp,
                 trigger_idempotency_key=idem,
             )
             emitted.append(res)
@@ -248,6 +261,16 @@ class ProactiveObserver:
                 evidence=doc_issue,
             )
 
+        # 6) Auto-resolve previously open observer-managed findings that passed cleanly on this scan
+        resolved_ids: list[str] = []
+        open_existing = self.gov.list_findings(project_id=proj["project_id"], status="open", limit=200)
+        for fnd in open_existing:
+            if fnd.get("category") not in OBSERVER_MANAGED_CATEGORIES:
+                continue
+            if str(fnd.get("fingerprint") or "") not in active_fps:
+                self.gov.resolve_finding(str(fnd["id"]), status="resolved")
+                resolved_ids.append(str(fnd["id"]))
+
         return {
             "ok": True,
             "project_slug": project_slug,
@@ -257,5 +280,7 @@ class ProactiveObserver:
             "findings_processed": len(emitted),
             "findings_created": sum(1 for x in emitted if x["created"]),
             "findings_deduplicated": sum(1 for x in emitted if x["deduplicated"]),
+            "findings_resolved": len(resolved_ids),
+            "resolved_finding_ids": resolved_ids,
             "findings": emitted,
         }

@@ -10,25 +10,32 @@ Run:  python3 dashboard/server.py
 Open: http://localhost:3456
 """
 
+import gzip
 import hashlib
 import hmac
+import html as html_lib
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
@@ -37,6 +44,7 @@ if str(SF_ROOT / "scripts") not in sys.path:
 if str(SF_ROOT / "dashboard") not in sys.path:
     sys.path.insert(0, str(SF_ROOT / "dashboard"))
 import factory_health  # noqa: E402
+import chrome_profiles  # noqa: E402
 import project_scanner  # noqa: E402
 import cli_adapters  # noqa: E402
 import tool_connectors  # noqa: E402
@@ -55,8 +63,18 @@ from control_plane.contracts import (  # noqa: E402
     is_real_cli_session_id,
 )
 from control_plane.capabilities import select_adapter as cp_select_adapter  # noqa: E402
+from control_plane.chat_job_worker import (  # noqa: E402
+    atomic_write_json as _chat_atomic_write_json,
+    enqueue_followup_locked as _chat_enqueue_followup_locked,
+    init_queue_state as _chat_init_queue_state,
+    read_queue_state as _chat_read_queue_state,
+    request_cancel_locked as _chat_request_cancel_locked,
+)
 from control_plane.planning_chat import normalize_planning_config  # noqa: E402
+from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
+from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
+from control_plane.telegram_agent import SoftwareFactoryTelegramAgent  # noqa: E402
 from routes import chat as chat_routes  # noqa: E402
 from routes import control_plane as control_plane_routes  # noqa: E402
 from routes import projects as projects_routes  # noqa: E402
@@ -65,6 +83,9 @@ _LOGGER = logging.getLogger("sf.dashboard")
 
 _CONTROL_PLANE_LOCK = threading.Lock()
 _CONTROL_PLANE: ControlPlaneRuntime | None = None
+
+_TELEGRAM_AGENT_LOCK = threading.Lock()
+_TELEGRAM_AGENT: SoftwareFactoryTelegramAgent | None = None
 
 _CHAT_JOBS_LOCK = threading.Lock()
 _CHAT_JOBS: dict[str, dict] = {}
@@ -104,6 +125,94 @@ def _push_chat_job_event_locked(job: dict, event_name: str, payload: dict) -> No
         cond.notify_all()
 
 
+def _append_job_stream_chunk_locked(
+    job: dict,
+    text_key: str,
+    chunks_key: str,
+    len_key: str,
+    delta: str,
+    max_chars: int,
+    *,
+    reset: bool = False,
+) -> None:
+    """O(1) amortized stream chunk append avoiding O(N^2) string concatenation under lock."""
+    chunks: deque[str] | None = job.get(chunks_key)
+    if reset or chunks is None:
+        chunks = deque()
+        if not reset:
+            existing = job.get(text_key)
+            if isinstance(existing, str) and existing:
+                chunks.append(existing)
+        job[chunks_key] = chunks
+        job[len_key] = sum(len(c) for c in chunks)
+    if delta:
+        chunks.append(delta)
+        total_len = int(job.get(len_key) or 0) + len(delta)
+        # Trim oldest chunks when over cap (keeping a slight slack to avoid per-chunk slicing)
+        while total_len > max_chars + 4096 and len(chunks) > 1:
+            removed = chunks.popleft()
+            total_len -= len(removed)
+        if total_len > max_chars and len(chunks) == 1:
+            trimmed = chunks[0][-max_chars:]
+            chunks[0] = trimmed
+            total_len = len(trimmed)
+        job[len_key] = total_len
+    job[text_key] = None  # Mark cached joined string stale; rebuilt lazily on serialize
+
+
+def _join_job_stream_locked(job: dict, text_key: str, chunks_key: str, max_chars: int) -> str:
+    cached = job.get(text_key)
+    if isinstance(cached, str):
+        return cached
+    chunks = job.get(chunks_key)
+    if not chunks:
+        job[text_key] = ""
+        return ""
+    joined = "".join(chunks)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+        chunks.clear()
+        chunks.append(joined)
+    job[text_key] = joined
+    return joined
+
+
+def _serialize_chat_job_summary(job: dict) -> dict:
+    """Lightweight summary for active-runs polling (avoids copying 120KB stream_text & tool payloads)."""
+    now_mono = time.monotonic()
+    started = float(job.get("started_mono") or now_mono)
+    finished = job.get("finished_mono")
+    elapsed_ms = int(((finished if finished is not None else now_mono) - started) * 1000)
+    return {
+        "job_id": job["job_id"],
+        "conversation_id": job["conversation_id"],
+        "project_slug": job.get("project_slug") or "",
+        "project_name": job.get("project_name") or job.get("project_slug") or "",
+        "feature_id": job.get("feature_id") or "",
+        "conversation_title": job.get("conversation_title") or "",
+        "prompt_preview": job.get("prompt_preview") or "",
+        "started_at": job.get("started_at_iso") or "",
+        "finished_at": job.get("finished_at_iso"),
+        "status": job["status"],
+        "mode": job.get("mode") or "standard",
+        "execution_mode": job.get("execution_mode") or "auto",
+        "adapter_id": job.get("adapter_id") or "",
+        "model": job.get("model") or "",
+        "stage": job.get("stage") or "",
+        "steps": int(job.get("steps") or 0),
+        "queued_followups": len(job.get("queued_followups") or []),
+        "queued_count": len(job.get("queued_followups") or []),
+        "durability_degraded": bool(job.get("durability_degraded", False)),
+        "planning_phase": job.get("planning_phase") or "",
+        "planning_round": int(job.get("planning_round") or 0),
+        "planning_total_rounds": int(job.get("planning_total_rounds") or 0),
+        "participants_status": [dict(p) for p in (job.get("participants_status") or [])],
+        "messages_posted": int(job.get("messages_posted") or 0),
+        "elapsed_ms": max(0, elapsed_ms),
+        "detached": bool(job.get("detached", False)),
+    }
+
+
 def _serialize_chat_job(job: dict) -> dict:
     now_mono = time.monotonic()
     started = float(job.get("started_mono") or now_mono)
@@ -127,8 +236,8 @@ def _serialize_chat_job(job: dict) -> dict:
         "stage": job.get("stage") or "",
         "steps": int(job.get("steps") or 0),
         "preview": job.get("preview") or "",
-        "stream_text": job.get("stream_text") or "",
-        "stream_thoughts": job.get("stream_thoughts") or "",
+        "stream_text": _join_job_stream_locked(job, "stream_text", "_stream_text_chunks", 120_000),
+        "stream_thoughts": _join_job_stream_locked(job, "stream_thoughts", "_stream_thought_chunks", 16_000),
         "tool_events": [dict(t) for t in (job.get("tool_events") or [])[-30:]],
         "queued_followups": len(job.get("queued_followups") or []),
         "queued_count": len(job.get("queued_followups") or []),
@@ -144,6 +253,7 @@ def _serialize_chat_job(job: dict) -> dict:
         "participants_status": [dict(p) for p in (job.get("participants_status") or [])],
         "messages_posted": int(job.get("messages_posted") or 0),
         "elapsed_ms": max(0, elapsed_ms),
+        "detached": bool(job.get("detached", False)),
         "error": job.get("error") or "",
         "result": job.get("result"),
     }
@@ -206,6 +316,7 @@ def _snapshot_chat_job_lifecycle_locked(job: dict) -> dict:
         "conversation_id": str(job["conversation_id"]),
         "status": str(job["status"]),
         "mode": str(job.get("mode") or "standard"),
+        "started_at": job.get("started_at_iso"),
         "queued_count": len(job.get("queued_followups") or []),
         "finished_at": job.get("finished_at_iso"),
         "interrupted_reason": str(job.get("interrupted_reason") or "")[:300],
@@ -285,6 +396,10 @@ def _persist_chat_job_create(
     mode: str,
     started_at: str,
     state_rev: int = 0,
+    worker_pid: int | None = None,
+    worker_start_sig: str = "",
+    host_boot_id: str = "",
+    work_dir: str = "",
 ) -> bool:
     if cp is None:
         return False
@@ -298,9 +413,17 @@ def _persist_chat_job_create(
             queued_count=0,
             interrupted_reason="",
             state_rev=state_rev,
+            worker_pid=worker_pid,
+            worker_start_sig=worker_start_sig,
+            host_boot_id=host_boot_id,
+            work_dir=work_dir,
         )
         return True
     except Exception as exc:
+        with _CHAT_JOBS_LOCK:
+            j = _CHAT_JOBS.get(job_id)
+            if j is not None:
+                j["_create_failed"] = True
         _record_chat_job_persist_error(job_id=job_id, op="create", state_rev=state_rev, exc=exc)
         return False
 
@@ -339,7 +462,7 @@ def _persist_chat_job_update(
         else "update"
     )
     try:
-        cp.db.update_chat_job(
+        updated_row = cp.db.update_chat_job(
             target_job_id,
             status=status,
             mode=mode,
@@ -350,27 +473,368 @@ def _persist_chat_job_update(
             only_if_active=only_if_active,
             full_snapshot=use_full_snapshot,
         )
+        if use_full_snapshot and updated_row is None and snapshot is not None:
+            conv_id = str(snapshot.get("conversation_id") or "")
+            started_at = snapshot.get("started_at")
+            with _CHAT_JOBS_LOCK:
+                j_ref = _CHAT_JOBS.get(target_job_id)
+                prior_create_failed = bool(j_ref.get("_create_failed")) if j_ref is not None else False
+                if not started_at and j_ref is not None:
+                    started_at = j_ref.get("started_at_iso")
+            if not conv_id:
+                if not prior_create_failed:
+                    _record_chat_job_persist_error(
+                        job_id=target_job_id,
+                        op=op_name,
+                        state_rev=state_rev,
+                        exc=RuntimeError("chat_jobs row missing and conversation_id unavailable for upsert"),
+                    )
+                return False
+            try:
+                cp.db.create_chat_job(
+                    job_id=target_job_id,
+                    conversation_id=conv_id,
+                    status=str(status or "running"),
+                    mode=str(mode or "standard"),
+                    started_at=started_at,
+                    queued_count=int(queued_count or 0),
+                    interrupted_reason=str(interrupted_reason or ""),
+                    state_rev=int(state_rev or 0),
+                )
+                if finished_at is not None:
+                    cp.db.update_chat_job(
+                        target_job_id,
+                        finished_at=finished_at,
+                        only_if_active=False,
+                        full_snapshot=False,
+                    )
+                return True
+            except Exception as upsert_exc:
+                if not prior_create_failed:
+                    _record_chat_job_persist_error(
+                        job_id=target_job_id,
+                        op=op_name,
+                        state_rev=state_rev,
+                        exc=upsert_exc,
+                    )
+                return False
         return True
     except Exception as exc:
         _record_chat_job_persist_error(job_id=target_job_id, op=op_name, state_rev=state_rev, exc=exc)
         return False
 
 
+_CHAT_JOB_WORKER_SCRIPT = SF_ROOT / "dashboard" / "control_plane" / "chat_job_worker.py"
+
+
+def _is_detached_chat_worker_enabled(use_real_cli: bool, *, force_detached: bool | None = None) -> bool:
+    if force_detached is not None:
+        return bool(force_detached)
+    return bool(use_real_cli) and os.environ.get("SF_DETACHED_CHAT_WORKER", "1").strip() != "0"
+
+
+def _apply_chat_progress_locked(j: dict, prog: dict, *, emit_sse: bool = True) -> None:
+    if not j or j.get("status") not in ("running", "cancelling"):
+        return
+    if prog.get("model") and not j.get("model"):
+        j["model"] = str(prog["model"])[:100]
+    if prog.get("stage"):
+        j["stage"] = str(prog["stage"])[:140]
+    if prog.get("step"):
+        j["steps"] = int(j.get("steps") or 0) + 1
+    if prog.get("preview"):
+        j["preview"] = str(prog["preview"])[:180]
+
+    te = prog.get("tool_event")
+    if isinstance(te, dict):
+        j["saw_tool_since_text"] = True
+        tools_list: list[dict] = j.setdefault("tool_events", [])
+        tid = str(te.get("id") or "")
+        updated = False
+        if tid:
+            for idx in range(len(tools_list) - 1, -1, -1):
+                if tools_list[idx].get("id") == tid:
+                    tools_list[idx] = {**tools_list[idx], **te}
+                    updated = True
+                    break
+        if not updated:
+            tools_list.append(dict(te))
+            if len(tools_list) > 50:
+                del tools_list[:-50]
+        if emit_sse:
+            _push_chat_job_event_locked(j, "tool", {"tool": te, "stage": j["stage"], "steps": j["steps"]})
+
+    td = prog.get("thought_delta")
+    if isinstance(td, str) and td:
+        _append_job_stream_chunk_locked(
+            j, "stream_thoughts", "_stream_thought_chunks", "_stream_thought_len", td, 16_000
+        )
+        if emit_sse:
+            _push_chat_job_event_locked(j, "thought", {"delta": td, "stage": j["stage"]})
+
+    delta = prog.get("text_delta")
+    if isinstance(delta, str) and delta:
+        reset_stream = bool(prog.get("replace_text")) or (bool(j.get("saw_tool_since_text")) and bool(delta.strip()))
+        if reset_stream:
+            _append_job_stream_chunk_locked(
+                j, "stream_text", "_stream_text_chunks", "_stream_text_len", delta, 120_000, reset=True
+            )
+            j["saw_tool_since_text"] = False
+        else:
+            _append_job_stream_chunk_locked(
+                j, "stream_text", "_stream_text_chunks", "_stream_text_len", delta, 120_000
+            )
+        if emit_sse:
+            _push_chat_job_event_locked(j, "delta", {"delta": delta, "reset": reset_stream, "stage": j["stage"]})
+    elif not te and not td and prog.get("stage"):
+        if emit_sse:
+            _push_chat_job_event_locked(j, "stage", {"stage": j["stage"], "steps": j["steps"], "preview": j["preview"]})
+
+
+def _apply_planning_event_locked(j: dict, ev: dict, *, emit_sse: bool = True) -> None:
+    if not j or j.get("status") not in ("running", "cancelling"):
+        return
+    ev_name = str(ev.get("event") or "")
+    reset_tools = ev_name in ("agent_start", "phase_start")
+    if reset_tools:
+        j["tool_events"] = []
+    if ev.get("phase"):
+        j["planning_phase"] = str(ev["phase"])
+    if ev.get("round") is not None:
+        j["planning_round"] = int(ev["round"])
+    if ev.get("total_rounds") is not None:
+        j["planning_total_rounds"] = int(ev["total_rounds"])
+    if isinstance(ev.get("participants_status"), list):
+        j["participants_status"] = ev["participants_status"]
+    if ev.get("messages_posted") is not None:
+        j["messages_posted"] = int(ev["messages_posted"])
+    if ev.get("stage"):
+        j["stage"] = str(ev["stage"])[:160]
+    if ev.get("step") or ev_name == "agent_done":
+        j["steps"] = int(j.get("steps") or 0) + 1
+    te = ev.get("tool_event") if isinstance(ev.get("tool_event"), dict) else None
+    if te is not None:
+        tools_list: list[dict] = j.setdefault("tool_events", [])
+        tid = str(te.get("id") or "")
+        updated = False
+        if tid:
+            for idx in range(len(tools_list) - 1, -1, -1):
+                if tools_list[idx].get("id") == tid:
+                    tools_list[idx] = {**tools_list[idx], **te}
+                    updated = True
+                    break
+        if not updated:
+            tools_list.append(dict(te))
+            if len(tools_list) > 50:
+                del tools_list[:-50]
+    if emit_sse:
+        sse_payload: dict[str, Any] = {
+            "event": ev_name,
+            "phase": j["planning_phase"],
+            "round": j["planning_round"],
+            "total_rounds": j["planning_total_rounds"],
+            "participants_status": [dict(p) for p in (j.get("participants_status") or [])],
+            "messages_posted": j["messages_posted"],
+            "stage": j["stage"],
+            "steps": j["steps"],
+            "reset_tools": reset_tools,
+        }
+        if te is not None:
+            sse_payload["tool_event"] = dict(te)
+        if isinstance(ev.get("executor"), dict):
+            sse_payload["executor"] = dict(ev["executor"])
+        _push_chat_job_event_locked(j, "planning", sse_payload)
+
+
+def _apply_detached_turn_complete_locked(j: dict, d: dict, *, emit_sse: bool = True) -> None:
+    if not j or j.get("status") not in ("running", "cancelling"):
+        return
+    j["stream_text"] = ""
+    j["stream_thoughts"] = ""
+    j.pop("_stream_text_chunks", None)
+    j.pop("_stream_thought_chunks", None)
+    j["_stream_text_len"] = 0
+    j["_stream_thought_len"] = 0
+    j["tool_events"] = []
+    j["saw_tool_since_text"] = False
+    if d.get("mode"):
+        j["mode"] = str(d["mode"])
+    if d.get("execution_mode"):
+        j["execution_mode"] = str(d["execution_mode"])
+    if d.get("adapter_id"):
+        j["adapter_id"] = str(d["adapter_id"])
+    if d.get("model") is not None:
+        j["model"] = str(d.get("model") or "")
+    if d.get("feature_id") is not None:
+        j["feature_id"] = str(d.get("feature_id") or "")
+    if d.get("prompt_preview") is not None:
+        j["prompt_preview"] = str(d.get("prompt_preview") or "")[:140]
+    if j.get("mode") == "planning":
+        j["planning_phase"] = "opening"
+        j["planning_round"] = 1
+        j["messages_posted"] = 0
+        if d.get("planning_total_rounds"):
+            j["planning_total_rounds"] = int(d["planning_total_rounds"])
+        if isinstance(d.get("participants_status"), list) and d["participants_status"]:
+            j["participants_status"] = d["participants_status"]
+    else:
+        j["planning_phase"] = ""
+        j["planning_round"] = 0
+        j["planning_total_rounds"] = 0
+        j["participants_status"] = []
+        j["messages_posted"] = 0
+    rem = max(0, int(d.get("queued_remaining") or 0))
+    q_list = list(j.get("queued_followups") or [])
+    if len(q_list) > rem:
+        j["queued_followups"] = q_list[-rem:] if rem > 0 else []
+    j["stage"] = str(d.get("stage") or "Đang xử lý tin nhắn tiếp theo trong hàng đợi...")[:160]
+    if d.get("state_rev") is not None:
+        j["state_rev"] = max(int(j.get("state_rev") or 0), int(d["state_rev"]))
+    if emit_sse:
+        _push_chat_job_event_locked(j, "turn_complete", {
+            "result": {"ok": bool(d.get("result_ok", True))},
+            "queued_remaining": rem,
+            "stage": j["stage"],
+        })
+
+
+def _apply_detached_terminal_locked(j: dict, ex: dict, *, emit_sse: bool = True) -> bool:
+    """Apply terminal exit summary to in-RAM detached job. Returns True if newly finalized."""
+    if not j or j.get("status") not in ("running", "cancelling"):
+        return False
+    fin_status = str(ex.get("status") or "completed")
+    if fin_status not in ("completed", "cancelled", "failed", "interrupted"):
+        fin_status = "completed"
+    j["status"] = fin_status
+    j["queued_followups"] = []
+    j["dropped_queued_count"] = int(ex.get("dropped_queued_count") or 0)
+    j["dropped_queued_previews"] = list(ex.get("dropped_queued_previews") or [])
+    if ex.get("adapter_id"):
+        j["adapter_id"] = str(ex["adapter_id"])
+    if ex.get("model"):
+        j["model"] = str(ex["model"])
+    if ex.get("mode"):
+        j["mode"] = str(ex["mode"])
+    j["stage"] = str(
+        ex.get("stage")
+        or ("Hoàn tất" if fin_status == "completed" else ("Đã dừng" if fin_status == "cancelled" else "Lỗi xử lý"))
+    )[:180]
+    j["error"] = str(ex.get("error") or "")[:300]
+    j["interrupted_reason"] = str(ex.get("interrupted_reason") or "")[:300]
+    if ex.get("state_rev") is not None:
+        j["state_rev"] = max(int(j.get("state_rev") or 0), int(ex["state_rev"]))
+    else:
+        j["state_rev"] = int(j.get("state_rev") or 0) + 1
+    j["finished_at"] = time.time()
+    j["finished_at_iso"] = str(ex.get("finished_at_iso") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+    j["finished_mono"] = time.monotonic()
+    j["result"] = {"ok": bool(ex.get("result_ok", fin_status == "completed")), "cancelled": fin_status == "cancelled"}
+    if emit_sse:
+        _push_chat_job_event_locked(j, "done", _serialize_chat_job(j))
+    return True
+
+
+def _is_detached_worker_alive(worker_pid: int | None, worker_sig: str, host_boot_id: str) -> bool:
+    if not worker_pid or int(worker_pid) <= 0:
+        return False
+    if host_boot_id and host_boot_id != _cp_host_boot_id():
+        return False
+    if not _cp_pid_is_alive(int(worker_pid)):
+        return False
+    if worker_sig:
+        return _cp_sig_matches(worker_sig, _cp_proc_start_sig(int(worker_pid)))
+    return True
+
+
+def _signal_detached_worker_cancel(worker_pid: int | None, worker_sig: str, host_boot_id: str) -> bool:
+    if not _is_detached_worker_alive(worker_pid, worker_sig, host_boot_id):
+        return False
+    try:
+        os.kill(int(worker_pid), signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _cancel_chat_job_core(job_id: str, *, expected_conversation_id: str | None = None) -> dict | None:
+    cp_ref = None
+    persist_snapshot = None
+    detached_info: tuple[Path, int | None, str, str] | None = None
+    with _CHAT_JOBS_LOCK:
+        job = _CHAT_JOBS.get(job_id)
+        if not job:
+            return None
+        if expected_conversation_id is not None and job.get("conversation_id") != expected_conversation_id:
+            return None
+        if job.get("status") == "running":
+            if job.get("detached") and job.get("work_dir"):
+                detached_info = (
+                    Path(str(job["work_dir"])),
+                    job.get("worker_pid"),
+                    str(job.get("worker_start_sig") or ""),
+                    str(job.get("host_boot_id") or ""),
+                )
+            else:
+                job["status"] = "cancelling"
+                job["stage"] = "Đang dừng tiến trình CLI..."
+                job["state_rev"] = int(job.get("state_rev") or 0) + 1
+                ev = job.get("cancel_event")
+                if ev is not None:
+                    ev.set()
+                _push_chat_job_event_locked(job, "stage", {"status": "cancelling", "stage": job["stage"]})
+                cp_ref = job.get("_cp")
+                persist_snapshot = _snapshot_chat_job_lifecycle_locked(job)
+        serialized = _serialize_chat_job(job)
+
+    if detached_info is not None:
+        wdir, wpid, wsig, wboot = detached_info
+        cancel_res = _chat_request_cancel_locked(wdir)
+        with _CHAT_JOBS_LOCK:
+            job2 = _CHAT_JOBS.get(job_id)
+            if not job2:
+                return None
+            if cancel_res is not None and job2.get("status") == "running":
+                job2["status"] = "cancelling"
+                job2["stage"] = "Đang dừng tiến trình CLI..."
+                job2["state_rev"] = max(int(job2.get("state_rev") or 0) + 1, int(cancel_res["state_rev"]))
+                _push_chat_job_event_locked(job2, "stage", {"status": "cancelling", "stage": job2["stage"]})
+                cp_ref = job2.get("_cp")
+                persist_snapshot = _snapshot_chat_job_lifecycle_locked(job2)
+            serialized = _serialize_chat_job(job2)
+        if persist_snapshot is not None:
+            _persist_chat_job_update(cp_ref, snapshot=persist_snapshot, only_if_active=True)
+        _signal_detached_worker_cancel(wpid, wsig, wboot)
+        return serialized
+
+    if persist_snapshot is not None:
+        _persist_chat_job_update(cp_ref, snapshot=persist_snapshot, only_if_active=True)
+    return serialized
+
+
 def _cancel_chat_job(conversation_id: str, job_id: str) -> dict | None:
+    return _cancel_chat_job_core(job_id, expected_conversation_id=conversation_id)
+
+
+def _interrupt_inprocess_chat_job_for_shutdown(job_id: str) -> dict | None:
+    """Stop an in-process (non-detached) chat job during server shutdown and label it `interrupted` (never `cancelled_by_user`)."""
     cp_ref = None
     persist_snapshot = None
     with _CHAT_JOBS_LOCK:
         job = _CHAT_JOBS.get(job_id)
-        if not job or job.get("conversation_id") != conversation_id:
+        if not job or job.get("detached"):
             return None
-        if job.get("status") == "running":
-            job["status"] = "cancelling"
-            job["stage"] = "Đang dừng tiến trình CLI..."
-            job["state_rev"] = int(job.get("state_rev") or 0) + 1
+        if job.get("status") in ("running", "cancelling"):
+            job["shutdown_interrupted"] = True
+            sh_ev = job.get("_shutdown_event")
+            if sh_ev is not None:
+                sh_ev.set()
+            job["stage"] = "Server Dashboard đang khởi động lại..."
             ev = job.get("cancel_event")
             if ev is not None:
                 ev.set()
-            _push_chat_job_event_locked(job, "stage", {"status": "cancelling", "stage": job["stage"]})
+            _push_chat_job_event_locked(job, "stage", {"status": job["status"], "stage": job["stage"]})
             cp_ref = job.get("_cp")
             persist_snapshot = _snapshot_chat_job_lifecycle_locked(job)
         serialized = _serialize_chat_job(job)
@@ -393,6 +857,7 @@ def _queue_followup_on_active_job(
     cp_ref = None
     persist_snapshot = None
     serialized = None
+    detached_target: tuple[str, Path] | None = None
     with _CHAT_JOBS_LOCK:
         candidates = (
             [_CHAT_JOBS[job_id]]
@@ -410,6 +875,9 @@ def _queue_followup_on_active_job(
                 if job_id:
                     return None
                 continue
+            if job.get("detached") and job.get("work_dir"):
+                detached_target = (str(job["job_id"]), Path(str(job["work_dir"])))
+                break
             q: list[dict] = job.setdefault("queued_followups", [])
             if len(q) >= 5:
                 raise RuntimeError("Hàng đợi tin nhắn tiếp theo đã đầy (tối đa 5).")
@@ -421,6 +889,24 @@ def _queue_followup_on_active_job(
             persist_snapshot = _snapshot_chat_job_lifecycle_locked(job)
             serialized = _serialize_chat_job(job)
             break
+
+    if detached_target is not None:
+        target_jid, wdir = detached_target
+        q_res = _chat_enqueue_followup_locked(wdir, payload, max_queue=5)
+        if q_res is None:
+            return None
+        with _CHAT_JOBS_LOCK:
+            j_det = _CHAT_JOBS.get(target_jid)
+            if not j_det or j_det.get("status") != "running":
+                return None
+            j_det["queued_followups"] = list(q_res["queued"])
+            new_q_len = int(q_res["queued_count"])
+            j_det["state_rev"] = max(int(j_det.get("state_rev") or 0), int(q_res["state_rev"]))
+            _push_chat_job_event_locked(j_det, "queued", {"queued_followups": new_q_len, "queued_count": new_q_len})
+            cp_ref = j_det.get("_cp")
+            persist_snapshot = _snapshot_chat_job_lifecycle_locked(j_det)
+            serialized = _serialize_chat_job(j_det)
+
     if serialized is not None and persist_snapshot is not None:
         _persist_chat_job_update(cp_ref, snapshot=persist_snapshot, only_if_active=True)
     return serialized
@@ -455,40 +941,398 @@ def _get_active_chat_job_for_conv(conversation_id: str) -> dict | None:
     return None
 
 
-def _list_active_chat_jobs(project_slug: str = "") -> list[dict]:
+def _list_active_chat_jobs(project_slug: str = "", *, summary_only: bool = False) -> list[dict]:
     slug_filter = str(project_slug or "").strip()
     out: list[dict] = []
+    serializer = _serialize_chat_job_summary if summary_only else _serialize_chat_job
     with _CHAT_JOBS_LOCK:
         for job in reversed(list(_CHAT_JOBS.values())):
             if job.get("status") not in ("running", "cancelling"):
                 continue
             if slug_filter and (job.get("project_slug") or "") != slug_filter:
                 continue
-            out.append(_serialize_chat_job(job))
+            out.append(serializer(job))
     return out
 
 
 def _cancel_chat_job_by_id(job_id: str) -> dict | None:
-    cp_ref = None
-    persist_snapshot = None
+    return _cancel_chat_job_core(job_id, expected_conversation_id=None)
+
+
+def _start_detached_chat_monitor(
+    cp: ControlPlaneRuntime,
+    *,
+    job_id: str,
+    work_dir: Path,
+    slot_lease: dict | None = None,
+    proc: subprocess.Popen[Any] | None = None,
+    is_reattach: bool = False,
+) -> threading.Thread:
+    """Tail `events.ndjson` and watch detached worker lifecycle until completion or server shutdown."""
+    slot_release_lock = threading.Lock()
+    slot_released = False
+
+    def _release_slot_once() -> None:
+        nonlocal slot_released
+        if slot_lease is None:
+            return
+        with slot_release_lock:
+            if slot_released:
+                return
+            slot_released = True
+        try:
+            cp.governor.release_slot(slot_lease["lease_id"])
+        except Exception:
+            pass
+
+    def _drain_events_file(events_path: Path, offset: int, *, emit_sse: bool) -> tuple[int, bool]:
+        """Read complete NDJSON lines from `offset`; returns `(new_offset, saw_done)`."""
+        saw_done = False
+        if not events_path.is_file():
+            return offset, False
+        try:
+            with open(events_path, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.read()
+        except OSError:
+            return offset, False
+        if not raw:
+            return offset, False
+        last_nl = raw.rfind(b"\n")
+        if last_nl < 0:
+            return offset, False
+        complete = raw[: last_nl + 1]
+        new_offset = offset + len(complete)
+        for bline in complete.splitlines():
+            line = bline.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            ev_type = str(rec.get("type") or "")
+            data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+            with _CHAT_JOBS_LOCK:
+                j = _CHAT_JOBS.get(job_id)
+                if not j:
+                    continue
+                if ev_type == "progress":
+                    _apply_chat_progress_locked(j, data, emit_sse=emit_sse)
+                elif ev_type == "planning":
+                    _apply_planning_event_locked(j, data, emit_sse=emit_sse)
+                elif ev_type == "turn_complete":
+                    _apply_detached_turn_complete_locked(j, data, emit_sse=emit_sse)
+                elif ev_type == "done":
+                    _apply_detached_terminal_locked(j, data, emit_sse=True)
+                    saw_done = True
+        return new_offset, saw_done
+
+    def _finalize_from_exit_or_crash(exit_path: Path, *, crashed_reason: str = "") -> None:
+        ex_data: dict | None = None
+        if exit_path.is_file():
+            try:
+                raw_ex = json.loads(exit_path.read_text(encoding="utf-8"))
+                if isinstance(raw_ex, dict):
+                    ex_data = raw_ex
+            except Exception:
+                ex_data = None
+        if ex_data is None:
+            ex_data = {
+                "status": "interrupted",
+                "stage": "Tiến trình chạy chat nền dừng bất thường",
+                "error": crashed_reason or "Detached chat worker terminated without exit.json",
+                "interrupted_reason": crashed_reason or "Detached chat worker terminated without exit.json",
+                "result_ok": False,
+            }
+        snap = None
+        with _CHAT_JOBS_LOCK:
+            j = _CHAT_JOBS.get(job_id)
+            if j is not None:
+                newly = _apply_detached_terminal_locked(j, ex_data, emit_sse=True)
+                if newly:
+                    snap = _snapshot_chat_job_lifecycle_locked(j)
+        if snap is not None:
+            _persist_chat_job_update(cp, snapshot=snap, only_if_active=False)
+
+    events_path_init = work_dir / "events.ndjson"
+    initial_offset = 0
+    initial_done = False
+    if is_reattach:
+        # Synchronously replay prior events into RAM before returning so first HTTP/SSE snapshot is immediately warm
+        initial_offset, initial_done = _drain_events_file(events_path_init, 0, emit_sse=False)
+
+    def _monitor() -> None:
+        events_path = events_path_init
+        exit_path = work_dir / "exit.json"
+        meta_path = work_dir / "meta.json"
+        offset = initial_offset
+        done = initial_done
+        meta_synced = is_reattach
+        detached_on_shutdown = False
+
+        with _CHAT_JOBS_LOCK:
+            j_init = _CHAT_JOBS.get(job_id)
+            stop_ev = j_init.get("_monitor_stop") if j_init else None
+            done_ev = j_init.get("_done_event") if j_init else None
+
+        try:
+            while not done:
+                if stop_ev is not None and stop_ev.is_set():
+                    detached_on_shutdown = True
+                    return
+
+                # Sync worker_pid/sig from meta.json once written by newly spawned worker
+                if not meta_synced and meta_path.is_file():
+                    try:
+                        m = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(m, dict) and m.get("worker_pid"):
+                            with _CHAT_JOBS_LOCK:
+                                j_m = _CHAT_JOBS.get(job_id)
+                                if j_m is not None:
+                                    j_m["worker_pid"] = int(m["worker_pid"])
+                                    j_m["worker_start_sig"] = str(m.get("worker_start_sig") or j_m.get("worker_start_sig") or "")
+                                    j_m["host_boot_id"] = str(m.get("host_boot_id") or j_m.get("host_boot_id") or "")
+                            meta_synced = True
+                    except Exception:
+                        pass
+
+                offset, saw_done = _drain_events_file(events_path, offset, emit_sse=True)
+                if saw_done:
+                    done = True
+                    break
+
+                if exit_path.is_file():
+                    # Drain any trailing events written just before exit.json
+                    offset, saw_done = _drain_events_file(events_path, offset, emit_sse=True)
+                    if not saw_done:
+                        _finalize_from_exit_or_crash(exit_path)
+                    done = True
+                    break
+
+                # Check worker liveness
+                worker_dead = False
+                if proc is not None:
+                    if proc.poll() is not None:
+                        worker_dead = True
+                else:
+                    with _CHAT_JOBS_LOCK:
+                        j_cur = _CHAT_JOBS.get(job_id)
+                        wpid = j_cur.get("worker_pid") if j_cur else None
+                        wsig = str(j_cur.get("worker_start_sig") or "") if j_cur else ""
+                        wboot = str(j_cur.get("host_boot_id") or "") if j_cur else ""
+                    if not _is_detached_worker_alive(wpid, wsig, wboot):
+                        worker_dead = True
+
+                if worker_dead:
+                    # Re-check events.ndjson & exit.json one final time to eliminate race on exit
+                    offset, saw_done = _drain_events_file(events_path, offset, emit_sse=True)
+                    if not saw_done:
+                        _finalize_from_exit_or_crash(exit_path)
+                    done = True
+                    break
+
+                if stop_ev is not None:
+                    if stop_ev.wait(timeout=0.06):
+                        detached_on_shutdown = True
+                        return
+                else:
+                    time.sleep(0.06)
+        finally:
+            if detached_on_shutdown:
+                # Server is shutting down gracefully — intentionally detach live worker!
+                if proc is not None and proc.poll() is None:
+                    proc._child_created = False  # type: ignore[attr-defined]
+            else:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                _release_slot_once()
+                try:
+                    cp.run_manager.dispatch_queued()
+                except Exception:
+                    pass
+                try:
+                    cp.db._discard_local_conn()
+                except Exception:
+                    pass
+                if done_ev is not None:
+                    done_ev.set()
+
+    t = threading.Thread(target=_monitor, daemon=True, name=f"ChatJobMon-{job_id[-6:]}")
     with _CHAT_JOBS_LOCK:
-        job = _CHAT_JOBS.get(job_id)
-        if not job:
-            return None
-        if job.get("status") == "running":
-            job["status"] = "cancelling"
-            job["stage"] = "Đang dừng tiến trình CLI..."
-            job["state_rev"] = int(job.get("state_rev") or 0) + 1
-            ev = job.get("cancel_event")
-            if ev is not None:
-                ev.set()
-            _push_chat_job_event_locked(job, "stage", {"status": "cancelling", "stage": job["stage"]})
-            cp_ref = job.get("_cp")
-            persist_snapshot = _snapshot_chat_job_lifecycle_locked(job)
-        serialized = _serialize_chat_job(job)
-    if persist_snapshot is not None:
-        _persist_chat_job_update(cp_ref, snapshot=persist_snapshot, only_if_active=True)
-    return serialized
+        j_ref = _CHAT_JOBS.get(job_id)
+        if j_ref is not None:
+            j_ref["_monitor_thread"] = t
+    t.start()
+    return t
+
+
+def _reattach_detached_chat_jobs(cp: ControlPlaneRuntime) -> list[str]:
+    """Re-hydrate in-RAM `_CHAT_JOBS` entries & live monitors for detached workers that survived restart."""
+    reattached: list[str] = []
+    active_rows: list[dict] = []
+    for st in ("running", "cancelling"):
+        try:
+            active_rows.extend(cp.db.list_chat_jobs(status=st, limit=200))
+        except Exception:
+            pass
+
+    for row in active_rows:
+        jid = str(row.get("job_id") or "")
+        conv_id = str(row.get("conversation_id") or "")
+        work_dir_str = str(row.get("work_dir") or "").strip()
+        if not jid or not conv_id or not work_dir_str:
+            continue
+        with _CHAT_JOBS_LOCK:
+            if jid in _CHAT_JOBS:
+                continue
+        work_dir = Path(work_dir_str)
+        exit_path = work_dir / "exit.json"
+        if exit_path.is_file():
+            try:
+                ex = json.loads(exit_path.read_text(encoding="utf-8"))
+                ex_status = str(ex.get("status") or "completed")
+                if ex_status not in ("completed", "cancelled", "failed", "interrupted"):
+                    ex_status = "completed"
+                ex_rev = max(int(row.get("state_rev") or 0) + 1, int(ex.get("state_rev") or 0))
+                cp.db.update_chat_job(
+                    jid,
+                    status=ex_status,
+                    mode=str(ex.get("mode") or row.get("mode") or "standard"),
+                    queued_count=0,
+                    finished_at=str(ex.get("finished_at_iso") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")),
+                    interrupted_reason=str(ex.get("interrupted_reason") or ex.get("error") or ""),
+                    state_rev=ex_rev,
+                    only_if_active=False,
+                    full_snapshot=True,
+                )
+            except Exception:
+                pass
+            continue
+
+        worker_pid = row.get("worker_pid")
+        worker_sig = str(row.get("worker_start_sig") or "").strip()
+        host_boot = str(row.get("host_boot_id") or "").strip()
+        if not _is_detached_worker_alive(worker_pid, worker_sig, host_boot):
+            continue
+
+        meta: dict = {}
+        spec: dict = {}
+        for path, target in ((work_dir / "meta.json", meta), (work_dir / "spec.json", spec)):
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        target.update(loaded)
+                except Exception:
+                    pass
+        q_state = _chat_read_queue_state(work_dir)
+        started_iso = str(meta.get("started_at_iso") or row.get("started_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+        elapsed_prior_sec = _iso_elapsed_ms(started_iso) / 1000.0
+        now_mono = time.monotonic()
+        mode_str = str(meta.get("mode") or row.get("mode") or "standard")
+        is_plan = mode_str == "planning"
+        eff_status = "cancelling" if (row.get("status") == "cancelling" or q_state.get("cancelling")) else "running"
+
+        slot_lease = None
+        try:
+            slot_lease = cp.governor.try_acquire_slot(
+                "planning" if is_plan else "chat",
+                jid,
+                metadata={"conversation_id": conv_id, "reattached": True},
+            )
+        except Exception:
+            slot_lease = None
+
+        job_obj = {
+            "job_id": jid,
+            "conversation_id": conv_id,
+            "project_slug": str(meta.get("project_slug") or spec.get("project_slug") or ""),
+            "project_name": str(meta.get("project_name") or spec.get("project_name") or ""),
+            "feature_id": str(meta.get("feature_id") or spec.get("feature_id") or ""),
+            "conversation_title": str(meta.get("conversation_title") or spec.get("conversation_title") or "")[:120],
+            "prompt_preview": str(meta.get("prompt_preview") or spec.get("prompt_preview") or "")[:140],
+            "started_at_iso": started_iso,
+            "status": eff_status,
+            "mode": mode_str,
+            "execution_mode": str(meta.get("execution_mode") or ("planning" if is_plan else "auto")),
+            "adapter_id": str(meta.get("adapter_id") or spec.get("resolved_adapter") or ""),
+            "model": str(meta.get("model") or spec.get("resolved_model") or ""),
+            "stage": "Đã kết nối lại tiến trình chạy nền..." if eff_status == "running" else "Đang dừng tiến trình CLI...",
+            "steps": 0,
+            "preview": "",
+            "stream_text": "",
+            "stream_thoughts": "",
+            "tool_events": [],
+            "saw_tool_since_text": False,
+            "queued_followups": list(q_state.get("queued") or []),
+            "dropped_queued_count": 0,
+            "dropped_queued_previews": [],
+            "interrupted_reason": "",
+            "state_rev": max(int(row.get("state_rev") or 0), int(q_state.get("state_rev") or 0)),
+            "durability_degraded": False,
+            "durability_error": "",
+            "events": [],
+            "event_seq": 0,
+            "cond": threading.Condition(_CHAT_JOBS_LOCK),
+            "planning_phase": "opening" if is_plan else "",
+            "planning_round": 1 if is_plan else 0,
+            "planning_total_rounds": int(meta.get("total_rounds") or spec.get("total_rounds") or 0),
+            "participants_status": list(meta.get("initial_participants_status") or spec.get("initial_participants_status") or []),
+            "messages_posted": 0,
+            "started_at": float(meta.get("started_at") or time.time()),
+            "started_mono": max(0.0, now_mono - elapsed_prior_sec),
+            "finished_at": None,
+            "finished_at_iso": None,
+            "finished_mono": None,
+            "cancel_event": threading.Event(),
+            "error": "",
+            "result": None,
+            "detached": True,
+            "work_dir": str(work_dir),
+            "worker_pid": int(worker_pid),
+            "worker_start_sig": worker_sig,
+            "host_boot_id": host_boot,
+            "_cp": cp,
+            "_done_event": threading.Event(),
+            "_monitor_stop": threading.Event(),
+        }
+        with _CHAT_JOBS_LOCK:
+            _CHAT_JOBS[jid] = job_obj
+            _prune_chat_jobs_locked()
+        _start_detached_chat_monitor(
+            cp,
+            job_id=jid,
+            work_dir=work_dir,
+            slot_lease=slot_lease,
+            proc=None,
+            is_reattach=True,
+        )
+        reattached.append(jid)
+    # Best-effort prune of finished detached chat job temp dirs older than 7 days on WD_BLACK
+    try:
+        chat_jobs_root = cp.guard.config.review_snapshots_dir.parent / "sf-chat-jobs"
+        if chat_jobs_root.is_dir():
+            cutoff = time.time() - (7 * 86400)
+            active_jids = set(reattached)
+            with _CHAT_JOBS_LOCK:
+                active_jids.update(
+                    jid for jid, j in _CHAT_JOBS.items() if j.get("status") in ("running", "cancelling")
+                )
+            for child in chat_jobs_root.iterdir():
+                if not child.is_dir() or child.name in active_jids:
+                    continue
+                try:
+                    if child.stat().st_mtime < cutoff:
+                        shutil.rmtree(child, ignore_errors=True)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return reattached
 
 
 def _execute_tracked_cli_prompt(body: dict, *, cp: ControlPlaneRuntime | None = None) -> dict:
@@ -621,7 +1465,7 @@ def _list_unified_active_runs(cp: ControlPlaneRuntime | None, *, project_slug: s
     slug_filter = str(project_slug or "").strip()
     unified: list[dict] = []
 
-    for j in _list_active_chat_jobs(project_slug=slug_filter):
+    for j in _list_active_chat_jobs(project_slug=slug_filter, summary_only=True):
         is_plan = j.get("mode") == "planning"
         unified.append({
             "id": j["job_id"],
@@ -697,6 +1541,14 @@ def _list_unified_active_runs(cp: ControlPlaneRuntime | None, *, project_slug: s
                 })
         except Exception:
             pass
+        try:
+            unified.extend(cp.missions.list_live_runs(project_slug=slug_filter))
+        except Exception:
+            pass
+        try:
+            unified.extend(cp.kaizen.list_live_runs(project_slug=slug_filter))
+        except Exception:
+            pass
 
     unified.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
     return unified
@@ -709,6 +1561,12 @@ def _cancel_unified_active_run(cp: ControlPlaneRuntime, run_id: str) -> dict | N
     cli_res = _cancel_active_cli_run(run_id)
     if cli_res is not None:
         return {"source": "cli_playground", "id": run_id, "run": cli_res}
+    mission_res = cp.missions.cancel_live_run(run_id)
+    if mission_res is not None:
+        return {"source": "mission_agent", "id": run_id, "mission": mission_res}
+    kaizen_res = cp.kaizen.cancel_live_run(run_id)
+    if kaizen_res is not None:
+        return {"source": "kaizen_director", "id": run_id, "kaizen": kaizen_res}
     try:
         cp_res = cp.run_manager.cancel_run(run_id)
         return {"source": "cp_run", "id": run_id, "run": cp_res}
@@ -725,6 +1583,62 @@ def get_control_plane() -> ControlPlaneRuntime:
                 cp=_CONTROL_PLANE, project_slug=slug
             )
         return _CONTROL_PLANE
+
+
+def _dispatch_telegram_chat_task(
+    *,
+    conversation_id: str,
+    content: str,
+    project_slug: str = "factory",
+    on_complete=None,
+) -> dict:
+    """Bridge SoftwareFactory Telegram Agent task messages to Dashboard async chat jobs."""
+    cp = get_control_plane()
+    cp.ensure_initialized()
+    job = _start_async_chat_job(
+        cp,
+        conversation_id=conversation_id,
+        content=content,
+        mode="auto",
+        adapter_override="",
+        model="",
+        execution_profile=None,
+        feature_id=None,
+        use_real_cli=True,
+    )
+    jid = str(job.get("job_id") or "")
+    if on_complete is not None and jid:
+        def _watch() -> None:
+            done_ev = None
+            with _CHAT_JOBS_LOCK:
+                jobj = _CHAT_JOBS.get(jid)
+                if jobj is not None:
+                    done_ev = jobj.get("_done_event")
+            if done_ev is not None:
+                done_ev.wait(timeout=1800.0)
+            snap = _get_chat_job(conversation_id, jid, cp=cp) or {"job_id": jid, "status": "failed", "error": "Job state unavailable"}
+            try:
+                on_complete(snap)
+            except Exception:
+                pass
+
+        threading.Thread(target=_watch, daemon=True, name=f"SFTelegramWatch-{jid[-6:]}").start()
+    return job
+
+
+def get_telegram_agent() -> SoftwareFactoryTelegramAgent:
+    global _TELEGRAM_AGENT
+    with _TELEGRAM_AGENT_LOCK:
+        if _TELEGRAM_AGENT is None:
+            cp = get_control_plane()
+            _TELEGRAM_AGENT = SoftwareFactoryTelegramAgent(
+                cp,
+                sf_root=SF_ROOT,
+                chat_dispatcher=_dispatch_telegram_chat_task,
+                active_runs_provider=lambda slug="": _list_unified_active_runs(cp, project_slug=slug),
+                cancel_run_handler=lambda rid: _cancel_unified_active_run(cp, rid),
+            )
+        return _TELEGRAM_AGENT
 
 
 def _is_benign_timeout_stderr_line(line: str) -> bool:
@@ -767,6 +1681,111 @@ def _format_timeout_suggestion(adapter_id: str) -> str:
             f"chia nhỏ yêu cầu hoặc chọn model nhanh hơn (vd: {ex}).\n"
         )
     return "- Gợi ý: Có thể tăng **Idle Timeout** trong mục **AI CLI** (tối đa 3600s; khi CLI còn hoạt động sẽ tự gia hạn đến 8 giờ), chia nhỏ yêu cầu hoặc chọn model nhanh hơn.\n"
+
+
+def _format_permission_denied_reply(
+    adapter_id: str,
+    run: dict,
+    *,
+    execution_mode: str = "",
+    agent_name: str = "",
+    used_model: str = "",
+    retry_prompt: str = "",
+    is_planning: bool = False,
+) -> tuple[str, dict] | None:
+    """Build a clear Vietnamese permission-denied reply + structured metadata when CLI auto-denies a tool."""
+    perm_info = cli_adapters.extract_permission_denial_info(run)
+    if not perm_info:
+        return None
+
+    mode_key = cli_adapters.normalize_execution_mode(execution_mode) or ("review" if is_planning else "")
+    mode_labels = {
+        "review": "Request Review (chỉ đọc)",
+        "auto": "Auto",
+        "turbo": "Turbo",
+    }
+    mode_txt = "Planning (chỉ đọc)" if is_planning else mode_labels.get(mode_key, mode_key or "Auto")
+
+    perms = perm_info.get("permissions") or []
+    displays = perm_info.get("display_names") or []
+    blocked_tools = perm_info.get("blocked_tools") or []
+    blocked_cmds = [str(t.get("command") or "").strip() for t in blocked_tools if str(t.get("command") or "").strip()]
+    blocked_other = [
+        t for t in blocked_tools
+        if not str(t.get("command") or "").strip() and (t.get("tool_name") or t.get("target"))
+    ]
+    settings_hint = str(perm_info.get("settings_hint") or "").strip()
+    raw_msg = str(perm_info.get("raw_message") or "").strip()
+
+    if perms:
+        perm_summary = ", ".join(f"`{p}`" for p in perms)
+        if displays:
+            perm_summary += f" ({', '.join(displays)})"
+    elif displays:
+        perm_summary = ", ".join(f"`{d}`" for d in displays)
+    else:
+        perm_summary = "`command`"
+
+    if agent_name:
+        model_suffix = f" · `{used_model}`" if used_model else ""
+        title = f"**🔒 {agent_name} (`{adapter_id}`{model_suffix}) không có quyền thực thi ({mode_txt})**"
+    else:
+        what = "thực thi lệnh" if (blocked_cmds or "command" in perms) else "thực thi thao tác"
+        title = f"**🔒 Không có quyền {what} (`{adapter_id}` · chế độ `{mode_txt}`)**"
+
+    lines = [
+        title,
+        "",
+        f"Agent cần quyền **{perm_summary}** vượt ngoài phạm vi tự duyệt hiện tại, nhưng chế độ headless không thể hiện hộp thoại xin phép nên thao tác đã bị tự động từ chối.",
+        "",
+    ]
+
+    if blocked_cmds:
+        label = "- **Lệnh bị chặn:**" if len(blocked_cmds) == 1 else "- **Các lệnh bị chặn:**"
+        lines.append(label)
+        lines.append("```bash\n" + "\n".join(blocked_cmds) + "\n```")
+    elif blocked_other:
+        for item in blocked_other[:3]:
+            tname = item.get("tool_name") or "tool"
+            tgt = item.get("target") or ""
+            lines.append(f"- **Thao tác bị chặn:** `{tname}`" + (f" (`{tgt}`)" if tgt else ""))
+    elif raw_msg:
+        lines.append(f"- **Chi tiết từ CLI:**\n```text\n{raw_msg}\n```")
+
+    tips: list[str] = []
+    if is_planning:
+        tips.append("Chế độ **Planning** là chỉ đọc để thảo luận; hãy chuyển sang **Auto** hoặc **⚡ Turbo** ở khung chat để thực thi lệnh.")
+    elif mode_key == "review":
+        tips.append("Chế độ **Request Review** là chỉ đọc; hãy chuyển sang **Auto** (lệnh trong workspace) hoặc **⚡ Turbo** (`/turbo`) rồi thử lại.")
+    elif mode_key != "turbo":
+        tips.append("Bấm **⚡ Bật Turbo & Thử lại** bên dưới (hoặc đổi sang **Turbo** / gõ `/turbo`) để tự duyệt lệnh ngoài sandbox.")
+
+    if adapter_id == "agy_local":
+        rule_ex = f' (vd: `"{settings_hint}"`)' if settings_hint else ""
+        if mode_key == "turbo":
+            tips.append(f"Kiểm tra mục `permissions.deny` / `permissions.allow` trong `~/.gemini/antigravity-cli/settings.json`{rule_ex}.")
+        else:
+            tips.append(f"Hoặc cấp quyền cố định trong `~/.gemini/antigravity-cli/settings.json` mục `permissions.allow`{rule_ex}.")
+    elif adapter_id == "claude_local":
+        tips.append("Hoặc cấp quyền cố định trong `~/.claude/settings.json` mục `permissions.allow`.")
+
+    if blocked_cmds:
+        tips.append("Hoặc chạy trực tiếp lệnh bị chặn ở trên trong Terminal.")
+
+    if tips:
+        lines.append("- **Cách xử lý:**")
+        for tip in tips:
+            lines.append(f"  - {tip}")
+
+    meta = {
+        "status": "error",
+        "error_kind": "permission_denied",
+        "denied_permissions": perms,
+        "denied_commands": blocked_cmds,
+        "settings_hint": settings_hint,
+        "retry_prompt": retry_prompt[:4000] if retry_prompt else "",
+    }
+    return "\n".join(lines), meta
 
 
 def normalize_visual_mode(raw: object, project_slug: str = "") -> str:
@@ -866,6 +1885,7 @@ def _make_chat_qa_responder(
     *,
     cp: ControlPlaneRuntime | None = None,
     cancel_event: threading.Event | None = None,
+    shutdown_event: threading.Event | None = None,
     on_progress=None,
     timeout_seconds: int | None = None,
 ):
@@ -1074,11 +2094,17 @@ def _make_chat_qa_responder(
                 context_tokens_est=compiled.get("context_tokens_est"),
             )
         if run.get("cancelled"):
+            is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
             return {
-                "reply": "⏹️ Đã dừng xử lý theo yêu cầu.",
+                "reply": (
+                    "⚡ Phiên xử lý bị gián đoạn do server Dashboard khởi động lại (không phải bạn bấm dừng)."
+                    if is_srv_shutdown
+                    else "⏹️ Đã dừng xử lý theo yêu cầu."
+                ),
                 "native_session_id": returned_sid,
                 "model": used_model,
-                "cancelled": True,
+                "cancelled": not is_srv_shutdown,
+                "interrupted": is_srv_shutdown,
                 "reset_session": session_reset,
             }
         if run.get("ok"):
@@ -1090,6 +2116,23 @@ def _make_chat_qa_responder(
                 "native_session_id": returned_sid,
                 "model": used_model,
                 "reset_session": session_reset,
+            }
+
+        perm_formatted = _format_permission_denied_reply(
+            adapter_id,
+            run,
+            execution_mode=exec_mode,
+            used_model=used_model,
+            retry_prompt=content,
+        )
+        if perm_formatted is not None:
+            perm_md, perm_meta = perm_formatted
+            return {
+                "reply": perm_md,
+                "native_session_id": returned_sid,
+                "model": used_model,
+                "reset_session": session_reset,
+                "metadata": perm_meta,
             }
 
         err = str(run.get("error") or f"exit code {run.get('exit_code')}").strip()
@@ -1114,6 +2157,10 @@ def _make_chat_qa_responder(
             "native_session_id": returned_sid,
             "model": used_model,
             "reset_session": session_reset,
+            "metadata": {
+                "status": "error",
+                "error_kind": "timeout" if run.get("timed_out") else "cli_error",
+            },
         }
 
     return _respond
@@ -1240,9 +2287,15 @@ def _make_chat_work_item_executor(cp: ControlPlaneRuntime):
     return _execute
 
 
-def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, timeout_seconds: int | None = None):
-    """Bridge one Multi-Agent Planning turn to a verified local CLI adapter (strictly read-only)
-    preserving per-participant session_id across rounds and recording token telemetry."""
+def _make_planning_agent_responder(
+    *,
+    cp: ControlPlaneRuntime | None = None,
+    shutdown_event: threading.Event | None = None,
+    timeout_seconds: int | None = None,
+):
+    """Bridge one Multi-Agent Planning / Auto-Execute / Post-Exec Review turn to a verified local CLI adapter,
+    enforcing read-only mode during debate/review and full-permission Turbo mode during execution,
+    while preserving per-participant / executor sessions and recording token telemetry."""
     def _respond(turn_ctx: dict) -> dict:
         participant = turn_ctx.get("participant") or {}
         adapter_id = str(turn_ctx.get("adapter_id") or participant.get("adapter_id") or "").strip()
@@ -1255,17 +2308,32 @@ def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, tim
         on_prog = turn_ctx.get("on_progress")
         resume_sid = str(turn_ctx.get("session_id") or "").strip()
         conv_id = str(turn_ctx.get("conversation_id") or "")
+        phase = str(turn_ctx.get("phase") or "debate").strip().lower()
+        turn_readonly = bool(turn_ctx.get("readonly", phase != "execution"))
+        turn_exec_mode = (
+            cli_adapters.normalize_execution_mode(
+                str(turn_ctx.get("execution_mode") or ""),
+                readonly=turn_readonly,
+            )
+            or ("review" if turn_readonly else "turbo")
+        )
+        session_slot = str(turn_ctx.get("session_slot") or participant.get("id") or "").strip()
+        conv_key = f"{conv_id}:{session_slot}" if (conv_id and session_slot) else conv_id
 
         if on_prog is not None:
             try:
-                on_prog({"stage": f"Đang khởi chạy {adapter_id}...", "step": False})
+                mode_hint = " (Full quyền)" if (not turn_readonly and turn_exec_mode == "turbo") else ""
+                on_prog({"stage": f"Đang khởi chạy {adapter_id}{mode_hint}...", "step": False})
             except Exception:
                 pass
 
         eff_timeout = (
             int(timeout_seconds)
             if timeout_seconds is not None
-            else cli_adapters.resolve_effective_timeout(adapter_id, default_seconds=420)
+            else cli_adapters.resolve_effective_timeout(
+                adapter_id,
+                default_seconds=420 if turn_readonly else 600,
+            )
         )
         run = cli_adapters.execute_prompt(
             {
@@ -1274,18 +2342,48 @@ def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, tim
                 "model": req_model,
                 "cwd": cwd,
                 "project_slug": slug,
-                "conversation_id": f"{conv_id}:{participant.get('id', '')}" if conv_id else "",
+                "conversation_id": conv_key,
                 "session_id": resume_sid,
                 "timeout_seconds": eff_timeout,
-                "readonly": True,
+                "readonly": turn_readonly,
+                "execution_mode": turn_exec_mode,
             },
             cancel_event=cancel_ev,
             on_progress=on_prog,
         )
 
+        # Self-heal stale CLI session on multi-round / multi-cycle resumes
+        if resume_sid and _is_stale_session_error(run):
+            if adapter_id == "agy_local" and conv_key:
+                try:
+                    cli_adapters._AGY_POOL.close_conversation(conv_key)
+                except Exception:
+                    pass
+            run = cli_adapters.execute_prompt(
+                {
+                    "adapter_id": adapter_id,
+                    "prompt": prompt,
+                    "model": req_model,
+                    "cwd": cwd,
+                    "project_slug": slug,
+                    "conversation_id": conv_key,
+                    "session_id": "",
+                    "timeout_seconds": eff_timeout,
+                    "readonly": turn_readonly,
+                    "execution_mode": turn_exec_mode,
+                },
+                cancel_event=cancel_ev,
+                on_progress=on_prog,
+            )
+
         used_model = str(run.get("model") or req_model or "").strip()
         returned_sid = str(run.get("session_id") or "").strip() or resume_sid
 
+        run_kind = (
+            "planning_exec"
+            if (phase == "execution" or not turn_readonly)
+            else ("planning_review" if phase == "exec_review" else "planning_turn")
+        )
         if cp is not None and proj.get("project_id"):
             cp.db.record_conversational_run(
                 project_id=str(proj["project_id"]),
@@ -1293,8 +2391,8 @@ def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, tim
                 conversation_id=conv_id or None,
                 adapter_id=adapter_id,
                 model=used_model,
-                run_kind="planning_turn",
-                title=f"Planning · {participant.get('name') or adapter_id} ({turn_ctx.get('phase') or 'debate'})",
+                run_kind=run_kind,
+                title=f"Planning · {participant.get('name') or adapter_id} ({phase})",
                 repo_root=cwd,
                 execution_cwd=cwd,
                 ok=bool(run.get("ok")),
@@ -1307,10 +2405,16 @@ def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, tim
             )
 
         if run.get("cancelled"):
+            is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
             return {
                 "ok": False,
-                "cancelled": True,
-                "reply": "⏹️ Đã dừng xử lý theo yêu cầu.",
+                "cancelled": not is_srv_shutdown,
+                "interrupted": is_srv_shutdown,
+                "reply": (
+                    "⚡ Phiên xử lý bị gián đoạn do server Dashboard khởi động lại (không phải bạn bấm dừng)."
+                    if is_srv_shutdown
+                    else "⏹️ Đã dừng xử lý theo yêu cầu."
+                ),
                 "model": used_model,
                 "session_id": returned_sid,
                 "usage": run.get("usage") or {},
@@ -1322,12 +2426,36 @@ def _make_planning_agent_responder(*, cp: ControlPlaneRuntime | None = None, tim
             return {"ok": True, "reply": reply, "model": used_model, "session_id": returned_sid, "usage": run.get("usage") or {}}
 
         err = str(run.get("error") or f"exit code {run.get('exit_code')}").strip()
-        stderr_hint, partial_reply = _format_cli_failure_details(run)
         agent_name = str(participant.get("name") or adapter_id)
+        perm_formatted = _format_permission_denied_reply(
+            adapter_id,
+            run,
+            execution_mode=turn_exec_mode,
+            agent_name=agent_name,
+            used_model=used_model,
+            is_planning=turn_readonly,
+        )
+        if perm_formatted is not None:
+            perm_md, perm_meta = perm_formatted
+            return {
+                "ok": False,
+                "error": err,
+                "reply": perm_md,
+                "model": used_model,
+                "session_id": returned_sid,
+                "usage": run.get("usage") or {},
+                "metadata": perm_meta,
+            }
+        stderr_hint, partial_reply = _format_cli_failure_details(run)
+        action_verb = (
+            "tự động thực thi"
+            if phase == "execution"
+            else ("phản biện kiểm chứng" if phase == "exec_review" else "tham gia thảo luận")
+        )
         err_md = (
             f"**⚠️ {agent_name} (`{adapter_id}`"
             + (f" · `{used_model}`" if used_model else "")
-            + ") gặp lỗi khi tham gia thảo luận**\n\n"
+            + f") gặp lỗi khi {action_verb}**\n\n"
             f"- Lỗi: `{err}`\n"
             + (f"- Chi tiết:\n```text\n{stderr_hint}\n```\n" if stderr_hint else "")
             + (
@@ -1359,8 +2487,11 @@ def _start_async_chat_job(
     use_real_cli: bool,
     planning_config: dict | None = None,
     visual_mode: str | None = None,
+    force_detached: bool | None = None,
+    test_responder_cfg: dict | None = None,
+    test_relaxed_guard: bool = False,
 ) -> dict:
-    """Validate conversation & adapter/roster immediately, then run chat turn in a background thread."""
+    """Validate conversation & adapter/roster immediately, then run chat turn in a detached worker (real CLI) or background thread."""
     det = cp.chat.get_conversation_detail(conversation_id)
     if not det:
         raise ValueError(f"Conversation not found: {conversation_id}")
@@ -1386,6 +2517,7 @@ def _start_async_chat_job(
         lead_p = next((p for p in norm_plan_cfg["participants"] if p.get("is_lead")), norm_plan_cfg["participants"][0])
         resolved_adapter = str(lead_p["adapter_id"])
         resolved_model = str(lead_p.get("model") or "")
+        exec_pid_init = str((norm_plan_cfg.get("executor") or {}).get("participant_id") or "") if norm_plan_cfg.get("auto_execute") else ""
         initial_participants_status = [
             {
                 "id": p["id"],
@@ -1394,6 +2526,7 @@ def _start_async_chat_job(
                 "adapter_id": p["adapter_id"],
                 "model": p["model"],
                 "is_lead": bool(p.get("is_lead")),
+                "is_executor": bool(exec_pid_init and exec_pid_init == p["id"]),
                 "status": "queued",
                 "verdict": "",
                 "stage": "Chờ lượt",
@@ -1417,8 +2550,10 @@ def _start_async_chat_job(
         total_rounds = 0
 
     cancel_ev = threading.Event()
+    shutdown_ev = threading.Event()
     job_id = f"chatjob-{secrets.token_hex(6)}"
     now_mono = time.monotonic()
+    use_detached = _is_detached_chat_worker_enabled(use_real_cli, force_detached=force_detached) and _CHAT_JOB_WORKER_SCRIPT.is_file()
 
     # Check conversation busy state first (409) before consuming a global ResourceGovernor slot
     with _CHAT_JOBS_LOCK:
@@ -1431,6 +2566,18 @@ def _start_async_chat_job(
         job_id,
         metadata={"conversation_id": conversation_id, "project_slug": str(proj.get("slug") or "")},
     )
+
+    work_dir_path: Path | None = None
+    if use_detached:
+        try:
+            chat_jobs_root = cp.guard.config.review_snapshots_dir.parent / "sf-chat-jobs"
+            work_dir_path = chat_jobs_root / job_id
+            cp.guard.assert_volume_identity(work_dir_path, require_writable=True)
+            work_dir_path.mkdir(parents=True, exist_ok=True)
+            _chat_init_queue_state(work_dir_path, initial_rev=0)
+        except Exception:
+            cp.governor.release_slot(slot_lease["lease_id"])
+            raise
 
     try:
         with _CHAT_JOBS_LOCK:
@@ -1485,6 +2632,14 @@ def _start_async_chat_job(
                 "cancel_event": cancel_ev,
                 "error": "",
                 "result": None,
+                "detached": bool(use_detached),
+                "work_dir": str(work_dir_path) if work_dir_path is not None else "",
+                "worker_pid": None,
+                "worker_start_sig": "",
+                "host_boot_id": _cp_host_boot_id() if use_detached else "",
+                "shutdown_interrupted": False,
+                "_shutdown_event": shutdown_ev,
+                "_monitor_stop": threading.Event(),
                 "_cp": cp,
                 "_done_event": threading.Event(),
             }
@@ -1492,6 +2647,7 @@ def _start_async_chat_job(
             _prune_chat_jobs_locked()
             initial_started_iso = job["started_at_iso"]
             initial_mode = job["mode"]
+            initial_started_at = job["started_at"]
     except Exception:
         cp.governor.release_slot(slot_lease["lease_id"])
         raise
@@ -1503,6 +2659,8 @@ def _start_async_chat_job(
         mode=initial_mode,
         started_at=initial_started_iso,
         state_rev=0,
+        host_boot_id=_cp_host_boot_id() if use_detached else "",
+        work_dir=str(work_dir_path) if work_dir_path is not None else "",
     )
     if create_ok:
         catchup_snapshot = None
@@ -1517,84 +2675,152 @@ def _start_async_chat_job(
                 only_if_active=catchup_snapshot["status"] in ("running", "cancelling"),
             )
 
+    if use_detached and work_dir_path is not None:
+        spec_payload = {
+            "job_id": job_id,
+            "conversation_id": conversation_id,
+            "work_dir": str(work_dir_path),
+            "sf_root": str(SF_ROOT),
+            "volume_root": str(cp.guard.config.volume_root),
+            "expected_volume_uuid": str(cp.guard.config.expected_volume_uuid or ""),
+            "state_dir": str(cp.guard.config.state_dir),
+            "runs_log_dir": str(cp.guard.config.runs_log_dir),
+            "review_snapshots_dir": str(cp.guard.config.review_snapshots_dir),
+            "worktrees_dir": str(cp.guard.config.worktrees_dir),
+            "use_sandbox": bool(cp.sandbox_gate.enabled),
+            "content": content,
+            "mode": mode,
+            "mode_kind": initial_mode,
+            "adapter_override": adapter_override,
+            "model": model,
+            "execution_profile": execution_profile,
+            "feature_id": feature_id,
+            "use_real_cli": bool(use_real_cli),
+            "planning_config": norm_plan_cfg,
+            "visual_mode": visual_mode,
+            "project_slug": str(proj.get("slug") or ""),
+            "project_name": str(proj.get("display_name") or proj.get("slug") or ""),
+            "conversation_title": str(conv.get("title") or "")[:120],
+            "prompt_preview": (content.strip().splitlines()[0][:140] if content.strip() else ""),
+            "resolved_adapter": resolved_adapter,
+            "resolved_model": resolved_model,
+            "resolved_exec_mode": resolved_exec_mode,
+            "initial_participants_status": initial_participants_status,
+            "total_rounds": total_rounds,
+            "started_at_iso": initial_started_iso,
+            "started_at": initial_started_at,
+            "test_responder_cfg": test_responder_cfg,
+            "test_relaxed_guard": bool(test_relaxed_guard),
+        }
+        spec_path = work_dir_path / "spec.json"
+        _chat_atomic_write_json(spec_path, spec_payload, mode=0o600)
+        worker_env = os.environ.copy()
+        worker_env["PYTHONUNBUFFERED"] = "1"
+        worker_env["SF_ROOT"] = str(SF_ROOT)
+        err_log_path = work_dir_path / "worker.err.log"
+        proc: subprocess.Popen[Any] | None = None
+        try:
+            with open(err_log_path, "ab") as err_fh:
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", str(_CHAT_JOB_WORKER_SCRIPT), str(spec_path)],
+                    cwd=str(SF_ROOT),
+                    env=worker_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=err_fh,
+                    stderr=err_fh,
+                    start_new_session=True,
+                )
+            worker_pid = int(proc.pid)
+            worker_sig = _cp_proc_start_sig(worker_pid)
+            host_boot = _cp_host_boot_id()
+            # Brief wait for meta.json so worker_start_sig is maximally accurate
+            meta_path = work_dir_path / "meta.json"
+            meta_deadline = time.monotonic() + 1.5
+            while time.monotonic() < meta_deadline:
+                if meta_path.is_file():
+                    try:
+                        m = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(m, dict) and m.get("worker_pid"):
+                            worker_pid = int(m["worker_pid"])
+                            worker_sig = str(m.get("worker_start_sig") or worker_sig)
+                            host_boot = str(m.get("host_boot_id") or host_boot)
+                    except Exception:
+                        pass
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.025)
+
+            with _CHAT_JOBS_LOCK:
+                j_det = _CHAT_JOBS.get(job_id) or job
+                j_det["worker_pid"] = worker_pid
+                j_det["worker_start_sig"] = worker_sig
+                j_det["host_boot_id"] = host_boot
+                j_det["_proc"] = proc
+            try:
+                cp.db.update_chat_job(
+                    job_id,
+                    worker_pid=worker_pid,
+                    worker_start_sig=worker_sig,
+                    host_boot_id=host_boot,
+                    work_dir=str(work_dir_path),
+                    only_if_active=True,
+                    full_snapshot=False,
+                )
+            except Exception:
+                pass
+            _start_detached_chat_monitor(
+                cp,
+                job_id=job_id,
+                work_dir=work_dir_path,
+                slot_lease=slot_lease,
+                proc=proc,
+                is_reattach=False,
+            )
+            with _CHAT_JOBS_LOCK:
+                return _serialize_chat_job(_CHAT_JOBS.get(job_id) or job)
+        except Exception as exc:
+            err_msg = f"Không thể khởi chạy detached chat worker: {exc}"[:300]
+            fail_snapshot: dict | None = None
+            done_ev = None
+            with _CHAT_JOBS_LOCK:
+                j_fail = _CHAT_JOBS.get(job_id) or job
+                j_fail["queued_followups"] = []
+                j_fail["status"] = "failed"
+                j_fail["error"] = err_msg
+                j_fail["interrupted_reason"] = err_msg
+                j_fail["stage"] = "Lỗi khởi chạy worker"
+                j_fail["finished_at"] = time.time()
+                j_fail["finished_at_iso"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                j_fail["finished_mono"] = time.monotonic()
+                j_fail["state_rev"] = int(j_fail.get("state_rev") or 0) + 1
+                fail_snapshot = _snapshot_chat_job_lifecycle_locked(j_fail)
+                done_ev = j_fail.get("_done_event")
+            if fail_snapshot is not None:
+                _persist_chat_job_update(cp, snapshot=fail_snapshot, only_if_active=False)
+            with _CHAT_JOBS_LOCK:
+                j_fail = _CHAT_JOBS.get(job_id) or job
+                _push_chat_job_event_locked(j_fail, "done", _serialize_chat_job(j_fail))
+            cp.governor.release_slot(slot_lease["lease_id"])
+            try:
+                cp.run_manager.dispatch_queued()
+            except Exception:
+                pass
+            if done_ev is not None:
+                done_ev.set()
+            raise
+
     def _on_progress(prog: dict) -> None:
         with _CHAT_JOBS_LOCK:
             j = _CHAT_JOBS.get(job_id)
-            if not j or j.get("status") not in ("running", "cancelling"):
-                return
-            if prog.get("model") and not j.get("model"):
-                j["model"] = str(prog["model"])[:100]
-            if prog.get("stage"):
-                j["stage"] = str(prog["stage"])[:140]
-            if prog.get("step"):
-                j["steps"] = int(j.get("steps") or 0) + 1
-            if prog.get("preview"):
-                j["preview"] = str(prog["preview"])[:180]
-
-            te = prog.get("tool_event")
-            if isinstance(te, dict):
-                j["saw_tool_since_text"] = True
-                tools_list: list[dict] = j.setdefault("tool_events", [])
-                tid = str(te.get("id") or "")
-                updated = False
-                if tid:
-                    for idx in range(len(tools_list) - 1, -1, -1):
-                        if tools_list[idx].get("id") == tid:
-                            tools_list[idx] = {**tools_list[idx], **te}
-                            updated = True
-                            break
-                if not updated:
-                    tools_list.append(dict(te))
-                    if len(tools_list) > 50:
-                        del tools_list[:-50]
-                _push_chat_job_event_locked(j, "tool", {"tool": te, "stage": j["stage"], "steps": j["steps"]})
-
-            td = prog.get("thought_delta")
-            if isinstance(td, str) and td:
-                cur_th = str(j.get("stream_thoughts") or "")
-                j["stream_thoughts"] = (cur_th + td)[-16_000:]
-                _push_chat_job_event_locked(j, "thought", {"delta": td, "stage": j["stage"]})
-
-            delta = prog.get("text_delta")
-            if isinstance(delta, str) and delta:
-                reset_stream = bool(prog.get("replace_text")) or (bool(j.get("saw_tool_since_text")) and bool(delta.strip()))
-                if reset_stream:
-                    j["stream_text"] = delta
-                    j["saw_tool_since_text"] = False
-                else:
-                    j["stream_text"] = (str(j.get("stream_text") or "") + delta)[-120_000:]
-                _push_chat_job_event_locked(j, "delta", {"delta": delta, "reset": reset_stream, "stage": j["stage"]})
-            elif not te and not td and prog.get("stage"):
-                _push_chat_job_event_locked(j, "stage", {"stage": j["stage"], "steps": j["steps"], "preview": j["preview"]})
+            if j is not None:
+                _apply_chat_progress_locked(j, prog, emit_sse=True)
 
     def _on_planning_event(ev: dict) -> None:
         with _CHAT_JOBS_LOCK:
             j = _CHAT_JOBS.get(job_id)
-            if not j or j.get("status") not in ("running", "cancelling"):
-                return
-            if ev.get("phase"):
-                j["planning_phase"] = str(ev["phase"])
-            if ev.get("round") is not None:
-                j["planning_round"] = int(ev["round"])
-            if ev.get("total_rounds") is not None:
-                j["planning_total_rounds"] = int(ev["total_rounds"])
-            if isinstance(ev.get("participants_status"), list):
-                j["participants_status"] = ev["participants_status"]
-            if ev.get("messages_posted") is not None:
-                j["messages_posted"] = int(ev["messages_posted"])
-            if ev.get("stage"):
-                j["stage"] = str(ev["stage"])[:160]
-            if ev.get("step") or ev.get("event") == "agent_done":
-                j["steps"] = int(j.get("steps") or 0) + 1
-            _push_chat_job_event_locked(j, "planning", {
-                "phase": j["planning_phase"],
-                "round": j["planning_round"],
-                "total_rounds": j["planning_total_rounds"],
-                "participants_status": [dict(p) for p in (j.get("participants_status") or [])],
-                "messages_posted": j["messages_posted"],
-                "stage": j["stage"],
-                "steps": j["steps"],
-            })
+            if j is not None:
+                _apply_planning_event_locked(j, ev, emit_sse=True)
 
     slot_release_lock = threading.Lock()
     slot_released = False
@@ -1620,13 +2846,15 @@ def _start_async_chat_job(
 
         try:
             while True:
-                if cur_is_planning:
+                if cancel_ev.is_set():
+                    res = {"ok": False, "cancelled": True}
+                elif cur_is_planning:
                     res = cp.chat.send_planning_message(
                         conversation_id=conversation_id,
                         content=cur_content,
                         planning_config=cur_plan_cfg,
                         feature_id=cur_feat,
-                        agent_responder=_make_planning_agent_responder(cp=cp) if use_real_cli else None,
+                        agent_responder=_make_planning_agent_responder(cp=cp, shutdown_event=shutdown_ev) if use_real_cli else None,
                         cancel_event=cancel_ev,
                         on_event=_on_planning_event,
                     )
@@ -1643,6 +2871,7 @@ def _start_async_chat_job(
                         qa_responder=_make_chat_qa_responder(
                             cp=cp,
                             cancel_event=cancel_ev,
+                            shutdown_event=shutdown_ev,
                             on_progress=_on_progress,
                         ) if use_real_cli else None,
                         work_item_executor=_make_chat_work_item_executor(cp) if use_real_cli else None,
@@ -1656,27 +2885,43 @@ def _start_async_chat_job(
                 next_adapter = cur_adapter
                 next_model = cur_model
                 next_is_planning = cur_is_planning
+                mode_switched = False
                 continue_snapshot: dict | None = None
                 terminal_snapshot: dict | None = None
                 with _CHAT_JOBS_LOCK:
-                    j = _CHAT_JOBS.get(job_id)
+                    j = _CHAT_JOBS.get(job_id) or job
                     if j:
-                        is_cancelled = (
+                        is_shutdown_interrupted = bool(
+                            shutdown_ev.is_set()
+                            or j.get("shutdown_interrupted")
+                            or res.get("interrupted")
+                        )
+                        is_cancelled = (not is_shutdown_interrupted) and (
                             cancel_ev.is_set()
                             or bool(res.get("cancelled"))
                             or j.get("status") == "cancelling"
                         )
-                        is_failed = (not is_cancelled) and cur_is_planning and not res.get("ok", True)
+                        is_failed = (not is_cancelled) and (not is_shutdown_interrupted) and cur_is_planning and not res.get("ok", True)
                         q_list = j.get("queued_followups") or []
-                        if not is_cancelled and not is_failed and q_list:
+                        if not is_cancelled and not is_shutdown_interrupted and not is_failed and q_list:
                             next_q = q_list.pop(0)
                             next_content = str(next_q.get("content") or "")
                             next_mode = str(next_q.get("mode") or cur_mode)
                             next_adapter = str(next_q.get("adapter_id") or cur_adapter)
-                            next_model = str(next_q.get("model") or cur_model)
+                            if next_adapter == cur_adapter:
+                                next_model = str(next_q.get("model") or cur_model)
+                            else:
+                                next_model = str(next_q.get("model") or "")
                             next_is_planning = next_mode.strip().lower() == "planning"
+                            mode_switched = (next_is_planning != cur_is_planning) or (
+                                next_mode.strip().lower() != cur_mode.strip().lower()
+                            )
                             j["stream_text"] = ""
                             j["stream_thoughts"] = ""
+                            j.pop("_stream_text_chunks", None)
+                            j.pop("_stream_thought_chunks", None)
+                            j["_stream_text_len"] = 0
+                            j["_stream_thought_len"] = 0
                             j["tool_events"] = []
                             j["saw_tool_since_text"] = False
                             j["mode"] = "planning" if next_is_planning else "standard"
@@ -1686,8 +2931,24 @@ def _start_async_chat_job(
                                 else (cli_adapters.normalize_execution_mode(next_mode) or "auto")
                             )
                             j["adapter_id"] = next_adapter
-                            if next_model:
-                                j["model"] = next_model
+                            j["model"] = next_model
+                            if mode_switched:
+                                j["feature_id"] = str(next_q.get("feature_id") or "")
+                            elif next_q.get("feature_id"):
+                                j["feature_id"] = str(next_q.get("feature_id") or "")
+                            if next_is_planning:
+                                j["planning_phase"] = "opening"
+                                j["planning_round"] = 1
+                                j["messages_posted"] = 0
+                                if mode_switched or next_q.get("planning_config") is not None:
+                                    j["participants_status"] = []
+                                    j["planning_total_rounds"] = 0
+                            else:
+                                j["planning_phase"] = ""
+                                j["planning_round"] = 0
+                                j["planning_total_rounds"] = 0
+                                j["participants_status"] = []
+                                j["messages_posted"] = 0
                             j["prompt_preview"] = (
                                 next_content.strip().splitlines()[0][:140] if next_content.strip() else ""
                             )
@@ -1710,7 +2971,15 @@ def _start_async_chat_job(
                             j["queued_followups"] = []
                             j["dropped_queued_count"] = dropped_count
                             j["dropped_queued_previews"] = dropped_previews
-                            if is_cancelled:
+                            if is_shutdown_interrupted:
+                                j["status"] = "interrupted"
+                                j["stage"] = "Bị gián đoạn do server khởi động lại"
+                                j["interrupted_reason"] = (
+                                    f"Server restarted while chat job was in flight ({dropped_count} queued follow-up message(s) were not executed)."
+                                    if dropped_count > 0
+                                    else "Server restarted while chat job was in flight."
+                                )
+                            elif is_cancelled:
                                 j["status"] = "cancelled"
                                 j["stage"] = (
                                     f"Đã dừng (hủy {dropped_count} tin nhắn chờ trong hàng đợi)"
@@ -1746,10 +3015,56 @@ def _start_async_chat_job(
                     cur_mode = next_mode
                     cur_adapter = next_adapter
                     cur_model = next_model
-                    cur_profile = next_q.get("execution_profile") or cur_profile
-                    cur_feat = next_q.get("feature_id") or cur_feat
+                    if mode_switched:
+                        cur_profile = next_q.get("execution_profile")
+                        cur_feat = next_q.get("feature_id")
+                    else:
+                        cur_profile = next_q.get("execution_profile") or cur_profile
+                        cur_feat = next_q.get("feature_id") or cur_feat
                     if next_q.get("visual_mode") is not None:
                         cur_visual_mode = next_q.get("visual_mode")
+                    if next_is_planning:
+                        raw_next_plan_cfg = next_q.get("planning_config")
+                        if raw_next_plan_cfg is not None or not cur_is_planning or cur_plan_cfg is None:
+                            if raw_next_plan_cfg is None:
+                                latest_det = cp.chat.get_conversation_detail(conversation_id)
+                                raw_next_plan_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
+                            cur_plan_cfg = normalize_planning_config(
+                                raw_next_plan_cfg,
+                                verified_adapters=cp.db.list_adapter_capabilities(),
+                                allowed_adapters=policy.get("allowed_adapters") or None,
+                            )
+                            lead_p = next(
+                                (p for p in cur_plan_cfg["participants"] if p.get("is_lead")),
+                                cur_plan_cfg["participants"][0],
+                            )
+                            cur_adapter = str(lead_p["adapter_id"])
+                            cur_model = str(lead_p.get("model") or "")
+                            next_participants_status = [
+                                {
+                                    "id": p["id"],
+                                    "name": p["name"],
+                                    "role": p["role"],
+                                    "adapter_id": p["adapter_id"],
+                                    "model": p["model"],
+                                    "is_lead": bool(p.get("is_lead")),
+                                    "status": "queued",
+                                    "verdict": "",
+                                    "stage": "Chờ lượt",
+                                    "duration_ms": 0,
+                                }
+                                for p in cur_plan_cfg["participants"]
+                            ]
+                            with _CHAT_JOBS_LOCK:
+                                j_p = _CHAT_JOBS.get(job_id) or job
+                                j_p["adapter_id"] = cur_adapter
+                                j_p["model"] = cur_model
+                                j_p["planning_phase"] = "opening"
+                                j_p["planning_round"] = 1
+                                j_p["planning_total_rounds"] = int(cur_plan_cfg.get("max_rounds") or 5)
+                                j_p["participants_status"] = next_participants_status
+                    else:
+                        cur_plan_cfg = None
                     cur_is_planning = next_is_planning
                     continue
 
@@ -1760,16 +3075,23 @@ def _start_async_chat_job(
                         only_if_active=False,
                     )
                     with _CHAT_JOBS_LOCK:
-                        j_done = _CHAT_JOBS.get(job_id)
-                        if j_done:
-                            _push_chat_job_event_locked(j_done, "done", _serialize_chat_job(j_done))
+                        j_done = _CHAT_JOBS.get(job_id) or job
+                        _push_chat_job_event_locked(j_done, "done", _serialize_chat_job(j_done))
                 break
         except Exception as exc:
-            err_status = "cancelled" if cancel_ev.is_set() else "failed"
-            err_msg = str(exc)[:300]
+            err_status = (
+                "interrupted"
+                if shutdown_ev.is_set()
+                else ("cancelled" if cancel_ev.is_set() else "failed")
+            )
+            err_msg = (
+                "Server restarted while chat job was in flight."
+                if shutdown_ev.is_set()
+                else str(exc)[:300]
+            )
             err_snapshot: dict | None = None
             with _CHAT_JOBS_LOCK:
-                j = _CHAT_JOBS.get(job_id)
+                j = _CHAT_JOBS.get(job_id) or job
                 if j:
                     q_list = j.get("queued_followups") or []
                     dropped_items = list(q_list)
@@ -1786,9 +3108,13 @@ def _start_async_chat_job(
                     j["error"] = err_msg
                     j["interrupted_reason"] = err_msg
                     j["stage"] = (
-                        f"Đã dừng (hủy {dropped_count} tin nhắn chờ trong hàng đợi)"
-                        if (j["status"] == "cancelled" and dropped_count > 0)
-                        else "Lỗi xử lý"
+                        "Bị gián đoạn do server khởi động lại"
+                        if j["status"] == "interrupted"
+                        else (
+                            f"Đã dừng (hủy {dropped_count} tin nhắn chờ trong hàng đợi)"
+                            if (j["status"] == "cancelled" and dropped_count > 0)
+                            else "Lỗi xử lý"
+                        )
                     )
                     j["finished_at"] = time.time()
                     j["finished_at_iso"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -1802,20 +3128,23 @@ def _start_async_chat_job(
                     only_if_active=False,
                 )
             with _CHAT_JOBS_LOCK:
-                j_done = _CHAT_JOBS.get(job_id)
-                if j_done:
-                    _push_chat_job_event_locked(j_done, "done", _serialize_chat_job(j_done))
+                j_done = _CHAT_JOBS.get(job_id) or job
+                _push_chat_job_event_locked(j_done, "done", _serialize_chat_job(j_done))
         finally:
             _release_slot_once()
-            with _CHAT_JOBS_LOCK:
-                j_fin = _CHAT_JOBS.get(job_id)
-                done_ev = j_fin.get("_done_event") if j_fin else None
-            if done_ev is not None:
-                done_ev.set()
             try:
                 cp.run_manager.dispatch_queued()
             except Exception:
                 pass
+            try:
+                cp.db._discard_local_conn()
+            except Exception:
+                pass
+            with _CHAT_JOBS_LOCK:
+                j_fin = _CHAT_JOBS.get(job_id) or job
+                done_ev = j_fin.get("_done_event")
+            if done_ev is not None:
+                done_ev.set()
 
     try:
         t = threading.Thread(target=_worker, daemon=True, name=f"ChatJob-{job_id}")
@@ -1851,12 +3180,12 @@ def _start_async_chat_job(
             j_fail = _CHAT_JOBS.get(job_id) or job
             _push_chat_job_event_locked(j_fail, "done", _serialize_chat_job(j_fail))
         _release_slot_once()
-        if done_ev is not None:
-            done_ev.set()
         try:
             cp.run_manager.dispatch_queued()
         except Exception:
             pass
+        if done_ev is not None:
+            done_ev.set()
         raise
     with _CHAT_JOBS_LOCK:
         return _serialize_chat_job(_CHAT_JOBS.get(job_id) or job)
@@ -1954,12 +3283,20 @@ form.addEventListener('submit',async(e)=>{
 
 
 _AUTH_CACHE_LOCK = threading.Lock()
-_AUTH_CACHE: dict[str, Any] = {"mtime": -1.0, "size": -1, "password": "", "secret": ""}
+_AUTH_CACHE: dict[str, Any] = {
+    "mtime": -1.0,
+    "size": -1,
+    "password": "",
+    "secret": "",
+    "derived_key": None,
+    "derived_secret": "",
+}
 
 
 def _load_auth_config() -> tuple[str, str]:
     """Return (password, session_secret). Empty password means auth is disabled.
-    Cached by file mtime+size; fails closed if an existing auth file is unreadable/corrupt."""
+    Cached by file mtime+size (including derived sha256 password fingerprint); fails closed
+    if an existing auth file is unreadable/corrupt or transiently disappears."""
     env_pw = os.environ.get("SF_DASHBOARD_PASSWORD", "")
     env_sec = os.environ.get("SF_DASHBOARD_SESSION_SECRET", "")
     file_pw = ""
@@ -1977,28 +3314,67 @@ def _load_auth_config() -> tuple[str, str]:
                         raise ValueError("Invalid auth config format")
                     file_pw = str(cfg.get("password") or "")
                     file_sec = str(cfg.get("session_secret") or "")
-                    _AUTH_CACHE.update({"mtime": st.st_mtime, "size": st.st_size, "password": file_pw, "secret": file_sec})
+                    _AUTH_CACHE.update({
+                        "mtime": st.st_mtime,
+                        "size": st.st_size,
+                        "password": file_pw,
+                        "secret": file_sec,
+                        "derived_key": None,
+                    })
         except (OSError, json.JSONDecodeError, ValueError):
             with _AUTH_CACHE_LOCK:
-                # Fail closed: retain last valid password or force unmatchable sentinel when auth file exists but is corrupt
                 file_pw = _AUTH_CACHE["password"] or secrets.token_hex(32)
                 file_sec = _AUTH_CACHE["secret"] or _FALLBACK_SESSION_SECRET
+    else:
+        with _AUTH_CACHE_LOCK:
+            if _AUTH_CACHE["password"]:
+                file_pw = _AUTH_CACHE["password"]
+                file_sec = _AUTH_CACHE["secret"] or _FALLBACK_SESSION_SECRET
     password = env_pw or file_pw
-    secret = env_sec or file_sec or _FALLBACK_SESSION_SECRET
+    raw_secret = env_sec or file_sec or _FALLBACK_SESSION_SECRET
+    if not password:
+        return "", raw_secret
+    dkey = (password, raw_secret)
+    with _AUTH_CACHE_LOCK:
+        if _AUTH_CACHE["derived_key"] == dkey:
+            return password, _AUTH_CACHE["derived_secret"]
+    pw_fp = hashlib.sha256(password.encode("utf-8")).hexdigest()[:16]
+    secret = f"{raw_secret}:{pw_fp}"
+    with _AUTH_CACHE_LOCK:
+        _AUTH_CACHE["derived_key"] = dkey
+        _AUTH_CACHE["derived_secret"] = secret
     return password, secret
 
 
-def _make_session_token(secret: str, ttl: int = SESSION_TTL_SECONDS) -> str:
+def _session_signing_key(secret: str, password: str = "") -> bytes:
+    if password:
+        pw_fp = hashlib.sha256(password.encode("utf-8")).hexdigest()[:16]
+        suffix = f":{pw_fp}"
+        if not secret.endswith(suffix):
+            return f"{secret}{suffix}".encode("utf-8")
+    return secret.encode("utf-8")
+
+
+def _make_session_token(secret: str, ttl: int = SESSION_TTL_SECONDS, *, password: str = "") -> str:
     exp = int(time.time()) + ttl
     payload = f"sf:{exp}"
-    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
+    key = _session_signing_key(secret, password)
+    sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"v2.{exp}.{sig}" if password else f"{exp}.{sig}"
 
 
-def _verify_session_token(token: str, secret: str) -> bool:
+def _verify_session_token(token: str, secret: str, *, password: str = "") -> bool:
     if not token or "." not in token:
         return False
-    exp_str, sig = token.split(".", 1)
+    if token.startswith("v2."):
+        parts = token.split(".", 2)
+        if len(parts) != 3:
+            return False
+        _, exp_str, sig = parts
+        key = _session_signing_key(secret, password)
+    else:
+        exp_str, sig = token.split(".", 1)
+        key = secret.encode("utf-8")
     try:
         exp = int(exp_str)
     except ValueError:
@@ -2006,29 +3382,46 @@ def _verify_session_token(token: str, secret: str) -> bool:
     if exp < int(time.time()):
         return False
     payload = f"sf:{exp}"
-    expected = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    expected = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected)
+
+
+_AUTH_FAILURES_MAX_ENTRIES = 1024
 
 
 def _check_rate_limit(client_ip: str) -> bool:
     """Return True if request is allowed, False if rate-limited."""
     now = time.time()
     with _AUTH_RATE_LOCK:
-        stamps = [t for t in _AUTH_FAILURES.get(client_ip, []) if (now - t) < AUTH_WINDOW_SECONDS]
-        _AUTH_FAILURES[client_ip] = stamps
+        raw = _AUTH_FAILURES.get(client_ip)
+        if not raw:
+            return True
+        stamps = [t for t in raw if (now - t) < AUTH_WINDOW_SECONDS]
+        if stamps:
+            _AUTH_FAILURES[client_ip] = stamps
+        else:
+            _AUTH_FAILURES.pop(client_ip, None)
         return len(stamps) < AUTH_MAX_FAILURES
 
 
 def _record_auth_failure(client_ip: str) -> None:
     now = time.time()
     with _AUTH_RATE_LOCK:
-        if len(_AUTH_FAILURES) > 1000:
+        stamps = [t for t in _AUTH_FAILURES.get(client_ip, []) if (now - t) < AUTH_WINDOW_SECONDS]
+        stamps.append(now)
+        _AUTH_FAILURES.pop(client_ip, None)
+        _AUTH_FAILURES[client_ip] = stamps
+        if len(_AUTH_FAILURES) > _AUTH_FAILURES_MAX_ENTRIES:
             stale = [k for k, v in _AUTH_FAILURES.items() if not any((now - t) < AUTH_WINDOW_SECONDS for t in v)]
             for k in stale:
                 _AUTH_FAILURES.pop(k, None)
-        stamps = [t for t in _AUTH_FAILURES.get(client_ip, []) if (now - t) < AUTH_WINDOW_SECONDS]
-        stamps.append(now)
-        _AUTH_FAILURES[client_ip] = stamps
+            while len(_AUTH_FAILURES) > _AUTH_FAILURES_MAX_ENTRIES:
+                oldest_key = next(iter(_AUTH_FAILURES))
+                if oldest_key == client_ip and len(_AUTH_FAILURES) > 1:
+                    it = iter(_AUTH_FAILURES)
+                    next(it)
+                    oldest_key = next(it)
+                _AUTH_FAILURES.pop(oldest_key, None)
 
 
 def _clear_auth_failures(client_ip: str) -> None:
@@ -2037,10 +3430,50 @@ def _clear_auth_failures(client_ip: str) -> None:
 
 # Concurrency guard for registry mutations / scans / enrichments
 REGISTRY_LOCK = threading.Lock()
+_REGISTRY_SCAN_LOCK = threading.Lock()
 STORAGE_LOCK = threading.Lock()
+_STORAGE_COND = threading.Condition(STORAGE_LOCK)
+_STORAGE_REFRESHING = False
 FEATURES_LOCK = threading.Lock()
 STORAGE_CACHE = {"data": None, "fetched_at": 0.0}
 STORAGE_CACHE_TTL = 300  # seconds
+
+# High-speed hot-path caches (single-flight + mtime/TTL invalidation)
+_FACTORY_HEALTH_LOCK = threading.Lock()
+_FACTORY_HEALTH_COND = threading.Condition(_FACTORY_HEALTH_LOCK)
+_FACTORY_HEALTH_CACHE: dict[str, Any] = {
+    "data": None,
+    "ts": 0.0,
+    "manifest_mtime_ns": -1,
+    "refreshing": False,
+}
+_FACTORY_HEALTH_TTL = 15.0
+
+_GUARD_CACHE_LOCK = threading.Lock()
+_GUARD_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "exc_mtime_ns": -1}
+_GUARD_CACHE_TTL = 120.0
+
+_STORAGE_SUMMARY_LOCK = threading.Lock()
+_STORAGE_SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
+_STORAGE_SUMMARY_TTL = 10.0
+
+_SYS_DIR_KB_LOCK = threading.Lock()
+_SYS_DIR_KB_CACHE: dict[str, Any] = {"kb": 0, "ts": 0.0}
+
+_CHROME_OVERVIEW_LOCK = threading.Lock()
+_CHROME_OVERVIEW_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "manifest_mtime_ns": -1}
+_CHROME_OVERVIEW_TTL = 5.0
+
+_FACTORY_GIT_LOCK = threading.Lock()
+_FACTORY_GIT_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
+
+_PROJECT_OVERVIEW_CACHE_LOCK = threading.Lock()
+_PROJECT_OVERVIEW_CACHE: dict[str, tuple[float, str, dict]] = {}
+_PROJECT_OVERVIEW_TTL = 30.0
+
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_ASSET_CACHE: dict[str, tuple[int, int, bytes, bytes | None, str, str]] = {}
+_COMPRESSIBLE_EXTS = {".html", ".js", ".mjs", ".css", ".svg", ".json", ".map", ".txt"}
 
 GUARDED_SYMLINK_PATHS = [
     ("Playwright Browsers", str(HOME_DIR / "Library/Caches/ms-playwright"), "browser"),
@@ -2122,35 +3555,126 @@ COMPARE_PRESETS = [
 
 # ── Helpers ────────────────────────────────────────────────
 
-_DISK_SIZE_CACHE = {}  # path -> (timestamp, size_str)
 
-def _refresh_disk_size_bg(key: str):
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_int_param(
+    raw: Any,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    name: str = "parameter",
+) -> int:
+    if raw is None or raw == "":
+        val = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"Invalid integer for {name}")
+    else:
+        try:
+            val = int(str(raw).strip()) if isinstance(raw, str) else int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid integer for {name}") from exc
+    if min_val is not None:
+        val = max(min_val, val)
+    if max_val is not None:
+        val = min(max_val, val)
+    return val
+
+
+_DISK_SIZE_LOCK = threading.Lock()
+_DISK_SIZE_CACHE: dict[str, tuple[float, str]] = {}  # path -> (timestamp, size_str)
+_DISK_SIZE_INFLIGHT: set[str] = set()
+
+
+def _refresh_disk_size_bg(key: str) -> None:
     try:
         result = subprocess.run(["du", "-sh", key], capture_output=True, text=True, timeout=60)
         if result.stdout:
-            _DISK_SIZE_CACHE[key] = (time.time(), result.stdout.split()[0])
+            val = result.stdout.split()[0]
+            with _DISK_SIZE_LOCK:
+                _DISK_SIZE_CACHE[key] = (time.time(), val)
+    except Exception:
+        pass
+    finally:
+        with _DISK_SIZE_LOCK:
+            _DISK_SIZE_INFLIGHT.discard(key)
+
+
+def _schedule_disk_size_bg(key: str) -> None:
+    with _DISK_SIZE_LOCK:
+        if key in _DISK_SIZE_INFLIGHT:
+            return
+        _DISK_SIZE_INFLIGHT.add(key)
+    try:
+        threading.Thread(target=_refresh_disk_size_bg, args=(key,), daemon=True).start()
+    except Exception:
+        with _DISK_SIZE_LOCK:
+            _DISK_SIZE_INFLIGHT.discard(key)
+
+
+_DISK_SIZE_SEEDED = False
+
+
+def _seed_disk_size_cache_once() -> None:
+    global _DISK_SIZE_SEEDED
+    if _DISK_SIZE_SEEDED:
+        return
+    _DISK_SIZE_SEEDED = True
+    snap = SF_ROOT / "dashboard" / "data" / "projects-registry.json"
+    if not snap.is_file():
+        return
+    try:
+        items = json.loads(snap.read_text(encoding="utf-8"))
+        if isinstance(items, list):
+            # Seed with an aged timestamp so values display immediately while refreshing async
+            seed_ts = time.time() - 240.0
+            with _DISK_SIZE_LOCK:
+                for p in items:
+                    if isinstance(p, dict) and p.get("path") and p.get("size") and p.get("size") != "?":
+                        _DISK_SIZE_CACHE.setdefault(str(p["path"]), (seed_ts, str(p["size"])))
     except Exception:
         pass
 
 
 def disk_size(path: Path, async_if_slow: bool = False) -> str:
+    _seed_disk_size_cache_once()
     key = str(path)
     now = time.time()
-    cached = _DISK_SIZE_CACHE.get(key)
+    with _DISK_SIZE_LOCK:
+        cached = _DISK_SIZE_CACHE.get(key)
     if cached and (now - cached[0]) < 300:
         return cached[1]
     if async_if_slow:
-        threading.Thread(target=_refresh_disk_size_bg, args=(key,), daemon=True).start()
-        return cached[1] if cached else "~61G (updating)"
+        _schedule_disk_size_bg(key)
+        if cached:
+            return cached[1]
+        return "~61G (updating)" if key == str(SF_ROOT) else "…"
     try:
         result = subprocess.run(
             ["du", "-sh", key], capture_output=True, text=True, timeout=5
         )
         val = result.stdout.split()[0] if result.stdout else "?"
-        _DISK_SIZE_CACHE[key] = (now, val)
+        with _DISK_SIZE_LOCK:
+            _DISK_SIZE_CACHE[key] = (time.time(), val)
         return val
     except Exception:
-        threading.Thread(target=_refresh_disk_size_bg, args=(key,), daemon=True).start()
+        _schedule_disk_size_bg(key)
         return cached[1] if cached else "…"
 
 
@@ -2302,6 +3826,7 @@ def _compute_projects_fingerprint() -> str:
 def _auto_watcher_loop():
     WATCHER_STATE["running"] = True
     last_fp = None
+    last_stale_enrich_ts = 0.0
     while True:
         try:
             WATCHER_STATE["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2314,26 +3839,99 @@ def _auto_watcher_loop():
                     WATCHER_STATE["last_auto_scan"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     WATCHER_STATE["auto_scans_count"] += 1
                     WATCHER_STATE["last_error"] = None
+                    # Auto-enrich any newly discovered resources lacking GitHub/npm metrics
+                    reg = load_registry_data()
+                    missing = [r for r in reg.get("resources", []) if (r.get("auto_metrics") or {}).get("auto_score") is None]
+                    if missing:
+                        api_enrich(only_missing=True)
                 else:
                     WATCHER_STATE["last_error"] = res.get("error")
             last_fp = fp
+
+            # Periodic 24h ETag-cached GitHub/npm enrichment (uses 304 Not Modified -> ~0 quota)
+            now_mono = time.monotonic()
+            if (now_mono - last_stale_enrich_ts) >= 3600.0:
+                reg = load_registry_data()
+                last_enr_str = str(reg.get("last_enriched") or "").strip()
+                stale_enr = True
+                if last_enr_str:
+                    try:
+                        dt = datetime.strptime(last_enr_str[:16], "%Y-%m-%d %H:%M")
+                        stale_enr = (datetime.now() - dt).total_seconds() >= 24 * 3600
+                    except ValueError:
+                        stale_enr = True
+                if stale_enr and reg.get("resources"):
+                    api_enrich(enrich_all=True)
+                last_stale_enrich_ts = now_mono
         except Exception as e:
             WATCHER_STATE["last_error"] = str(e)
         time.sleep(WATCHER_STATE["interval_seconds"])
 
 
 def start_auto_watcher():
-    threading.Thread(target=_refresh_disk_size_bg, args=(str(SF_ROOT),), daemon=True).start()
+    _schedule_disk_size_bg(str(SF_ROOT))
     t = threading.Thread(target=_auto_watcher_loop, daemon=True, name="ResourceAutoWatcher")
     t.start()
+
+
+def _manifest_mtime_ns() -> int:
+    try:
+        return (SF_ROOT / "factory.yaml").stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _invalidate_factory_health_cache() -> None:
+    with _FACTORY_HEALTH_COND:
+        _FACTORY_HEALTH_CACHE["data"] = None
+        _FACTORY_HEALTH_CACHE["ts"] = 0.0
+    with _PROJECT_OVERVIEW_CACHE_LOCK:
+        _PROJECT_OVERVIEW_CACHE.clear()
+
+
+def _invalidate_chrome_overview_cache() -> None:
+    with _CHROME_OVERVIEW_LOCK:
+        _CHROME_OVERVIEW_CACHE["data"] = None
+        _CHROME_OVERVIEW_CACHE["ts"] = 0.0
+
+
+def _get_factory_health_cached(*, force: bool = False) -> dict:
+    """Single-flight, manifest-mtime-aware TTL cache for evaluate_factory_health(include_disk=False)."""
+    now = time.monotonic()
+    mtime_ns = _manifest_mtime_ns()
+    with _FACTORY_HEALTH_COND:
+        if (
+            not force
+            and _FACTORY_HEALTH_CACHE["data"] is not None
+            and _FACTORY_HEALTH_CACHE["manifest_mtime_ns"] == mtime_ns
+            and (now - _FACTORY_HEALTH_CACHE["ts"]) < _FACTORY_HEALTH_TTL
+        ):
+            return _FACTORY_HEALTH_CACHE["data"]
+        if _FACTORY_HEALTH_CACHE["refreshing"]:
+            while _FACTORY_HEALTH_CACHE["refreshing"]:
+                _FACTORY_HEALTH_COND.wait(timeout=0.5)
+            if _FACTORY_HEALTH_CACHE["data"] is not None:
+                return _FACTORY_HEALTH_CACHE["data"]
+        _FACTORY_HEALTH_CACHE["refreshing"] = True
+    try:
+        report = factory_health.evaluate_factory_health(SF_ROOT, include_disk=False)
+        with _FACTORY_HEALTH_COND:
+            _FACTORY_HEALTH_CACHE["data"] = report
+            _FACTORY_HEALTH_CACHE["ts"] = time.monotonic()
+            _FACTORY_HEALTH_CACHE["manifest_mtime_ns"] = mtime_ns
+        return report
+    finally:
+        with _FACTORY_HEALTH_COND:
+            _FACTORY_HEALTH_CACHE["refreshing"] = False
+            _FACTORY_HEALTH_COND.notify_all()
 
 
 # ── API Functions ──────────────────────────────────────────
 
 def api_projects():
     """Unified project registry enriched with live Health Score, Gates G0-G4, and detected tech."""
-    report = factory_health.evaluate_factory_health(SF_ROOT, include_disk=False)
-    projects = report["projects"]
+    report = _get_factory_health_cached()
+    projects = [dict(p) for p in report["projects"]]
 
     # Map project -> top detected resources from registry for richer tech tags
     reg = load_registry_data()
@@ -2351,7 +3949,7 @@ def api_projects():
     }
 
     for p in projects:
-        p["size"] = disk_size(Path(p["path"]))
+        p["size"] = disk_size(Path(p["path"]), async_if_slow=True)
         tech = list(p.get("tech", []))
         for t in proj_detected_tech.get(p["name"], []):
             if t in known_tech and t not in tech:
@@ -2364,23 +3962,37 @@ def api_projects():
 
 
 def _factory_git_summary() -> dict:
+    now = time.monotonic()
+    with _FACTORY_GIT_LOCK:
+        cached = _FACTORY_GIT_CACHE.get("data")
+        if cached is not None and (now - _FACTORY_GIT_CACHE.get("ts", 0.0)) < 5.0:
+            return dict(cached)
     branch = "main"
     dirty = 0
     try:
-        rc, out, _ = factory_health._run_git(SF_ROOT, ["rev-parse", "--abbrev-ref", "HEAD"])
-        if rc == 0 and out.strip():
-            branch = out.strip()
+        # Fast direct .git/HEAD read avoids a git subprocess
+        head_file = SF_ROOT / ".git" / "HEAD"
+        if head_file.is_file():
+            head_txt = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if head_txt.startswith("ref: refs/heads/"):
+                branch = head_txt[len("ref: refs/heads/"):]
+            elif head_txt:
+                branch = head_txt[:8]
         rc2, out2, _ = factory_health._run_git(SF_ROOT, ["status", "--porcelain"])
         if rc2 == 0:
             dirty = len([ln for ln in out2.splitlines() if ln.strip()])
     except Exception:
         pass
-    return {"git_branch": branch, "git_dirty": dirty}
+    out = {"git_branch": branch, "git_dirty": dirty}
+    with _FACTORY_GIT_LOCK:
+        _FACTORY_GIT_CACHE["data"] = out
+        _FACTORY_GIT_CACHE["ts"] = time.monotonic()
+    return dict(out)
 
 
 def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
     """Compact high-signal operational snapshot for the unified Dashboard + Agent Chat workspace."""
-    report = factory_health.evaluate_factory_health(SF_ROOT, include_disk=False)
+    report = _get_factory_health_cached()
     projs = report.get("projects") or []
     active = [p for p in projs if p.get("status") == "active"]
     paused = [p for p in projs if p.get("status") == "paused"]
@@ -2410,7 +4022,10 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
     cp_info: dict = {"ok": False}
     if cp is not None:
         try:
-            st = cp.status_summary()
+            try:
+                st = cp.status_summary(include_toolchain=False)
+            except TypeError:
+                st = cp.status_summary()
             kpi = cp.kpi.compute_summary()
             open_findings = cp.gov.list_findings(status="open", limit=30)
             recent_runs_raw = cp.db.list_runs(limit=6)
@@ -2435,11 +4050,23 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
                 "ok": True,
                 "volume_name": (st.get("volume") or {}).get("name") or "WD_BLACK",
                 "ram_available_mb": gov.get("ram_available_mb"),
+                "warn_available_ram_mb": gov.get("warn_available_ram_mb", 4096),
+                "min_available_ram_mb": gov.get("min_available_ram_mb", 4096),
                 "swap_used_mb": gov.get("swap_used_mb"),
                 "cpu_load_1m": gov.get("cpu_load_1m"),
                 "ram_pressure_level": gov.get("ram_pressure_level") or "normal",
-                "admitted_concurrency": gov.get("admitted_concurrency", 2),
+                "admitted_concurrency": gov.get("admitted_concurrency"),
+                "admitted_background_concurrency": gov.get("admitted_background_concurrency"),
+                "available_background_slots": gov.get("available_background_slots"),
+                "unlimited_concurrency": bool(gov.get("unlimited_concurrency")),
                 "active_slots": gov.get("active_slots", len(live_runs)),
+                "active_interactive_slots": gov.get("active_interactive_slots", 0),
+                "active_planning_extra_slots": gov.get("active_planning_extra_slots", 0),
+                "active_background_slots": gov.get("active_background_slots", 0),
+                "planning_extra_allowed": bool(gov.get("planning_extra_allowed", True)),
+                "pending_background_runs": int(gov.get("pending_background_runs") or 0),
+                "heavy_workloads": list(gov.get("heavy_workloads") or []),
+                "governor_reasons": list(gov.get("reasons") or []),
                 "sandbox_verified": bool(sg.get("sandbox_verified")),
                 "active_runs": len(live_runs),
                 "live_runs": live_runs[:8],
@@ -2597,9 +4224,33 @@ def build_live_status_context_markdown(
             f"WD_BLACK {wd_v.get('avail_gb', '?')} GiB free / {wd_v.get('total_gb', '?')} GiB"
         )
         if cpi.get("ok"):
+            admitted_val = cpi.get("admitted_concurrency")
+            admitted_bg = cpi.get("admitted_background_concurrency")
+            active_bg = int(cpi.get("active_background_slots") or 0)
+            active_inter = int(cpi.get("active_interactive_slots") or 0)
+            pending_bg = int(cpi.get("pending_background_runs") or 0)
+            gov_reasons = list(cpi.get("governor_reasons") or [])
+            is_unlimited = bool(cpi.get("unlimited_concurrency")) or admitted_val is None or (
+                isinstance(admitted_val, int) and admitted_val < 0
+            )
+            min_ram_mb = int(cpi.get("min_available_ram_mb") or 4096)
+            if admitted_bg is not None:
+                inter_desc = "interactive uncapped" if is_unlimited else f"interactive {admitted_val}"
+                slot_desc = f"bg {active_bg}/{admitted_bg}, {inter_desc}"
+                if active_inter > 0:
+                    slot_desc += f" ({active_inter} active)"
+                if pending_bg > 0:
+                    slot_desc += f", {pending_bg} queued"
+            else:
+                slot_desc = (
+                    f"unlimited when RAM > {min_ram_mb} MB"
+                    if is_unlimited
+                    else f"slots {admitted_val}"
+                )
+            reason_suffix = f"; {'; '.join(gov_reasons[:2])}" if gov_reasons else ""
             lines.append(
                 f"- Control Plane: Governor {cpi.get('ram_pressure_level', 'normal')} "
-                f"(slots {cpi.get('admitted_concurrency', 2)}, RAM {cpi.get('ram_available_mb', '?')} MB free) | "
+                f"({slot_desc}, RAM {cpi.get('ram_available_mb', '?')} MB free{reason_suffix}) | "
                 f"Sandbox {'Verified' if cpi.get('sandbox_verified') else 'Unverified'} | "
                 f"Runs {cpi.get('all_runs_count', 0)} ({cpi.get('active_runs', 0)} active, {cpi.get('all_runs_tokens', 0)} tok) | "
                 f"Open findings: {cpi.get('open_findings_count', 0)}"
@@ -2682,6 +4333,7 @@ def api_health():
 def api_health_scan():
     """On-demand snapshot refresh into dashboard/data/projects-registry.json and health-report.json."""
     try:
+        _invalidate_factory_health_cache()
         report = factory_health.write_scan_snapshots(SF_ROOT, mode="all")
         return {
             "ok": True,
@@ -2725,21 +4377,174 @@ def api_knowledge():
     return result
 
 
+_CHROME_MANIFEST_LOCK = threading.Lock()
+
+
 def api_chrome_profiles():
-    profiles = []
-    profiles_dir = SF_ROOT / "shared/chrome-profiles"
-    if not profiles_dir.exists():
-        return profiles
-    for d in sorted(profiles_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        file_count = sum(len(fs) for _, _, fs in os.walk(d))
-        profiles.append({
-            "name": d.name,
-            "size": disk_size(d),
-            "files": file_count,
-        })
-    return profiles
+    return chrome_profiles.list_profiles(SF_ROOT, include_size=True)
+
+
+def api_chrome_overview(*, force: bool = False):
+    now = time.monotonic()
+    mtime_ns = _manifest_mtime_ns()
+    if not force:
+        with _CHROME_OVERVIEW_LOCK:
+            cached = _CHROME_OVERVIEW_CACHE.get("data")
+            if (
+                cached is not None
+                and _CHROME_OVERVIEW_CACHE.get("manifest_mtime_ns") == mtime_ns
+                and (now - _CHROME_OVERVIEW_CACHE.get("ts", 0.0)) < _CHROME_OVERVIEW_TTL
+            ):
+                return cached
+    manifest = chrome_profiles.parse_chrome_profiles_manifest(SF_ROOT)
+    profiles = chrome_profiles.list_profiles(SF_ROOT, include_size=True)
+    try:
+        routes = chrome_profiles.list_project_routes(
+            SF_ROOT, include_archived=False, manifest=manifest, profiles=profiles
+        )
+    except TypeError:
+        routes = chrome_profiles.list_project_routes(SF_ROOT, include_archived=False)
+    try:
+        doctor = chrome_profiles.verify_profiles(SF_ROOT, manifest=manifest, profiles=profiles)
+    except TypeError:
+        doctor = chrome_profiles.verify_profiles(SF_ROOT)
+    out = {
+        "ok": True,
+        "default_profile": manifest.get("default_profile") or "shared",
+        "profiles_root": str(chrome_profiles.profiles_root(SF_ROOT)),
+        "lifecycle_policy": manifest.get("lifecycle_policy") or {},
+        "profiles": profiles,
+        "routes": routes,
+        "doctor": {
+            "ok": doctor["ok"],
+            "errors": doctor["errors"],
+            "warnings": doctor["warnings"],
+            "stray_project_profiles": doctor["stray_project_profiles"],
+        },
+    }
+    with _CHROME_OVERVIEW_LOCK:
+        _CHROME_OVERVIEW_CACHE["data"] = out
+        _CHROME_OVERVIEW_CACHE["ts"] = time.monotonic()
+        _CHROME_OVERVIEW_CACHE["manifest_mtime_ns"] = mtime_ns
+    return out
+
+
+def api_chrome_create(body: dict):
+    name = str(body.get("name") or "").strip()
+    if not name:
+        return {"ok": False, "error": "Vui lòng nhập tên Chrome profile (ví dụ: my-project)."}
+    scope = str(body.get("scope") or "dedicated").strip() or "dedicated"
+    description = str(body.get("description") or "").strip()
+    start_url = str(body.get("start_url") or "about:blank").strip() or "about:blank"
+    route_project = str(body.get("route_project") or "").strip()
+    project_rel = str(body.get("project") or "").strip()
+    if route_project and not project_rel:
+        reg = chrome_profiles.parse_registered_projects(SF_ROOT).get(route_project)
+        if reg:
+            project_rel = reg.get("path", "")
+
+    raw_port = body.get("debug_port")
+    debug_port: int | None = None
+    if raw_port not in (None, ""):
+        try:
+            debug_port = int(raw_port)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"Port không hợp lệ: {raw_port!r}"}
+
+    try:
+        with _CHROME_MANIFEST_LOCK:
+            created = chrome_profiles.create_profile(
+                SF_ROOT,
+                name,
+                project=project_rel,
+                description=description,
+                debug_port=debug_port,
+                start_url=start_url,
+                scope=scope,
+                route_project=route_project,
+            )
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _invalidate_chrome_overview_cache()
+    return {"ok": True, "created": created, "overview": api_chrome_overview(force=True)}
+
+
+def api_chrome_open(body: dict):
+    profile = str(body.get("profile") or "").strip()
+    project = str(body.get("project") or "").strip()
+    url = str(body.get("url") or "").strip() or None
+    if not profile and project:
+        profile = chrome_profiles.resolve_project_chrome(SF_ROOT, project)["profile"]
+    if not profile:
+        profile = chrome_profiles.default_profile_name(SF_ROOT)
+    raw_nw = body.get("new_window", "if_busy")
+    if isinstance(raw_nw, str):
+        nw_mode: bool | str = raw_nw.strip().lower() if raw_nw.strip().lower() in ("if_busy",) else (raw_nw.strip().lower() in ("1", "true", "yes"))
+    else:
+        nw_mode = bool(raw_nw)
+    try:
+        res = chrome_profiles.open_profile(
+            SF_ROOT,
+            profile,
+            url,
+            wait_ready=bool(body.get("wait_ready", True)),
+            ready_timeout=float(body.get("ready_timeout", 15.0)),
+            new_window_if_running=nw_mode,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _invalidate_chrome_overview_cache()
+    return {"ok": True, "result": res, "overview": api_chrome_overview(force=True)}
+
+
+def api_chrome_close(body: dict):
+    profile = str(body.get("profile") or "").strip()
+    project = str(body.get("project") or "").strip()
+    if not profile and project:
+        profile = chrome_profiles.resolve_project_chrome(SF_ROOT, project)["profile"]
+    if not profile:
+        profile = chrome_profiles.default_profile_name(SF_ROOT)
+    raw_settle = body.get("settle_seconds")
+    settle_seconds: float | None = None
+    if raw_settle not in (None, ""):
+        try:
+            settle_seconds = max(0.0, min(15.0, float(raw_settle)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": f"settle_seconds không hợp lệ: {raw_settle!r}"}
+    try:
+        res = chrome_profiles.close_profile(SF_ROOT, profile, settle_seconds=settle_seconds)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _invalidate_chrome_overview_cache()
+    return {"ok": bool(res.get("ok")), "result": res, "overview": api_chrome_overview(force=True)}
+
+
+def api_chrome_save_routes(body: dict):
+    updates: dict[str, str] = {}
+    if isinstance(body.get("routes"), dict):
+        for k, v in body["routes"].items():
+            updates[str(k)] = str(v)
+    elif body.get("project") and body.get("profile"):
+        updates[str(body["project"])] = str(body["profile"])
+    else:
+        return {"ok": False, "error": "Cần truyền `routes: {project: profile}` hoặc `project` + `profile`."}
+
+    try:
+        with _CHROME_MANIFEST_LOCK:
+            res = chrome_profiles.set_project_routes(SF_ROOT, updates)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    _invalidate_chrome_overview_cache()
+    return {
+        "ok": True,
+        "updated": res["updated"],
+        "synced_files": res["synced_files"],
+        "overview": api_chrome_overview(force=True),
+    }
+
+
+def api_chrome_doctor():
+    return chrome_profiles.verify_profiles(SF_ROOT)
 
 
 def api_releases():
@@ -2798,6 +4603,7 @@ def api_resources(params: dict = None):
     all_resources = data.get("resources", [])
 
     significant_only = True
+    include_baseline = False
     sort_by = "score"
     search = ""
     rtype = verdict = tag = scored = ""
@@ -2808,12 +4614,16 @@ def api_resources(params: dict = None):
         tag = params.get("tag", [""])[0]
         scored = params.get("scored", [""])[0]
         sig = params.get("significant", ["significant"])[0]
+        inc_b = str(params.get("include_baseline", ["0"])[0]).strip().lower()
         search = params.get("q", [""])[0].lower().strip()
         sort_by = params.get("sort", ["score"])[0]
         significant_only = sig != "all"
+        include_baseline = inc_b in ("1", "true", "yes", "all")
 
-    # Base pool matching significant toggle (used for accurate filter pill counts!)
+    # Base pool matching significant + baseline visibility toggle (commodity stack hidden by default!)
     base_pool = [r for r in all_resources if _is_significant(r)] if significant_only else list(all_resources)
+    if not include_baseline:
+        base_pool = [r for r in base_pool if r.get("leverage_tier") != "baseline"]
 
     if search:
         base_pool = [
@@ -2821,7 +4631,9 @@ def api_resources(params: dict = None):
             if search in r.get("name", "").lower()
             or search in r.get("id", "").lower()
             or search in r.get("description", "").lower()
+            or search in r.get("lessons", "").lower()
             or any(search in t.lower() for t in r.get("tags", []))
+            or any(search in h.lower() for h in (r.get("recommended_for") or []))
             or any(search in p.lower() for p in r.get("auto_experience", {}).get("projects_list", []))
         ]
 
@@ -2853,11 +4665,17 @@ def api_resources(params: dict = None):
             and r.get("auto_experience", {}).get("experience_score") is not None
         ]
 
-    # Global stats across all resources
+    # Global stats & Drift / Security alerts across all resources
     has_auto = sum(1 for r in all_resources if r.get("auto_metrics", {}).get("auto_score") is not None)
     has_auto_exp = sum(1 for r in all_resources if r.get("auto_experience", {}).get("experience_score") is not None)
     has_manual_exp = sum(1 for r in all_resources if r.get("experience", {}).get("experience_score") is not None)
     significant_count = sum(1 for r in all_resources if _is_significant(r))
+    baseline_count = sum(1 for r in all_resources if r.get("leverage_tier") == "baseline")
+    high_leverage_count = len(all_resources) - baseline_count
+    blueprint_count = sum(1 for r in all_resources if r.get("type") == "blueprint" or r.get("blueprint"))
+    reference_count = sum(1 for r in base_pool if r.get("type") == "reference")
+    runnable_count = sum(1 for r in base_pool if r.get("type") not in ("reference", "blueprint"))
+    drift_alerts = _collect_resource_drift_alerts(all_resources)
 
     # Sorting
     if sort_by == "auto_exp":
@@ -2895,6 +4713,12 @@ def api_resources(params: dict = None):
         "resources": resources,
         "meta": {
             "total": len(all_resources),
+            "high_leverage_count": high_leverage_count,
+            "baseline_count": baseline_count,
+            "blueprint_count": blueprint_count,
+            "include_baseline": include_baseline,
+            "runnable_count": runnable_count,
+            "reference_count": reference_count,
             "significant_count": significant_count,
             "filtered": len(resources),
             "types": view_types,
@@ -2903,6 +4727,8 @@ def api_resources(params: dict = None):
             "has_auto_experience": has_auto_exp,
             "has_experience_score": has_manual_exp,
             "last_enriched": data.get("last_enriched"),
+            "last_enrich_stats": data.get("last_enrich_stats") or {},
+            "drift_alerts": drift_alerts,
             "last_scan": data.get("last_scan"),
             "watcher": dict(WATCHER_STATE),
         },
@@ -2979,7 +4805,7 @@ def _normalize_resource_url(raw_url: str) -> dict:
 
 
 def api_resource_add(body: dict):
-    raw_url = body.get("url", "").strip()
+    raw_url = str(body.get("url") or "").strip()
     if not raw_url:
         return {"ok": False, "error": "URL is required (e.g. https://github.com/owner/repo or owner/repo)"}
 
@@ -2988,17 +4814,17 @@ def api_resource_add(body: dict):
     if not url or not urlparse(url).netloc:
         return {"ok": False, "error": "Invalid URL"}
 
-    manual_name = body.get("name", "").strip()
+    manual_name = str(body.get("name") or "").strip()
     name = manual_name or meta["name"]
     if not name:
         return {"ok": False, "error": "Could not infer name from URL — please fill Name in Advanced options"}
 
-    raw_type = (body.get("type") or "auto").strip()
+    raw_type = str(body.get("type") or "auto").strip()
     type_source = "auto" if raw_type in ("", "auto") else "manual"
     rtype = "tool" if type_source == "auto" else raw_type
-    auto_enrich = body.get("auto_enrich", True)
+    auto_enrich = bool(body.get("auto_enrich", True))
 
-    rid = body.get("id", "").strip()
+    rid = str(body.get("id") or "").strip()
     if not rid:
         rid = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:40]
     if not rid:
@@ -3022,27 +4848,36 @@ def api_resource_add(body: dict):
             else:
                 return {"ok": False, "error": f"Resource '{rid}' already exists"}
 
-        source = meta["source"] if meta["source"] != "other" else body.get("source", "other")
+        source = meta["source"] if meta["source"] != "other" else str(body.get("source") or "other")
+        tags = body.get("tags") if isinstance(body.get("tags"), list) else []
+        recommended_for = body.get("recommended_for") if isinstance(body.get("recommended_for"), list) else []
+        alternatives = body.get("alternatives") if isinstance(body.get("alternatives"), list) else []
         resource = {
             "id": rid,
             "type": rtype,
             "type_source": type_source,
+            "resource_role": (
+                "architecture_blueprint" if rtype == "blueprint"
+                else ("reference_knowledge" if rtype == "reference" else "runnable_asset")
+            ),
+            "leverage_tier": "high_leverage",
+            "leverage_tier_source": "manual",
             "source": source,
             "url": url,
             "name": name,
-            "author": body.get("author", "").strip() or meta["author"],
-            "description": body.get("description", "").strip(),
+            "author": str(body.get("author") or "").strip() or meta["author"],
+            "description": str(body.get("description") or "").strip(),
             "stars": 0,
-            "language": body.get("language", ""),
-            "tags": body.get("tags", []),
+            "language": str(body.get("language") or ""),
+            "tags": tags,
             "added_date": datetime.now().strftime("%Y-%m-%d"),
             "last_checked": datetime.now().strftime("%Y-%m-%d"),
-            "install_method": body.get("install_method", "").strip() or meta["install_method"],
+            "install_method": str(body.get("install_method") or "").strip() or meta["install_method"],
             "usage": [],
-            "recommended_for": body.get("recommended_for", []),
+            "recommended_for": recommended_for,
             "verdict": "not_tested",
             "verdict_source": "auto",
-            "alternatives": body.get("alternatives", []),
+            "alternatives": alternatives,
             "lessons": "",
             "curated": True,
             "auto_metrics": {"fetched_at": None, "data": {}, "auto_score": None, "score_breakdown": {}},
@@ -3052,7 +4887,7 @@ def api_resource_add(body: dict):
         }
         data["resources"].append(resource)
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
-        REGISTRY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
 
     # Immediately enrich if requested!
     if auto_enrich:
@@ -3063,11 +4898,330 @@ def api_resource_add(body: dict):
     return {"ok": True, "resource": resource}
 
 
-def api_resource_rate(body: dict):
-    """Update manual evidence-based experience rating (supplements auto-experience)."""
-    rid = body.get("id", "").strip()
+def api_resource_set_tier(body: dict):
+    """Toggle a resource's leverage tier (`high_leverage` vs `baseline`) manually."""
+    rid = str(body.get("id") or "").strip()
+    tier = str(body.get("leverage_tier") or "").strip().lower()
     if not rid:
         return {"ok": False, "error": "Resource id is required"}
+    if tier not in ("high_leverage", "baseline"):
+        return {"ok": False, "error": "leverage_tier must be 'high_leverage' or 'baseline'"}
+
+    with REGISTRY_LOCK:
+        data = load_registry_data()
+        resource = next((r for r in data.get("resources", []) if r["id"] == rid), None)
+        if not resource:
+            return {"ok": False, "error": f"Resource '{rid}' not found"}
+        resource["leverage_tier"] = tier
+        resource["leverage_tier_source"] = "manual"
+        data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
+        _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+        return {"ok": True, "resource": resource}
+
+
+def api_resource_apply(cp: Any, body: dict) -> dict:
+    """Open an Apply Gate from any GitHub Resource / Blueprint into a current or future SoftwareFactory project.
+
+    Creates a clean, traceable Adoption Playbook (`.md`) and, for current projects or `factory`,
+    optionally opens a real Control Plane Planning Conversation seeded with the distilled README/code
+    insights and integration checklist.
+    """
+    cp.ensure_initialized()
+    rid = str(body.get("resource_id") or body.get("id") or "").strip()
+    raw_repo = str(body.get("repo_url") or body.get("repo_full_name") or "").strip()
+    target_project = str(body.get("target_project") or "__future__").strip()
+    apply_mode = str(body.get("apply_mode") or "adopt_pattern").strip().lower()
+    custom_goal = str(body.get("custom_goal") or "").strip()[:1200]
+    action = str(body.get("action") or "open_agent_chat").strip().lower()
+
+    if apply_mode not in ("adopt_pattern", "integrate_tool", "prototype_feature"):
+        return {"ok": False, "error": "apply_mode must be adopt_pattern, integrate_tool, or prototype_feature"}
+    if action not in ("open_agent_chat", "save_playbook"):
+        return {"ok": False, "error": "action must be open_agent_chat or save_playbook"}
+    if not rid and not raw_repo:
+        return {"ok": False, "error": "resource_id or repo_url is required"}
+
+    # Validate target_project strictly (prevent path traversal!)
+    if target_project not in ("__future__", "factory") and not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", target_project):
+        return {"ok": False, "error": f"Invalid target_project slug: {target_project}"}
+
+    # Resolve resource metadata from registry.json and/or github_blueprints
+    reg_data = load_registry_data()
+    resource = next((r for r in reg_data.get("resources", []) if rid and r.get("id") == rid), None)
+    if resource is None and raw_repo:
+        norm_url = raw_repo.rstrip("/").lower()
+        resource = next(
+            (r for r in reg_data.get("resources", []) if (r.get("url") or "").rstrip("/").lower() == norm_url),
+            None,
+        )
+
+    res_name = str((resource or {}).get("name") or raw_repo or rid).strip()
+    res_url = str((resource or {}).get("url") or raw_repo).strip()
+    if res_url and not res_url.startswith(("http://", "https://")) and "/" in res_url:
+        res_url = f"https://github.com/{res_url.strip('/')}"
+
+    deep = (resource or {}).get("deep_summary") if isinstance((resource or {}).get("deep_summary"), dict) else {}
+    bp = (resource or {}).get("blueprint") if isinstance((resource or {}).get("blueprint"), dict) else {}
+    if not bp and res_url and "github.com/" in res_url.lower():
+        try:
+            for item in cp.scout.list_blueprints(limit=50):
+                if item.get("repo_url", "").rstrip("/").lower() == res_url.rstrip("/").lower():
+                    bp = item
+                    break
+        except Exception:
+            bp = {}
+
+    tldr = str(deep.get("tldr") or bp.get("summary") or (resource or {}).get("description") or f"GitHub resource {res_name}").strip()
+    caps = list(deep.get("key_capabilities") or [])[:5]
+    patterns = list(bp.get("borrowable_patterns") or [])[:5]
+    avoid = list(bp.get("avoid_copying") or [])[:4]
+    how = deep.get("how_to_apply") if isinstance(deep.get("how_to_apply"), dict) else {}
+    quick_cmd = str(how.get("quick_start_cmd") or (resource or {}).get("install_method") or "").strip()
+    steps = list(how.get("steps") or [])[:4]
+    fp = deep.get("code_footprint") if isinstance(deep.get("code_footprint"), dict) else {}
+    kb_bp_path = str(bp.get("kb_doc_path") or "").strip()
+
+    mode_labels = {
+        "adopt_pattern": "Học & áp dụng kiến trúc / pattern (clean-room)",
+        "integrate_tool": "Tích hợp trực tiếp tool / CLI / skill / MCP",
+        "prototype_feature": "Xây nhánh tính năng thử nghiệm dựa trên repo này",
+    }
+    today = datetime.now().strftime("%Y-%m-%d")
+    safe_res_slug = re.sub(r"[^a-z0-9-]+", "-", (rid or res_name).lower().replace("/", "-")).strip("-")[:48] or "resource"
+
+    # Resolve target project directory safely (if current project)
+    proj_record = None
+    proj_dir: Path | None = None
+    if target_project not in ("__future__", "factory"):
+        proj_record = cp.db.get_project_by_slug(target_project)
+        raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
+        if raw_proj_path:
+            cand_dir = Path(str(raw_proj_path)).resolve()
+            try:
+                cand_dir.relative_to(SF_ROOT.resolve())
+                if cand_dir.is_dir():
+                    proj_dir = cand_dir
+            except ValueError:
+                proj_dir = None
+        if proj_dir is None:
+            # Also check projects-registry.json fallback
+            for p_item in _load_projects_registry_items():
+                if p_item.get("name") == target_project and p_item.get("path"):
+                    cand_dir = Path(str(p_item["path"])).resolve()
+                    try:
+                        cand_dir.relative_to(SF_ROOT.resolve())
+                        if cand_dir.is_dir():
+                            proj_dir = cand_dir
+                            break
+                    except ValueError:
+                        pass
+        if proj_record is None and proj_dir is None:
+            return {"ok": False, "error": f"Project '{target_project}' not found"}
+
+    # Build crisp, high-signal Adoption Playbook & Agent Prompt
+    playbook_lines = [
+        f"# Apply Playbook: {res_name} → {target_project if target_project != '__future__' else 'Future Project / Feature'}",
+        "",
+        f"- **Nguồn GitHub**: {res_url or '—'}",
+        f"- **Chế độ áp dụng (`apply_mode`)**: `{apply_mode}` — {mode_labels[apply_mode]}",
+        f"- **Ngày mở cổng**: `{today}`",
+        *(["- **Blueprint KB Card**: `" + kb_bp_path + "`"] if kb_bp_path else []),
+        *(["- **Lệnh khởi tạo / cài đặt nhanh**: `" + quick_cmd + "`"] if quick_cmd else []),
+        "",
+        "## Mục tiêu cụ thể",
+        custom_goal or f"Áp dụng những cơ chế/năng lực giá trị nhất từ `{res_name}` vào `{target_project}` theo nguyên tắc gọn, an toàn và tuân thủ WD_BLACK.",
+        "",
+        "## Tóm tắt từ README & Cấu trúc code",
+        tldr,
+        "",
+    ]
+    if caps:
+        playbook_lines.append("### Năng lực nổi bật")
+        playbook_lines.extend([f"- {c}" for c in caps])
+        playbook_lines.append("")
+    if fp.get("main_dirs") or fp.get("entrypoints"):
+        playbook_lines.append("### Bản đồ code trọng yếu")
+        if fp.get("main_dirs"):
+            playbook_lines.append("- Thư mục chính: " + ", ".join(f"`{d}`" for d in fp["main_dirs"][:6]))
+        if fp.get("entrypoints"):
+            playbook_lines.append("- Entrypoints: " + ", ".join(f"`{e}`" for e in fp["entrypoints"][:6]))
+        playbook_lines.append("")
+    if patterns:
+        playbook_lines.append("### Pattern kiến trúc nên học / tái sử dụng")
+        playbook_lines.extend([f"- {p}" for p in patterns])
+        playbook_lines.append("")
+    if steps:
+        playbook_lines.append("### Lộ trình áp dụng đề xuất")
+        playbook_lines.extend([f"{idx}. {st}" for idx, st in enumerate(steps, 1)])
+        playbook_lines.append("")
+    if avoid:
+        playbook_lines.append("### Guardrails (Tránh bloat & bảo mật)")
+        playbook_lines.extend([f"- {a}" for a in avoid])
+        playbook_lines.append("")
+    playbook_lines.extend([
+        "### Yêu cầu bắt buộc của SoftwareFactory",
+        "- Toàn bộ cache, clone tạm, venv, dependencies PHẢI nằm trên `/Volumes/WD_BLACK` (tuyệt đối không ghi rác ra SSD nội bộ).",
+        "- Không copy nguyên repo lớn hay install hook chưa audit — chỉ áp dụng phần cốt lõi và kèm test xác minh.",
+        "",
+    ])
+    playbook_md = "\n".join(playbook_lines)
+
+    # Write Playbook file atomically
+    if proj_dir is not None:
+        pb_file = proj_dir / "project-os" / "applied-resources" / f"{safe_res_slug}.md"
+    else:
+        prefix = "future" if target_project == "__future__" else "factory"
+        pb_file = SF_ROOT / "knowledge-base" / "patterns" / "apply-playbooks" / f"{prefix}-{safe_res_slug}.md"
+    pb_file.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(pb_file, playbook_md)
+    pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+
+    apply_prompt = (
+        f"Hãy lập kế hoạch chi tiết và triển khai áp dụng tài nguyên GitHub **{res_name}** ({res_url}) "
+        f"vào dự án `{target_project}` theo chế độ `{apply_mode}` ({mode_labels[apply_mode]}).\n\n"
+        f"- Đọc playbook chi tiết tại `{pb_rel}`"
+        + (f" và Blueprint card `{kb_bp_path}`" if kb_bp_path else "")
+        + ".\n"
+        + (f"- Mục tiêu cụ thể: {custom_goal}\n" if custom_goal else "")
+        + "- Đề xuất thiết kế tối giản (không bloat), danh sách file cần sửa/tạo, kiểm tra an toàn & tiêu chí verify trước khi code."
+    )
+
+    conv_id = None
+    conv_url = None
+    if action == "open_agent_chat" and target_project != "__future__":
+        db_proj = proj_record or cp.db.get_project_by_slug(target_project) or cp.db.get_project_by_slug("factory")
+        if db_proj:
+            conv = cp.chat.create_conversation(
+                project_id=db_proj["project_id"],
+                title=f"Apply {res_name[:32]} → {target_project}",
+                session_mode="planning",
+            )
+            conv_id = conv["id"]
+            conv_url = f"/agent-chat/{conv_id}"
+            cp.chat.append_message(
+                conversation_id=conv_id,
+                sender="system",
+                content=playbook_md[:6000],
+                metadata={
+                    "kind": "resource_apply_playbook",
+                    "resource_id": rid or safe_res_slug,
+                    "repo_url": res_url,
+                    "target_project": target_project,
+                    "apply_mode": apply_mode,
+                    "playbook_path": pb_rel,
+                },
+            )
+            cp.chat.append_message(
+                conversation_id=conv_id,
+                sender="human",
+                content=apply_prompt,
+                metadata={
+                    "kind": "resource_apply_kickoff",
+                    "resource_id": rid or safe_res_slug,
+                    "target_project": target_project,
+                },
+            )
+
+    # Record applied gate history inside registry.json when resource exists in registry
+    if resource is not None:
+        with REGISTRY_LOCK:
+            data = load_registry_data()
+            target_r = next((r for r in data.get("resources", []) if r.get("id") == resource["id"]), None)
+            if target_r is not None:
+                gates = list(target_r.get("applied_gates") or [])
+                gates.insert(0, {
+                    "date": today,
+                    "target_project": target_project,
+                    "apply_mode": apply_mode,
+                    "playbook_path": pb_rel,
+                    "conversation_id": conv_id,
+                    "goal": custom_goal[:140],
+                })
+                target_r["applied_gates"] = gates[:10]
+                data["last_updated"] = today
+                _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+
+    return {
+        "ok": True,
+        "resource_name": res_name,
+        "target_project": target_project,
+        "apply_mode": apply_mode,
+        "playbook_path": pb_rel,
+        "conversation_id": conv_id,
+        "conversation_url": conv_url,
+        "apply_prompt": apply_prompt,
+    }
+
+
+def _load_projects_registry_items() -> list[dict]:
+    pr_path = SF_ROOT / "dashboard" / "data" / "projects-registry.json"
+    if not pr_path.is_file():
+        return []
+    try:
+        raw = json.loads(pr_path.read_text(encoding="utf-8"))
+        projs = raw.get("projects", raw) if isinstance(raw, dict) else raw
+        return projs if isinstance(projs, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _parse_optional_finite_number(val: Any, field: str) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{field} must be a number")
+    try:
+        num = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a number") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field} must be finite")
+    return num
+
+
+def api_resource_rate(body: dict):
+    """Update manual evidence-based experience rating (supplements auto-experience)."""
+    rid = str(body.get("id") or "").strip()
+    if not rid:
+        return {"ok": False, "error": "Resource id is required"}
+
+    exp = body.get("experience")
+    if exp is not None and not isinstance(exp, dict):
+        return {"ok": False, "error": "experience must be an object"}
+
+    parsed_exp: dict[str, Any] | None = None
+    if exp:
+        try:
+            st = _parse_optional_finite_number(exp.get("setup_time_minutes"), "setup_time_minutes")
+            loc = _parse_optional_finite_number(exp.get("integration_loc"), "integration_loc")
+            bugs = _parse_optional_finite_number(exp.get("bugs_hit"), "bugs_hit")
+            dlr = _parse_optional_finite_number(exp.get("docs_lookup_ratio"), "docs_lookup_ratio")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        wua = exp.get("would_use_again")
+        parsed_exp = {
+            "setup_time_minutes": st,
+            "integration_loc": loc,
+            "bugs_hit": bugs,
+            "docs_lookup_ratio": dlr,
+            "would_use_again": wua,
+            "evidence_notes": str(exp.get("evidence_notes") or ""),
+            "evaluated_date": datetime.now().strftime("%Y-%m-%d"),
+            "experience_score": None,
+        }
+        scores = []
+        if st is not None:
+            scores.append(10 if st <= 5 else 8 if st <= 15 else 6 if st <= 30 else 4 if st <= 60 else 2)
+        if loc is not None:
+            scores.append(10 if loc <= 10 else 8 if loc <= 50 else 6 if loc <= 100 else 4 if loc <= 300 else 2)
+        if bugs is not None:
+            scores.append(10 if bugs == 0 else 7 if bugs <= 2 else 4 if bugs <= 5 else 2)
+        if dlr is not None:
+            scores.append(10 if dlr <= 0.1 else 7 if dlr <= 0.3 else 5 if dlr <= 0.5 else 3)
+        if wua is not None:
+            scores.append(10 if wua else 2)
+        if scores:
+            parsed_exp["experience_score"] = round(sum(scores) / len(scores), 1)
 
     with REGISTRY_LOCK:
         data = load_registry_data()
@@ -3075,64 +5229,44 @@ def api_resource_rate(body: dict):
         if not resource:
             return {"ok": False, "error": f"Resource '{rid}' not found"}
 
-        exp = body.get("experience", {})
-        if exp:
-            resource["experience"] = {
-                "setup_time_minutes": exp.get("setup_time_minutes"),
-                "integration_loc": exp.get("integration_loc"),
-                "bugs_hit": exp.get("bugs_hit"),
-                "docs_lookup_ratio": exp.get("docs_lookup_ratio"),
-                "would_use_again": exp.get("would_use_again"),
-                "evidence_notes": exp.get("evidence_notes", ""),
-                "evaluated_date": datetime.now().strftime("%Y-%m-%d"),
-                "experience_score": None,
-            }
-            scores = []
-            st = exp.get("setup_time_minutes")
-            if st is not None:
-                scores.append(10 if st <= 5 else 8 if st <= 15 else 6 if st <= 30 else 4 if st <= 60 else 2)
-            loc = exp.get("integration_loc")
-            if loc is not None:
-                scores.append(10 if loc <= 10 else 8 if loc <= 50 else 6 if loc <= 100 else 4 if loc <= 300 else 2)
-            bugs = exp.get("bugs_hit")
-            if bugs is not None:
-                scores.append(10 if bugs == 0 else 7 if bugs <= 2 else 4 if bugs <= 5 else 2)
-            dlr = exp.get("docs_lookup_ratio")
-            if dlr is not None:
-                scores.append(10 if dlr <= 0.1 else 7 if dlr <= 0.3 else 5 if dlr <= 0.5 else 3)
-            wua = exp.get("would_use_again")
-            if wua is not None:
-                scores.append(10 if wua else 2)
-
-            if scores:
-                resource["experience"]["experience_score"] = round(sum(scores) / len(scores), 1)
-
+        if parsed_exp is not None:
+            resource["experience"] = parsed_exp
             resource["combined_score"] = compute_combined_score(resource)
 
         if "verdict" in body and body["verdict"]:
-            resource["verdict"] = body["verdict"]
+            resource["verdict"] = str(body["verdict"]).strip()
             resource["verdict_source"] = "manual"
         if "lessons" in body:
-            resource["lessons"] = body["lessons"]
-        if "usage" in body:
+            resource["lessons"] = str(body["lessons"] or "")
+        if "usage" in body and body["usage"] is not None:
             resource.setdefault("usage", []).append(body["usage"])
 
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
-        REGISTRY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
         return {"ok": True, "resource": resource}
 
 
 def api_resource_trial(body: dict):
     """Record a head-to-head trial following the Trial Protocol."""
+    raw_contenders = body.get("contenders")
+    if raw_contenders is None:
+        raw_contenders = []
+    if not isinstance(raw_contenders, list):
+        return {"ok": False, "error": "contenders must be a list"}
+    contenders = [c for c in raw_contenders if isinstance(c, dict)]
+    winner_id = str(body.get("winner_id") or "").strip() or None
+    task = str(body.get("task") or "")
+    notes = str(body.get("notes") or "")
+
     with REGISTRY_LOCK:
         data = load_registry_data()
         trial = {
             "id": f"trial-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
             "date": datetime.now().strftime("%Y-%m-%d"),
-            "task": body.get("task", ""),
-            "contenders": body.get("contenders", []),
-            "winner_id": body.get("winner_id"),
-            "notes": body.get("notes", ""),
+            "task": task,
+            "contenders": contenders,
+            "winner_id": winner_id,
+            "notes": notes,
         }
         data.setdefault("trials", []).append(trial)
 
@@ -3157,7 +5291,7 @@ def api_resource_trial(body: dict):
                                 r["lessons"] = f"Replaced by {winner_name} after trial: {trial['task']}"
 
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
-        REGISTRY_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
         return {"ok": True, "trial": trial}
 
 
@@ -3169,7 +5303,7 @@ def api_resource_compare(params: dict):
     resources.sort(key=lambda r: id_order[r["id"]])
     trials = [
         t for t in data.get("trials", [])
-        if any(c.get("id") in id_order for c in t.get("contenders", []))
+        if any(isinstance(c, dict) and c.get("id") in id_order for c in t.get("contenders", []))
     ]
     return {"resources": resources, "trials": trials}
 
@@ -3179,7 +5313,7 @@ def api_rescan(mode: str = "full"):
     scan_script = SF_ROOT / "scripts" / "scan-resources.py"
     if not scan_script.exists():
         return {"ok": False, "error": "scan-resources.py not found"}
-    if not REGISTRY_LOCK.acquire(timeout=5):
+    if not _REGISTRY_SCAN_LOCK.acquire(timeout=5):
         return {"ok": False, "error": "Another scan or enrich is already running"}
     WATCHER_STATE["scanning_now"] = True
     try:
@@ -3201,21 +5335,68 @@ def api_rescan(mode: str = "full"):
         return {"ok": False, "error": str(e)}
     finally:
         WATCHER_STATE["scanning_now"] = False
-        REGISTRY_LOCK.release()
+        _REGISTRY_SCAN_LOCK.release()
 
 
-def api_enrich(resource_id: str = "", enrich_all: bool = False):
+def _collect_resource_drift_alerts(resources: list[dict]) -> list[dict]:
+    """Extract actionable GitHub maintenance, CVE/GHSA, license-change & version-drift alerts."""
+    alerts: list[dict] = []
+    for r in resources:
+        am = (r.get("auto_metrics") or {}).get("data") or {}
+        rid = r.get("id", "")
+        rname = r.get("name") or rid
+        if am.get("archived"):
+            alerts.append({
+                "id": rid, "name": rname, "kind": "archived", "severity": "high",
+                "message": "Repository đã bị archived trên GitHub",
+            })
+        sev = str(am.get("highest_cve_severity") or "").lower()
+        if sev in ("critical", "high"):
+            alerts.append({
+                "id": rid, "name": rname, "kind": "security_advisory", "severity": sev,
+                "message": f"Có {am.get('security_advisories_count', 1)} GitHub Security Advisory ({sev.upper()})",
+            })
+        if am.get("license_changed"):
+            alerts.append({
+                "id": rid, "name": rname, "kind": "license_changed", "severity": "high",
+                "message": f"Đổi license: {am.get('previous_license')} → {am.get('license')}",
+            })
+        if am.get("version_drift") == "major_behind":
+            alerts.append({
+                "id": rid, "name": rname, "kind": "version_drift", "severity": "medium",
+                "message": f"Đang chậm major version so với bản mới nhất ({am.get('npm_latest_version') or am.get('latest_release_tag')})",
+            })
+    return alerts
+
+
+def api_resources_intelligence(cp: Any) -> dict:
+    """Unified Resource Intelligence payload combining Registry Drift Alerts + GitHub Scout + Capability Slots."""
+    cp.ensure_initialized()
+    scout = cp.scout.get_scout_status()
+    reg = load_registry_data()
+    resources = reg.get("resources", [])
+    return {
+        **scout,
+        "drift_alerts": _collect_resource_drift_alerts(resources),
+        "last_enrich_stats": reg.get("last_enrich_stats") or {},
+        "last_enriched": reg.get("last_enriched"),
+    }
+
+
+def api_enrich(resource_id: str = "", enrich_all: bool = False, only_missing: bool = False):
     """Trigger enrich-registry.py (GitHub + npm + PyPI) from Dashboard."""
     enrich_script = SF_ROOT / "scripts" / "enrich-registry.py"
     if not enrich_script.exists():
         return {"ok": False, "error": "enrich-registry.py not found"}
-    if not REGISTRY_LOCK.acquire(timeout=5):
+    if not _REGISTRY_SCAN_LOCK.acquire(timeout=5):
         return {"ok": False, "error": "Another scan or enrich is already running"}
     WATCHER_STATE["enriching_now"] = True
     try:
         cmd = ["python3", str(enrich_script)]
         if resource_id:
             cmd.extend(["--id", resource_id])
+        elif only_missing:
+            cmd.append("--only-missing")
         elif enrich_all:
             cmd.append("--all")
         timeout = 30 if resource_id else 240
@@ -3225,6 +5406,7 @@ def api_enrich(resource_id: str = "", enrich_all: bool = False):
             "ok": result.returncode == 0,
             "resource_id": resource_id or None,
             "last_enriched": reg.get("last_enriched"),
+            "last_enrich_stats": reg.get("last_enrich_stats") or {},
             "output": result.stdout[-600:] if result.stdout else "",
             "errors": result.stderr[-300:] if result.stderr else "",
         }
@@ -3234,7 +5416,7 @@ def api_enrich(resource_id: str = "", enrich_all: bool = False):
         return {"ok": False, "error": str(e)}
     finally:
         WATCHER_STATE["enriching_now"] = False
-        REGISTRY_LOCK.release()
+        _REGISTRY_SCAN_LOCK.release()
 
 
 def api_top_resources(params: dict = None):
@@ -3246,40 +5428,62 @@ def api_top_resources(params: dict = None):
             -(r.get("auto_experience", {}).get("usage_spread") or 0),
         )
     )
-    limit = int(params.get("limit", ["10"])[0]) if params else 10
+    raw_limit = params.get("limit", ["10"])[0] if params else 10
+    limit = _parse_int_param(raw_limit, 10, min_val=1, max_val=500, name="limit")
     return significant[:limit]
 
 
 def api_read_file(path: str):
+    if not path or "\x00" in str(path):
+        return {"ok": False, "error": "Access denied"}
     p = Path(path)
     if not p.is_absolute():
         p = SF_ROOT / p
-    if not p.exists():
-        return {"ok": False, "error": "File not found"}
+    root_resolved = SF_ROOT.resolve()
     try:
-        resolved = p.resolve(strict=True)
-        resolved.relative_to(SF_ROOT.resolve())
+        resolved = p.resolve(strict=False)
+        resolved.relative_to(root_resolved)
     except (OSError, ValueError):
         return {"ok": False, "error": "Access denied"}
-    # Dashboard file previews must never expose credentials, runtime secret configs, backups, or dependencies.
-    blocked_parts = {".git", "node_modules", ".pnpm", ".next", ".venv", "admin-data", "credentials", "Backups"}
+    # Dashboard file previews must never expose credentials, runtime secret configs, backups, chrome profiles, or dependencies.
+    blocked_parts = {
+        ".git", "node_modules", ".pnpm", ".next", ".venv",
+        "admin-data", "credentials", "Backups", "chrome-profiles",
+    }
     blocked_names = {"tool-connectors-config.json", "ai-cli-config.json", "ai-cli-runs.json", "dashboard-auth.json"}
+    blocked_suffixes = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".enc", ".session", ".keystore"}
     if (
         blocked_parts.intersection(resolved.parts)
+        or any(part.startswith(".chrome-") for part in resolved.parts)
         or resolved.name.startswith(".env")
         or resolved.name in blocked_names
+        or resolved.suffix.lower() in blocked_suffixes
     ):
         return {"ok": False, "error": "Access denied"}
-    if resolved.suffix.lower() in {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".enc", ".session"}:
+    if not resolved.exists() or not resolved.is_file():
+        return {"ok": False, "error": "File not found"}
+    try:
+        strict_resolved = resolved.resolve(strict=True)
+        strict_resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return {"ok": False, "error": "Access denied"}
+    if (
+        blocked_parts.intersection(strict_resolved.parts)
+        or any(part.startswith(".chrome-") for part in strict_resolved.parts)
+        or strict_resolved.name.startswith(".env")
+        or strict_resolved.name in blocked_names
+        or strict_resolved.suffix.lower() in blocked_suffixes
+    ):
         return {"ok": False, "error": "Access denied"}
     max_preview_bytes = 2 * 1024 * 1024
     try:
-        raw = resolved.read_bytes()
+        with strict_resolved.open("rb") as fh:
+            raw = fh.read(max_preview_bytes + 1)
         truncated = len(raw) > max_preview_bytes
         text = raw[:max_preview_bytes].decode("utf-8", errors="ignore")
         if truncated:
             text += "\n\n... [truncated at 2 MiB] ..."
-        return {"ok": True, "content": text, "path": str(resolved), "truncated": truncated}
+        return {"ok": True, "content": text, "path": str(strict_resolved), "truncated": truncated}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -3333,38 +5537,37 @@ def _df_volume(mount_path: str, threshold_gb: int) -> dict:
             "status": "critical",
         }
     try:
-        res = subprocess.run(["df", "-k", mount_path], capture_output=True, text=True, timeout=5)
-        lines = res.stdout.strip().splitlines()
-        if len(lines) >= 2:
-            parts = lines[1].split()
-            total_kb = int(parts[1])
-            df_used_kb = int(parts[2])
-            avail_kb = int(parts[3])
-            total_gb = round(total_kb / (1024 * 1024), 1)
-            avail_gb = round(avail_kb / (1024 * 1024), 1)
-            # On macOS APFS shared containers, (total - avail) matches Finder/real space consumed
-            effective_used_gb = round(max(0.0, total_gb - avail_gb), 1)
-            effective_used_pct = round((effective_used_gb / total_gb) * 100, 1) if total_gb > 0 else 0
-            status = "ok"
-            if avail_gb < threshold_gb:
-                status = "critical"
-            elif mount_path == "/" and avail_gb < 50:
-                status = "warn"
-            elif mount_path != "/" and avail_gb < threshold_gb * 1.5:
-                status = "warn"
-            return {
-                "mount": mount_path,
-                "mounted": True,
-                "device": parts[0],
-                "total_gb": total_gb,
-                "avail_gb": avail_gb,
-                "used_gb": effective_used_gb,
-                "df_used_gb": round(df_used_kb / (1024 * 1024), 1),
-                "used_pct": effective_used_pct,
-                "threshold_gb": threshold_gb,
-                "status": status,
-                "filesystem": "APFS (Case-sensitive)" if mount_path == "/Volumes/WD_BLACK" else "APFS",
-            }
+        stv = os.statvfs(mount_path)
+        frsize = stv.f_frsize or stv.f_bsize
+        total_kb = (stv.f_blocks * frsize) // 1024
+        avail_kb = (stv.f_bavail * frsize) // 1024
+        free_kb = (stv.f_bfree * frsize) // 1024
+        df_used_kb = max(0, total_kb - free_kb)
+        total_gb = round(total_kb / (1024 * 1024), 1)
+        avail_gb = round(avail_kb / (1024 * 1024), 1)
+        # On macOS APFS shared containers, (total - avail) matches Finder/real space consumed
+        effective_used_gb = round(max(0.0, total_gb - avail_gb), 1)
+        effective_used_pct = round((effective_used_gb / total_gb) * 100, 1) if total_gb > 0 else 0
+        status = "ok"
+        if avail_gb < threshold_gb:
+            status = "critical"
+        elif mount_path == "/" and avail_gb < 50:
+            status = "warn"
+        elif mount_path != "/" and avail_gb < threshold_gb * 1.5:
+            status = "warn"
+        return {
+            "mount": mount_path,
+            "mounted": True,
+            "device": "",
+            "total_gb": total_gb,
+            "avail_gb": avail_gb,
+            "used_gb": effective_used_gb,
+            "df_used_gb": round(df_used_kb / (1024 * 1024), 1),
+            "used_pct": effective_used_pct,
+            "threshold_gb": threshold_gb,
+            "status": status,
+            "filesystem": "APFS (Case-sensitive)" if mount_path == "/Volumes/WD_BLACK" else "APFS",
+        }
     except Exception:
         pass
     return {
@@ -3429,11 +5632,19 @@ def _check_storage_tools() -> list:
             "note": note or ("Verified on WD_BLACK" if ok else "Config points outside /Volumes/WD_BLACK/"),
         })
 
-    # Live package manager configs (checked directly via native configs, no shell dependency)
-    npm_prefix, npm_p_ok, npm_p_note = run_cmd(["npm", "prefix", "-g"])
-    npm_cache, npm_c_ok, npm_c_note = run_cmd(["npm", "config", "get", "cache"])
-    pnpm_store, pnpm_ok, pnpm_note = run_cmd(["pnpm", "store", "path"])
-    pip_cache, pip_ok, pip_note = run_cmd(["pip3", "config", "get", "global.cache-dir"])
+    # Live package manager configs (probed in parallel instead of 4 sequential Node/Python boots)
+    probe_cmds = [
+        ["npm", "prefix", "-g"],
+        ["npm", "config", "get", "cache"],
+        ["pnpm", "store", "path"],
+        ["pip3", "config", "get", "global.cache-dir"],
+    ]
+    with ThreadPoolExecutor(max_workers=4) as _probe_pool:
+        probe_results = list(_probe_pool.map(run_cmd, probe_cmds))
+    (npm_prefix, npm_p_ok, npm_p_note) = probe_results[0]
+    (npm_cache, npm_c_ok, npm_c_note) = probe_results[1]
+    (pnpm_store, pnpm_ok, pnpm_note) = probe_results[2]
+    (pip_cache, pip_ok, pip_note) = probe_results[3]
     add_tool("npm global prefix", npm_prefix, source="~/.npmrc", verified=npm_p_ok, note=npm_p_note)
     add_tool("npm cache", npm_cache, source="~/.npmrc", verified=npm_c_ok, note=npm_c_note)
     add_tool("pnpm store", pnpm_store, source="pnpm rc", verified=pnpm_ok, note=pnpm_note)
@@ -3492,7 +5703,12 @@ def _check_storage_tools() -> list:
         if wd_docker.is_dir():
             docker_val = str(wd_docker)
             docker_source = "WD_BLACK/DockerData (launchd TCC — settings-store unreadable)"
-            docker_note = "macOS TCC blocked reading Docker settings-store.json; WD_BLACK/DockerData directory exists"
+            has_raw = (wd_docker / "Docker.raw").is_file()
+            docker_note = (
+                "macOS TCC blocked reading Docker settings-store.json; WD_BLACK/DockerData/Docker.raw exists"
+                if has_raw
+                else "macOS TCC blocked reading Docker settings-store.json; WD_BLACK/DockerData directory exists"
+            )
         else:
             docker_note = "macOS TCC blocked reading Docker settings-store.json"
     add_tool("Docker DataFolder", docker_val, source=docker_source, verified=docker_verified, note=docker_note)
@@ -3793,8 +6009,7 @@ def _load_and_record_storage_history(volumes: dict, guard_summary: dict) -> list
         history.append(entry)
         history = history[-60:]
         try:
-            STORAGE_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            STORAGE_HISTORY_PATH.write_text(json.dumps(history, ensure_ascii=False, indent=2))
+            _atomic_write_text(STORAGE_HISTORY_PATH, json.dumps(history, ensure_ascii=False, indent=2))
         except Exception:
             pass
     return history
@@ -3812,10 +6027,7 @@ def _load_storage_exceptions() -> dict:
 
 
 def _save_storage_exceptions(exceptions: dict) -> None:
-    STORAGE_EXCEPTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = STORAGE_EXCEPTIONS_PATH.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(exceptions, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(STORAGE_EXCEPTIONS_PATH)
+    _atomic_write_text(STORAGE_EXCEPTIONS_PATH, json.dumps(exceptions, ensure_ascii=False, indent=2))
 
 
 def _apply_storage_exceptions(items: list, kind: str, exceptions: dict) -> list:
@@ -3839,7 +6051,27 @@ def _apply_storage_exceptions(items: list, kind: str, exceptions: dict) -> list:
     return out
 
 
-def _build_guard_payload() -> dict:
+def _storage_exceptions_mtime_ns() -> int:
+    try:
+        return STORAGE_EXCEPTIONS_PATH.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _build_guard_payload(*, force: bool = False) -> dict:
+    now = time.monotonic()
+    exc_mtime = _storage_exceptions_mtime_ns()
+    fn_sig = (id(_load_storage_exceptions), id(_check_storage_tools), id(_check_guarded_symlinks))
+    if not force:
+        with _GUARD_CACHE_LOCK:
+            cached = _GUARD_CACHE.get("data")
+            if (
+                cached is not None
+                and _GUARD_CACHE.get("exc_mtime_ns") == exc_mtime
+                and _GUARD_CACHE.get("fn_sig") == fn_sig
+                and (now - _GUARD_CACHE.get("ts", 0.0)) < _GUARD_CACHE_TTL
+            ):
+                return cached
     exceptions = _load_storage_exceptions()
     tools = _apply_storage_exceptions(_check_storage_tools(), "tool", exceptions)
     symlinks = _apply_storage_exceptions(_check_guarded_symlinks(), "symlink", exceptions)
@@ -3865,7 +6097,7 @@ def _build_guard_payload() -> dict:
         if leaks
         else ("warning" if (warnings or unverified) else "protected")
     )
-    return {
+    payload = {
         "tools": tools,
         "symlinks": symlinks,
         "exceptions": exceptions,
@@ -3880,6 +6112,12 @@ def _build_guard_payload() -> dict:
             "non_passing_checks": non_passing_checks,
         },
     }
+    with _GUARD_CACHE_LOCK:
+        _GUARD_CACHE["data"] = payload
+        _GUARD_CACHE["ts"] = time.monotonic()
+        _GUARD_CACHE["exc_mtime_ns"] = _storage_exceptions_mtime_ns()
+        _GUARD_CACHE["fn_sig"] = fn_sig
+    return payload
 
 
 def api_storage_exception(body: dict) -> dict:
@@ -3906,24 +6144,62 @@ def api_storage_exception(body: dict) -> dict:
             exceptions.pop(item_id, None)
         _save_storage_exceptions(exceptions)
 
-        guard = _build_guard_payload()
-        if STORAGE_CACHE.get("data"):
-            STORAGE_CACHE["data"]["guard"] = guard
-            STORAGE_CACHE["data"]["scanned_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    guard = _build_guard_payload(force=True)
+    with _STORAGE_SUMMARY_LOCK:
+        _STORAGE_SUMMARY_CACHE["data"] = None
+        _STORAGE_SUMMARY_CACHE["ts"] = 0.0
+    with STORAGE_LOCK:
+        cur_data = STORAGE_CACHE.get("data")
+        if cur_data:
+            STORAGE_CACHE["data"] = {
+                **cur_data,
+                "guard": guard,
+                "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
 
     return {"ok": True, "action": action, "id": item_id, "guard": guard}
 
 
-def api_storage_summary() -> dict:
-    """Fast (<150ms) storage status for Dashboard home strip, health check, and sidebar badge."""
+def _cached_sys_dir_kb(sys_dir: Path) -> int:
+    now = time.monotonic()
+    with _SYS_DIR_KB_LOCK:
+        if (now - _SYS_DIR_KB_CACHE.get("ts", 0.0)) < 60.0:
+            return int(_SYS_DIR_KB_CACHE.get("kb", 0))
+    kb = _du_kb(sys_dir, timeout=4) if sys_dir.exists() else 0
+    kb = max(0, kb)
+    with _SYS_DIR_KB_LOCK:
+        _SYS_DIR_KB_CACHE["kb"] = kb
+        _SYS_DIR_KB_CACHE["ts"] = time.monotonic()
+    return kb
+
+
+def api_storage_summary(*, force: bool = False) -> dict:
+    """Fast (<5ms warm, parallel cold) storage status for Dashboard home strip, health check, and sidebar badge."""
+    now = time.monotonic()
+    fn_sig = (
+        id(_df_volume),
+        id(_build_guard_payload),
+        id(_load_storage_exceptions),
+        id(_check_storage_tools),
+        id(_check_guarded_symlinks),
+    )
+    if not force:
+        with _STORAGE_SUMMARY_LOCK:
+            cached = _STORAGE_SUMMARY_CACHE.get("data")
+            if (
+                cached is not None
+                and _STORAGE_SUMMARY_CACHE.get("fn_sig") == fn_sig
+                and (now - _STORAGE_SUMMARY_CACHE.get("ts", 0.0)) < _STORAGE_SUMMARY_TTL
+            ):
+                return cached
     volumes = {
         "internal": _df_volume("/", 20),
         "wd_black": _df_volume("/Volumes/WD_BLACK", 200),
     }
-    guard = _build_guard_payload()
+    guard = _build_guard_payload(force=force)
     sys_dir = HOME_DIR / "System"
-    sys_kb = _du_kb(sys_dir, timeout=4) if sys_dir.exists() else 0
-    return {
+    sys_kb = _cached_sys_dir_kb(sys_dir)
+    out = {
         "volumes": volumes,
         "guard": guard,
         "internal_exception": {
@@ -3934,22 +6210,37 @@ def api_storage_summary() -> dict:
         },
         "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    with _STORAGE_SUMMARY_LOCK:
+        _STORAGE_SUMMARY_CACHE["data"] = out
+        _STORAGE_SUMMARY_CACHE["ts"] = time.monotonic()
+        _STORAGE_SUMMARY_CACHE["fn_sig"] = fn_sig
+    return out
 
 
 def api_storage(force_refresh: bool = False) -> dict:
-    """Full storage guard & breakdown tracker with 5-minute TTL cache."""
-    now = time.time()
-    with STORAGE_LOCK:
+    """Full storage guard & breakdown tracker with 5-minute TTL cache and coalesced refreshes."""
+    global _STORAGE_REFRESHING
+    with _STORAGE_COND:
+        now = time.time()
         if not force_refresh and STORAGE_CACHE["data"] and (now - STORAGE_CACHE["fetched_at"]) < STORAGE_CACHE_TTL:
             cached = dict(STORAGE_CACHE["data"])
             cached["cached"] = True
             return cached
+        if _STORAGE_REFRESHING:
+            while _STORAGE_REFRESHING:
+                _STORAGE_COND.wait(timeout=1.0)
+            if STORAGE_CACHE["data"] is not None:
+                cached = dict(STORAGE_CACHE["data"])
+                cached["cached"] = not force_refresh
+                return cached
+        _STORAGE_REFRESHING = True
 
+    try:
         volumes = {
             "internal": _df_volume("/", 20),
             "wd_black": _df_volume("/Volumes/WD_BLACK", 200),
         }
-        guard = _build_guard_payload()
+        guard = _build_guard_payload(force=force_refresh)
 
         sys_dir = HOME_DIR / "System"
         sys_children = []
@@ -3990,9 +6281,69 @@ def api_storage(force_refresh: bool = False) -> dict:
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "cached": False,
         }
-        STORAGE_CACHE["data"] = payload
-        STORAGE_CACHE["fetched_at"] = now
-        return payload
+        finished_at = time.time()
+        with _STORAGE_COND:
+            STORAGE_CACHE["data"] = payload
+            STORAGE_CACHE["fetched_at"] = finished_at
+        return dict(payload)
+    finally:
+        with _STORAGE_COND:
+            _STORAGE_REFRESHING = False
+            _STORAGE_COND.notify_all()
+
+
+def api_storage_cleanup(force_refresh: bool = False) -> dict:
+    """Scan host RAM/Swap telemetry, tiered cleanup proposals, policy, and audit history."""
+    cp = get_control_plane()
+    try:
+        cp.ensure_initialized()
+    except Exception:
+        pass
+    return cp.host_cleanup.scan(force=force_refresh)
+
+
+def api_storage_cleanup_run(body: dict) -> dict:
+    """Execute safe_auto or explicitly confirmed manual cleanup actions."""
+    cp = get_control_plane()
+    try:
+        cp.ensure_initialized()
+    except Exception:
+        pass
+    mode = str(body.get("mode") or "selected").strip().lower()
+    if mode not in ("selected", "safe_auto"):
+        return {"ok": False, "error": "Invalid cleanup mode (must be 'selected' or 'safe_auto')"}
+    proposal_ids = body.get("proposal_ids")
+    if proposal_ids is not None and not isinstance(proposal_ids, list):
+        return {"ok": False, "error": "proposal_ids must be a list of strings"}
+    dry_run = bool(body.get("dry_run", False))
+    allow_manual = bool(body.get("allow_manual", False))
+    sub_target = str(body.get("sub_target") or "").strip() or None
+    res = cp.host_cleanup.execute_cleanup(
+        proposal_ids=proposal_ids,
+        mode=mode,
+        dry_run=dry_run,
+        trigger="manual",
+        allow_manual=allow_manual,
+        sub_target=sub_target,
+    )
+    if not dry_run:
+        with _STORAGE_SUMMARY_LOCK:
+            _STORAGE_SUMMARY_CACHE["data"] = None
+            _STORAGE_SUMMARY_CACHE["ts"] = 0.0
+        with STORAGE_LOCK:
+            STORAGE_CACHE["fetched_at"] = 0.0
+    if res.get("ok") or res.get("entry"):
+        res["scan"] = cp.host_cleanup.scan(force=True)
+    return res
+
+
+def api_storage_cleanup_policy(body: dict) -> dict:
+    """Update persistent auto-cleanup schedule and threshold policy."""
+    cp = get_control_plane()
+    res = cp.host_cleanup.update_policy(body)
+    if res.get("ok"):
+        res["scan"] = cp.host_cleanup.scan(force=True)
+    return res
 
 
 # ── Feature Workbench API ─────────────────────────────────
@@ -4012,19 +6363,40 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+_PROJECT_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+
+
 def _resolve_safe_project(project_name: str) -> Path | None:
-    if not project_name or "/" in project_name or "\\" in project_name or ".." in project_name:
+    if (
+        not project_name
+        or project_name in (".", "..")
+        or "/" in project_name
+        or "\\" in project_name
+        or ".." in project_name
+        or not _PROJECT_SLUG_RE.match(project_name)
+    ):
         return None
+    root_resolved = SF_ROOT.resolve()
     if project_name == "factory":
-        return SF_ROOT.resolve()
-    proj_dir = factory_health.resolve_project_dir(SF_ROOT, project_name)
-    if not proj_dir or not proj_dir.is_dir():
-        return None
-    try:
-        proj_dir.resolve().relative_to(SF_ROOT.resolve())
-    except ValueError:
-        return None
-    return proj_dir
+        return root_resolved
+    for base_name in ("projects", "archive"):
+        base_dir = SF_ROOT / base_name
+        if not base_dir.is_dir():
+            continue
+        base_resolved = base_dir.resolve()
+        for sub_dir in sorted(base_dir.iterdir()):
+            if not sub_dir.is_dir() or sub_dir.name.startswith("."):
+                continue
+            cand = sub_dir / project_name
+            if cand.is_dir():
+                try:
+                    cand_resolved = cand.resolve()
+                    cand_resolved.relative_to(base_resolved)
+                    cand_resolved.relative_to(root_resolved)
+                except (OSError, ValueError):
+                    return None
+                return cand_resolved
+    return None
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -4134,9 +6506,8 @@ def _load_or_default_review(project_dir: Path, spec: dict) -> dict:
 
 def _save_review_record(project_dir: Path, feature_id: str, review: dict) -> None:
     reviews_dir = project_dir / "project-os/verification/reviews"
-    reviews_dir.mkdir(parents=True, exist_ok=True)
     target = reviews_dir / f"{feature_id}.review.json"
-    target.write_text(json.dumps(review, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_text(target, json.dumps(review, indent=2, ensure_ascii=False) + "\n")
 
 
 def _load_project_feature_bundle(project_name: str, project_dir: Path) -> dict:
@@ -4238,12 +6609,13 @@ def _load_project_feature_bundle(project_name: str, project_dir: Path) -> dict:
 
 def api_features_overview() -> dict:
     """Return feature workbench summary across all projects."""
-    report = factory_health.evaluate_factory_health(SF_ROOT, include_disk=False)
+    report = _get_factory_health_cached()
+    projs = report["projects"]
     summaries = []
     totals = {"projects_with_features": 0, "total_features": 0, "covered": 0, "benchmarked": 0, "needs_fix": 0, "open_notes": 0}
-    for p in report["projects"]:
-        proj_dir = Path(p["path"])
-        bundle = _load_project_feature_bundle(p["name"], proj_dir)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        bundles = list(pool.map(lambda p: _load_project_feature_bundle(p["name"], Path(p["path"])), projs))
+    for p, bundle in zip(projs, bundles):
         st = bundle.get("stats", {}) if bundle.get("ok") else {}
         total = st.get("total", 0)
         if total > 0:
@@ -4271,21 +6643,53 @@ def api_project_features(project_name: str) -> dict:
     return _load_project_feature_bundle(project_name, proj_dir)
 
 
+def _fast_project_overview_sig(proj_dir: Path) -> str:
+    parts = []
+    for rel in (
+        ".git/HEAD",
+        ".git/index",
+        "app/.git/HEAD",
+        "app/.git/index",
+        "project-os/verification/feature-index.json",
+        "project-os/current-state.md",
+    ):
+        p = proj_dir / rel
+        try:
+            st = p.stat()
+            parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
 def api_project_overview(project_name: str, force: bool = False) -> dict:
     proj_dir = _resolve_safe_project(project_name)
     if not proj_dir:
         return {"ok": False, "error": f"Unknown project: {project_name}"}
+    sig = _fast_project_overview_sig(proj_dir)
+    if not force:
+        now = time.monotonic()
+        with _PROJECT_OVERVIEW_CACHE_LOCK:
+            hit = _PROJECT_OVERVIEW_CACHE.get(project_name)
+            if hit and (now - hit[0]) < _PROJECT_OVERVIEW_TTL and hit[1] == sig:
+                return hit[2]
     proj_meta = factory_health.evaluate_project(SF_ROOT, proj_dir, include_disk=False)
     proj_meta = dict(proj_meta)
-    proj_meta["size"] = disk_size(proj_dir)
+    proj_meta["size"] = disk_size(proj_dir, async_if_slow=True)
     feat_payload = _load_project_feature_bundle(project_name, proj_dir)
-    return project_scanner.scan_project_overview(
+    result = project_scanner.scan_project_overview(
         project_name=project_name,
         proj_dir=proj_dir,
         proj_meta=proj_meta,
         feat_payload=feat_payload,
         force=force,
     )
+    with _PROJECT_OVERVIEW_CACHE_LOCK:
+        _PROJECT_OVERVIEW_CACHE[project_name] = (time.monotonic(), sig, result)
+        if len(_PROJECT_OVERVIEW_CACHE) > 32:
+            oldest = next(iter(_PROJECT_OVERVIEW_CACHE))
+            _PROJECT_OVERVIEW_CACHE.pop(oldest, None)
+    return result
 
 
 def api_update_feature_review(project_name: str, feature_id: str, body: dict) -> dict:
@@ -4308,8 +6712,8 @@ def api_update_feature_review(project_name: str, feature_id: str, body: dict) ->
         review = _load_or_default_review(proj_dir, spec)
         action = str(body.get("action") or "").strip()
         now = _utc_now_iso()
-        node_ids = {n["id"] for n in spec.get("flow", [])}
-        scenario_ids = {s["id"] for s in spec.get("scenarios", [])}
+        node_ids = {n["id"] for n in (spec.get("flow") or []) if isinstance(n, dict) and n.get("id")}
+        scenario_ids = {s["id"] for s in (spec.get("scenarios") or []) if isinstance(s, dict) and s.get("id")}
 
         if action == "set_human_status":
             status = str(body.get("status") or "").strip()
@@ -4396,13 +6800,19 @@ def api_update_feature_review(project_name: str, feature_id: str, body: dict) ->
             status = str(ar_in.get("status") or "not_run")
             if status not in ("not_run", "passed", "needs_fix", "blocked"):
                 return {"ok": False, "error": "Invalid agentReview.status"}
-            gates = ar_in.get("gates") or {}
+            raw_gates = ar_in.get("gates")
+            if raw_gates is not None and not isinstance(raw_gates, dict):
+                return {"ok": False, "error": "agentReview.gates must be an object"}
+            gates = raw_gates or {}
             h1 = gates.get("h1DeterministicPass")
             h2 = gates.get("h2SecurityInvariants")
             h3 = gates.get("h3SourceIntegrity")
             if status == "passed" and not (h1 is True and h2 is True and h3 is True):
                 return {"ok": False, "error": "Hard gate violation: agentReview cannot pass unless H1, H2, and H3 all pass"}
-            breakdown_in = ar_in.get("breakdown") or {}
+            raw_breakdown = ar_in.get("breakdown")
+            if raw_breakdown is not None and not isinstance(raw_breakdown, dict):
+                return {"ok": False, "error": "agentReview.breakdown must be an object"}
+            breakdown_in = raw_breakdown or {}
             breakdown = {}
             computed_total = 0.0
             has_any_pillar = False
@@ -4410,8 +6820,13 @@ def api_update_feature_review(project_name: str, feature_id: str, body: dict) ->
                 raw = breakdown_in.get(pillar)
                 val = raw.get("score") if isinstance(raw, dict) else raw
                 if val is not None:
-                    val = float(val)
-                    if val < 0 or val > max_pts:
+                    if isinstance(val, bool):
+                        return {"ok": False, "error": f"Invalid score for pillar {pillar}"}
+                    try:
+                        val = float(val)
+                    except (TypeError, ValueError):
+                        return {"ok": False, "error": f"Invalid score for pillar {pillar}"}
+                    if not math.isfinite(val) or val < 0 or val > max_pts:
                         return {"ok": False, "error": f"Pillar {pillar} score out of range 0..{max_pts}"}
                     computed_total += val
                     has_any_pillar = True
@@ -4419,11 +6834,21 @@ def api_update_feature_review(project_name: str, feature_id: str, body: dict) ->
             score = ar_in.get("score")
             if score is None and has_any_pillar:
                 score = round(computed_total, 1)
-            if score is not None and (float(score) < 0 or float(score) > 100):
-                return {"ok": False, "error": "Score must be 0..100"}
+            if score is not None:
+                if isinstance(score, bool):
+                    return {"ok": False, "error": "Score must be 0..100"}
+                try:
+                    score_f = float(score)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "Score must be 0..100"}
+                if not math.isfinite(score_f) or score_f < 0 or score_f > 100:
+                    return {"ok": False, "error": "Score must be 0..100"}
+                score = score_f
             bench_status = str(ar_in.get("benchmarkStatus") or review["agentReview"].get("benchmarkStatus") or "none")
             if bench_status not in ("none", "aligned", "diverged", "stale"):
                 return {"ok": False, "error": "Invalid benchmarkStatus"}
+            raw_findings = ar_in.get("findings")
+            findings = list(raw_findings) if isinstance(raw_findings, list) else []
             review["agentReview"] = {
                 "status": status,
                 "score": score,
@@ -4438,7 +6863,7 @@ def api_update_feature_review(project_name: str, feature_id: str, body: dict) ->
                 "sourceHash": ar_in.get("sourceHash"),
                 "lastRunAt": now,
                 "summary": str(ar_in.get("summary") or "").strip(),
-                "findings": list(ar_in.get("findings") or []),
+                "findings": findings,
             }
             review["history"].append({
                 "timestamp": now,
@@ -4500,7 +6925,7 @@ def api_update_feature_benchmark(project_name: str, feature_id: str, body: dict)
 
         if body.get("clear") is True:
             spec.pop("benchmark", None)
-            spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _atomic_write_text(spec_path, json.dumps(spec, indent=2, ensure_ascii=False) + "\n")
             review["reviewMode"] = "human_first"
             review["agentReview"]["benchmarkStatus"] = "none"
             review["history"].append({
@@ -4590,7 +7015,7 @@ def api_update_feature_benchmark(project_name: str, feature_id: str, body: dict)
             "intentionalDeltas": deltas,
         }
         spec["benchmark"] = benchmark
-        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_text(spec_path, json.dumps(spec, indent=2, ensure_ascii=False) + "\n")
 
         health = _analyze_benchmark_health(benchmark)
         review["reviewMode"] = "benchmark_auto" if auto_review else "human_first"
@@ -4613,10 +7038,22 @@ def api_update_feature_benchmark(project_name: str, feature_id: str, body: dict)
 # ── HTTP Handler ───────────────────────────────────────────
 
 class DashboardHandler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     _control_plane_override: ControlPlaneRuntime | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(SF_ROOT / "dashboard"), **kwargs)
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            cp = self._control_plane_override or _CONTROL_PLANE
+            if cp is not None:
+                try:
+                    cp.db._discard_local_conn()
+                except Exception:
+                    pass
 
     def _cp(self) -> ControlPlaneRuntime:
         if self._control_plane_override is not None:
@@ -4632,12 +7069,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def _client_ip(self) -> str:
         """For logging & rate limiting ONLY — NEVER used for Authentication or Authorization."""
         if self._is_trusted_local_proxy():
+            cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+            if cf_ip:
+                return cf_ip
             xff = self.headers.get("X-Forwarded-For")
             if xff:
-                return xff.split(",")[0].strip()
-            cf_ip = self.headers.get("CF-Connecting-IP")
-            if cf_ip:
-                return cf_ip.strip()
+                trusted_proxies = {"127.0.0.1", "::1"}
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                for ip in reversed(parts):
+                    if ip not in trusted_proxies:
+                        return ip
+                if parts:
+                    return parts[-1]
         return self._peer_ip()
 
     def _is_https_request(self) -> bool:
@@ -4695,23 +7138,226 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         morsel = cookie.get(SESSION_COOKIE_NAME)
         if not morsel:
             return False
-        return _verify_session_token(morsel.value, secret)
+        return _verify_session_token(morsel.value, secret, password=password)
+
+    def _is_preview_iframe_request(self) -> bool:
+        sfd = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+        if sfd == "iframe":
+            return True
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            try:
+                ref_path = urlparse(referer).path or ""
+                if ref_path.startswith("/api/preview-proxy/"):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def _resolve_gmail_oauth_redirect_uri(self, requested: str = "") -> tuple[str, str]:
+        """Resolve and validate the trusted Google OAuth2 callback URI for this Dashboard origin."""
+        allowed = self._allowed_origins()
+        cb_path = "/api/tools/gmail/oauth/callback"
+        req_str = str(requested or "").strip()
+        if req_str:
+            parsed = urlparse(req_str)
+            req_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+            if parsed.path != cb_path or parsed.query or parsed.fragment or req_origin not in allowed:
+                return "", f"Disallowed redirect_uri origin ({req_origin or req_str})"
+            return f"{req_origin}{cb_path}", ""
+
+        origin_hdr = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin_hdr and origin_hdr in allowed:
+            return f"{origin_hdr}{cb_path}", ""
+
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if host_hdr:
+            scheme = "https" if self._is_https_request() else "http"
+            cand = f"{scheme}://{host_hdr}"
+            if cand in allowed:
+                return f"{cand}{cb_path}", ""
+
+        raw_extra = os.environ.get("SF_DASHBOARD_ORIGIN", "").strip()
+        for item in raw_extra.split(","):
+            val = item.strip().rstrip("/")
+            if val and val in allowed:
+                return f"{val}{cb_path}", ""
+
+        return f"http://localhost:{PORT}{cb_path}", ""
+
+    def _render_gmail_oauth_callback_html(self, res: dict[str, Any]) -> str:
+        ok = bool(res.get("ok"))
+        email_addr = str(res.get("email") or "")
+        label = str(res.get("label") or email_addr or "Gmail")
+        allow_send = bool(res.get("allow_send"))
+        err = str(res.get("error") or "")
+        warn = str(res.get("gmail_api_warning") or "")
+        event_payload = {
+            "type": "sf_gmail_oauth_result",
+            "ok": ok,
+            "email": email_addr,
+            "profile_id": str(res.get("profile_id") or ""),
+            "label": label,
+            "allow_send": allow_send,
+            "is_new": bool(res.get("is_new", False)),
+            "error": err,
+            "ts": int(time.time() * 1000),
+        }
+        safe_json = (
+            json.dumps(event_payload, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
+        title = "Đã kết nối Gmail!" if ok else "Kết nối Gmail thất bại"
+        accent = "#3fb950" if ok else "#f85149"
+        icon = "✓" if ok else "✕"
+        body_msg = (
+            f"Tài khoản <strong>{html_lib.escape(email_addr)}</strong> đã được lưu an toàn vào SoftwareFactory Vault "
+            f"({'Cho phép đọc &amp; gửi mail' if allow_send else 'Chế độ Chỉ đọc + Soạn nháp'})."
+            if ok
+            else html_lib.escape(err or "Không thể hoàn tất Google OAuth.")
+        )
+        warn_html = (
+            f'<div style="margin-top:10px;padding:10px;border-radius:8px;background:rgba(210,153,34,0.14);border:1px solid rgba(210,153,34,0.35);font-size:12.5px;color:#e3b341">'
+            f'Lưu ý Gmail API: {html_lib.escape(warn)}</div>'
+            if (ok and warn)
+            else ""
+        )
+        return f"""<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{html_lib.escape(title)} · SoftwareFactory</title>
+  <style>
+    body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:20px;box-sizing:border-box}}
+    .card{{max-width:440px;width:100%;background:#161b22;border:1px solid #30363d;border-radius:14px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.45);text-align:center}}
+    .badge{{width:48px;height:48px;margin:0 auto 14px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;background:rgba(255,255,255,.06);border:2px solid {accent};color:{accent}}}
+    h1{{margin:0 0 10px;font-size:18px}}
+    p{{margin:0;font-size:13.5px;line-height:1.55;color:#8b949e}}
+    strong{{color:#e6edf3}}
+    .actions{{margin-top:18px;display:flex;justify-content:center;gap:10px}}
+    a,button{{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:8px;border:1px solid #30363d;background:#21262d;color:#e6edf3;text-decoration:none;font-size:13px;font-weight:500;cursor:pointer}}
+    .primary{{background:#238636;border-color:#2ea043;color:#fff}}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">{icon}</div>
+    <h1>{html_lib.escape(title)}</h1>
+    <p>{body_msg}</p>
+    {warn_html}
+    <div class="actions">
+      <a href="/tools" class="primary">← Quay lại Tools &amp; MCP</a>
+      <button type="button" onclick="window.close()">Đóng cửa sổ</button>
+    </div>
+  </div>
+  <script>
+    (function() {{
+      var payload = {safe_json};
+      try {{ localStorage.setItem('sf_gmail_oauth_event', JSON.stringify(payload)); }} catch (_) {{}}
+      try {{
+        if (window.opener && !window.opener.closed) {{
+          window.opener.postMessage(payload, window.location.origin);
+        }}
+      }} catch (_) {{}}
+      if (payload.ok && window.opener) {{
+        setTimeout(function() {{ try {{ window.close(); }} catch (_) {{}} }}, 1200);
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
 
     def _send_html(self, html: str, status: int = 200):
         body = html.encode("utf-8")
+        use_gzip = len(body) >= 1024 and self._accepts_gzip()
+        payload = gzip.compress(body, compresslevel=4) if use_gzip else body
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def _redirect(self, location: str):
         self.send_response(302)
         self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+
+    @staticmethod
+    def _load_static_asset_entry(target: Path) -> tuple[bytes, bytes | None, str, str] | None:
+        try:
+            st = target.stat()
+        except OSError:
+            return None
+        key = str(target)
+        with _STATIC_CACHE_LOCK:
+            cached = _STATIC_ASSET_CACHE.get(key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2], cached[3], cached[4], cached[5]
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            return None
+        ext = target.suffix.lower()
+        ctype = (
+            "text/html; charset=utf-8" if ext == ".html"
+            else "application/javascript; charset=utf-8" if ext in (".js", ".mjs")
+            else "text/css; charset=utf-8" if ext == ".css"
+            else "image/svg+xml" if ext == ".svg"
+            else (mimetypes.guess_type(str(target))[0] or "application/octet-stream")
+        )
+        gz = gzip.compress(raw, compresslevel=6) if (ext in _COMPRESSIBLE_EXTS and len(raw) >= 512) else None
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        with _STATIC_CACHE_LOCK:
+            _STATIC_ASSET_CACHE[key] = (st.st_mtime_ns, st.st_size, raw, gz, etag, ctype)
+            if len(_STATIC_ASSET_CACHE) > 256:
+                _STATIC_ASSET_CACHE.pop(next(iter(_STATIC_ASSET_CACHE)), None)
+        return raw, gz, etag, ctype
+
+    def _serve_static_file(self, target: Path, *, head_only: bool = False, cache_control: str = "no-cache") -> None:
+        entry = self._load_static_asset_entry(target)
+        if entry is None:
+            self.send_error(404)
+            return
+        raw, gz, etag, ctype = entry
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag or etag in [t.strip() for t in inm.split(",")]):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        use_gzip = gz is not None and self._accepts_gzip()
+        payload = gz if use_gzip else raw
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if gz is not None:
+            self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.end_headers()
+        if not head_only:
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
     def _extract_preview_proxy_target(self, parsed) -> tuple[int, str] | None:
         """
@@ -4762,6 +7408,27 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         except ValueError as exc:
             self._json_response({"ok": False, "error": str(exc)}, status=400)
             return
+        blocked_ports = {int(PORT)}
+        srv_obj = getattr(self, "server", None)
+        if srv_obj is not None:
+            try:
+                srv_port = int(getattr(srv_obj, "server_port", 0) or 0)
+                if srv_port > 0:
+                    blocked_ports.add(srv_port)
+            except (TypeError, ValueError):
+                pass
+        try:
+            cdp_mgr = preview_browser.get_cdp_manager()
+            cdp_sess = cdp_mgr.get_session() if cdp_mgr is not None else None
+            if cdp_sess is not None:
+                cdp_port = int(getattr(cdp_sess, "debug_port", 0) or 0)
+                if cdp_port > 0:
+                    blocked_ports.add(cdp_port)
+        except Exception:
+            pass
+        if valid_port in blocked_ports:
+            self._json_response({"ok": False, "error": f"Preview proxy port {valid_port} is blocked"}, status=403)
+            return
         req_hdrs = {k: v for k, v in self.headers.items()}
         status, resp_headers, resp_body = preview_browser.proxy_local_http(
             valid_port,
@@ -4790,6 +7457,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         proxy_target = self._extract_preview_proxy_target(parsed)
         if not proxy_target:
+            if method in ("PUT", "PATCH", "DELETE") and parsed.path.startswith("/api/") and self._is_preview_iframe_request():
+                self._json_response(
+                    {"ok": False, "error": "Forbidden: preview iframe cannot call SoftwareFactory API"},
+                    status=403,
+                )
+                return
             self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
             return
         if not self._is_authenticated():
@@ -4813,14 +7486,43 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/login":
+            if self._is_authenticated():
+                self._redirect("/")
+            else:
+                body = LOGIN_PAGE_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+            return
+        if not self._is_authenticated():
+            if path.startswith("/api/"):
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+            else:
+                self._redirect("/login")
+            return
         proxy_target = self._extract_preview_proxy_target(parsed)
         if proxy_target:
-            if not self._is_authenticated():
-                self.send_error(401, "Unauthorized")
-                return
             self._serve_preview_proxy(proxy_target[0], proxy_target[1], "HEAD", None)
             return
-        super().do_HEAD()
+        if self._is_spa_route(path):
+            index_file = SF_ROOT / "dashboard" / "index.html"
+            self._serve_static_file(index_file, head_only=True, cache_control="no-cache")
+            return
+        static_target = self._resolve_allowed_static_path(path)
+        if static_target is not None:
+            cc = "public, max-age=31536000, immutable" if ("v=" in (parsed.query or "")) else "public, max-age=60, stale-while-revalidate=300"
+            self._serve_static_file(static_target, head_only=True, cache_control=cc)
+            return
+        self.send_error(403, "Forbidden")
 
     def do_PUT(self):
         self._handle_preview_proxy_verb("PUT")
@@ -4852,10 +7554,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
 
         if not self._is_authenticated():
-            if path.startswith("/api/"):
+            if path == "/api/tools/gmail/oauth/callback":
+                self._send_html(
+                    self._render_gmail_oauth_callback_html({
+                        "ok": False,
+                        "error": "Phiên đăng nhập Dashboard chưa xác thực hoặc đã hết hạn. Hãy đăng nhập SoftwareFactory rồi thử kết nối Gmail lại.",
+                    }),
+                    status=401,
+                )
+            elif path.startswith("/api/"):
                 self._json_response({"ok": False, "error": "Unauthorized"}, status=401)
             else:
                 self._redirect("/login")
+            return
+
+        if path == "/api/tools/gmail/oauth/callback":
+            res = tool_connectors.complete_gmail_oauth_callback(
+                state=params.get("state", [""])[0],
+                code=params.get("code", [""])[0],
+                error=params.get("error", [""])[0],
+                error_description=params.get("error_description", [""])[0],
+            )
+            self._send_html(self._render_gmail_oauth_callback_html(res), status=200 if res.get("ok") else 400)
             return
 
         proxy_target = self._extract_preview_proxy_target(parsed)
@@ -4896,8 +7616,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "No active Chrome preview session"}, status=404)
                 return
             try:
-                quality = int(params.get("quality", ["75"])[0] or 75)
+                quality = _parse_int_param(params.get("quality", ["75"])[0], 75, min_val=1, max_val=100, name="quality")
+            except ValueError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=400)
+                return
+            try:
                 jpeg_bytes, meta = sess.capture_frame_jpeg(quality=quality)
+            except Exception as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=500)
+                return
+            try:
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.send_header("Content-Length", str(len(jpeg_bytes)))
@@ -4910,8 +7638,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 if jpeg_bytes:
                     self.wfile.write(jpeg_bytes)
-            except Exception as exc:
-                self._json_response({"ok": False, "error": str(exc)}, status=500)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
             return
 
         srv_mod = sys.modules[__name__]
@@ -4919,9 +7647,24 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             pass
         elif path == "/api/ai-cli":
             refresh_models = params.get("refresh_models", ["0"])[0] in ("1", "true", "yes")
-            self._json_response(cli_adapters.list_adapters(refresh_models=refresh_models))
+            include_runs = params.get("include_runs", ["1"])[0] not in ("0", "false", "no")
+            self._json_response(cli_adapters.list_adapters(refresh_models=refresh_models, include_runs=include_runs))
         elif path == "/api/tools":
-            self._json_response(tool_connectors.list_connectors())
+            payload = tool_connectors.list_connectors()
+            if isinstance(payload, dict):
+                cb_uri, _ = self._resolve_gmail_oauth_redirect_uri("")
+                payload["gmail_oauth_redirect_uri"] = cb_uri
+                payload["gmail_oauth_local_redirect_uri"] = f"http://localhost:{PORT}/api/tools/gmail/oauth/callback"
+            self._json_response(payload)
+        elif path == "/api/telegram-agent/status":
+            try:
+                ag = get_telegram_agent()
+                self._json_response({
+                    **ag.status(),
+                    "preflight": tool_connectors.get_telegram_auto_create_preflight(),
+                })
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
         elif control_plane_routes.handle_control_plane_get(self, path, params, srv_mod):
             pass
         elif chat_routes.handle_chat_get(self, path, params, srv_mod):
@@ -4940,7 +7683,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             sub = "/".join(parts[1:])
             if sub == "tree":
                 rel = params.get("path", [""])[0]
-                depth = int(params.get("depth", ["2"])[0] or 2)
+                try:
+                    depth = _parse_int_param(params.get("depth", ["2"])[0], 2, min_val=1, max_val=10, name="depth")
+                except ValueError as exc:
+                    self._json_response({"ok": False, "error": str(exc)}, status=400)
+                    return
                 include_hidden = params.get("hidden", ["1"])[0] not in ("0", "false")
                 res = workspace_api.workspace_tree(proj_dir, rel, depth=depth, include_hidden=include_hidden)
                 self._json_response(res, status=200 if res.get("ok") else 400)
@@ -4954,7 +7701,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 case_s = params.get("case", ["0"])[0] in ("1", "true", "yes")
                 use_re = params.get("regex", ["0"])[0] in ("1", "true", "yes")
                 glob_s = params.get("glob", [""])[0]
-                limit = int(params.get("limit", ["200"])[0] or 200)
+                try:
+                    limit = _parse_int_param(params.get("limit", ["200"])[0], 200, min_val=1, max_val=1000, name="limit")
+                except ValueError as exc:
+                    self._json_response({"ok": False, "error": str(exc)}, status=400)
+                    return
                 res = workspace_api.workspace_search(proj_dir, q, case_sensitive=case_s, use_regex=use_re, file_glob=glob_s, limit=limit)
                 self._json_response(res, status=200 if res.get("ok") else 400)
             elif sub == "git":
@@ -4965,7 +7716,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response(res, status=200 if res.get("ok") else 400)
             elif sub == "git/log":
                 rel = params.get("path", [""])[0]
-                limit = int(params.get("limit", ["15"])[0] or 15)
+                try:
+                    limit = _parse_int_param(params.get("limit", ["15"])[0], 15, min_val=1, max_val=200, name="limit")
+                except ValueError as exc:
+                    self._json_response({"ok": False, "error": str(exc)}, status=400)
+                    return
                 res = workspace_api.workspace_git_file_log(proj_dir, rel, limit=limit)
                 self._json_response(res, status=200 if res.get("ok") else 400)
             elif sub == "diagnostics":
@@ -4978,35 +7733,59 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     if pref:
                         fnds = cp.gov.list_findings(project_id=pref["project_id"], status="open", limit=100)
                         for f in fnds:
+                            ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+                            ev_msg = (
+                                ev.get("message")
+                                or ev.get("summary")
+                                or ev.get("detail")
+                                or ev.get("reason")
+                                or ev.get("error")
+                                or ev.get("msg")
+                            )
+                            ev_file = ev.get("file") or ev.get("file_path") or ev.get("path")
+                            raw_line = ev.get("line") if ev.get("line") is not None else ev.get("line_number")
+                            if raw_line is None:
+                                raw_line = f.get("line_number")
+                            try:
+                                line_num = max(1, int(raw_line)) if raw_line is not None else 1
+                            except (TypeError, ValueError):
+                                line_num = 1
                             problems.append({
                                 "id": f.get("id") or f.get("finding_id") or "",
                                 "severity": f.get("severity") or "warning",
                                 "source": f.get("category") or "control-plane",
-                                "message": f.get("summary") or f.get("title") or f.get("category") or "Open finding",
-                                "file": f.get("file_path") or f.get("feature_id") or "",
-                                "line": int(f.get("line_number") or 1),
+                                "message": str(ev_msg or f.get("summary") or f.get("title") or f.get("category") or "Open finding"),
+                                "file": str(ev_file or f.get("file_path") or f.get("feature_id") or ""),
+                                "line": line_num,
                                 "status": f.get("status") or "open",
                             })
                         runs_out = cp.db.list_runs(project_id=pref["project_id"], limit=20)
                 except Exception:
                     pass
                 try:
-                    health_rep = factory_health.evaluate_factory_health(SF_ROOT, include_disk=False)
-                    for hp in health_rep.get("projects", []):
-                        if hp.get("name") == proj_slug:
-                            for iss in hp.get("issues", []):
-                                msg = iss.get("message") if isinstance(iss, dict) else str(iss)
-                                sev = (iss.get("severity") if isinstance(iss, dict) else "warning") or "warning"
-                                problems.append({
-                                    "id": f"health-{len(problems)}",
-                                    "severity": sev,
-                                    "source": "factory-health",
-                                    "message": msg,
-                                    "file": "",
-                                    "line": 1,
-                                    "status": "open",
-                                })
-                            break
+                    hp = None
+                    try:
+                        cached_rep = _get_factory_health_cached()
+                        for item in cached_rep.get("projects", []):
+                            if item.get("name") == proj_slug:
+                                hp = item
+                                break
+                    except Exception:
+                        hp = None
+                    if hp is None:
+                        hp = factory_health.evaluate_project(SF_ROOT, proj_dir, include_disk=False)
+                    for iss in (hp or {}).get("issues", []):
+                        msg = (iss.get("msg") or iss.get("message") or "") if isinstance(iss, dict) else str(iss)
+                        sev = (iss.get("severity") if isinstance(iss, dict) else "warning") or "warning"
+                        problems.append({
+                            "id": f"health-{len(problems)}",
+                            "severity": sev,
+                            "source": "factory-health",
+                            "message": str(msg),
+                            "file": "",
+                            "line": 1,
+                            "status": "open",
+                        })
                 except Exception:
                     pass
                 self._json_response({
@@ -5019,38 +7798,45 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "Not found"}, status=404)
         elif self._is_spa_route(path):
             index_file = SF_ROOT / "dashboard" / "index.html"
-            if index_file.is_file():
-                self._send_html(index_file.read_text(encoding="utf-8"))
-            else:
-                self.send_error(404)
-        elif self._is_allowed_static_path(path):
-            super().do_GET()
+            self._serve_static_file(index_file, head_only=False, cache_control="no-cache")
         else:
-            self.send_error(403, "Forbidden")
+            static_target = self._resolve_allowed_static_path(path)
+            if static_target is not None:
+                cc = "public, max-age=31536000, immutable" if ("v=" in (parsed.query or "")) else "public, max-age=60, stale-while-revalidate=300"
+                self._serve_static_file(static_target, head_only=False, cache_control=cc)
+            else:
+                self.send_error(403, "Forbidden")
 
     @staticmethod
-    def _is_allowed_static_path(path: str) -> bool:
+    def _resolve_allowed_static_path(path: str) -> Path | None:
         """Allowlist ONLY public UI assets — never expose /data/*, *.py, /control_plane/*, or directory listings."""
         clean = unquote(path or "")
         if ".." in clean or "\\" in clean or "\x00" in clean:
-            return False
-        if clean in ("/index.html", "/favicon.ico"):
-            return True
-        if not (clean.startswith("/static/") or clean.startswith("/assets/")):
-            return False
-        if clean.endswith("/"):
-            return False
+            return None
         base = Path(SF_ROOT / "dashboard").resolve()
+        if clean in ("/index.html", "/favicon.ico"):
+            target = (base / clean.lstrip("/")).resolve()
+            return target if target.is_file() else None
+        if not (clean.startswith("/static/") or clean.startswith("/assets/")):
+            return None
+        if clean.endswith("/"):
+            return None
         target = (base / clean.lstrip("/")).resolve()
         try:
             target.relative_to(base)
         except ValueError:
-            return False
+            return None
         if not target.is_file():
-            return False
-        return target.suffix.lower() in {
+            return None
+        if target.suffix.lower() not in {
             ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".map",
-        }
+        }:
+            return None
+        return target
+
+    @classmethod
+    def _is_allowed_static_path(cls, path: str) -> bool:
+        return cls._resolve_allowed_static_path(path) is not None
 
     @staticmethod
     def _is_spa_route(path: str) -> bool:
@@ -5088,13 +7874,31 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if not target.is_file() or target.suffix.lower() not in allowed_ext:
             self._json_response({"ok": False, "error": "Asset not found"}, status=404)
             return
+        try:
+            st = target.stat()
+        except OSError:
+            self._json_response({"ok": False, "error": "Asset not found"}, status=404)
+            return
+        etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        inm = (self.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag or etag in [t.strip() for t in inm.split(",")]):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         ctype, _ = mimetypes.guess_type(str(target))
         data = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        if target.suffix.lower() == ".svg":
+            self.send_header("Content-Disposition", "attachment")
+        self.send_header("Cache-Control", "private, max-age=300")
         self.end_headers()
         self.wfile.write(data)
 
@@ -5103,6 +7907,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         proxy_target = self._extract_preview_proxy_target(parsed)
         if proxy_target:
             self._handle_preview_proxy_verb("POST")
+            return
+        if parsed.path.startswith("/api/") and self._is_preview_iframe_request():
+            self._json_response(
+                {"ok": False, "error": "Forbidden: preview iframe cannot call SoftwareFactory API"},
+                status=403,
+            )
             return
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -5115,7 +7925,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         max_bytes = (
             2 * 1024 * 1024
             if parsed.path.startswith("/api/workspace/") and parsed.path.endswith("/file/save")
-            else (8 * 1024 * 1024 if parsed.path.endswith("/attachments") else MAX_POST_BYTES)
+            else (9 * 1024 * 1024 if parsed.path.endswith("/attachments") else MAX_POST_BYTES)
         )
         if length > max_bytes:
             self._json_response({"ok": False, "error": "Request body too large"}, status=413)
@@ -5124,6 +7934,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(length)) if length else {}
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+            return
+        if not isinstance(body, dict):
+            self._json_response({"ok": False, "error": "JSON body must be an object"}, status=400)
             return
         if parsed.path == "/api/auth/login":
             csrf_ok, csrf_err = self._validate_csrf(require_custom_header=False)
@@ -5141,7 +7954,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             supplied = str(body.get("password") or "")
             if hmac.compare_digest(supplied, password):
                 _clear_auth_failures(ip)
-                token = _make_session_token(secret)
+                token = _make_session_token(secret, password=password)
                 cookie_val = f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
                 if self._is_https_request():
                     cookie_val += "; Secure"
@@ -5177,8 +7990,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/preview/cdp/start":
             try:
                 url = str(body.get("url") or "about:blank")
-                width = int(body.get("width") or 1280)
-                height = int(body.get("height") or 800)
+                width = _parse_int_param(body.get("width"), 1280, min_val=200, max_val=4096, name="width")
+                height = _parse_int_param(body.get("height"), 800, min_val=200, max_val=4096, name="height")
                 proj_slug = str(body.get("project") or "").strip()
                 ext_proj_slug = str(body.get("extension_project") or proj_slug).strip()
                 ext_rel = str(body.get("extension_path") or "").strip()
@@ -5205,7 +8018,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     persistent_profile_key=(proj_slug or "default") if persistent_profile else "",
                 )
                 self._json_response({"ok": True, **stat})
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=500)
@@ -5231,8 +8044,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 sess = mgr.get_session()
                 if not sess:
                     start_url = str(body.get("url") or "").strip() or "https://example.com"
-                    width = int(body.get("width") or 1280)
-                    height = int(body.get("height") or 800)
+                    width = _parse_int_param(body.get("width"), 1280, min_val=200, max_val=4096, name="width")
+                    height = _parse_int_param(body.get("height"), 800, min_val=200, max_val=4096, name="height")
                     stat = mgr.start_session(
                         url=start_url,
                         width=width,
@@ -5248,16 +8061,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if open_view and sess and loaded_ext and loaded_ext.get("id"):
                     try:
                         time.sleep(0.35)
+                        view_w = _parse_int_param(body.get("view_width"), 380, min_val=150, max_val=4096, name="view_width")
+                        view_h = _parse_int_param(body.get("view_height"), 720, min_val=150, max_val=4096, name="view_height")
                         stat = sess.trigger_extension_action(
                             str(loaded_ext["id"]),
                             mode="action",
-                            width=int(body.get("view_width") or 380),
-                            height=int(body.get("view_height") or 720),
+                            width=view_w,
+                            height=view_h,
                         )
                     except Exception:
                         pass
                 self._json_response({"ok": True, "extension": loaded_ext, **stat})
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=500)
@@ -5297,14 +8112,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "No active Chrome preview session"}, status=404)
                 return
             try:
+                width = _parse_int_param(body.get("width"), 380, min_val=150, max_val=4096, name="width")
+                height = _parse_int_param(body.get("height"), 720, min_val=150, max_val=4096, name="height")
                 stat = sess.trigger_extension_action(
                     str(body.get("id") or ""),
                     mode=str(body.get("mode") or "action"),
-                    width=int(body.get("width") or 380),
-                    height=int(body.get("height") or 720),
+                    width=width,
+                    height=height,
                 )
                 self._json_response({"ok": True, **stat})
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=500)
@@ -5394,12 +8211,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "No active Chrome preview session"}, status=404)
                 return
             try:
+                px = _parse_optional_finite_number(body.get("x"), "x")
+                py = _parse_optional_finite_number(body.get("y"), "y")
                 info = sess.inspect_point(
-                    float(body.get("x") or 0),
-                    float(body.get("y") or 0),
+                    0.0 if px is None else px,
+                    0.0 if py is None else py,
                     light=bool(body.get("light", False)),
                 )
                 self._json_response({"ok": True, "element": info})
+            except (ValueError, TypeError) as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=500)
         elif parsed.path == "/api/preview/cdp/pins":
@@ -5429,6 +8250,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/ai-cli/config":
             res = cli_adapters.save_adapter_config(body)
             self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/ai-cli/custom":
+            res = cli_adapters.create_custom_adapter(body)
+            if res.get("ok"):
+                try:
+                    cp_sync = self._cp()
+                    cp_sync.ensure_initialized()
+                    cp_sync.harness.seed_unverified_catalog()
+                except Exception:
+                    pass
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/ai-cli/delete":
+            res = cli_adapters.delete_custom_adapter(str(body.get("adapter_id") or body.get("id") or ""))
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/ai-cli/models":
+            res = cli_adapters.fetch_adapter_models(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
         elif parsed.path == "/api/ai-cli/test":
             self._json_response(cli_adapters.test_environment(body))
         elif parsed.path == "/api/ai-cli/run":
@@ -5437,9 +8274,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 try:
                     cp_for_cli = self._cp()
                     cp_for_cli.ensure_initialized()
+                except StorageGuardError:
+                    raise
                 except Exception:
                     cp_for_cli = None
                 self._json_response(_execute_tracked_cli_prompt(body, cp=cp_for_cli))
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
             except ConcurrencyLimitError as exc:
                 self._json_response(
                     exc.to_dict(),
@@ -5488,6 +8329,62 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/tools/telegram/auth/verify":
             res = tool_connectors.verify_telegram_mtproto_auth(body)
             self._json_response(res, status=200 if (res.get("ok") or res.get("needs_2fa")) else 400)
+        elif parsed.path == "/api/tools/telegram/bot/create":
+            res = tool_connectors.create_telegram_bot_via_botfather(body)
+            if res.get("ok") and (body.get("bootstrap_factory_agent") or body.get("role") == "factory_agent"):
+                try:
+                    ag_res = get_telegram_agent().reload(announce=True)
+                    res["agent_status"] = ag_res.get("status")
+                except Exception as ag_exc:
+                    res["agent_start_error"] = str(ag_exc)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/telegram/bot/register-token":
+            res = tool_connectors.register_factory_telegram_bot_by_token(body)
+            if res.get("ok"):
+                try:
+                    ag_res = get_telegram_agent().reload(announce=bool(body.get("announce", True)))
+                    res["agent_status"] = ag_res.get("status")
+                except Exception as ag_exc:
+                    res["agent_start_error"] = str(ag_exc)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/gmail/oauth/app":
+            res = tool_connectors.save_gmail_oauth_app(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/gmail/oauth/start":
+            cb_uri, cb_err = self._resolve_gmail_oauth_redirect_uri(str(body.get("redirect_uri") or ""))
+            if cb_err:
+                self._json_response({"ok": False, "error": cb_err}, status=400)
+            else:
+                res = tool_connectors.start_gmail_oauth(body, redirect_uri=cb_uri)
+                self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/gmail/profile/send-toggle":
+            res = tool_connectors.toggle_gmail_profile_send(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/telegram-agent/start":
+            try:
+                res = get_telegram_agent().start(announce=bool(body.get("announce", False)))
+                self._json_response(res, status=200 if res.get("ok") else 400)
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
+        elif parsed.path == "/api/telegram-agent/stop":
+            try:
+                res = get_telegram_agent().stop()
+                self._json_response(res)
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
+        elif parsed.path == "/api/telegram-agent/reload":
+            try:
+                res = get_telegram_agent().reload(announce=bool(body.get("announce", False)))
+                self._json_response(res, status=200 if res.get("ok") else 400)
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
+        elif parsed.path == "/api/telegram-agent/notify":
+            try:
+                text = str(body.get("text") or "🏭 Test notification from SoftwareFactory Dashboard").strip()
+                res = get_telegram_agent().send_notification(text, chat_id=body.get("chat_id"))
+                self._json_response(res, status=200 if res.get("ok") else 400)
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
         elif control_plane_routes.handle_control_plane_post(self, parsed.path, body, srv_mod):
             pass
         elif chat_routes.handle_chat_post(self, parsed.path, body, srv_mod):
@@ -5528,15 +8425,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     str(body.get("new_path") or ""),
                 )
                 self._json_response(res, status=200 if res.get("ok") else 400)
+            elif sub == "file/copy":
+                res = workspace_api.workspace_copy_entry(
+                    proj_dir,
+                    str(body.get("old_path") or body.get("path") or ""),
+                    str(body.get("new_path") or ""),
+                    dest_dir=str(body.get("dest_dir") or ""),
+                )
+                self._json_response(res, status=201 if res.get("ok") else 400)
             elif sub == "file/delete":
                 res = workspace_api.workspace_delete_entry(proj_dir, str(body.get("path") or ""))
                 self._json_response(res, status=200 if res.get("ok") else 400)
             elif sub == "terminal/exec":
+                try:
+                    exec_timeout = _parse_int_param(body.get("timeout"), 25, min_val=1, max_val=300, name="timeout")
+                except ValueError as exc:
+                    self._json_response({"ok": False, "error": str(exc)}, status=400)
+                    return
                 res = workspace_api.workspace_terminal_exec(
                     proj_dir,
                     str(body.get("command") or ""),
                     rel_cwd=str(body.get("cwd") or ""),
-                    timeout=int(body.get("timeout") or 25),
+                    timeout=exec_timeout,
                 )
                 self._json_response(res, status=200 if res.get("ok") else 400)
             else:
@@ -5554,6 +8464,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         stream_sid = sess.session_id
         boundary = "sf-frame"
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -5598,6 +8509,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         stream_vid = ev.view_id
         boundary = "sf-ext-frame"
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -5657,6 +8569,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._json_response({"ok": False, "error": str(exc)}, status=400)
             return
 
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
@@ -5680,20 +8593,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         cp.stream_run_sse(run_id, raw_cursor=raw_cursor or None, write_frame=_write_frame)
 
     def _json_response(self, data, status=200, extra_headers: dict | None = None):
-        body = json.dumps(data, ensure_ascii=False, default=str).encode()
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        use_gzip = len(body) >= 1024 and self._accepts_gzip()
+        payload = gzip.compress(body, compresslevel=4) if use_gzip else body
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(payload)))
+        vary_vals = []
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            vary_vals.append("Accept-Encoding")
         origin = (self.headers.get("Origin") or "").strip().rstrip("/")
         if origin and origin in self._allowed_origins():
             self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Vary", "Origin")
+            vary_vals.append("Origin")
+        if vary_vals:
+            self.send_header("Vary", ", ".join(vary_vals))
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(payload)
 
     def log_message(self, format, *args):
         msg = str(args[0]) if args else ""
@@ -5703,12 +8624,62 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
 # ── Main ───────────────────────────────────────────────────
 
+
+def _graceful_shutdown_active_jobs(timeout: float = 2.0) -> None:
+    """On server shutdown: detach live detached chat workers untouched; interrupt only in-process jobs."""
+    done_events: list[threading.Event] = []
+    inprocess_chat_ids: list[str] = []
+    detached_monitors: list[tuple[threading.Event | None, threading.Thread | None]] = []
+    with _CHAT_JOBS_LOCK:
+        for jid, j in _CHAT_JOBS.items():
+            if j.get("status") in ("running", "cancelling"):
+                if j.get("detached"):
+                    detached_monitors.append((j.get("_monitor_stop"), j.get("_monitor_thread")))
+                else:
+                    inprocess_chat_ids.append(jid)
+                    ev = j.get("_done_event")
+                    if ev is not None:
+                        done_events.append(ev)
+    # 1) Stop monitor tailers for detached workers WITHOUT signalling or cancelling the workers!
+    for stop_ev, _mon_t in detached_monitors:
+        if stop_ev is not None:
+            stop_ev.set()
+    # 2) Gracefully stop any in-process fallback jobs and mark them `interrupted` (NOT `cancelled_by_user`)
+    for jid in inprocess_chat_ids:
+        try:
+            _interrupt_inprocess_chat_job_for_shutdown(jid)
+        except Exception:
+            pass
+    with _ACTIVE_CLI_RUNS_LOCK:
+        active_cli_ids = list(_ACTIVE_CLI_RUNS.keys())
+    for rid in active_cli_ids:
+        try:
+            _cancel_active_cli_run(rid)
+        except Exception:
+            pass
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    for _stop_ev, mon_t in detached_monitors:
+        if mon_t is not None and mon_t.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            mon_t.join(timeout=min(0.8, remaining))
+    for ev in done_events:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ev.wait(timeout=remaining)
+
+
 if __name__ == "__main__":
     start_auto_watcher()
     threading.Thread(target=lambda: api_storage(force_refresh=True), daemon=True, name="StoragePrewarm").start()
     try:
         cp_rt = get_control_plane()
         cp_init = cp_rt.ensure_initialized()
+        reattached_chats = _reattach_detached_chat_jobs(cp_rt)
+        if reattached_chats:
+            print(f"   Reattached detached chat jobs: {reattached_chats}")
         if cp_rt.sandbox_gate.enabled and not cp_rt.sandbox_gate.verified:
             try:
                 sb_rep = cp_rt.sandbox_gate.verify(base_dir=cp_rt.guard.config.review_snapshots_dir)
@@ -5719,7 +8690,19 @@ if __name__ == "__main__":
             except Exception as sb_exc:
                 print(f"   ⚠️ Sandbox Gate verification skipped: {sb_exc}")
         cp_rt.start_maintenance_scheduler(interval_seconds=float(os.environ.get("SF_MAINTENANCE_INTERVAL_SECONDS", "1800")))
+        cp_rt.missions.start_scheduler(poll_interval_seconds=float(os.environ.get("SF_MISSION_POLL_SECONDS", "15")))
+        cp_rt.kaizen.start_scheduler(poll_interval_seconds=float(os.environ.get("SF_KAIZEN_POLL_SECONDS", "30")))
         print(f"   Control Plane: ready ({cp_init.get('reconciliation', {})})")
+        try:
+            tg_cfg = tool_connectors.resolve_factory_telegram_agent_config()
+            if tg_cfg.get("configured") and tg_cfg.get("enabled"):
+                tg_start = get_telegram_agent().start(announce=False)
+                print(
+                    f"   Telegram Agent: {'active' if tg_start.get('ok') else 'deferred'} "
+                    f"({tg_cfg.get('username') or tg_cfg.get('profile_id') or 'env'} · admin={','.join(tg_cfg.get('admin_ids') or [])})"
+                )
+        except Exception as tg_exc:
+            print(f"   ⚠️ Telegram Agent auto-start skipped: {tg_exc}")
     except Exception as exc:
         print(f"   ⚠️ Control Plane init deferred: {exc}")
     print("🏭 Software Factory Dashboard v2")
@@ -5728,13 +8711,27 @@ if __name__ == "__main__":
     print(f"   Auto-Watcher: active (every {WATCHER_STATE['interval_seconds']}s, read-only)")
     print("   Press Ctrl+C to stop\n")
     ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer((BIND_HOST, PORT), DashboardHandler)
+    _shutdown_started = threading.Event()
+
+    def _handle_sigterm(_signum, _frame):
+        if not _shutdown_started.is_set():
+            _shutdown_started.set()
+            threading.Thread(target=server.shutdown, daemon=True, name="ServerShutdown").start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
         print("\n👋 Dashboard stopped")
+        _graceful_shutdown_active_jobs(timeout=2.0)
         preview_browser.get_cdp_manager().stop_session()
         cli_adapters.shutdown_persistent_sessions()
+        if _TELEGRAM_AGENT is not None:
+            _TELEGRAM_AGENT.stop(timeout=2.0)
         if _CONTROL_PLANE is not None:
             _CONTROL_PLANE.shutdown()
         server.server_close()

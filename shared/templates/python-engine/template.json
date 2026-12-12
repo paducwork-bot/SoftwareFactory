@@ -1,0 +1,9 @@
+{
+  "id": "python-engine",
+  "name": "Python Engine (uv + ruff + pytest)",
+  "tier": "phase-1",
+  "runtime": "python",
+  "description": "AI/ML pipelines, browser automation (Playwright/CDP), media/data processing, and CLIs",
+  "tech": ["python", "pytest", "ruff"],
+  "patterns": ["chrome-automation"]
+}

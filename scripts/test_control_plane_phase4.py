@@ -39,7 +39,7 @@ from control_plane.db import ControlPlaneDB  # noqa: E402
 from control_plane.governance_store import GovernanceStore  # noqa: E402
 from control_plane.orchestrator import DAGOrchestrator, paths_overlap  # noqa: E402
 from control_plane.proactive_observer import ProactiveObserver  # noqa: E402
-from control_plane.resource_governor import ResourceGovernor  # noqa: E402
+from control_plane.resource_governor import GovernorThresholds, ResourceGovernor  # noqa: E402
 from control_plane.retention import RetentionManager  # noqa: E402
 from control_plane.routines import (  # noqa: E402
     LearningSignalExtractor,
@@ -216,17 +216,38 @@ class TestPhase4AutonomousOperations(unittest.TestCase):
             title="Scheduled Observe", origin_surface="schedule",
         )
 
-        # Normal pressure (admitted=2): A and B dispatch in parallel; A_overlap is blocked by path conflict!
+        # Normal pressure (RAM >= 4 GB, uncapped): A, B, and scheduled review dispatch in parallel; A_overlap is blocked by path conflict!
         plan1 = self.orch.plan_parallel_dispatch(project_id="proj_delta")
         disp_ids = [w["id"] for w in plan1["dispatchable"]]
-        self.assertEqual(disp_ids, [wi_a["id"], wi_b["id"]])
+        self.assertEqual(disp_ids, [wi_a["id"], wi_b["id"], wi_sched["id"]])
         self.assertEqual([x["work_item_id"] for x in plan1["blocked_by_path_conflict"]], [wi_a_overlap["id"]])
 
-        # Heavy workload active (Chrome automation -> warn, admitted=1): scheduled item MUST be deferred!
+        # Default policy (RAM > 4 GB): Chrome automation does NOT block or throttle!
         self.probe_state["heavy_workloads"] = ["chrome-automation"]
-        plan2 = self.orch.plan_parallel_dispatch(project_id="proj_delta")
-        self.assertIn(wi_sched["id"], [x["work_item_id"] for x in plan2["deferred_resource"]])
-        self.assertEqual(len(plan2["dispatchable"]), 1)
+        plan_chrome_ok = self.orch.plan_parallel_dispatch(project_id="proj_delta")
+        self.assertEqual([w["id"] for w in plan_chrome_ok["dispatchable"]], [wi_a["id"], wi_b["id"], wi_sched["id"]])
+
+        # Explicit strict threshold (throttle_on_heavy_workloads=True, bg_warn=1): scheduled item MUST be deferred
+        # and background quota caps concurrent feature work items to 1!
+        strict_gov = ResourceGovernor(
+            self.db,
+            self.guard,
+            thresholds=GovernorThresholds(throttle_on_heavy_workloads=True, background_warn_max_runs=1),
+            host_probe=lambda: dict(self.probe_state),
+        )
+        strict_orch = DAGOrchestrator(self.db, strict_gov)
+        plan2 = strict_orch.plan_parallel_dispatch(project_id="proj_delta")
+        deferred_ids2 = [x["work_item_id"] for x in plan2["deferred_resource"]]
+        self.assertIn(wi_sched["id"], deferred_ids2)
+        self.assertEqual(plan2["admitted_background_concurrency"], 1)
+        self.assertEqual([w["id"] for w in plan2["dispatchable"]], [wi_a["id"]])
+        self.assertIn(wi_b["id"], deferred_ids2)
+
+        # RAM <= 4 GB -> critical (admitted=0): ALL new items are deferred!
+        self.probe_state["ram_available_mb"] = 3500
+        plan3 = self.orch.plan_parallel_dispatch(project_id="proj_delta")
+        self.assertEqual(plan3["dispatchable"], [])
+        self.assertEqual(plan3["admitted_concurrency"], 0)
 
     def test_routines_resource_deferral_telegram_notifier_and_learning_digest(self) -> None:
         sent_payloads: list[tuple[str, dict]] = []
@@ -280,11 +301,14 @@ class TestPhase4AutonomousOperations(unittest.TestCase):
         gate = SandboxGate(enabled=True, volume_root=self.vol)
         routines = RoutineRunner(self.db, self.gov, self.governor, obs, ret, gate, notifier=notifier)
 
-        self.probe_state["heavy_workloads"] = ["ffmpeg"]
+        # Physical RAM <= 4 GB -> critical -> defers maintenance
+        self.probe_state["ram_available_mb"] = 4096
         def_rep = routines.run_maintenance_cycle(project_slug="delta")
         self.assertTrue(def_rep["deferred"])
 
-        self.probe_state["heavy_workloads"] = []
+        # Physical RAM > 4 GB -> runs cleanly even with background Chrome active
+        self.probe_state["ram_available_mb"] = 8192
+        self.probe_state["heavy_workloads"] = ["chrome-automation"]
         ok_rep = routines.run_maintenance_cycle(project_slug="delta", attempt_proactive_repair=True)
         self.assertFalse(ok_rep["deferred"])
         self.assertEqual(len(ok_rep["projects"]), 1)

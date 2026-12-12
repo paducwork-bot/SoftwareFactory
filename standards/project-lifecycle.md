@@ -2,12 +2,12 @@
 
 ## Vòng đời dự án
 
-```
-┌──────────┐    ┌───────────────────────────────────┐    ┌──────────┐    ┌──────────┐
-│ sandbox/ │───→│     projects/<category>/<name>/   │───→│ releases/│───→│ archive/ │
-│  (Idea)  │    │   status: active | paused (YAML)  │    │  (Ship)  │    │  (Done)  │
-└──────────┘    └───────────────────────────────────┘    └──────────┘    └──────────┘
-     30d TTL          Đường dẫn vật lý cố định            Versioned       Quarterly
+```mermaid
+flowchart LR
+    S["sandbox/ (Idea — 30d TTL)"] --> P["projects/{category}/{name}/ (status: active / paused trong factory.yaml)"]
+    P --> R["releases/ (Ship — Versioned)"]
+    P --> A["archive/ (Done — Quarterly)"]
+    R --> A
 ```
 
 > **Nguyên tắc đường dẫn cố định:** `active` và `paused` chỉ là **trạng thái (`status:`) trong `factory.yaml`** (chuyển bằng `sf activate <name>` / `sf pause <name>`), **không tách thư mục `active/` hay tạo symlink** để tránh gãy `.venv`, LaunchAgent, `.env` và IDE workspace.
@@ -53,8 +53,8 @@
 - [ ] Shared resources đã link (chrome profiles, libs, etc.)
 
 ### Tiêu chí ra:
-- **→ active/**: Đủ mature, cần deploy/ship
-- **→ archive/**: Dự án dừng hoặc merged vào dự án khác
+- **→ `status: active` (`sf activate <project>`):** Đủ mature, cần deploy/ship
+- **→ `archive/` (`sf archive <project>`):** Dự án dừng hoặc merged vào dự án khác
 
 ## Phase 2: Active (Sản phẩm chính — `status: active`)
 
@@ -81,7 +81,7 @@
 **Thư mục:** `releases/<project-name>/YYYY-MM-DD_feature-name/`
 
 ### Quy trình:
-1. Tạo release từ `active/` project
+1. Tạo release từ dự án đang `status: active`
 2. Ghi vào `releases/<project>/manifest.json`
 3. Tag version nếu dùng git
 
@@ -122,8 +122,8 @@
 
 | Event | Assessment Type |
 |-------|----------------|
-| Dự án mới vào `projects/` | G0 Init check |
-| Trước khi vào `active/` | Full assessment (template chuẩn) |
+| Dự án mới vào `projects/` | G0 Init check (`sf check <project> --gate G0`) |
+| Trước khi bật `status: active` | Full assessment (template chuẩn) |
 | Mỗi tháng (active projects) | Quick health check |
 | Mỗi quý | Full re-assessment |
 | Trước release lớn | Security-focused review |

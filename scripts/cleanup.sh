@@ -18,6 +18,7 @@ echo -e "${BOLD}${CYAN}🧹 Factory Cleanup${RESET}\n"
 active_paths=()
 if [[ -f "$SF_ROOT/factory.yaml" ]]; then
     while IFS= read -r rel_path; do
+        rel_path="${rel_path%/}"
         [[ -n "$rel_path" ]] && active_paths+=(-not -path "*/${rel_path}/*")
     done < <(python3 - "$SF_ROOT/factory.yaml" <<'PY'
 import re, sys
@@ -44,47 +45,63 @@ PY
 )
 fi
 
-# 1. Find duplicate node_modules (skipping active projects)
+# Helper to batch `du -sh` across matched directories in one fork
+_print_du_list() {
+    local dirs=("$@")
+    [[ ${#dirs[@]} -eq 0 ]] && return 0
+    du -sh -- "${dirs[@]}" 2>/dev/null | while IFS=$'\t' read -r size path; do
+        echo -e "  ${YELLOW}${size}${RESET}\t${path}"
+    done
+}
+
+# 1. Find duplicate node_modules (prune active node_modules BEFORE descending!)
 echo -e "${BOLD}node_modules directories:${RESET}"
-total_nm_size=0
-find "$SF_ROOT/projects" "$SF_ROOT/archive" "$SF_ROOT/sandbox" -name "node_modules" -type d -maxdepth 5 \
-    "${active_paths[@]}" \
-    2>/dev/null | while read d; do
-    size=$(du -sh "$d" 2>/dev/null | cut -f1)
-    echo -e "  ${YELLOW}$size${RESET}\t$d"
-done
+nm_dirs=()
+while IFS= read -r d; do
+    [[ -n "$d" ]] && nm_dirs+=("$d")
+done < <(find "$SF_ROOT/projects" "$SF_ROOT/archive" "$SF_ROOT/sandbox" -maxdepth 5 \
+    \( -name ".git" -o -name "data" -o -name "releases" -o -name ".venv*" -o -name "venv" -o -name ".pnpm-store" \) -prune -o \
+    -type d -name "node_modules" -prune "${active_paths[@]}" -print 2>/dev/null)
+_print_du_list "${nm_dirs[@]}"
 
 echo ""
 
-# 2. Find .venv directories
+# 2. Find Python .venv / .venv-* directories (pruned walk)
 echo -e "${BOLD}Python .venv directories:${RESET}"
-find "$SF_ROOT" -name ".venv" -type d -maxdepth 5 2>/dev/null | while read d; do
-    size=$(du -sh "$d" 2>/dev/null | cut -f1)
-    echo -e "  ${YELLOW}$size${RESET}\t$d"
-done
+venv_dirs=()
+while IFS= read -r d; do
+    [[ -n "$d" ]] && venv_dirs+=("$d")
+done < <(find "$SF_ROOT/projects" "$SF_ROOT/archive" "$SF_ROOT/sandbox" -maxdepth 5 \
+    \( -name ".git" -o -name "node_modules" -o -name "data" -o -name "releases" -o -name "chrome-profiles" \) -prune -o \
+    -type d \( -name ".venv" -o -name ".venv-*" \) -prune -print 2>/dev/null)
+_print_du_list "${venv_dirs[@]}"
 
 echo ""
 
 # 3. Find .next build directories (not in active)
 echo -e "${BOLD}.next build directories:${RESET}"
-find "$SF_ROOT/archive" "$SF_ROOT/sandbox" -name ".next" -type d -maxdepth 5 2>/dev/null | while read d; do
-    size=$(du -sh "$d" 2>/dev/null | cut -f1)
-    echo -e "  ${YELLOW}$size${RESET}\t$d"
-done
+next_dirs=()
+while IFS= read -r d; do
+    [[ -n "$d" ]] && next_dirs+=("$d")
+done < <(find "$SF_ROOT/archive" "$SF_ROOT/sandbox" -maxdepth 5 \
+    \( -name ".git" -o -name "node_modules" -o -name ".venv*" \) -prune -o \
+    -type d -name ".next" -prune -print 2>/dev/null)
+_print_du_list "${next_dirs[@]}"
 
 echo ""
 
 # 4. Sandbox TTL warnings
 echo -e "${BOLD}Sandbox items older than 30 days:${RESET}"
-find "$SF_ROOT/sandbox" -maxdepth 1 -type d -mtime +30 2>/dev/null | while read d; do
-    [[ "$d" == "$SF_ROOT/sandbox" ]] && continue
+find "$SF_ROOT/sandbox" -mindepth 1 -maxdepth 1 -type d -mtime +30 2>/dev/null | while IFS= read -r d; do
     echo -e "  ${RED}⚠ $(basename "$d")${RESET}"
 done
 
 echo ""
 
-# 5. .DS_Store cleanup
-ds_count=$(find "$SF_ROOT" -name ".DS_Store" 2>/dev/null | wc -l | tr -d ' ')
+# 5. .DS_Store cleanup (pruned & depth-bounded: avoids walking 145GB node_modules/releases/chrome-profiles/data!)
+ds_count=$(find "$SF_ROOT" -maxdepth 5 \
+    \( -name ".git" -o -name "node_modules" -o -name ".venv*" -o -name "venv" -o -name "chrome-profiles" -o -name "releases" -o -name "data" -o -name ".pnpm-store" \) -prune -o \
+    -name ".DS_Store" -print 2>/dev/null | wc -l | tr -d ' ')
 echo -e "${BOLD}.DS_Store files:${RESET} $ds_count found"
 
 echo ""

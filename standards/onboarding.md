@@ -34,8 +34,12 @@ sf cd onlydict
 ## 3. Tìm tài nguyên
 
 ```bash
-# Chrome profiles
+# Chrome profiles (shared hoặc tạo profile riêng chuẩn hoá)
 sf chrome list
+sf chrome open shared
+# Dự án cần cô lập session / chạy cron / extension riêng:
+# sf chrome create <project-name> --project projects/<cat>/<project-name>
+sf chrome doctor
 
 # Knowledge base
 sf learn                # Xem tất cả
@@ -54,9 +58,8 @@ sf new my-project --template nextjs-app --category products
 # Hoặc tạo trống
 sf new experiment-x --category tools
 
-# Link chrome profile
-cd <project>
-sf chrome use automation
+# Dùng Chrome profile tập trung (mặc định `shared` port 9220, hoặc `sf chrome create <name>` nếu cần riêng)
+sf chrome path shared
 
 # Chạy quality check
 sf lint
@@ -103,4 +106,5 @@ sf pattern <name>       # Tạo pattern mới
 | `standards/code-review-checklist.md` | Checklist review |
 | `standards/deploy-checklist.md` | Checklist deploy |
 | `standards/storage-and-resources.md` | Chuẩn quản lý ổ đĩa & tài nguyên (WD_BLACK only) |
+| `standards/chrome-profile-standard.md` | Chuẩn Chrome profile tập trung, duy trì session, tắt/mở êm & delay |
 | `AGENTS.md` / `GEMINI.md` | Quy tắc bắt buộc cho AI Agent |

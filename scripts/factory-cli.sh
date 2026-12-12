@@ -57,7 +57,9 @@ sf() {
 
         # Shared Resources
         chrome)     _sf_chrome "$@" ;;
+        webqa)      _sf_webqa "$@" ;;
         config)     _sf_config "$@" ;;
+        templates)  _sf_templates "$@" ;;
 
         # Quality & Health
         lint)       _sf_lint "$@" ;;
@@ -70,6 +72,7 @@ sf() {
 
         # Dashboard
         dashboard|dash) _sf_dashboard "$@" ;;
+        reload)     bash "$SF_ROOT/scripts/safe-reload-dashboard.sh" "$@" ;;
         metrics)    _sf_metrics "$@" ;;
 
         # Knowledge
@@ -101,23 +104,34 @@ _sf_help() {
     echo "  sf cd <project>                                      Change to project dir"
     echo ""
     echo -e "${_sf_bold}Shared Resources:${_sf_reset}"
-    echo "  sf chrome list                                       List chrome profiles"
-    echo "  sf chrome use <profile>                              Link chrome profile"
+    echo "  sf templates [--json]                                List all starter templates (Phase 1 & Phase 2)"
+    echo "  sf chrome list [--json]                              List centralized chrome profiles (shared + dedicated)"
+    echo "  sf chrome status [<profile>] [--json]                Inspect chrome profile metadata, crash temps & status"
+    echo "  sf chrome path [<profile>]                           Print canonical path (defaults to 'shared')"
+    echo "  sf chrome open [<profile>] [<url>] [--new-window|--no-new-window] [--wait-ready] Open profile (or separate window if running)"
+    echo "  sf chrome close [<profile>] [--settle-seconds <n>]   Gracefully close chrome profile (settle + CDP)"
+    echo "  sf chrome create <name> [--project <p>] [--port <n>] Create & register dedicated profile with unique port"
+    echo "  sf chrome routes / route <project> / route-set <p> <pr> View or save Project -> Chrome profile routes"
+    echo "  sf chrome doctor [--json]                            Run session-hygiene & stray-profile verification"
+    echo "  sf webqa discover|signup|login|explore|run <url>     URL-only black-box Chrome QA flow (zero project access)"
+    echo "  sf webqa gmail-status|gmail-setup|mail-check         Gmail OAuth setup & automatic OTP/verification-link reader"
+    echo "  sf webqa accounts list|clear / init-profile          Manage synthetic QA accounts & dedicated QA profile"
     echo "  sf config init                                       Init project-os from base"
     echo "  sf config sync                                       Sync project-os with base"
     echo ""
     echo -e "${_sf_bold}Quality & Health:${_sf_reset}"
-    echo "  sf lint [<project>]                                  Lint project structure"
-    echo "  sf check [<project>]                                 Quality gate check"
-    echo "  sf health                                            Factory health check"
+    echo "  sf lint [<project>]                                  Lint project structure & committed secrets"
+    echo "  sf check [<project>] [--gate G0..G4|all] [--json]    Quality gate check (G0–G4)"
+    echo "  sf health [--json]                                   Unified factory health check"
     echo "  sf storage [--detail]                                Audit WD_BLACK storage guard & internal leaks"
-    echo "  sf backup                                             Replicate latest encrypted backup off-host"
-    echo "  sf scan                                              Full scan, update registry"
+    echo "  sf backup                                            Replicate latest encrypted backup off-host"
+    echo "  sf scan [all|registry|health]                        Full scan, update dashboard/data/ JSONs"
     echo "  sf assess <project>                                  Open assessment template"
     echo ""
     echo -e "${_sf_bold}Dashboard:${_sf_reset}"
-    echo "  sf dashboard                                         Open dashboard"
-    echo "  sf metrics                                           Show metrics summary"
+    echo "  sf dashboard                                         Start (if needed) & open http://127.0.0.1:3456"
+    echo "  sf reload [--force]                                  Safe timed reload when active mission/agent turns finish"
+    echo "  sf metrics [--json]                                  Show factory metrics summary"
     echo ""
     echo -e "${_sf_bold}Knowledge:${_sf_reset}"
     echo "  sf learn <keyword>                                   Search knowledge base"
@@ -146,90 +160,47 @@ _sf_new() {
     local name=""
     local template=""
     local category="tools"
+    local description=""
+    local status="paused"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --template|-t) template="$2"; shift 2 ;;
-            --category|-c) category="$2"; shift 2 ;;
+            --template|-t)
+                [[ $# -ge 2 ]] || { echo -e "${_sf_red}Missing value for $1${_sf_reset}" >&2; return 1; }
+                template="$2"; shift 2 ;;
+            --category|-c)
+                [[ $# -ge 2 ]] || { echo -e "${_sf_red}Missing value for $1${_sf_reset}" >&2; return 1; }
+                category="$2"; shift 2 ;;
+            --description|-d)
+                [[ $# -ge 2 ]] || { echo -e "${_sf_red}Missing value for $1${_sf_reset}" >&2; return 1; }
+                description="$2"; shift 2 ;;
+            --status|-s)
+                [[ $# -ge 2 ]] || { echo -e "${_sf_red}Missing value for $1${_sf_reset}" >&2; return 1; }
+                status="$2"; shift 2 ;;
             *) name="$1"; shift ;;
         esac
     done
 
     if [[ -z "$name" ]]; then
-        echo -e "${_sf_red}Usage: sf new <name> [--template <tpl>] [--category <cat>]${_sf_reset}"
-        echo "Templates: $(ls "$SF_SHARED/templates/" 2>/dev/null | tr '\n' ' ')"
+        echo -e "${_sf_red}Usage: sf new <name> [--template <tpl>] [--category <cat>] [--description <desc>]${_sf_reset}"
         echo "Categories: learning automation ai tools products"
+        echo ""
+        SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" templates
         return 1
     fi
+
+    local args=("new-project" "$name" "--category" "$category" "--status" "$status")
+    [[ -n "$template" ]] && args+=("--template" "$template")
+    [[ -n "$description" ]] && args+=("--description" "$description")
+
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" "${args[@]}" || return 1
 
     local project_dir="$SF_PROJECTS/$category/$name"
-
-    if [[ -d "$project_dir" ]]; then
-        echo -e "${_sf_red}Project already exists: $project_dir${_sf_reset}"
-        return 1
-    fi
-
-    echo -e "${_sf_cyan}Creating project: $name (category: $category)${_sf_reset}"
-
-    # Create project directory
-    mkdir -p "$project_dir"
-
-    # Copy template if specified
-    if [[ -n "$template" && -d "$SF_SHARED/templates/$template" ]]; then
-        cp -r "$SF_SHARED/templates/$template/"* "$project_dir/" 2>/dev/null
-        echo -e "${_sf_green}  ✓ Template '$template' applied${_sf_reset}"
-    fi
-
-    # Init project-os from base
-    mkdir -p "$project_dir/project-os/decisions" "$project_dir/project-os/specs/active" "$project_dir/project-os/specs/planned"
-    cp "$SF_SHARED/agent-config/base-project-os/"*.md "$project_dir/project-os/" 2>/dev/null
-    _sf_init_feature_map "$project_dir"
-    echo -e "${_sf_green}  ✓ project-os initialized from base template${_sf_reset}"
-
-    # Create README
-    if [[ ! -f "$project_dir/README.md" ]]; then
-        cat > "$project_dir/README.md" << EOF
-# $name
-
-> [One-liner description]
-
-## Quick Start
-
-\`\`\`bash
-# Setup instructions
-\`\`\`
-
-## Factory
-
-Part of [SoftwareFactory]($SF_ROOT). Category: \`$category\`.
-EOF
-        echo -e "${_sf_green}  ✓ README.md created${_sf_reset}"
-    fi
-
-    # Create .gitignore
-    cat > "$project_dir/.gitignore" << 'EOF'
-node_modules/
-.env
-.env.local
-.dev.vars
-*.pyc
-__pycache__/
-.venv/
-dist/
-build/
-.next/
-.turbo/
-.chrome-profile
-EOF
-    echo -e "${_sf_green}  ✓ .gitignore created${_sf_reset}"
-
-    echo -e "${_sf_green}${_sf_bold}✅ Project created: $project_dir${_sf_reset}"
     echo -e "${_sf_yellow}Next steps:${_sf_reset}"
     echo "  1. cd $project_dir"
-    echo "  2. Edit project-os/context.md"
-    echo "  3. Edit project-os/architecture.md"
+    echo "  2. Edit project-os/context.md & project-os/architecture.md"
+    echo "  3. sf check $name --gate G0"
     echo "  4. sf chrome use <profile>  (if needed)"
-    echo "  5. Register in factory.yaml"
 }
 
 _sf_yaml_status() {
@@ -258,9 +229,10 @@ PY
 
 _sf_yaml_update_project() {
     python3 - "$SF_ROOT/factory.yaml" "$1" "$2" "$3" <<'PY'
-import re, sys
-fy, target, new_status, new_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-lines = open(fy, encoding="utf-8").read().splitlines(keepends=True)
+import os, re, sys
+from pathlib import Path
+fy, target, new_status, new_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+lines = fy.read_text(encoding="utf-8").splitlines(keepends=True)
 in_projects, cur, found = False, None, False
 out = []
 for line in lines:
@@ -282,11 +254,14 @@ for line in lines:
     out.append(line)
 if not found:
     sys.exit(2)
-open(fy, "w", encoding="utf-8").writelines(out)
+tmp = fy.with_suffix(fy.suffix + f".tmp.{os.getpid()}")
+tmp.write_text("".join(out), encoding="utf-8")
+os.replace(tmp, fy)
 PY
 }
 
 _sf_find_project_dir() {
+    [[ -n "${ZSH_VERSION:-}" ]] && setopt local_options null_glob
     local project="$1"
     for base in "$SF_PROJECTS"/*/ "$SF_ARCHIVE"/*/; do
         if [[ -d "${base}${project}" ]]; then
@@ -298,50 +273,69 @@ _sf_find_project_dir() {
 }
 
 _sf_list() {
+    [[ -n "${ZSH_VERSION:-}" ]] && setopt local_options null_glob
     local filter="${1:---all}"
     echo -e "${_sf_bold}${_sf_cyan}🏭 Software Factory — Projects${_sf_reset}\n"
+    # Single-pass awk + pure shell expansion (eliminates 2*N python3 spawns -> ~40x faster)
+    local _status_map=""
+    if [[ -f "$SF_ROOT/factory.yaml" ]]; then
+        _status_map="$(awk '
+            /^projects:/ { in_p=1; next }
+            in_p && /^[^ #]/ { exit }
+            in_p && /^  [a-zA-Z0-9_-]+:[[:space:]]*$/ {
+                cur=$1; sub(/:$/, "", cur); next
+            }
+            in_p && cur != "" && /^[[:space:]]+status:[[:space:]]*/ {
+                val=$0; sub(/^[[:space:]]+status:[[:space:]]*/, "", val)
+                sub(/[[:space:]]*#.*/, "", val); gsub(/["\047[:space:]]/, "", val)
+                print cur "=" val
+            }
+        ' "$SF_ROOT/factory.yaml")"
+    fi
+    local _act_lines=() _pau_lines=()
+    if [[ -d "$SF_PROJECTS" ]]; then
+        for cat_dir in "$SF_PROJECTS"/*/; do
+            [[ -d "$cat_dir" ]] || continue
+            local cat="${cat_dir%/}"; cat="${cat##*/}"
+            for d in "$cat_dir"*/; do
+                [[ -d "$d" ]] || continue
+                local name="${d%/}"; name="${name##*/}"
+                if [[ $'\n'"${_status_map}"$'\n' == *$'\n'"${name}=active"$'\n'* ]]; then
+                    _act_lines+=("$(printf "  ${_sf_green}●${_sf_reset} %-25s [%s]" "$name" "$cat")")
+                else
+                    _pau_lines+=("$(printf "  ${_sf_yellow}○${_sf_reset} %-25s [%s]" "$name" "$cat")")
+                fi
+            done
+        done
+    fi
 
     if [[ "$filter" == "--active" || "$filter" == "--all" ]]; then
         echo -e "${_sf_green}${_sf_bold}Active:${_sf_reset}"
-        if [[ -d "$SF_PROJECTS" ]]; then
-            for cat_dir in "$SF_PROJECTS"/*/; do
-                [[ -d "$cat_dir" ]] || continue
-                local cat=$(basename "$cat_dir")
-                for d in "$cat_dir"*/; do
-                    [[ -d "$d" ]] || continue
-                    local name=$(basename "$d")
-                    [[ "$(_sf_yaml_status "$name")" == "active" ]] || continue
-                    printf "  ${_sf_green}●${_sf_reset} %-25s [%s]\n" "$name" "$cat"
-                done
-            done
-        fi
+        for line in "${_act_lines[@]}"; do
+            echo -e "$line"
+        done
         echo ""
     fi
 
     if [[ "$filter" == "--paused" || "$filter" == "--all" ]]; then
         echo -e "${_sf_yellow}${_sf_bold}Paused:${_sf_reset}"
-        if [[ -d "$SF_PROJECTS" ]]; then
-            for cat_dir in "$SF_PROJECTS"/*/; do
-                [[ -d "$cat_dir" ]] || continue
-                local cat=$(basename "$cat_dir")
-                for d in "$cat_dir"*/; do
-                    [[ -d "$d" ]] || continue
-                    local name=$(basename "$d")
-                    [[ "$(_sf_yaml_status "$name")" == "active" ]] && continue
-                    printf "  ${_sf_yellow}○${_sf_reset} %-25s [%s]\n" "$name" "$cat"
-                done
-            done
-        fi
+        for line in "${_pau_lines[@]}"; do
+            echo -e "$line"
+        done
         echo ""
     fi
 
     if [[ "$filter" == "--archived" || "$filter" == "--all" ]]; then
         echo -e "${_sf_purple}${_sf_bold}Archived:${_sf_reset}"
         if [[ -d "$SF_ARCHIVE" ]]; then
-            find "$SF_ARCHIVE" -mindepth 2 -maxdepth 2 -type d | sort | while read d; do
-                local name=$(basename "$d")
-                local quarter=$(basename "$(dirname "$d")")
-                printf "  ${_sf_purple}◌${_sf_reset} %-25s [%s]\n" "$name" "$quarter"
+            for q_dir in "$SF_ARCHIVE"/*/; do
+                [[ -d "$q_dir" ]] || continue
+                local quarter="${q_dir%/}"; quarter="${quarter##*/}"
+                for d in "$q_dir"*/; do
+                    [[ -d "$d" ]] || continue
+                    local name="${d%/}"; name="${name##*/}"
+                    printf "  ${_sf_purple}◌${_sf_reset} %-25s [%s]\n" "$name" "$quarter"
+                done
             done
         fi
     fi
@@ -349,57 +343,13 @@ _sf_list() {
 
 _sf_status() {
     local project="${1:-$(basename "$(pwd)")}"
-    local project_dir=$(_sf_find_project_dir "$project")
-
-    if [[ -z "$project_dir" ]]; then
-        echo -e "${_sf_red}Project not found: $project${_sf_reset}"
-        return 1
-    fi
-
-    local status=$(_sf_yaml_status "$project")
-    local cat=$(basename "$(dirname "$project_dir")")
-
-    echo -e "${_sf_bold}${_sf_cyan}📋 $project${_sf_reset}"
-    echo -e "   Status: $status | Category: $cat"
-    echo -e "   Path: $project_dir"
-
-    # Check project-os
-    if [[ -d "$project_dir/project-os" ]]; then
-        echo -e "   project-os: ${_sf_green}✓${_sf_reset}"
-        if [[ -f "$project_dir/project-os/current-state.md" ]]; then
-            local last_update=$(stat -f "%Sm" -t "%Y-%m-%d" "$project_dir/project-os/current-state.md" 2>/dev/null)
-            echo -e "   Last update: $last_update"
-        fi
-    else
-        echo -e "   project-os: ${_sf_red}✗ Missing${_sf_reset}"
-    fi
-
-    if [[ -f "$project_dir/project-os/verification/feature-index.json" && -f "$project_dir/project-os/verification/README.md" ]]; then
-        echo -e "   feature map: ${_sf_green}✓${_sf_reset}"
-    else
-        echo -e "   feature map: ${_sf_red}✗ Missing${_sf_reset}"
-    fi
-
-    # Check chrome profile
-    if [[ -L "$project_dir/.chrome-profile" ]]; then
-        local profile_target=$(readlink "$project_dir/.chrome-profile")
-        echo -e "   Chrome profile: ${_sf_green}✓ → $profile_target${_sf_reset}"
-    fi
-
-    # Disk usage
-    local size=$(du -sh "$project_dir" 2>/dev/null | cut -f1)
-    echo -e "   Disk: $size"
-
-    # Git status
-    if [[ -d "$project_dir/.git" ]]; then
-        local branch=$(cd "$project_dir" && git branch --show-current 2>/dev/null)
-        local changes=$(cd "$project_dir" && git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-        echo -e "   Git: branch=$branch, uncommitted=$changes"
-    fi
+    shift 2>/dev/null || true
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" status "$project" "$@"
 }
 
 _sf_activate() {
-    local project="$1"
+    [[ -n "${ZSH_VERSION:-}" ]] && setopt local_options null_glob
+    local project="${1:-}"
     if [[ -z "$project" ]]; then
         echo -e "${_sf_red}Usage: sf activate <project>${_sf_reset}"
         return 1
@@ -425,7 +375,7 @@ _sf_activate() {
 }
 
 _sf_pause() {
-    local project="$1"
+    local project="${1:-}"
     if [[ -z "$project" ]]; then
         echo -e "${_sf_red}Usage: sf pause <project>${_sf_reset}"
         return 1
@@ -440,7 +390,8 @@ _sf_pause() {
 }
 
 _sf_archive() {
-    local project="$1"
+    [[ -n "${ZSH_VERSION:-}" ]] && setopt local_options null_glob
+    local project="${1:-}"
     local quarter=$(date +"%Y-Q$(( ($(date +%-m) - 1) / 3 + 1 ))")
 
     if [[ -z "$project" ]]; then
@@ -480,7 +431,11 @@ _sf_find() {
         return 1
     fi
     echo -e "${_sf_cyan}Searching factory for: $keyword${_sf_reset}\n"
-    grep -rl "$keyword" "$SF_ROOT"/{factory.yaml,shared,knowledge-base,standards} 2>/dev/null | head -20
+    if command -v rg &>/dev/null; then
+        rg -l --fixed-strings --glob '!**/chrome-profiles/**' --glob '!**/.git/**' --glob '!**/node_modules/**' -- "$keyword" "$SF_ROOT"/{factory.yaml,shared,knowledge-base,standards} 2>/dev/null | head -20
+    else
+        grep -rlI --exclude-dir=chrome-profiles --exclude-dir=.git --exclude-dir=node_modules -- "$keyword" "$SF_ROOT"/{factory.yaml,shared,knowledge-base,standards} 2>/dev/null | head -20
+    fi
 }
 
 _sf_cd() {
@@ -500,42 +455,50 @@ _sf_cd() {
     echo -e "${_sf_red}Project not found: $project${_sf_reset}"
 }
 
+_sf_templates() {
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" templates "$@"
+}
+
 # ── Chrome Profiles ────────────────────────────────────────
 
 _sf_chrome() {
+    [[ -n "${ZSH_VERSION:-}" ]] && setopt local_options null_glob
     local subcmd="${1:-list}"
-    shift 2>/dev/null
+    shift 2>/dev/null || true
 
     case "$subcmd" in
-        list|ls)
-            echo -e "${_sf_bold}${_sf_cyan}Chrome Profiles:${_sf_reset}\n"
-            for d in "$SF_SHARED/chrome-profiles"/*/; do
-                [[ -d "$d" ]] || continue
-                local name=$(basename "$d")
-                local size=$(du -sh "$d" 2>/dev/null | cut -f1)
-                printf "  ${_sf_green}●${_sf_reset} %-20s %s\n" "$name" "($size)"
-            done
+        list|ls|status|path|open|close|create|route|routes|route-set|verify|doctor)
+            SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" "$subcmd" "$@"
             ;;
         use)
-            local profile="$1"
-            if [[ -z "$profile" ]]; then
-                echo -e "${_sf_red}Usage: sf chrome use <profile>${_sf_reset}"
-                _sf_chrome list
-                return 1
-            fi
-            local profile_path="$SF_SHARED/chrome-profiles/$profile"
+            local profile="${1:-shared}"
+            local profile_path
+            profile_path="$(SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" path "$profile")" || return 1
             if [[ ! -d "$profile_path" ]]; then
-                echo -e "${_sf_red}Profile not found: $profile${_sf_reset}"
-                _sf_chrome list
+                echo -e "${_sf_red}Profile not found: $profile ($profile_path)${_sf_reset}"
+                echo -e "${_sf_yellow}Tip: create a dedicated profile via: sf chrome create $profile --project projects/<cat>/<name>${_sf_reset}"
+                SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" list
                 return 1
             fi
-            ln -sfn "$profile_path" "$(pwd)/.chrome-profile"
-            echo -e "${_sf_green}✅ Linked: .chrome-profile → $profile_path${_sf_reset}"
+            echo -e "${_sf_yellow}ℹ Centralized policy: point CHROME_PROFILE_DIR directly to the canonical path instead of creating project-local symlinks.${_sf_reset}"
+            echo -e "${_sf_green}Canonical path:${_sf_reset} $profile_path"
             ;;
         *)
-            echo -e "${_sf_red}Usage: sf chrome [list|use <profile>]${_sf_reset}"
+            echo -e "${_sf_red}Usage: sf chrome [list|status|path|open|close|create|doctor|verify] ...${_sf_reset}"
+            return 1
             ;;
     esac
+}
+
+# ── Black-Box Chrome Web QA Flow ───────────────────────────
+
+_sf_webqa() {
+    local subcmd="${1:-}"
+    if [[ -z "$subcmd" || "$subcmd" == "help" || "$subcmd" == "--help" || "$subcmd" == "-h" ]]; then
+        SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/web_qa_flow.py" --help
+        return 0
+    fi
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/web_qa_flow.py" "$@"
 }
 
 # ── Config ─────────────────────────────────────────────────
@@ -563,7 +526,7 @@ _sf_config() {
             fi
             _sf_init_feature_map "$(pwd)"
             echo -e "${_sf_cyan}Checking for base template updates...${_sf_reset}"
-            diff -rq "$SF_SHARED/agent-config/base-project-os/" "project-os/" 2>/dev/null | grep "Only in $SF_SHARED"
+            diff -rq "$SF_SHARED/agent-config/base-project-os/" "project-os/" 2>/dev/null | grep -E "Only in $SF_SHARED|differ" || true
             echo -e "${_sf_yellow}Review diffs above and manually merge changes.${_sf_reset}"
             ;;
         *)
@@ -575,133 +538,57 @@ _sf_config() {
 # ── Quality ────────────────────────────────────────────────
 
 _sf_lint() {
-    local project_dir="${1:-.}"
-    # Accept either a filesystem path or a registered project name.
-    if [[ "$project_dir" != /* && ! -d "$project_dir" ]]; then
-        local resolved=$(_sf_find_project_dir "$project_dir" 2>/dev/null || true)
-        if [[ -n "$resolved" ]]; then
-            project_dir="$resolved"
-        else
-            echo -e "${_sf_red}Project/path not found: $project_dir${_sf_reset}"
-            return 1
-        fi
-    fi
-    echo -e "${_sf_bold}${_sf_cyan}🔍 Lint: $project_dir${_sf_reset}\n"
-    local pass=0 fail=0
-
-    # Check project-os
-    if [[ -d "$project_dir/project-os" ]]; then
-        echo -e "  ${_sf_green}✓${_sf_reset} project-os/ exists"; ((pass++))
-    else
-        echo -e "  ${_sf_red}✗${_sf_reset} project-os/ missing"; ((fail++))
-    fi
-
-    if python3 "$SF_ROOT/scripts/validate-feature-map.py" "$project_dir" >/dev/null 2>&1; then
-        echo -e "  ${_sf_green}✓${_sf_reset} Feature map valid"; ((pass++))
-    else
-        echo -e "  ${_sf_red}✗${_sf_reset} Feature map missing"; ((fail++))
-    fi
-
-    # Check README
-    if [[ -f "$project_dir/README.md" ]]; then
-        echo -e "  ${_sf_green}✓${_sf_reset} README.md exists"; ((pass++))
-    else
-        echo -e "  ${_sf_red}✗${_sf_reset} README.md missing"; ((fail++))
-    fi
-
-    # Check .gitignore
-    if [[ -f "$project_dir/.gitignore" ]]; then
-        echo -e "  ${_sf_green}✓${_sf_reset} .gitignore exists"; ((pass++))
-    else
-        echo -e "  ${_sf_red}✗${_sf_reset} .gitignore missing"; ((fail++))
-    fi
-
-    # Check naming
-    local name=$(basename "$project_dir")
-    if echo "$name" | grep -qE '^[a-z][a-z0-9-]*$'; then
-        echo -e "  ${_sf_green}✓${_sf_reset} Naming convention OK: $name"; ((pass++))
-    else
-        echo -e "  ${_sf_yellow}⚠${_sf_reset} Naming: '$name' — should be kebab-case"; ((fail++))
-    fi
-
-    # Check for committed secrets
-    local secret_hit=1
-    while IFS= read -r -d '' config_file; do
-        if grep -qE "(PRIVATE_KEY|SECRET|PASSWORD|sk-[a-zA-Z0-9])" "$config_file" 2>/dev/null; then
-            secret_hit=0
-            break
-        fi
-    done < <(find "$project_dir" -maxdepth 2 -type f \( -name '*.env' -o -name '*.json' \) \
-        -not -path '*/admin-data/*' -not -path '*/.env.example' -print0 2>/dev/null)
-    if [[ "$secret_hit" -eq 0 ]]; then
-        echo -e "  ${_sf_red}✗${_sf_reset} Possible secrets detected!"; ((fail++))
-    else
-        echo -e "  ${_sf_green}✓${_sf_reset} No obvious secrets in root configs"; ((pass++))
-    fi
-
-    echo ""
-    echo -e "  Result: ${_sf_green}$pass passed${_sf_reset}, ${_sf_red}$fail failed${_sf_reset}"
+    local target="."
+    local extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) extra+=("--json"); shift ;;
+            *) target="$1"; shift ;;
+        esac
+    done
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" check "$target" --gate lint "${extra[@]}"
 }
 
 _sf_check() {
-    echo -e "${_sf_bold}${_sf_cyan}🏗️ Quality Gate Check${_sf_reset}\n"
-    _sf_lint "${1:-.}"
+    local target="."
+    local gate="all"
+    local extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --gate|-g)
+                [[ $# -ge 2 ]] || { echo -e "${_sf_red}Missing value for $1${_sf_reset}" >&2; return 1; }
+                gate="$2"; shift 2 ;;
+            --json) extra+=("--json"); shift ;;
+            *) target="$1"; shift ;;
+        esac
+    done
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" check "$target" --gate "$gate" "${extra[@]}"
 }
 
 _sf_health() {
-    echo -e "${_sf_bold}${_sf_cyan}🏭 Factory Health Check${_sf_reset}\n"
-
-    # Count projects (status from factory.yaml)
-    local active=0 paused=0
-    for cat_dir in "$SF_PROJECTS"/*/; do
-        [[ -d "$cat_dir" ]] || continue
-        for d in "$cat_dir"*/; do
-            [[ -d "$d" ]] || continue
-            local name=$(basename "$d")
-            if [[ "$(_sf_yaml_status "$name")" == "active" ]]; then ((active++)); else ((paused++)); fi
-        done
-    done
-    local archived=$(find "$SF_ARCHIVE" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' ')
-    local sandboxed=$(find "$SF_SANDBOX" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
-
-    echo -e "  ${_sf_green}Active:${_sf_reset}    $active"
-    echo -e "  ${_sf_yellow}Paused:${_sf_reset}    $paused"
-    echo -e "  ${_sf_purple}Archived:${_sf_reset}  $archived"
-    echo -e "  ${_sf_cyan}Sandbox:${_sf_reset}   $sandboxed"
-    echo ""
-
-    # Disk usage
-    echo -e "${_sf_bold}Disk Usage:${_sf_reset}"
-    du -sh "$SF_ROOT"/*/ 2>/dev/null | sort -rh | head -10
-    echo ""
-
-    # Chrome profiles
-    echo -e "${_sf_bold}Chrome Profiles:${_sf_reset}"
-    _sf_chrome list
-
-    # Sandbox TTL warnings
-    if [[ -d "$SF_SANDBOX" ]]; then
-        echo -e "\n${_sf_bold}Sandbox TTL Warnings:${_sf_reset}"
-        find "$SF_SANDBOX" -maxdepth 1 -type d -mtime +30 2>/dev/null | while read d; do
-            echo -e "  ${_sf_yellow}⚠ $(basename "$d") — older than 30 days${_sf_reset}"
-        done
+    local rc=0
+    if [[ "${1:-}" == "--json" ]]; then
+        SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" health --fast --json
+        return $?
     fi
 
-    # Knowledge base stats
-    local lessons=$(find "$SF_KB/lessons-learned" -name "*.md" 2>/dev/null | wc -l | tr -d ' ')
-    local patterns=$(find "$SF_KB/patterns" -name "*.md" 2>/dev/null | wc -l | tr -d ' ')
-    echo -e "\n${_sf_bold}Knowledge Base:${_sf_reset}"
-    echo "  Lessons: $lessons | Patterns: $patterns"
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" health --fast || rc=$?
 
-    # Storage guard summary
+    # Storage guard quick summary
     echo -e "\n${_sf_bold}Storage Free Space:${_sf_reset}"
     local storage_vol="${SF_STORAGE_VOLUME:-/Volumes/WD_BLACK}"
-    if [[ -d "$storage_vol" ]]; then
-        df -h / "$storage_vol" 2>/dev/null | awk 'NR==1 || NR==2 || NR==3 {printf "  %-20s %6s avail (%s used)\n", $9, $4, $5}'
-    else
-        df -h / 2>/dev/null | awk 'NR==1 || NR==2 {printf "  %-20s %6s avail (%s used)\n", $9, $4, $5}'
-    fi
+    python3 - "/" "$storage_vol" <<'PY'
+import os, shutil, sys
+for p in sys.argv[1:]:
+    if not os.path.isdir(p):
+        continue
+    u = shutil.disk_usage(p)
+    avail_gb = u.free / (1024 ** 3)
+    pct = (u.used / u.total * 100.0) if u.total else 0.0
+    print(f"  {p:<24s} {avail_gb:6.1f} GiB avail ({pct:.0f}% used)")
+PY
     echo "  Run 'sf storage --detail' for full internal SSD leak audit."
+    return $rc
 }
 
 _sf_storage() {
@@ -726,23 +613,35 @@ _sf_backup() {
 }
 
 _sf_scan() {
-    echo -e "${_sf_cyan}Scanning factory...${_sf_reset}"
-    bash "$SF_ROOT/scripts/scan-factory.sh" all
+    bash "$SF_ROOT/scripts/scan-factory.sh" "${1:-all}"
 }
 
 _sf_assess() {
-    local project="$1"
+    local project="${1:-}"
     if [[ -z "$project" ]]; then
         echo -e "${_sf_red}Usage: sf assess <project>${_sf_reset}"
         return 1
     fi
-    echo -e "${_sf_cyan}Assessment template: $SF_STANDARDS/assessment-template.md${_sf_reset}"
+    local tpl="$SF_STANDARDS/assessment-template.md"
+    if [[ ! -f "$tpl" ]]; then
+        echo -e "${_sf_red}Assessment template not found: $tpl${_sf_reset}"
+        return 1
+    fi
+    echo -e "${_sf_cyan}Assessment template: $tpl${_sf_reset}"
     echo -e "${_sf_yellow}Copy and customize for: $project${_sf_reset}"
     local date=$(date +"%Y-%m-%d")
-    local target="$SF_ROOT/assessments/${date}_${project}_assessment-v1.md"
+    local safe_project="${project//\//_}"
+    local target="$SF_ROOT/assessments/${date}_${safe_project}_assessment-v1.md"
     mkdir -p "$SF_ROOT/assessments"
     if [[ ! -f "$target" ]]; then
-        sed "s/\[PROJECT_NAME\]/$project/g; s/\[YYYY-MM-DD\]/$date/g" "$SF_STANDARDS/assessment-template.md" > "$target"
+        python3 - "$tpl" "$target" "$project" "$date" <<'PY'
+import sys
+from pathlib import Path
+src, dst, proj, dt = sys.argv[1:]
+text = Path(src).read_text(encoding="utf-8")
+text = text.replace("[PROJECT_NAME]", proj).replace("[YYYY-MM-DD]", dt)
+Path(dst).write_text(text, encoding="utf-8")
+PY
         echo -e "${_sf_green}✅ Created: $target${_sf_reset}"
     else
         echo -e "${_sf_yellow}Already exists: $target${_sf_reset}"
@@ -752,17 +651,72 @@ _sf_assess() {
 # ── Dashboard ──────────────────────────────────────────────
 
 _sf_dashboard() {
-    echo -e "${_sf_cyan}Opening dashboard...${_sf_reset}"
-    if [[ -f "$SF_DASHBOARD/index.html" ]]; then
-        open "$SF_DASHBOARD/index.html"
+    local host="${SF_DASHBOARD_BIND:-127.0.0.1}"
+    local port="${SF_DASHBOARD_PORT:-}"
+    if [[ -z "$port" && -f "$SF_ROOT/factory.yaml" ]]; then
+        port="$(python3 - "$SF_ROOT/factory.yaml" <<'PY'
+import re, sys
+in_dash = False
+for line in open(sys.argv[1], errors="ignore"):
+    if line.startswith("dashboard:"):
+        in_dash = True; continue
+    if in_dash and line.strip() and not line.startswith(" ") and not line.startswith("#"):
+        break
+    if in_dash:
+        m = re.match(r"^\s+port:\s*(\d+)", line)
+        if m:
+            print(m.group(1)); break
+PY
+)"
+    fi
+    port="${port:-3456}"
+    local url="http://${host}:${port}"
+
+    if [[ ! -f "$SF_DASHBOARD/server.py" ]]; then
+        echo -e "${_sf_red}Dashboard server not found: $SF_DASHBOARD/server.py${_sf_reset}"
+        return 1
+    fi
+
+    # Start dashboard server in background if port is not listening yet
+    if ! python3 -c "import socket,sys; s=socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=0.5); s.close()" "$host" "$port" 2>/dev/null; then
+        local storage_vol="${SF_STORAGE_VOLUME:-/Volumes/WD_BLACK}"
+        local log_dir="${SF_DASHBOARD_LOG_DIR:-${storage_vol}/System/Logs}"
+        if [[ ! -d "$log_dir" ]]; then
+            if [[ -d "${storage_vol}/System" ]]; then
+                mkdir -p "$log_dir"
+            else
+                echo -e "${_sf_red}Storage volume not mounted (${storage_vol}/System); refusing to write dashboard logs onto internal SSD.${_sf_reset}" >&2
+                return 1
+            fi
+        fi
+        local log_file="${log_dir}/sf-dashboard.log"
+        echo -e "${_sf_cyan}Starting dashboard server on ${url} (log: ${log_file})...${_sf_reset}"
+        nohup env SF_ROOT="$SF_ROOT" SF_DASHBOARD_PORT="$port" python3 "$SF_DASHBOARD/server.py" > "$log_file" 2>&1 &
+        python3 - "$host" "$port" <<'PY' 2>/dev/null || true
+import socket, sys, time
+h, p = sys.argv[1], int(sys.argv[2])
+deadline = time.monotonic() + 3.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection((h, p), timeout=0.2):
+            break
+    except OSError:
+        time.sleep(0.1)
+PY
+    fi
+
+    echo -e "${_sf_green}Opening ${url}${_sf_reset}"
+    if command -v open &>/dev/null; then
+        open "$url"
+    elif command -v xdg-open &>/dev/null; then
+        xdg-open "$url"
     else
-        echo -e "${_sf_yellow}Dashboard not built yet. Run: sf scan${_sf_reset}"
+        echo "Open in browser: $url"
     fi
 }
 
 _sf_metrics() {
-    echo -e "${_sf_bold}${_sf_cyan}📊 Factory Metrics${_sf_reset}\n"
-    _sf_health
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" metrics "$@"
 }
 
 # ── Knowledge ──────────────────────────────────────────────
@@ -781,7 +735,7 @@ _sf_learn() {
     fi
 
     echo -e "${_sf_cyan}Searching knowledge base for: $keyword${_sf_reset}\n"
-    grep -rl -i "$keyword" "$SF_KB/" 2>/dev/null | while read f; do
+    grep -rl -i "$keyword" "$SF_KB/" 2>/dev/null | while IFS= read -r f; do
         echo -e "  ${_sf_green}●${_sf_reset} $f"
         grep -i "$keyword" "$f" | head -3 | sed 's/^/    /'
         echo ""
@@ -836,20 +790,20 @@ _sf_cleanup() {
     case "$target" in
         --node-modules)
             echo -e "${_sf_yellow}Finding node_modules in archived/sandbox projects...${_sf_reset}"
-            find "$SF_ARCHIVE" "$SF_SANDBOX" -name "node_modules" -type d 2>/dev/null | while read d; do
+            find "$SF_ARCHIVE" "$SF_SANDBOX" -type d -name "node_modules" -prune -print 2>/dev/null | while IFS= read -r d; do
                 local size=$(du -sh "$d" 2>/dev/null | cut -f1)
                 echo "  $d ($size)"
             done
             echo -e "\n${_sf_yellow}Delete all? (y/n)${_sf_reset}"
             read -r answer
             if [[ "$answer" == "y" ]]; then
-                find "$SF_ARCHIVE" "$SF_SANDBOX" -name "node_modules" -type d -exec rm -rf {} + 2>/dev/null
+                find "$SF_ARCHIVE" "$SF_SANDBOX" -type d -name "node_modules" -prune -exec rm -rf {} + 2>/dev/null
                 echo -e "${_sf_green}✅ Cleaned up${_sf_reset}"
             fi
             ;;
         --sandbox)
             echo -e "${_sf_yellow}Sandbox items older than 30 days:${_sf_reset}"
-            find "$SF_SANDBOX" -maxdepth 1 -type d -mtime +30 2>/dev/null | while read d; do
+            find "$SF_SANDBOX" -mindepth 1 -maxdepth 1 -type d -mtime +30 2>/dev/null | while IFS= read -r d; do
                 echo "  $(basename "$d")"
             done
             ;;
@@ -876,15 +830,17 @@ _sf_tree() {
 
 # ── Tab Completion ─────────────────────────────────────────
 _sf_completions() {
-    local cmds="new list ls status st activate pause deactivate archive find chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help"
+    local cmds="new list ls status st activate pause deactivate archive find templates chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help"
     COMPREPLY=($(compgen -W "$cmds" -- "${COMP_WORDS[1]}"))
 }
 
 if [[ -n "$ZSH_VERSION" ]]; then
     # zsh completion
-    compctl -k "(new list ls status st activate pause deactivate archive find chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help)" sf
+    compctl -k "(new list ls status st activate pause deactivate archive find templates chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help)" sf
 elif [[ -n "$BASH_VERSION" ]]; then
     complete -F _sf_completions sf
 fi
 
-echo -e "${_sf_green}🏭 Software Factory CLI loaded. Type 'sf help' for commands.${_sf_reset}"
+if [[ "${SF_CLI_QUIET:-0}" != "1" ]]; then
+    echo -e "${_sf_green}🏭 Software Factory CLI loaded. Type 'sf help' for commands.${_sf_reset}"
+fi

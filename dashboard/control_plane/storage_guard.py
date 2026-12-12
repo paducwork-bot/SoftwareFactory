@@ -159,10 +159,13 @@ class StorageGuard:
         self._disk_usage = disk_usage_fn or shutil.disk_usage
         self._access = access_fn or os.access
         self._lock = threading.Lock()
+        self._diskinfo_probe_lock = threading.Lock()
         self._cached_dev: int | None = None
         self._cached_diskinfo: dict[str, Any] | None = None
         self._cached_diskinfo_ts: float = 0.0
         self._diskinfo_ttl_seconds: float = 60.0
+        self._sentinel_mtime_ns: int = -1
+        self._sentinel_uuid_cache: str = ""
         self._use_identity_cache: bool = (
             diskutil_probe is None
             and ismount_fn is None
@@ -171,7 +174,7 @@ class StorageGuard:
             and access_fn is None
         )
         self._identity_cache: dict[tuple[str, bool], tuple[float, VolumeIdentity]] = {}
-        self._identity_ttl_seconds: float = 3.0
+        self._identity_ttl_seconds: float = 15.0
 
     def _get_diskinfo(self, vol_dev: int) -> dict[str, Any]:
         now = time.monotonic()
@@ -182,31 +185,53 @@ class StorageGuard:
                 and (not self._use_identity_cache or (now - self._cached_diskinfo_ts) < self._diskinfo_ttl_seconds)
             ):
                 return self._cached_diskinfo
-        info = self._diskutil_probe(self.config.volume_root)
-        with self._lock:
-            self._cached_dev = vol_dev
-            self._cached_diskinfo = info
-            self._cached_diskinfo_ts = now
-        return info
+        # Single-flight lock prevents thundering herd of concurrent `diskutil info` subprocesses
+        with self._diskinfo_probe_lock:
+            now2 = time.monotonic()
+            with self._lock:
+                if (
+                    self._cached_dev == vol_dev
+                    and self._cached_diskinfo is not None
+                    and (not self._use_identity_cache or (now2 - self._cached_diskinfo_ts) < self._diskinfo_ttl_seconds)
+                ):
+                    return self._cached_diskinfo
+            info = self._diskutil_probe(self.config.volume_root)
+            with self._lock:
+                self._cached_dev = vol_dev
+                self._cached_diskinfo = info
+                self._cached_diskinfo_ts = time.monotonic()
+            return info
 
     def invalidate_cache(self) -> None:
         with self._lock:
             self._cached_dev = None
             self._cached_diskinfo = None
             self._cached_diskinfo_ts = 0.0
+            self._sentinel_mtime_ns = -1
+            self._sentinel_uuid_cache = ""
             self._identity_cache.clear()
 
     def _read_sentinel_uuid(self) -> str:
         sentinel = self.config.sentinel_path
-        if sentinel.is_file():
-            try:
-                data = json.loads(sentinel.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return str(data.get("volume_uuid") or "").strip()
-            except (OSError, json.JSONDecodeError) as exc:
-                raise VolumeIdentityError(
-                    f"Corrupted volume identity sentinel at {sentinel}: {exc}"
-                ) from exc
+        try:
+            st = sentinel.stat()
+        except OSError:
+            return ""
+        with self._lock:
+            if self._sentinel_mtime_ns == st.st_mtime_ns and self._sentinel_uuid_cache:
+                return self._sentinel_uuid_cache
+        try:
+            data = json.loads(sentinel.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                uid = str(data.get("volume_uuid") or "").strip()
+                with self._lock:
+                    self._sentinel_mtime_ns = st.st_mtime_ns
+                    self._sentinel_uuid_cache = uid
+                return uid
+        except (OSError, json.JSONDecodeError) as exc:
+            raise VolumeIdentityError(
+                f"Corrupted volume identity sentinel at {sentinel}: {exc}"
+            ) from exc
         return ""
 
     def assert_volume_identity(
@@ -274,8 +299,17 @@ class StorageGuard:
         check_target = Path(target_path) if target_path is not None else (vol / "System")
         vol_resolved = vol.resolve()
 
-        # Resolve the nearest existing ancestor to detect symlinks escaping WD_BLACK
-        ancestor = _nearest_existing_ancestor(check_target)
+        # Always validate full target path containment via strict=False (blocks non-existent '..' and dangling symlinks)
+        target_resolved = check_target.resolve(strict=False)
+        try:
+            target_resolved.relative_to(vol_resolved)
+        except ValueError as exc:
+            raise VolumeIdentityError(
+                f"Target path {check_target} resolves to {target_resolved} outside {vol_resolved}."
+            ) from exc
+
+        # Resolve the nearest existing ancestor to detect symlinks escaping WD_BLACK & verify st_dev/writability
+        ancestor = _nearest_existing_ancestor(target_resolved)
         ancestor_resolved = ancestor.resolve()
         try:
             ancestor_resolved.relative_to(vol_resolved)
@@ -283,16 +317,6 @@ class StorageGuard:
             raise VolumeIdentityError(
                 f"Target path {check_target} (resolved ancestor: {ancestor_resolved}) escapes {vol_resolved}."
             ) from exc
-
-        # Also check full resolved target path if it exists or via logical resolution
-        if check_target.exists() or check_target.is_symlink():
-            target_resolved = check_target.resolve()
-            try:
-                target_resolved.relative_to(vol_resolved)
-            except ValueError as exc:
-                raise VolumeIdentityError(
-                    f"Target path {check_target} resolves to {target_resolved} outside {vol_resolved}."
-                ) from exc
 
         try:
             anc_st = self._stat(ancestor_resolved)
@@ -323,8 +347,8 @@ class StorageGuard:
         )
         if self._use_identity_cache:
             with self._lock:
-                if len(self._identity_cache) > 64:
-                    self._identity_cache.clear()
+                if len(self._identity_cache) >= 512:
+                    self._identity_cache.pop(next(iter(self._identity_cache)), None)
                 self._identity_cache[cache_key] = (time.monotonic(), ident)
         return ident
 

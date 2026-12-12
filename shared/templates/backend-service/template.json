@@ -1,0 +1,9 @@
+{
+  "id": "backend-service",
+  "name": "Backend Service (Node.js + Hono + Docker)",
+  "tier": "phase-2",
+  "runtime": "backend",
+  "description": "Stateful APIs, WebSockets, heavy CPU/native workloads, Chromium workers, and Docker services",
+  "tech": ["nodejs", "hono", "typescript", "docker", "vitest"],
+  "patterns": ["auth-flow", "deploy-pipeline"]
+}

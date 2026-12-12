@@ -555,6 +555,152 @@ class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
             with mock.patch.object(cli_adapters, "CONFIG_PATH", cfg_file):
                 self.assertEqual(cli_adapters.resolve_effective_timeout("codex_local", default_seconds=420), 1200)
 
+    def test_10_permission_denied_parsing_progress_and_chat_formatting(self) -> None:
+        blocked_cmd = "launchctl kickstart -k gui/501/com.feedcontrolbot.rub-web"
+        stream_stdout = "\n".join([
+            json.dumps({
+                "event": "init",
+                "conversation_id": "7b01795b-91eb-4c7a-8839-e4e05345ac2e",
+                "init": {"model": "gemini-4-neon-high"},
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "7b01795b-91eb-4c7a-8839-e4e05345ac2e",
+                    "step_index": 105,
+                    "state": "ERROR",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {
+                        "name": "run_command",
+                        "parameters": {"CommandLine": blocked_cmd},
+                        "error": {
+                            "type": "TOOL_ERROR",
+                            "message": (
+                                f'permission check failed for unsandboxed "{blocked_cmd}": '
+                                f"user denied permission to run command:\n{blocked_cmd}"
+                            ),
+                        },
+                    },
+                },
+            }),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "7b01795b-91eb-4c7a-8839-e4e05345ac2e",
+                    "status": "SUCCESS",
+                    "response": "",
+                    "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                },
+            }),
+        ])
+        full_stderr = (
+            'jetski: no output produced — a tool required the "command" permission that headless mode '
+            "cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in "
+            "settings.json (e.g. command(<target>)). Alternatively, re-run with "
+            "--dangerously-skip-permissions to auto-approve all tools."
+        )
+
+        # 1) Full stream-json + stderr parsing preserves full error and structured permission_denied payload
+        parsed = cli_adapters.parse_cli_output("agy_local", stream_stdout, full_stderr)
+        self.assertEqual(parsed["reply"], "")
+        self.assertIn("--dangerously-skip-permissions", parsed.get("error", ""))
+        perm = parsed.get("permission_denied") or {}
+        self.assertEqual(perm.get("permissions"), ["command"])
+        self.assertEqual(perm.get("display_names"), ["Bash"])
+        self.assertEqual(perm.get("settings_hint"), "command(launchctl kickstart)")
+        self.assertEqual(len(perm.get("blocked_tools") or []), 1)
+        self.assertEqual(perm["blocked_tools"][0]["command"], blocked_cmd)
+
+        # 2) Even if stderr is empty, denied_actions + empty response still flags permission_denied & error
+        parsed_no_stderr = cli_adapters.parse_cli_output("agy_local", stream_stdout, "")
+        self.assertTrue(parsed_no_stderr.get("error"))
+        self.assertEqual((parsed_no_stderr.get("permission_denied") or {}).get("permissions"), ["command"])
+
+        # 3) Live progress event marks permission-blocked tool step as error (not still running)
+        prog = cli_adapters._extract_progress_event("agy_local", stream_stdout.splitlines()[1])
+        assert prog is not None
+        self.assertIn("Bị chặn quyền chạy lệnh", prog["stage"])
+        self.assertFalse(prog["step"])
+        self.assertEqual(prog["tool_event"]["state"], "error")
+
+        # 4) Server formats a clear Vietnamese permission-denied reply (never misleading "Không thể nhận phản hồi")
+        failed_run = {
+            "ok": False,
+            "exit_code": 1,
+            "timed_out": False,
+            "cancelled": False,
+            "model": "gemini-4-neon-high",
+            "session_id": "7b01795b-91eb-4c7a-8839-e4e05345ac2e",
+            "error": parsed["error"],
+            "raw_stdout": stream_stdout,
+            "raw_stderr": full_stderr,
+            "permission_denied": perm,
+        }
+        formatted = dashboard_server._format_permission_denied_reply(
+            "agy_local",
+            failed_run,
+            execution_mode="auto",
+            used_model="gemini-4-neon-high",
+            retry_prompt="deploy đi",
+        )
+        assert formatted is not None
+        reply_md, meta = formatted
+        self.assertIn("Không có quyền thực thi lệnh", reply_md)
+        self.assertIn(blocked_cmd, reply_md)
+        self.assertIn("Turbo", reply_md)
+        self.assertIn("command(launchctl kickstart)", reply_md)
+        self.assertNotIn("Không thể nhận phản hồi", reply_md)
+        self.assertNotIn("Kiểm tra kết nối / đăng nhập CLI", reply_md)
+        self.assertEqual(meta["error_kind"], "permission_denied")
+        self.assertEqual(meta["denied_commands"], [blocked_cmd])
+        self.assertEqual(meta["retry_prompt"], "deploy đi")
+
+        # 5) End-to-end _make_chat_qa_responder preserves native_session_id and passes permission metadata
+        responder = dashboard_server._make_chat_qa_responder()
+        with mock.patch.object(cli_adapters, "execute_prompt", return_value=failed_run):
+            resp = responder({
+                "adapter_id": "agy_local",
+                "project": {"slug": "feedcontrolbot", "canonical_path": str(SF_ROOT)},
+                "content": "deploy đi",
+                "context_mode": "native_resume",
+                "native_session_id": "7b01795b-91eb-4c7a-8839-e4e05345ac2e",
+                "model": "gemini-4-neon-high",
+                "execution_mode": "auto",
+            })
+        self.assertIn("Không có quyền thực thi lệnh", resp["reply"])
+        self.assertEqual(resp["native_session_id"], "7b01795b-91eb-4c7a-8839-e4e05345ac2e")
+        self.assertEqual((resp.get("metadata") or {}).get("error_kind"), "permission_denied")
+
+        # 6) Non-permission failures (auth 401/403, timeout, model error) MUST NOT be misclassified
+        for non_perm_run in (
+            {"ok": False, "error": "HTTP 403 Forbidden: invalid API key", "raw_stderr": "403 unauthorized"},
+            {"ok": False, "timed_out": True, "error": "CLI timed out after 300s", "raw_stderr": "auto-denied"},
+            {"ok": False, "error": "The 'cx/gpt-6.1-sol' model is not supported", "raw_stderr": "authentication required"},
+        ):
+            self.assertIsNone(cli_adapters.extract_permission_denial_info(non_perm_run))
+
+    def test_11_codex_default_model_and_jsonl_error_parsing(self) -> None:
+        # 1) Builtin codex_local spec defaults to gpt-6.3-astra
+        spec = cli_adapters.get_adapter_spec("codex_local")
+        assert spec is not None
+        self.assertEqual(spec["default_model"], "gpt-6.3-astra")
+        self.assertEqual(spec["suggested_models"][0], "gpt-6.3-astra")
+
+        # 2) Codex JSONL `error` / `turn.failed` events populate parsed["error"] instead of being masked by MCP stderr warnings
+        stdout_err = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t_err_1"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "error", "message": "The 'cx/gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."}),
+            json.dumps({"type": "turn.failed", "error": {"message": "The 'cx/gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."}}),
+        ])
+        stderr_warn = '2026-12-12T10:29:54Z WARN codex_mcp_startup: MCP server unavailable server_name="supabase" reason="authentication required"\n'
+        parsed = cli_adapters.parse_cli_output("codex_local", stdout_err, stderr_warn)
+        self.assertEqual(
+            parsed["error"],
+            "The 'cx/gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

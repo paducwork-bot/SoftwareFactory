@@ -1,0 +1,9 @@
+{
+  "id": "browser-extension",
+  "name": "Browser Extension (WXT + React + TS)",
+  "tier": "phase-1",
+  "runtime": "extension",
+  "description": "Cross-browser MV3 extensions (Chrome, Edge, Firefox, Safari) with popup, content & background scripts",
+  "tech": ["browser-extension", "wxt", "react", "typescript", "vitest"],
+  "patterns": ["auth-flow", "chrome-automation"]
+}

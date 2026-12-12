@@ -46,16 +46,48 @@ async def _do_start(payload: dict[str, Any]) -> dict[str, Any]:
     await client.connect()
     try:
         sent = await client.send_code(phone)
+        # CRITICAL: Pyrogram's client.disconnect() closes SQLite WITHOUT calling storage.save() (conn.commit()).
+        # When send_code() triggers PhoneMigrate (e.g. DC2 -> DC5 for +84), omitting storage.save() rolls back
+        # the migrated dc_id & auth_key, causing sign_in() in the verify subprocess to ALWAYS fail with PhoneCodeExpired!
+        await client.storage.save()
+        dc_id = None
+        try:
+            dc_id = await client.storage.dc_id()
+        except Exception:
+            pass
         return {
             "ok": True,
             "phone_code_hash": sent.phone_code_hash,
             "code_type": str(getattr(sent.type, "name", sent.type) or "APP"),
+            "dc_id": dc_id,
         }
     finally:
         try:
             await client.disconnect()
         except Exception:
             pass
+
+
+async def _connect_existing_auth_session(client, api_id: int) -> None:
+    """Connect Pyrogram using the saved dc_id + auth_key from `_do_start` WITHOUT calling
+    `client.load_session()` — because Pyrogram's `load_session()` treats `user_id is None`
+    as an empty session and wipes `dc_id` back to 2 with a brand-new auth_key, causing
+    `auth.SignIn` to always fail with `PhoneCodeExpired`."""
+    from pyrogram.session import Session  # type: ignore
+
+    await client.storage.open()
+    dc_id = await client.storage.dc_id()
+    auth_key = await client.storage.auth_key()
+    test_mode = await client.storage.test_mode()
+    if dc_id is None or not auth_key:
+        raise RuntimeError(
+            "Phiên đăng nhập tạm thiếu dc_id/auth_key. Vui lòng bấm '🔄 Gửi lại mã OTP'."
+        )
+    if not await client.storage.api_id():
+        await client.storage.api_id(api_id)
+    client.session = Session(client, int(dc_id), auth_key, bool(test_mode))
+    await client.session.start()
+    client.is_connected = True
 
 
 async def _do_verify(payload: dict[str, Any]) -> dict[str, Any]:
@@ -71,7 +103,7 @@ async def _do_verify(payload: dict[str, Any]) -> dict[str, Any]:
     workdir = str(payload["workdir"])
 
     client = Client(name="auth_flow", api_id=api_id, api_hash=api_hash, workdir=workdir, no_updates=True)
-    await client.connect()
+    await _connect_existing_auth_session(client, api_id)
     try:
         already_needs_pw = bool(payload.get("password_step_only"))
         if not already_needs_pw:
@@ -84,25 +116,41 @@ async def _do_verify(payload: dict[str, Any]) -> dict[str, Any]:
                         hint = await client.get_password_hint() or ""
                     except Exception:
                         pass
+                    try:
+                        await client.storage.save()
+                    except Exception:
+                        pass
                     return {
                         "ok": False,
                         "needs_2fa": True,
                         "hint": hint,
                         "error": "Tài khoản bật xác thực 2 bước (2FA Cloud Password). Hãy nhập mật khẩu 2FA rồi bấm Xác nhận lại.",
                     }
-                await client.check_password(password)
+                try:
+                    await client.check_password(password)
+                except PasswordHashInvalid:
+                    return {
+                        "ok": False,
+                        "needs_2fa": True,
+                        "error": "Mật khẩu 2FA không đúng, vui lòng thử lại.",
+                    }
             except PhoneCodeInvalid:
                 return {"ok": False, "error": "Mã OTP không đúng. Vui lòng kiểm tra lại tin nhắn từ Telegram."}
             except PhoneCodeExpired:
-                return {"ok": False, "error": "Mã OTP đã hết hạn. Vui lòng bấm Gửi OTP lại."}
+                return {
+                    "ok": False,
+                    "code_expired": True,
+                    "error": "Mã OTP đã hết hạn. Vui lòng bấm 'Gửi lại mã OTP' để nhận mã mới.",
+                }
         else:
             if not password:
                 return {"ok": False, "needs_2fa": True, "error": "Vui lòng nhập mật khẩu 2FA."}
             try:
                 await client.check_password(password)
             except PasswordHashInvalid:
-                return {"ok": False, "needs_2fa": True, "error": "Mật khẩu 2FA không đúng."}
+                return {"ok": False, "needs_2fa": True, "error": "Mật khẩu 2FA không đúng, vui lòng thử lại."}
 
+        await client.storage.save()
         me = await client.get_me()
         session_string = await client.export_session_string()
         return {
@@ -124,6 +172,7 @@ async def _do_verify(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
+    os.umask(0o077)
     if len(sys.argv) < 2 or sys.argv[1] not in ("start", "verify"):
         print(json.dumps({"ok": False, "error": "Usage: telegram_auth_helper.py <start|verify>"}))
         sys.exit(1)

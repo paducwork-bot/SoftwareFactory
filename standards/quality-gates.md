@@ -3,7 +3,7 @@
 ## Overview
 
 Mỗi project phải qua các quality gates trước khi chuyển phase.
-Dùng `sf check` để kiểm tra tự động.
+Dùng `sf check <project> [--gate G0|G1|G2|G3|G4|all]` để kiểm tra tự động (engine thống nhất tại `scripts/factory_health.py`).
 
 ## G0: Project Init
 
@@ -18,7 +18,7 @@ Dùng `sf check` để kiểm tra tự động.
 | 5 | Có `README.md` ở root | ✅ |
 | 6 | Tên project theo naming convention | ✅ |
 | 7 | Đã đăng ký trong `factory.yaml` | ✅ |
-| 8 | Shared chrome profile linked (nếu cần) | ✅ |
+| 8 | Chrome profile tuân thủ `standards/chrome-profile-standard.md` (dùng `shared` hoặc tạo tập trung qua `sf chrome create`, không để trong project) | ✅ |
 | 9 | Có `project-os/verification/README.md` và `feature-index.json` hợp lệ | ✅ |
 
 ## G1: Development Ready
@@ -76,11 +76,11 @@ Dùng `sf check` để kiểm tra tự động.
 
 ## Full Assessment
 
-**Khi nào:** Dự án chuyển sang `active/`, hoặc quarterly review.
+**Khi nào:** Dự án chuyển sang `status: active` trong `factory.yaml`, hoặc quarterly review.
 
 Dùng template chuẩn tại `standards/assessment-template.md`.
 
-Thang điểm tối thiểu để vào `active/`:
+Thang điểm tối thiểu để bật `status: active`:
 - Trung bình ≥ 6.0/10
 - Không có issue 🔴 nào chưa có plan xử lý
 - Security ≥ 6.0/10

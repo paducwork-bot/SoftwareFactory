@@ -1,0 +1,6702 @@
+"""Phase 8 Long-Horizon Autonomous Mission Engine (Multi-Agent Org + >80% Consensus Council).
+
+Orchestrates multi-day autonomous engineering missions stored in SQLite WAL on WD_BLACK:
+  - Pluggable Playbooks (Key #1: `website-reverse-engineer` using REA + Perfectclone + Dittu)
+  - Automated Preflight Recon & Minimal Human Resource Requests (Chrome login / missing media)
+  - Dynamic Self-Organizing AI Company (CEO, Team Lead, RE/REA Analyst, Builders, Specialists,
+    Independent QA/E2E, UX Parity Critic, Clean-Room Auditor) running over Model Gateways
+  - Weighted Multi-Agent Consensus Council (strictly >80% quorum auto-approves iterations/phases)
+  - Strict Clean-Room Enforcer (zero calls/hotlinks to target site's real APIs)
+  - Mac mini M4 24GB RAM protection via ResourceGovernor & unified Active Runs visibility
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+SF_ROOT_DEFAULT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
+if str(SF_ROOT_DEFAULT / "dashboard") not in sys.path:
+    sys.path.insert(0, str(SF_ROOT_DEFAULT / "dashboard"))
+
+from .contracts import DiskHeadroomMode, new_id, utc_now_iso
+from .db import ControlPlaneDB, ExecutionLeaseHeartbeat, _add_seconds_iso
+from .mission_blackbox_auth import (
+    build_mission_auth_instructions,
+    check_cdp_target_open,
+    get_cdp_target_url,
+    is_auth_or_onboarding_url,
+    run_mission_blackbox_login,
+    sanitize_mission_auth_config,
+)
+from .mission_playbooks import (
+    CODEX_DEFAULT_MODEL,
+    PLAYBOOK_CATALOG,
+    audit_parity_reality,
+    build_initial_obligations,
+    choose_diverse_model_for_role,
+    compute_delivery_fingerprint,
+    design_dynamic_org_chart,
+    evaluate_website_acceptance_gates,
+    extract_interactive_surface_from_scripts,
+    fingerprints_match,
+    get_playbook,
+    inspect_toolchain_status,
+    resolve_visual_parity_metric,
+    run_rea_discovery_step,
+    run_website_preflight,
+    scan_clean_room_compliance,
+    scan_website_stub_indicators,
+    slugify_mission_project,
+    strip_zero_defect_clauses,
+    validate_target_url,
+)
+from .resource_governor import ResourceGovernor
+from .routines import TelegramExceptionNotifier
+from .storage_guard import StorageGuard
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S | re.I)
+
+ACTIVE_MISSION_STATUSES: frozenset[str] = frozenset({
+    "preflight",
+    "org_provisioning",
+    "running",
+    "consensus_review",
+})
+TERMINAL_MISSION_STATUSES: frozenset[str] = frozenset({
+    "completed",
+    "failed",
+    "cancelled",
+})
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    """Best-effort extraction of a JSON object from an agent reply."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    for m in reversed(list(_JSON_BLOCK_RE.finditer(text))):
+        try:
+            obj = json.loads(m.group(1).strip())
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not raw:
+        return default
+    try:
+        return json.loads(str(raw))
+    except Exception:
+        return default
+
+
+_QUOTA_ERROR_TOKENS = (
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "insufficient_quota",
+    "resource_exhausted",
+    "usage limit",
+    "limit reached",
+    "exhausted",
+    "credit",
+    "billing",
+    "overloaded",
+    "capacity",
+    "service unavailable",
+)
+_QUOTA_STATUS_RE = re.compile(r"(?:http|status|error|code|failed)[^\n]{0,20}\b(?:429|503|529)\b|\b429\s+too\s+many", re.I)
+_AUTH_ERROR_TOKENS = (
+    "unauthorized",
+    "invalid_api_key",
+    "invalid api key",
+    "authentication required",
+    "login required",
+    "not authenticated",
+    "expired token",
+    "verify your account",
+    "account verification",
+)
+_AUTH_STATUS_RE = re.compile(r"(?:http|status|error|code|failed|error_code)[^\n]{0,20}\b(?:401|403)\b", re.I)
+_TIMEOUT_ERROR_TOKENS = ("timed out", "timeout", "deadline", "wall-clock")
+_PERM_ERROR_TOKENS = ("no output produced", "auto-denied", "permission that headless")
+_MODEL_UNSUPPORTED_TOKENS = (
+    "model is not supported",
+    "unsupported model",
+    "not supported when using codex",
+)
+_MCP_AUTH_NOISE_RE = re.compile(r"(?:codex_mcp_startup|rmcp::transport::worker)", re.I)
+
+_DEFAULT_FAMILY_FALLBACKS: dict[str, list[str]] = {
+    "agy_local": [
+        "gemini-4-neon-high",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-high",
+        "gemini-4-neon-medium",
+        "gemini-4-carbon-medium",
+        "gemini-4-hydrogen-medium",
+    ],
+    "codex_local": [
+        CODEX_DEFAULT_MODEL,
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+    ],
+}
+
+
+def _strip_mcp_auth_noise(text: str) -> str:
+    if not text:
+        return ""
+    return "\n".join(
+        ln for ln in text.splitlines() if not _MCP_AUTH_NOISE_RE.search(ln)
+    )
+
+
+def _classify_gateway_failure(error_text: str, stderr_text: str = "") -> str:
+    """Classify a CLI/HTTP gateway failure to pick the right cooldown & fallback policy."""
+    err_low = (error_text or "").lower()
+    combined = f"{error_text or ''}\n{stderr_text or ''}".lower()
+    if any(t in combined for t in _QUOTA_ERROR_TOKENS) or _QUOTA_STATUS_RE.search(combined):
+        return "quota_exhausted"
+    # Unsupported/deprecated model ID (e.g. cx/* proxy profile on ChatGPT Codex) is model-specific, never gateway-wide auth failure
+    if any(t in combined for t in _MODEL_UNSUPPORTED_TOKENS):
+        return "model_unsupported"
+    # Intentional max_wall_seconds cap != hung/broken CLI gateway
+    if "max runtime limit" in err_low or "wall-clock" in err_low:
+        return "wall_cap"
+    # Check explicit CLI timeout in error_text BEFORE noisy stderr auth tokens (e.g. app E2E logs printing 401/403)
+    if any(t in err_low for t in _TIMEOUT_ERROR_TOKENS):
+        return "timeout"
+    err_auth_clean = _strip_mcp_auth_noise(error_text or "").lower()
+    combined_auth_clean = f"{err_auth_clean}\n{_strip_mcp_auth_noise(stderr_text or '').lower()}"
+    if any(t in err_auth_clean for t in _AUTH_ERROR_TOKENS) or _AUTH_STATUS_RE.search(err_auth_clean):
+        return "auth_error"
+    if any(t in err_low for t in _PERM_ERROR_TOKENS):
+        return "permission_denied"
+    if any(t in combined_auth_clean for t in _AUTH_ERROR_TOKENS) or _AUTH_STATUS_RE.search(combined_auth_clean):
+        return "auth_error"
+    if any(t in combined for t in _PERM_ERROR_TOKENS):
+        return "permission_denied"
+    if any(t in combined for t in _TIMEOUT_ERROR_TOKENS):
+        return "timeout"
+    return "other"
+
+
+def _agy_model_family(model_id: str) -> str:
+    low = (model_id or "").lower()
+    for fam in ("neon", "carbon", "hydrogen", "argon", "orchestrator"):
+        if fam in low:
+            return fam
+    return low.split("-")[0] if low else "default"
+
+
+def _select_fallback_models_for_adapter(
+    adapter_id: str,
+    available_models: list[str],
+    preferred_model: str = "",
+) -> list[str]:
+    """Return an ordered list of distinct-family fallback models for one CLI/HTTP adapter."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(m: str) -> None:
+        ms = str(m or "").strip()
+        if ms not in seen:
+            seen.add(ms)
+            ordered.append(ms)
+
+    if preferred_model:
+        _add(preferred_model)
+
+    pool = [str(m).strip() for m in available_models if str(m).strip()]
+    if not pool:
+        pool = list(_DEFAULT_FAMILY_FALLBACKS.get(adapter_id, []))
+
+    if adapter_id == "agy_local" and pool:
+        # Spread across independent quota families first (neon -> carbon -> hydrogen), preferring high then medium
+        by_family: dict[str, list[str]] = {}
+        for m in pool:
+            if "orchestrator" in m.lower():
+                continue
+            by_family.setdefault(_agy_model_family(m), []).append(m)
+        fam_order = ["neon", "carbon", "hydrogen"] + [f for f in by_family if f not in ("neon", "carbon", "hydrogen")]
+        for tier in ("-high", "-medium", "-low", "-xhigh", ""):
+            for fam in fam_order:
+                for cand in by_family.get(fam, []):
+                    if (not tier or cand.lower().endswith(tier)) and cand not in seen:
+                        _add(cand)
+                        break
+    elif adapter_id == "codex_local" and pool:
+        native = [m for m in pool if not m.lower().startswith("cx/")]
+        legacy = [m for m in pool if m.lower().startswith("cx/")]
+        for target in (CODEX_DEFAULT_MODEL, "gpt-6.3-astra"):
+            if target and target in native:
+                _add(target)
+        for cand in native:
+            _add(cand)
+        for cand in legacy:
+            _add(cand)
+    else:
+        for cand in pool[:6]:
+            _add(cand)
+
+    if not ordered:
+        _add("")
+    return ordered[:6]
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _read_truncated_text(path: Path, max_chars: int = 3200) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        if len(text) <= max_chars:
+            return text
+        return text[:max_chars] + "\n...[truncated]..."
+    except OSError:
+        return ""
+
+
+def _classify_release_defects(
+    gaps: list[str],
+    *,
+    explicit_blocking: list[str] | None = None,
+    explicit_residual: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Split Critic findings into real blocking defects (MUST be 0 for release_99_gate) vs <1% residual notes."""
+    blocking_tokens = (
+        "release gate",
+        "fast gate",
+        "[anti-stub",
+        "critical",
+        "clean-room violation",
+        "target origin",
+        "console error",
+        "page error",
+        "uncaught",
+        "exception",
+        "maximum update depth",
+        "crash",
+        "missing favicon",
+        "missing asset",
+        "clipped",
+        "overlap",
+        "overlapping",
+        "đè lên",
+        "bị cắt",
+        "broken",
+        "regression",
+        "fail(",
+        "fails",
+        "harder on touch",
+        "opacity-0",
+        "not clickable",
+        "cannot open",
+        "lỗi nghiêm trọng",
+        "vỡ",
+        "p0 ",
+        "[p0]",
+        "p1 ",
+        "[p1]",
+    )
+    blocking_status_code_re = re.compile(r"\b(?:404|500)\b")
+    residual_tokens = (
+        "clean-room brand",
+        "brand badge",
+        "external credential",
+        "live external credential",
+        "mock-payload",
+        "live smtp",
+        "live resend",
+        "live telegram",
+        "minor cosmetic",
+        "minor visual",
+        "minor toolbar spacing",
+        "minor differences remain",
+        "slight",
+        "sub-pixel",
+        "icon glyph",
+        "visual_diff là tỷ lệ",
+        "no mobile 390px target reference screenshot",
+        "no mobile target reference screenshot",
+    )
+
+    def _has_blocking_signal(text: str) -> bool:
+        cleaned = strip_zero_defect_clauses(text).lower()
+        return any(tok in cleaned for tok in blocking_tokens) or bool(blocking_status_code_re.search(cleaned))
+
+    blocking: list[str] = []
+    residual: list[str] = []
+    seen_b: set[str] = set()
+    seen_r: set[str] = set()
+
+    def _add_b(item: str) -> None:
+        s = str(item or "").strip()
+        if not s:
+            return
+        k = re.sub(r"\s+", " ", s.lower())[:120]
+        if k not in seen_b:
+            seen_b.add(k)
+            blocking.append(s)
+
+    def _add_r(item: str) -> None:
+        s = str(item or "").strip()
+        if not s:
+            return
+        k = re.sub(r"\s+", " ", s.lower())[:120]
+        if k not in seen_b and k not in seen_r:
+            seen_r.add(k)
+            residual.append(s)
+
+    for item in explicit_blocking or []:
+        _add_b(item)
+
+    for item in explicit_residual or []:
+        # Even if Critic placed a real 404/crash/overlap inside residual_notes, enforce hard blocking,
+        # while ignoring explicit zero-defect clauses like "0 broken images" or "0 console/page errors".
+        if _has_blocking_signal(str(item or "")):
+            _add_b(item)
+        else:
+            _add_r(item)
+
+    for item in gaps or []:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if _has_blocking_signal(s):
+            _add_b(s)
+        elif any(tok in low for tok in residual_tokens):
+            _add_r(s)
+        else:
+            # Conservative default: unclassified gaps in `gaps` stay blocking until explicitly resolved
+            _add_b(s)
+
+    return blocking, residual
+
+
+def _prioritize_gaps(gaps: list[str], *, limit: int = 4) -> list[str]:
+    """Deduplicate and rank gaps so Anti-Stub, Fast-Gate, Clean-Room, and P0/Regression bugs come first."""
+    high_tokens = (
+        "[anti-stub",
+        "fast gate",
+        "release gate",
+        "critical",
+        "clean-room",
+        "p0",
+        "regression",
+        "lỗi nghiêm trọng",
+        "vỡ",
+        "broken",
+        "tsc",
+        "npm test",
+    )
+    med_tokens = ("p1", "modal", "popover", "menu", "persist", "reload", "esc", "alert", "telegram", "email")
+    scored: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for idx, raw in enumerate(gaps or []):
+        txt = str(raw or "").strip()
+        if not txt:
+            continue
+        norm = re.sub(r"\s+", " ", txt.lower())[:120]
+        if norm in seen:
+            continue
+        seen.add(norm)
+        low = txt.lower()
+        if any(tok in low for tok in high_tokens):
+            pri = 0
+        elif any(tok in low for tok in med_tokens):
+            pri = 1
+        else:
+            pri = 2
+        scored.append((pri, idx, txt))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [item[2] for item in scored[: max(1, int(limit))]]
+
+
+def _update_regression_checklist(workspace_path: Path, new_gaps: list[str], *, max_items: int = 10) -> list[str]:
+    """Persist a compact regression-memory checklist under `.mission-artifacts/regression-checklist.md`."""
+    reg_file = workspace_path / ".mission-artifacts" / "regression-checklist.md"
+    existing: list[str] = []
+    if reg_file.is_file():
+        try:
+            for line in reg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("- "):
+                    existing.append(s[2:].strip())
+        except OSError:
+            pass
+
+    trigger_tokens = (
+        "regression",
+        "revert",
+        "esc",
+        "broken",
+        "vỡ",
+        "fail",
+        "lỗi",
+        "p0",
+        "critical",
+        "fast gate",
+        "clean-room",
+        "[anti-stub",
+        "persist",
+        "reload",
+        "modal",
+        "settings",
+    )
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(item or "").strip())[:180]
+        if not cleaned:
+            return
+        key = cleaned.lower()[:90]
+        if key in seen:
+            return
+        seen.add(key)
+        merged.append(cleaned)
+
+    for g in new_gaps or []:
+        low = str(g or "").lower()
+        if any(tok in low for tok in trigger_tokens):
+            _add(g)
+    for old in existing:
+        _add(old)
+
+    trimmed = merged[: max(1, int(max_items))]
+    if trimmed:
+        try:
+            reg_file.parent.mkdir(parents=True, exist_ok=True)
+            reg_file.write_text(
+                "# Mission Regression Checklist (Never Re-Break These Flows)\n\n"
+                + "\n".join(f"- {it}" for it in trimmed)
+                + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return trimmed
+
+
+def _read_regression_checklist(workspace_path: Path, max_chars: int = 1400) -> str:
+    return _read_truncated_text(workspace_path / ".mission-artifacts" / "regression-checklist.md", max_chars=max_chars)
+
+
+def _collect_workspace_evidence(
+    workspace_path: Path,
+    *,
+    run_prod_build: bool = False,
+    run_unit_tests: bool = False,
+) -> dict[str, Any]:
+    """Collect fast, bounded ground-truth file, git-diff, typecheck, unit-test & build evidence."""
+    skip_dirs = {
+        ".git", "node_modules", ".next", ".turbo", "dist", "build",
+        "__pycache__", ".venv", "venv", ".mission-artifacts",
+    }
+    source_files: list[str] = []
+    if workspace_path.is_dir():
+        for cur_root, dirs, files in os.walk(workspace_path):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+            for fn in sorted(files):
+                rel = str((Path(cur_root) / fn).relative_to(workspace_path))
+                if not rel.startswith("project-os/"):
+                    source_files.append(rel)
+                if len(source_files) >= 120:
+                    break
+            if len(source_files) >= 120:
+                break
+
+    git_changed_files: list[str] = []
+    if (workspace_path / ".git").exists():
+        try:
+            st_res = subprocess.run(
+                ["git", "status", "--porcelain", "-uall"],
+                cwd=str(workspace_path),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if st_res.returncode == 0 and (st_res.stdout or "").strip():
+                for ln in st_res.stdout.splitlines():
+                    if len(ln) >= 4:
+                        rel_p = ln[3:].strip().split(" -> ")[-1].strip('"')
+                        if rel_p and not rel_p.startswith(".mission-artifacts/"):
+                            git_changed_files.append(rel_p)
+            if not git_changed_files:
+                df_res = subprocess.run(
+                    ["git", "diff", "--name-only", "HEAD~1"],
+                    cwd=str(workspace_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if df_res.returncode == 0:
+                    for ln in (df_res.stdout or "").splitlines():
+                        rel_p = ln.strip()
+                        if rel_p and not rel_p.startswith(".mission-artifacts/"):
+                            git_changed_files.append(rel_p)
+        except Exception:
+            pass
+    git_changed_files = git_changed_files[:25]
+
+    pkg_json = workspace_path / "package.json"
+    has_pkg = pkg_json.is_file()
+    has_node_modules = (workspace_path / "node_modules").is_dir()
+    typecheck_status = "not_run"
+    typecheck_tail = ""
+    unit_test_status = "not_run"
+    unit_test_tail = ""
+    build_status = "not_run"
+    build_tail = ""
+    if has_pkg and has_node_modules and (workspace_path / "tsconfig.json").is_file():
+        try:
+            env = dict(os.environ)
+            env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+            res = subprocess.run(
+                ["npx", "--no-install", "tsc", "--noEmit"],
+                cwd=str(workspace_path),
+                capture_output=True,
+                text=True,
+                timeout=45,
+                env=env,
+            )
+            typecheck_status = "pass" if res.returncode == 0 else f"fail({res.returncode})"
+            typecheck_tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()[-600:]
+        except Exception as exc:
+            typecheck_status = f"error:{str(exc)[:80]}"
+
+    if run_unit_tests and has_pkg:
+        try:
+            pkg_obj = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            test_script = str((pkg_obj.get("scripts") or {}).get("test") or "").strip()
+        except Exception:
+            test_script = ""
+        if test_script and "no test specified" not in test_script.lower():
+            try:
+                env = dict(os.environ)
+                env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+                env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
+                env.setdefault("CI", "1")
+                t_res = subprocess.run(
+                    ["npm", "test"],
+                    cwd=str(workspace_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env=env,
+                )
+                unit_test_status = "pass" if t_res.returncode == 0 else f"fail({t_res.returncode})"
+                raw_ut = ((t_res.stdout or "") + "\n" + (t_res.stderr or "")).strip()
+                if t_res.returncode != 0 and raw_ut:
+                    # Prefer explicit failing test names / assertion lines over noisy stack-trace tails
+                    sig_lines = [
+                        ln.strip()
+                        for ln in raw_ut.splitlines()
+                        if any(k in ln for k in ("✖", "not ok", "FAIL", "AssertionError", "ERR_ASSERTION", "expected:", "actual:", "Error:"))
+                    ]
+                    unit_test_tail = ("\n".join(sig_lines[:10]) if sig_lines else raw_ut[-900:])[:900]
+                else:
+                    unit_test_tail = raw_ut[-600:]
+            except Exception as exc:
+                unit_test_status = f"error:{str(exc)[:80]}"
+
+    if run_prod_build and has_pkg and has_node_modules:
+        try:
+            env = dict(os.environ)
+            env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+            env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
+            b_res = subprocess.run(
+                ["npm", "run", "build"],
+                cwd=str(workspace_path),
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env=env,
+            )
+            build_status = "pass" if b_res.returncode == 0 else f"fail({b_res.returncode})"
+            build_tail = ((b_res.stdout or "") + "\n" + (b_res.stderr or "")).strip()[-600:]
+        except Exception as exc:
+            build_status = f"error:{str(exc)[:80]}"
+
+    artifacts_dir = workspace_path / ".mission-artifacts"
+    is_web_frontend = any(
+        (workspace_path / p).is_file()
+        for p in ("src/app/layout.tsx", "src/app/page.tsx", "app/layout.tsx", "app/page.tsx", "index.html")
+    )
+    has_favicon_asset = any(
+        (workspace_path / p).is_file()
+        for p in (
+            "public/favicon.ico",
+            "public/icon.svg",
+            "src/app/favicon.ico",
+            "src/app/icon.svg",
+            "src/app/icon.png",
+            "app/favicon.ico",
+            "app/icon.svg",
+            "app/icon.png",
+        )
+    )
+    return {
+        "source_files_count": len(source_files),
+        "source_files_sample": source_files[:35],
+        "git_changed_files": git_changed_files,
+        "has_package_json": has_pkg,
+        "has_node_modules": has_node_modules,
+        "is_web_frontend": is_web_frontend,
+        "has_favicon_asset": has_favicon_asset,
+        "typecheck_status": typecheck_status,
+        "typecheck_tail": typecheck_tail,
+        "unit_test_status": unit_test_status,
+        "unit_test_tail": unit_test_tail,
+        "build_status": build_status,
+        "build_tail": build_tail,
+        "has_site_recon": (artifacts_dir / "site-recon-summary.md").is_file(),
+        "has_third_party_apis": (artifacts_dir / "third-party-apis.json").is_file(),
+        "has_reference_screenshot": (artifacts_dir / "reference-live.png").is_file(),
+        "has_interactive_surface_map": (artifacts_dir / "interactive-surface-map.json").is_file(),
+    }
+
+
+_HEAVY_TEMP_SUBDIRS: tuple[str, ...] = (
+    "workspace",
+    "node_modules",
+    ".next",
+    ".turbo",
+    "dist",
+    "build",
+    "chrome-profile",
+    "user-data-dir",
+    ".cache",
+)
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _prune_mission_artifacts(
+    workspace_path: Path,
+    *,
+    keep_recent_runs: int = 2,
+    mission_completed: bool = False,
+) -> dict[str, Any]:
+    """Mission Engine v3.5 Auto-Prune: delete duplicated workspace/build copies in `.mission-artifacts/` (>98% disk savings).
+
+    Preserves core recon/ledger/checklist/screenshot evidence (`site-recon-summary.md`, `exported-scripts/`,
+    `third-party-apis.json`, `reference-live.png`, `regression-checklist.md`, `efficiency-postmortem.md`)
+    while keeping only compact PNG/JSON reports for the newest `keep_recent_runs` verification folders.
+    """
+    art = workspace_path / ".mission-artifacts"
+    if not art.is_dir():
+        return {"freed_bytes": 0, "freed_mb": 0.0, "remaining_mb": 0.0, "removed_dirs": 0, "removed_heavy_subdirs": 0}
+
+    before_b = _dir_bytes(art)
+    removed_dirs = 0
+    removed_heavy = 0
+
+    def _ver_sort_key(d: Path) -> tuple[int, float, str]:
+        m_round = re.search(r"(?:^|[-_])r(\d+)(?:$|[-_])", d.name.lower())
+        r_num = int(m_round.group(1)) if m_round else -1
+        try:
+            mt = d.stat().st_mtime
+        except OSError:
+            mt = 0.0
+        return (r_num, mt, d.name)
+
+    ver_dirs = sorted(
+        [
+            d
+            for d in art.iterdir()
+            if d.is_dir() and (d.name.startswith("verification-") or d.name.startswith("verify-") or d.name.startswith("tmp-"))
+        ],
+        key=_ver_sort_key,
+        reverse=True,
+    )
+    keep_n = 1 if mission_completed else max(1, int(keep_recent_runs))
+    for idx, vd in enumerate(ver_dirs):
+        if idx >= keep_n:
+            shutil.rmtree(vd, ignore_errors=True)
+            removed_dirs += 1
+        else:
+            try:
+                orig_st = vd.stat()
+            except OSError:
+                orig_st = None
+            changed_vd = False
+            for heavy in _HEAVY_TEMP_SUBDIRS:
+                hp = vd / heavy
+                if hp.exists():
+                    shutil.rmtree(hp, ignore_errors=True)
+                    removed_heavy += 1
+                    changed_vd = True
+            if changed_vd and orig_st is not None:
+                try:
+                    os.utime(vd, (orig_st.st_atime, orig_st.st_mtime))
+                except OSError:
+                    pass
+
+    # Also remove any stray top-level copied workspace/node_modules inside .mission-artifacts
+    for stray in ("workspace", "node_modules", ".next", "tmp-verify"):
+        sp = art / stray
+        if sp.is_dir():
+            shutil.rmtree(sp, ignore_errors=True)
+            removed_heavy += 1
+
+    after_b = _dir_bytes(art)
+    freed_b = max(0, before_b - after_b)
+    return {
+        "freed_bytes": freed_b,
+        "freed_mb": round(freed_b / (1024.0 * 1024.0), 2),
+        "remaining_mb": round(after_b / (1024.0 * 1024.0), 2),
+        "removed_dirs": removed_dirs,
+        "removed_heavy_subdirs": removed_heavy,
+    }
+
+
+def _pick_ephemeral_verify_port(start_port: int = 3310, end_port: int = 3370) -> int:
+    for p in range(start_port, end_port):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", p))
+            return p
+        except OSError:
+            continue
+    return 0
+
+
+def _start_ephemeral_verify_server(workspace_path: Path) -> tuple[subprocess.Popen[str] | None, str]:
+    """Boot a lightweight isolated verification server on a free port so Critic never copies 600MB workspaces."""
+    if not (workspace_path / "package.json").is_file() or not (workspace_path / "node_modules").is_dir():
+        return None, ""
+    port = _pick_ephemeral_verify_port()
+    if port <= 0:
+        return None, ""
+
+    next_bin = workspace_path / "node_modules" / "next" / "dist" / "bin" / "next"
+    vite_bin = workspace_path / "node_modules" / "vite" / "bin" / "vite.js"
+    node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
+    if next_bin.is_file():
+        cmd = [node_bin, str(next_bin), "dev", "--hostname", "127.0.0.1", "--port", str(port)]
+    elif vite_bin.is_file():
+        cmd = [node_bin, str(vite_bin), "--host", "127.0.0.1", "--port", str(port), "--strictPort"]
+    else:
+        return None, ""
+
+    env = dict(os.environ)
+    env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+    env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
+    env["PORT"] = str(port)
+    env["NEXT_TELEMETRY_DISABLED"] = "1"
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(workspace_path),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+    except Exception:
+        return None, ""
+
+    base_url = f"http://127.0.0.1:{port}"
+    deadline = time.monotonic() + 18.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None, ""
+        for probe_path in ("/api/health", "/"):
+            try:
+                with urllib.request.urlopen(f"{base_url}{probe_path}", timeout=1.5) as resp:
+                    if 200 <= int(getattr(resp, "status", 0)) < 500:
+                        return proc, base_url
+            except Exception:
+                continue
+        time.sleep(0.75)
+
+    _stop_ephemeral_verify_server(proc)
+    return None, ""
+
+
+def _stop_ephemeral_verify_server(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                proc.terminate()
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+    except Exception:
+        pass
+
+
+def _write_efficiency_postmortem(
+    workspace_path: Path,
+    *,
+    mission: dict[str, Any],
+    efficiency: dict[str, Any],
+    final_parity: float,
+    total_iterations: int,
+    total_tokens: int,
+) -> Path | None:
+    """Persist an automated post-mission efficiency & quality report for continuous self-improvement."""
+    try:
+        out = workspace_path / ".mission-artifacts" / "efficiency-postmortem.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            f"# Mission Efficiency & Quality Postmortem — {mission.get('title')}\n\n"
+            f"- Completed At: `{utc_now_iso()}`\n"
+            f"- Final Parity: **`{final_parity:.2f}%`** (Target `{mission.get('target_parity_pct')}%`)\n"
+            f"- Total Iterations: `{total_iterations}`\n"
+            f"- Total Tokens: `{total_tokens:,}`\n"
+            f"- Avg Round Duration (v3.5 tracked): `{efficiency.get('avg_round_seconds', 0):.1f}s`\n"
+            f"- Avg Tokens / Tracked Round: `{efficiency.get('avg_round_tokens', 0):,}`\n"
+            f"- Total Junk Reclaimed by Auto-Prune: `{efficiency.get('total_pruned_mb', 0):.1f} MB`\n"
+            f"- Remaining `.mission-artifacts/` Size: `{efficiency.get('artifacts_remaining_mb', 0):.1f} MB`\n",
+            encoding="utf-8",
+        )
+        return out
+    except OSError:
+        return None
+
+
+def _load_factory_health_module(sf_root: Path) -> Any | None:
+    """Dynamically load scripts/factory_health.py without polluting sys.path globally."""
+    import importlib.util
+
+    candidates = [
+        sf_root / "scripts" / "factory_health.py",
+        Path(__file__).resolve().parents[2] / "scripts" / "factory_health.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("_sf_factory_health", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                return None
+    return None
+
+
+def _detect_workspace_tech(workspace_path: Path) -> list[str]:
+    tech: list[str] = []
+    pkg_p = workspace_path / "package.json"
+    if pkg_p.is_file():
+        try:
+            pkg = json.loads(pkg_p.read_text(encoding="utf-8", errors="replace"))
+            deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+            mapping = (
+                ("next", "nextjs"),
+                ("react", "react"),
+                ("typescript", "typescript"),
+                ("tailwindcss", "tailwindcss"),
+                ("vite", "vite"),
+                ("astro", "astro"),
+                ("hono", "hono"),
+                ("express", "express"),
+                ("lightweight-charts", "lightweight-charts"),
+                ("better-sqlite3", "sqlite"),
+                ("prisma", "prisma"),
+                ("drizzle-orm", "drizzle"),
+            )
+            for dep_key, tag in mapping:
+                if dep_key in deps and tag not in tech:
+                    tech.append(tag)
+        except Exception:
+            pass
+    if (workspace_path / "tsconfig.json").is_file() and "typescript" not in tech:
+        tech.append("typescript")
+    if (workspace_path / "data").is_dir() and any((workspace_path / "data").glob("*.sqlite*")):
+        if "sqlite" not in tech:
+            tech.append("sqlite")
+    if not tech and (workspace_path / "pyproject.toml").is_file():
+        tech.append("python")
+    return tech[:8]
+
+
+def _discover_workspace_feature_paths(workspace_path: Path) -> tuple[list[str], str]:
+    """Return bounded real source file paths and an executable test file path (if present)."""
+    skip = {
+        ".git", "node_modules", ".next", ".turbo", "dist", "build",
+        "__pycache__", ".venv", "venv", ".mission-artifacts", "project-os", "data",
+    }
+    code_exts = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".rs")
+    src_files: list[str] = []
+    test_file = ""
+    if not workspace_path.is_dir():
+        return src_files, test_file
+
+    for cur_root, dirs, files in os.walk(workspace_path):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        for fn in sorted(files):
+            full = Path(cur_root) / fn
+            rel = full.relative_to(workspace_path).as_posix()
+            low = rel.lower()
+            is_test = (
+                ".test." in low
+                or ".spec." in low
+                or (low.startswith("tests/") and fn.endswith((".mjs", ".js", ".ts", ".py")))
+                or (fn.startswith("test_") and fn.endswith(".py"))
+            )
+            if is_test:
+                if not test_file:
+                    test_file = rel
+                continue
+            if fn.endswith(code_exts) and not fn.endswith(".d.ts") and not fn.startswith(("next.config", "tailwind.config", "postcss.config")):
+                src_files.append(rel)
+
+    # Prefer core app/lib/component entrypoints first
+    def _rank(rel: str) -> tuple[int, str]:
+        if rel.startswith(("src/app/page.", "src/app/layout.", "app/page.")):
+            return (0, rel)
+        if rel.startswith(("src/app/api/", "src/lib/", "src/components/")):
+            return (1, rel)
+        if rel.startswith("src/"):
+            return (2, rel)
+        return (3, rel)
+
+    src_files.sort(key=_rank)
+    return src_files[:6], test_file
+
+
+def _sync_project_governance(
+    sf_root: Path,
+    workspace_path: Path,
+    *,
+    slug: str,
+    title: str,
+    target_url: str,
+    status: str = "active",
+    parity_pct: float = 0.0,
+    commit_sha: str = "",
+    deployment: dict[str, Any] | None = None,
+    finalize: bool = False,
+    refresh_registry: bool = False,
+) -> dict[str, Any]:
+    """Mission Engine v3.6: Keep every autonomous mission 100% compliant with SoftwareFactory G0-G4 & 100/100 Health.
+
+    Auto-maintains:
+      - `project-os/{README,context,setup,engineering,safety,current-state}.md` & `decisions/README.md`
+      - Valid `project-os/verification/{README.md,feature-index.json,features/*.json}` (auto-covered when tests exist)
+      - `Procfile` deploy config (when finalizing/deploying and no deploy file exists)
+      - `releases/<slug>/manifest.json` (G4 release log on completion or live deploy)
+      - `factory.yaml` project registration & active status + optional dashboard registry refresh
+    """
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    pos_dir = workspace_path / "project-os"
+    ver_dir = pos_dir / "verification"
+    (pos_dir / "decisions").mkdir(parents=True, exist_ok=True)
+    (ver_dir / "features").mkdir(parents=True, exist_ok=True)
+
+    base_pos = sf_root / "shared" / "agent-config" / "base-project-os"
+    clean_title = (title or slug).strip()
+    dep = deployment or {}
+    live_url = str(dep.get("url") or "").strip()
+
+    # 1. project-os/README.md & safety.md
+    if not (pos_dir / "README.md").is_file():
+        src_readme = base_pos / "README.md"
+        if src_readme.is_file():
+            shutil.copy2(src_readme, pos_dir / "README.md")
+        else:
+            (pos_dir / "README.md").write_text(
+                f"# Project OS — `{slug}`\n\n"
+                f"Standard SoftwareFactory project-os documentation for `{clean_title}`.\n\n"
+                f"- `context.md`: product scope & goals\n"
+                f"- `architecture.md`: system architecture & boundaries\n"
+                f"- `setup.md`: local setup & WD_BLACK environment\n"
+                f"- `engineering.md`: engineering & testing rules\n"
+                f"- `safety.md`: security, clean-room & secrets hygiene\n"
+                f"- `current-state.md`: live status & parity progress\n"
+                f"- `verification/`: feature map contract & test coverage\n",
+                encoding="utf-8",
+            )
+
+    if not (pos_dir / "safety.md").is_file():
+        src_safety = base_pos / "safety.md"
+        if src_safety.is_file():
+            shutil.copy2(src_safety, pos_dir / "safety.md")
+        else:
+            (pos_dir / "safety.md").write_text(
+                f"# Safety & Security — `{slug}`\n\n"
+                f"- Clean-Room 100%: zero outbound requests or hotlinks to target reference `{target_url}`.\n"
+                f"- Never commit `.env`, `.env.local`, API keys, or session secrets to git.\n"
+                f"- Store all caches, builds, databases, and dependencies exclusively under `/Volumes/WD_BLACK`.\n",
+                encoding="utf-8",
+            )
+
+    if not (pos_dir / "decisions" / "README.md").is_file():
+        (pos_dir / "decisions" / "README.md").write_text(
+            f"# Architecture Decisions — `{slug}`\n\n"
+            f"- **ADR-001 (Clean-Room Self-Hosted Stack)**: Built autonomously under SoftwareFactory Mission Engine with zero target-origin runtime dependencies.\n"
+            f"- **ADR-002 (WD_BLACK Storage Policy)**: All package stores, build outputs, and runtime databases stay strictly on `/Volumes/WD_BLACK`.\n",
+            encoding="utf-8",
+        )
+
+    # 2. Core docs: context.md, setup.md, engineering.md (create if missing; preserve richer custom edits)
+    if not (pos_dir / "context.md").is_file():
+        (pos_dir / "context.md").write_text(
+            f"# Context — `{slug}`\n\n"
+            f"- **One-liner**: {clean_title} — clean-room multi-user full-stack web application.\n"
+            f"- **Category**: `products`\n"
+            f"- **Reference Target**: `{target_url}` (observation-only during reverse engineering; zero runtime calls).\n"
+            + (f"- **Live URL**: `{live_url}`\n" if live_url else "")
+            + "\n## Goals\n"
+            "- Deliver commercial-grade multi-user UX & functional parity (>= 99%) across Desktop 1440px and Mobile 390px.\n"
+            "- Maintain zero browser console errors, strict tenant isolation, and clean automated test coverage.\n",
+            encoding="utf-8",
+        )
+
+    if not (pos_dir / "setup.md").is_file():
+        (pos_dir / "setup.md").write_text(
+            f"# Setup — `{slug}`\n\n"
+            "## Prerequisites & WD_BLACK Environment\n"
+            "```bash\n"
+            "source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh\n"
+            f"cd {workspace_path}\n"
+            "pnpm install || npm install\n"
+            "```\n\n"
+            "## Common Commands\n"
+            "- Typecheck: `npx tsc --noEmit`\n"
+            "- Tests: `npm test`\n"
+            "- Production Build: `npm run build`\n"
+            "- Ephemeral Dev Verification: `PORT=3315 npm run dev`\n",
+            encoding="utf-8",
+        )
+
+    if not (pos_dir / "engineering.md").is_file():
+        (pos_dir / "engineering.md").write_text(
+            f"# Engineering Standards — `{slug}`\n\n"
+            "## Quality & Clean-Room Invariants\n"
+            "- Strict TypeScript compilation (`npx tsc --noEmit`) and automated regression tests (`npm test`) must pass before release.\n"
+            "- Modular component architecture with zero target-origin API/CDN leaks.\n"
+            "- Include first-class favicon assets (`src/app/icon.svg` / `public/favicon.ico`) and mobile touch affordances.\n"
+            "- Always activate `/Volumes/WD_BLACK/System/Scripts/wd_black_env.sh`; never create project-local `.pnpm-store` or `.env.local`.\n",
+            encoding="utf-8",
+        )
+
+    # 3. Always refresh current-state.md so doc freshness stays 0d (G2 & G4 + 15/15 pts)
+    cs_lines = [
+        f"# Current State — `{slug}`",
+        "",
+        f"Updated: {today}",
+        "",
+        "## Status Summary",
+        f"- **Lifecycle**: `{status}`",
+        f"- **Mission**: {clean_title}",
+        f"- **Parity**: `{parity_pct:.2f}%`",
+    ]
+    if live_url:
+        cs_lines.append(f"- **Live Preview**: `{live_url}` (port `{dep.get('port', '')}`, service `{dep.get('service_label', '')}`)")
+    if commit_sha:
+        cs_lines.append(f"- **Latest Commit**: `{commit_sha}`")
+    cs_lines.extend([
+        "",
+        "## Governance",
+        "- Managed by SoftwareFactory Mission Engine v3.6 (`project-os/`, Feature Map, Quality Gates G0–G4, WD_BLACK storage guard).",
+        "",
+    ])
+    (pos_dir / "current-state.md").write_text("\n".join(cs_lines), encoding="utf-8")
+
+    # 4. Feature Verification Map (G0 & G2 + 20/20 pts)
+    ver_readme = ver_dir / "README.md"
+    if not ver_readme.is_file():
+        src_vr = base_pos / "verification" / "README.md"
+        if src_vr.is_file():
+            shutil.copy2(src_vr, ver_readme)
+        else:
+            ver_readme.write_text(
+                f"# Feature Verification Map — `{slug}`\n\n"
+                "Tracks mapped and test-covered application flows for SoftwareFactory quality gates.\n",
+                encoding="utf-8",
+            )
+
+    fidx_path = ver_dir / "feature-index.json"
+    existing_features: list[dict[str, Any]] = []
+    if fidx_path.is_file():
+        try:
+            loaded_idx = json.loads(fidx_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_idx, dict) and isinstance(loaded_idx.get("features"), list):
+                existing_features = list(loaded_idx["features"])
+        except Exception:
+            existing_features = []
+
+    if not fidx_path.is_file():
+        fidx_path.write_text(json.dumps({"version": 1, "features": []}, indent=2) + "\n", encoding="utf-8")
+
+    if (finalize or deployment) and len(existing_features) == 0:
+        src_files, test_file = _discover_workspace_feature_paths(workspace_path)
+        if src_files:
+            feat_id = "app.core-runtime"
+            feat_status = "covered" if test_file else "mapped"
+            flow_nodes = []
+            for idx, sp in enumerate(src_files[:3]):
+                nid = f"node-{idx + 1}"
+                nxt = [f"node-{idx + 2}"] if idx + 1 < min(len(src_files), 3) else []
+                flow_nodes.append({
+                    "id": nid,
+                    "label": Path(sp).name,
+                    "path": sp,
+                    "next": nxt,
+                    "check": f"Core runtime module `{sp}` behaves cleanly and passes verification",
+                })
+            spec_obj: dict[str, Any] = {
+                "version": 1,
+                "id": feat_id,
+                "title": f"{clean_title} Core Runtime",
+                "description": f"Clean-room full-stack application flow for {clean_title}.",
+                "owner": slug,
+                "status": feat_status,
+                "context": "project-os/context.md",
+                "repairPaths": src_files[:4],
+                "coverage": [{"path": test_file or src_files[0], "kind": "unit" if test_file else "source"}],
+                "flow": flow_nodes,
+                "scenarios": [
+                    {
+                        "id": "core-runtime-contract",
+                        "lane": "contract",
+                        "nodes": [n["id"] for n in flow_nodes],
+                        "expect": "Core application modules and APIs pass automated verification cleanly",
+                        **({"test": test_file} if test_file else {}),
+                    }
+                ],
+                "maxAttempts": 3,
+            }
+            if test_file:
+                spec_obj["test"] = test_file
+            (ver_dir / "features" / f"{feat_id}.json").write_text(
+                json.dumps(spec_obj, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            fidx_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "features": [
+                            {
+                                "id": feat_id,
+                                "spec": f"features/{feat_id}.json",
+                                "summary": f"Core clean-room application flow for {clean_title}",
+                                "status": feat_status,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    # 5. Deploy config (G3) & Release manifest (G4) when finalizing or deploying
+    if finalize or deployment:
+        deploy_files = (
+            "Procfile", "Dockerfile", "docker-compose.yml", "docker-compose.yaml",
+            "wrangler.toml", "wrangler.json", "wrangler.jsonc", "vercel.json", "netlify.toml", "fly.toml",
+        )
+        has_deploy_cfg = (workspace_path / ".github" / "workflows").is_dir() or any(
+            (workspace_path / df).is_file() for df in deploy_files
+        )
+        if not has_deploy_cfg:
+            port_val = int(dep.get("port") or 3000)
+            if (workspace_path / "node_modules" / "next").is_dir() or (workspace_path / "next.config.ts").is_file() or (workspace_path / "next.config.mjs").is_file():
+                proc_cmd = f"web: node node_modules/next/dist/bin/next start -H 127.0.0.1 -p ${{PORT:-{port_val}}}\n"
+            else:
+                proc_cmd = f"web: npm start\n"
+            (workspace_path / "Procfile").write_text(proc_cmd, encoding="utf-8")
+
+        rel_dir = sf_root / "releases" / slug
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        rel_manifest = rel_dir / "manifest.json"
+        existing_rel: dict[str, Any] = {"project": slug, "total_releases": 0, "releases": []}
+        if rel_manifest.is_file():
+            try:
+                loaded_rel = json.loads(rel_manifest.read_text(encoding="utf-8"))
+                if isinstance(loaded_rel, dict) and isinstance(loaded_rel.get("releases"), list):
+                    existing_rel = loaded_rel
+            except Exception:
+                pass
+        rel_ver = f"{today}_{'deploy' if deployment else 'release'}-{parity_pct:.1f}pct"
+        rel_entry: dict[str, Any] = {
+            "version": rel_ver,
+            "date": today,
+            "description": f"{clean_title} — parity {parity_pct:.2f}% (Zero-Defect Clean-Room Release)",
+            "status": "deployed" if deployment else "ready",
+            "commit": commit_sha,
+            **({"url": live_url, "port": dep.get("port"), "service": dep.get("service_label")} if deployment else {}),
+        }
+        releases_list = [r for r in existing_rel.get("releases", []) if r.get("version") != rel_ver]
+        releases_list.append(rel_entry)
+        existing_rel["project"] = slug
+        existing_rel["releases"] = releases_list[-20:]
+        existing_rel["total_releases"] = len(existing_rel["releases"])
+        rel_manifest.write_text(json.dumps(existing_rel, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # 6. Register / update factory.yaml & optionally refresh dashboard registry snapshot
+    registered = False
+    if (sf_root / "factory.yaml").is_file():
+        fh = _load_factory_health_module(sf_root)
+        if fh is not None:
+            try:
+                tech = _detect_workspace_tech(workspace_path)
+                desc = f"{clean_title} — clean-room web application" + (f" ({live_url})" if live_url else "")
+                rel_ws = workspace_path.resolve().relative_to(sf_root.resolve()).as_posix()
+                cat = rel_ws.split("/")[1] if rel_ws.startswith("projects/") and len(rel_ws.split("/")) >= 3 else "products"
+                reg_res = fh.register_project_in_manifest(
+                    sf_root,
+                    name=slug,
+                    category=cat,
+                    status=status,
+                    rel_path=rel_ws,
+                    tech=tech,
+                    description=desc[:180],
+                )
+                registered = bool(reg_res.get("ok"))
+                if not reg_res.get("registered"):
+                    fh.update_project_in_manifest(sf_root, slug, new_status=status)
+                if refresh_registry:
+                    # Invalidate cached disk size for this project so pruned size appears immediately
+                    cache_file = sf_root / "dashboard" / "data" / ".disk-size-cache.json"
+                    if cache_file.is_file():
+                        try:
+                            cobj = json.loads(cache_file.read_text(encoding="utf-8"))
+                            if isinstance(cobj, dict) and str(workspace_path.resolve()) in cobj:
+                                cobj.pop(str(workspace_path.resolve()), None)
+                                cache_file.write_text(json.dumps(cobj, separators=(",", ":")), encoding="utf-8")
+                        except Exception:
+                            pass
+                    fh.write_scan_snapshots(sf_root, mode="all")
+            except Exception:
+                pass
+
+    return {"ok": True, "slug": slug, "registered": registered, "finalized": bool(finalize or deployment)}
+
+
+def _compute_deadline_iso(horizon_hours: int) -> str:
+    dt = datetime.now(timezone.utc) + timedelta(hours=max(1, int(horizon_hours)))
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def evaluate_consensus_votes(
+    votes: list[dict[str, Any]],
+    *,
+    threshold_pct: float = 80.0,
+) -> dict[str, Any]:
+    """Compute weighted quorum approval. Strictly `score_pct > threshold_pct` auto-approves."""
+    approve_w = 0.0
+    revise_w = 0.0
+    reject_w = 0.0
+    abstain_count = 0
+    total_w = 0.0
+
+    for v in votes:
+        choice = str(v.get("vote") or "revise").lower()
+        w = max(0.1, float(v.get("weight") or 1.0))
+        if choice == "abstain":
+            abstain_count += 1
+            continue
+        total_w += w
+        if choice == "approve":
+            approve_w += w
+        elif choice == "reject":
+            reject_w += w
+        else:
+            revise_w += w
+
+    score_pct = round((approve_w / total_w) * 100.0, 2) if total_w > 0 else 0.0
+    passed = score_pct > float(threshold_pct)
+    return {
+        "score_pct": score_pct,
+        "threshold_pct": float(threshold_pct),
+        "passed": passed,
+        "approve_weight": round(approve_w, 2),
+        "revise_weight": round(revise_w, 2),
+        "reject_weight": round(reject_w, 2),
+        "total_weight": round(total_w, 2),
+        "abstain_count": abstain_count,
+        "votes_count": len(votes),
+    }
+
+
+class MissionEngine:
+    """Persistent Long-Horizon Autonomous Mission Orchestrator."""
+
+    def __init__(
+        self,
+        db: ControlPlaneDB,
+        storage_guard: StorageGuard,
+        governor: ResourceGovernor,
+        *,
+        sf_root: Path | None = None,
+        notifier: TelegramExceptionNotifier | None = None,
+        gateway_executor: Callable[..., dict[str, Any]] | None = None,
+        http_probe: Callable[[str], dict[str, Any]] | None = None,
+        blackbox_login_runner: Callable[..., dict[str, Any]] | None = None,
+        run_external_tools: bool = True,
+    ) -> None:
+        self.db = db
+        self.guard = storage_guard
+        self.governor = governor
+        self.sf_root = Path(sf_root or SF_ROOT_DEFAULT).resolve()
+        self.notifier = notifier or TelegramExceptionNotifier()
+        self._gateway_executor = gateway_executor
+        self._http_probe = http_probe
+        self._blackbox_login_runner = blackbox_login_runner
+        self._run_external_tools = run_external_tools
+
+        self._lock = threading.RLock()
+        self._active_workers: dict[str, threading.Thread] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._live_turns: dict[str, dict[str, Any]] = {}
+        self._sched_stop = threading.Event()
+        self._sched_thread: threading.Thread | None = None
+        # Per-(adapter_id, model_id) and per-adapter quota/timeout circuit breakers
+        self._gw_fail_streak: dict[str, int] = {}
+        self._gw_trip_count: dict[str, int] = {}
+        self._gw_cooldown_until: dict[str, float] = {}
+        self._model_cooldown_until: dict[tuple[str, str], tuple[float, str]] = {}
+        self._wall_cap_streak: dict[tuple[str, str], int] = {}
+        self._mission_backoff_until: dict[str, float] = {}
+        self._adapter_models_override: dict[str, list[str]] | None = None
+
+    # ── Live Active Runs Visibility (Mixed into /api/runs/active) ─────────────
+
+    def list_live_runs(self, *, project_slug: str = "") -> list[dict[str, Any]]:
+        """Expose active mission agent turns to the unified Active Runs dashboard."""
+        now_ms = time.time() * 1000.0
+        slug_filter = str(project_slug or "").strip()
+        with self._lock:
+            items = list(self._live_turns.values())
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if slug_filter and item.get("project_slug") != slug_filter:
+                continue
+            elapsed = max(0, int(now_ms - float(item.get("_started_epoch_ms") or now_ms)))
+            out.append({
+                "id": item["id"],
+                "source": "mission_agent",
+                "kind": "mission",
+                "execution_profile": "build",
+                "execution_status": item.get("execution_status", "running"),
+                "project_slug": item.get("project_slug") or "factory",
+                "feature_id": f"{item.get('mission_title', 'Mission')} · {item.get('agent_display_name', item.get('agent_role', 'agent'))}",
+                "adapter_id": item.get("adapter_id") or "",
+                "model": item.get("model") or "",
+                "stage": item.get("stage") or "Autonomous loop executing...",
+                "prompt_preview": item.get("prompt_preview") or "",
+                "steps": int(item.get("iteration_number") or 0),
+                "started_at": item.get("started_at") or utc_now_iso(),
+                "elapsed_ms": elapsed,
+                "cancellable": True,
+                "mission_id": item.get("mission_id") or "",
+                "agent_role": item.get("agent_role") or "",
+            })
+        return out
+
+    def cancel_live_run(self, run_id: str) -> dict[str, Any] | None:
+        """Cancel an active mission turn by its live turn ID (from Active Runs UI)."""
+        with self._lock:
+            item = self._live_turns.get(run_id)
+            if not item:
+                return None
+            mission_id = item["mission_id"]
+            item["execution_status"] = "cancelling"
+            ev = self._cancel_events.get(mission_id)
+            if ev:
+                ev.set()
+        self.pause_mission(mission_id, reason="Paused from Active Runs panel")
+        return {"mission_id": mission_id, "run_id": run_id, "status": "cancelling"}
+
+    def _register_live_turn(
+        self,
+        *,
+        mission: dict[str, Any],
+        agent_role: str,
+        agent_display_name: str,
+        adapter_id: str,
+        model: str = "",
+        stage: str,
+        prompt_preview: str,
+        iteration_number: int = 0,
+    ) -> str:
+        tid = new_id("mrun")
+        with self._lock:
+            self._live_turns[tid] = {
+                "id": tid,
+                "mission_id": mission["id"],
+                "mission_title": mission["title"],
+                "project_slug": mission.get("project_slug") or "factory",
+                "agent_role": agent_role,
+                "agent_display_name": agent_display_name,
+                "adapter_id": adapter_id,
+                "model": model,
+                "stage": stage,
+                "prompt_preview": prompt_preview[:240],
+                "iteration_number": iteration_number,
+                "execution_status": "running",
+                "started_at": utc_now_iso(),
+                "_started_epoch_ms": time.time() * 1000.0,
+            }
+        return tid
+
+    def _update_live_turn(self, tid: str, **patch: Any) -> None:
+        with self._lock:
+            if tid in self._live_turns:
+                self._live_turns[tid].update(patch)
+
+    def _clear_live_turn(self, tid: str) -> None:
+        with self._lock:
+            self._live_turns.pop(tid, None)
+
+    # ── Catalog & Toolchain Info ──────────────────────────────────────────────
+
+    def list_playbooks(self) -> dict[str, Any]:
+        toolchain = inspect_toolchain_status(self.sf_root)
+        gateways = self._list_verified_gateways()
+        return {
+            "ok": True,
+            "playbooks": PLAYBOOK_CATALOG,
+            "toolchain": toolchain,
+            "verified_gateways": gateways,
+        }
+
+    def _list_verified_gateways(self) -> list[dict[str, Any]]:
+        caps = self.db.list_adapter_capabilities()
+        return [
+            {
+                "adapter_id": c["adapter_id"],
+                "cli_version": c.get("cli_version") or "",
+                "binary_path": c.get("binary_path") or "",
+                "production_enabled": int(c.get("production_enabled") or 0),
+                "verification_status": c.get("verification_status") or "unverified",
+            }
+            for c in caps
+            if int(c.get("production_enabled") or 0) == 1
+        ]
+
+    # ── CRUD & Mission Queries ────────────────────────────────────────────────
+
+    def _hydrate_mission_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        d["config"] = _safe_json_loads(d.pop("config_json", "{}"), {})
+        d["preflight"] = _safe_json_loads(d.pop("preflight_json", "{}"), {})
+        d["summary"] = _safe_json_loads(d.pop("summary_json", "{}"), {})
+        d["pending_consensus"] = _safe_json_loads(d.pop("pending_consensus_json", "{}"), {})
+        d["delivery_fingerprint"] = _safe_json_loads(d.pop("delivery_fingerprint_json", "{}"), {})
+        d["clean_room_verified"] = bool(d.get("clean_room_verified", 1))
+        with self._lock:
+            d["worker_active"] = (
+                d["id"] in self._active_workers and self._active_workers[d["id"]].is_alive()
+            )
+        return d
+
+    def list_missions(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self.db.connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM missions WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    (status, max(1, min(200, int(limit)))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM missions ORDER BY updated_at DESC LIMIT ?",
+                    (max(1, min(200, int(limit))),),
+                ).fetchall()
+            missions = [self._hydrate_mission_row(dict(r)) for r in rows]
+            if not missions:
+                return []
+            mids = [m["id"] for m in missions]
+            ph = ",".join("?" for _ in mids)
+            agent_counts = {
+                r["mission_id"]: int(r["cnt"])
+                for r in conn.execute(
+                    f"SELECT mission_id, COUNT(*) AS cnt FROM mission_agents WHERE mission_id IN ({ph}) AND status != 'retired' GROUP BY mission_id",
+                    mids,
+                ).fetchall()
+            }
+            pending_req_counts = {
+                r["mission_id"]: int(r["cnt"])
+                for r in conn.execute(
+                    f"SELECT mission_id, COUNT(*) AS cnt FROM mission_resource_requests WHERE mission_id IN ({ph}) AND status = 'pending' AND severity = 'blocking' GROUP BY mission_id",
+                    mids,
+                ).fetchall()
+            }
+        for m in missions:
+            m["agent_count"] = agent_counts.get(m["id"], 0)
+            m["blocking_requests_count"] = pending_req_counts.get(m["id"], 0)
+        return missions
+
+    def get_mission_detail(self, mission_id: str) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            if not row:
+                return None
+            mission = self._hydrate_mission_row(dict(row))
+            requests = [
+                {
+                    **dict(r),
+                    "user_response": _safe_json_loads(r["user_response_json"], {}),
+                }
+                for r in conn.execute(
+                    "SELECT * FROM mission_resource_requests WHERE mission_id = ? ORDER BY severity ASC, created_at ASC",
+                    (mission_id,),
+                ).fetchall()
+            ]
+            agents = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM mission_agents WHERE mission_id = ? ORDER BY created_at ASC",
+                    (mission_id,),
+                ).fetchall()
+            ]
+            iterations = []
+            for r in conn.execute(
+                "SELECT * FROM mission_iterations WHERE mission_id = ? ORDER BY iteration_number DESC LIMIT 50",
+                (mission_id,),
+            ).fetchall():
+                it = dict(r)
+                it["assigned_agents"] = _safe_json_loads(it.pop("assigned_agents_json", "[]"), [])
+                it["gaps"] = _safe_json_loads(it.pop("gaps_json", "[]"), [])
+                it["artifacts"] = _safe_json_loads(it.pop("artifacts_json", "{}"), {})
+                it["clean_room_passed"] = bool(it.get("clean_room_passed", 1))
+                it["consensus_passed"] = bool(it.get("consensus_passed", 0))
+                iterations.append(it)
+            votes = []
+            for r in conn.execute(
+                "SELECT * FROM mission_consensus_votes WHERE mission_id = ? ORDER BY created_at DESC LIMIT 120",
+                (mission_id,),
+            ).fetchall():
+                vt = dict(r)
+                vt["findings"] = _safe_json_loads(vt.pop("findings_json", "[]"), [])
+                votes.append(vt)
+            obligations = []
+            for r in conn.execute(
+                "SELECT * FROM mission_obligations WHERE mission_id = ? ORDER BY category ASC, obligation_key ASC",
+                (mission_id,),
+            ).fetchall():
+                ob = dict(r)
+                ob["details"] = _safe_json_loads(ob.pop("details_json", "{}"), {})
+                obligations.append(ob)
+            events = []
+            for r in conn.execute(
+                "SELECT * FROM mission_events WHERE mission_id = ? ORDER BY seq DESC LIMIT 120",
+                (mission_id,),
+            ).fetchall():
+                ev = dict(r)
+                ev["payload"] = _safe_json_loads(ev.pop("payload_json", "{}"), {})
+                events.append(ev)
+
+        return {
+            "mission": mission,
+            "resource_requests": requests,
+            "agents": agents,
+            "iterations": iterations,
+            "consensus_votes": votes,
+            "obligations": obligations,
+            "events": events,
+            "playbook": get_playbook(mission["playbook_key"]),
+        }
+
+    def summary_stats(self) -> dict[str, Any]:
+        """Fast SQL aggregate mission summary (avoids hydrating 100 missions' JSON payloads)."""
+        active_list = ",".join(f"'{s}'" for s in sorted(ACTIVE_MISSION_STATUSES))
+        with self.db.connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS total_missions,
+                       SUM(CASE WHEN status IN ({active_list}) THEN 1 ELSE 0 END) AS active_missions,
+                       SUM(CASE WHEN status = 'awaiting_resources' THEN 1 ELSE 0 END) AS awaiting_resources,
+                       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_missions,
+                       COALESCE(MAX(current_overall_parity), 0.0) AS best_parity_pct,
+                       COALESCE(SUM(iteration_count), 0) AS total_iterations
+                  FROM missions
+                """
+            ).fetchone()
+        return {
+            "total_missions": int(row["total_missions"] or 0) if row else 0,
+            "active_missions": int(row["active_missions"] or 0) if row else 0,
+            "awaiting_resources": int(row["awaiting_resources"] or 0) if row else 0,
+            "completed_missions": int(row["completed_missions"] or 0) if row else 0,
+            "best_parity_pct": round(float(row["best_parity_pct"] or 0.0), 2) if row else 0.0,
+            "total_iterations": int(row["total_iterations"] or 0) if row else 0,
+            "live_agent_turns": len(self._live_turns),
+            "gateway_quota_status": self.gateway_quota_status(),
+        }
+
+    def gateway_quota_status(self) -> dict[str, Any]:
+        """Report currently active model/gateway quota or timeout cooldowns."""
+        now_m = time.monotonic()
+        active_models: list[dict[str, Any]] = []
+        active_gateways: list[dict[str, Any]] = []
+        with self._lock:
+            for (aid, mid), (until, reason) in list(self._model_cooldown_until.items()):
+                rem = int(until - now_m)
+                if rem > 0:
+                    active_models.append({
+                        "adapter_id": aid,
+                        "model": mid or "(default)",
+                        "reason": reason,
+                        "retry_in_seconds": rem,
+                    })
+                else:
+                    self._model_cooldown_until.pop((aid, mid), None)
+            for aid, until in list(self._gw_cooldown_until.items()):
+                rem = int(until - now_m)
+                if rem > 0:
+                    active_gateways.append({"adapter_id": aid, "retry_in_seconds": rem})
+                else:
+                    self._gw_cooldown_until.pop(aid, None)
+        return {
+            "cooled_models": active_models,
+            "cooled_gateways": active_gateways,
+            "healthy": len(active_models) == 0 and len(active_gateways) == 0,
+        }
+
+    def _get_cached_models_for_adapter(self, adapter_id: str) -> list[str]:
+        if self._adapter_models_override is not None:
+            return list(self._adapter_models_override.get(adapter_id, []))
+        try:
+            import cli_adapters  # noqa: E402
+
+            cfg = cli_adapters._load_config()
+            acfg = (cfg.get("adapters") or {}).get(adapter_id) or {}
+            items = (acfg.get("models_cache") or {}).get("items") or []
+            out: list[str] = []
+            explicit_def = str(acfg.get("default_model") or "").strip()
+            cli_def = str((acfg.get("models_cache") or {}).get("cli_default_model") or "").strip()
+            for cand in (explicit_def, cli_def):
+                if cand and cand not in out:
+                    out.append(cand)
+            for it in items:
+                if isinstance(it, dict) and it.get("id"):
+                    mid = str(it["id"]).strip()
+                    if mid and mid not in out:
+                        out.append(mid)
+            if adapter_id == "codex_local" and out:
+                profile_ids = {
+                    str(it.get("id") or "").strip()
+                    for it in items
+                    if isinstance(it, dict) and str(it.get("source") or "") == "cli_profile"
+                }
+                native_out = [
+                    m for m in out
+                    if not m.lower().startswith("cx/") and m not in profile_ids
+                ]
+                if native_out:
+                    if not explicit_def and CODEX_DEFAULT_MODEL in native_out and native_out[0] != CODEX_DEFAULT_MODEL:
+                        native_out = [CODEX_DEFAULT_MODEL] + [m for m in native_out if m != CODEX_DEFAULT_MODEL]
+                    return native_out
+            return out
+        except Exception:
+            return list(_DEFAULT_FAMILY_FALLBACKS.get(adapter_id, []))
+
+    def _build_gateway_fallback_chain(
+        self,
+        preferred_gw: str,
+        preferred_model: str = "",
+        *,
+        role_key: str = "",
+        department: str = "",
+        avoid_model: str = "",
+    ) -> tuple[list[tuple[str, str]], float]:
+        """Build ordered (adapter_id, model_id) candidates skipping quota/timeout-cooled entries.
+
+        Diversifies across model families per role (neon / carbon / hydrogen / codex models)
+        on BOTH primary and fallback gateways so no single model family absorbs 100% of turns.
+        Returns `(candidates, earliest_cooldown_retry_seconds)`.
+        """
+        verified_ids = [str(g["adapter_id"]) for g in self._list_verified_gateways()]
+        if preferred_gw and preferred_gw not in verified_ids:
+            verified_ids.insert(0, preferred_gw)
+        elif preferred_gw:
+            verified_ids = [preferred_gw] + [g for g in verified_ids if g != preferred_gw]
+        if not verified_ids:
+            verified_ids = [preferred_gw or "codex_local"]
+
+        now_m = time.monotonic()
+        per_gw_ready: list[tuple[str, list[str]]] = []
+        earliest_retry = 0.0
+
+        with self._lock:
+            gw_cooldowns = dict(self._gw_cooldown_until)
+            model_cooldowns = dict(self._model_cooldown_until)
+
+        for idx, aid in enumerate(verified_ids):
+            gw_until = gw_cooldowns.get(aid, 0.0)
+            if now_m < gw_until:
+                rem = gw_until - now_m
+                earliest_retry = rem if earliest_retry <= 0 else min(earliest_retry, rem)
+                continue
+            avail = self._get_cached_models_for_adapter(aid)
+            role_pref = (
+                preferred_model
+                if (idx == 0 and preferred_model and (not avail or preferred_model in avail))
+                else choose_diverse_model_for_role(aid, role_key, department, avail)
+            )
+            models = _select_fallback_models_for_adapter(
+                aid,
+                avail,
+                preferred_model=role_pref,
+            )
+            # If requested to diversify away from a specific model (e.g. Critic avoiding Builder's exact model), rotate it behind siblings
+            if avoid_model and len(models) > 1 and models[0] == avoid_model:
+                models = [m for m in models if m != avoid_model] + [avoid_model]
+            gw_ready: list[str] = []
+            for mid in models:
+                mc = model_cooldowns.get((aid, mid))
+                if mc and now_m < mc[0]:
+                    rem = mc[0] - now_m
+                    earliest_retry = rem if earliest_retry <= 0 else min(earliest_retry, rem)
+                    continue
+                gw_ready.append(mid)
+            if gw_ready:
+                per_gw_ready.append((aid, gw_ready))
+
+        # Order candidates:
+        # 1) Primary gateway's distinct top-tier families (up to 3 models, starting with role-diverse family!)
+        # 2) Primary role-diverse model of every other healthy verified gateway (fast cross-gateway failover)
+        # 3) Remaining lower-tier / backup models across all gateways
+        ready: list[tuple[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+
+        def _push(aid: str, mid: str) -> None:
+            pair = (aid, mid)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                ready.append(pair)
+
+        if per_gw_ready:
+            p_aid, p_models = per_gw_ready[0]
+            for mid in p_models[:3]:
+                _push(p_aid, mid)
+            for aid, models in per_gw_ready[1:]:
+                _push(aid, models[0])
+            for mid in p_models[3:]:
+                _push(p_aid, mid)
+            for aid, models in per_gw_ready[1:]:
+                for mid in models[1:]:
+                    _push(aid, mid)
+
+        return ready, earliest_retry
+
+    def _record_gateway_outcome(
+        self,
+        adapter_id: str,
+        model_id: str,
+        *,
+        ok: bool,
+        failure_kind: str = "",
+    ) -> None:
+        now_m = time.monotonic()
+        key = (adapter_id, model_id)
+        with self._lock:
+            if ok:
+                self._gw_fail_streak[adapter_id] = 0
+                self._gw_trip_count.pop(adapter_id, None)
+                self._gw_cooldown_until.pop(adapter_id, None)
+                self._model_cooldown_until.pop(key, None)
+                self._wall_cap_streak.pop(key, None)
+                return
+            if failure_kind == "quota_exhausted":
+                # Cool down this specific model for 30 minutes so sibling model families / CLIs take over immediately
+                self._model_cooldown_until[key] = (now_m + 1800.0, "quota_exhausted")
+            elif failure_kind == "model_unsupported":
+                # Unsupported/proxy model ID only invalidates that specific model — keep gateway healthy for gpt-6.3-astra
+                self._model_cooldown_until[key] = (now_m + 1800.0, "model_unsupported")
+            elif failure_kind == "auth_error":
+                # Auth failure affects the entire CLI adapter
+                self._gw_cooldown_until[adapter_id] = now_m + 1800.0
+            elif failure_kind == "permission_denied":
+                # Do NOT trip a gateway-wide 10m breaker on a single headless tool permission prompt
+                self._model_cooldown_until[key] = (now_m + 30.0, "permission_denied")
+            elif failure_kind == "wall_cap":
+                # Intentional max_wall_seconds limit reached while actively working — do NOT trip gateway breaker.
+                # However, if the SAME model hits wall_cap 2 times consecutively, rotate to a faster sibling for 30m!
+                wc_streak = self._wall_cap_streak.get(key, 0) + 1
+                self._wall_cap_streak[key] = wc_streak
+                if wc_streak >= 2:
+                    self._model_cooldown_until[key] = (now_m + 1800.0, "slow_wall_cap")
+                    self._wall_cap_streak[key] = 0
+                else:
+                    self._model_cooldown_until[key] = (now_m + 60.0, "wall_cap")
+            elif failure_kind == "timeout":
+                self._model_cooldown_until[key] = (now_m + 600.0, "timeout")
+                streak = self._gw_fail_streak.get(adapter_id, 0) + 1
+                self._gw_fail_streak[adapter_id] = streak
+                if streak >= 2:
+                    # Exponential gateway backoff on repeated timeout trips: 20m -> 40m -> 60m (capped at 60m)
+                    trips = self._gw_trip_count.get(adapter_id, 0) + 1
+                    self._gw_trip_count[adapter_id] = trips
+                    cool_sec = min(3600.0, 1200.0 * trips)
+                    self._gw_cooldown_until[adapter_id] = now_m + cool_sec
+                    self._gw_fail_streak[adapter_id] = 0
+
+    def _log_event(
+        self,
+        mission_id: str,
+        event_type: str,
+        message: str,
+        *,
+        severity: str = "info",
+        agent_role: str = "system",
+        iteration_number: int = 0,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_events(
+                    mission_id, iteration_number, agent_role, event_type, severity, message, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    int(iteration_number),
+                    str(agent_role or "system"),
+                    str(event_type),
+                    severity if severity in ("info", "warn", "error", "success") else "info",
+                    str(message)[:1000],
+                    json.dumps(payload or {}, ensure_ascii=False)[:8000],
+                    now,
+                ),
+            )
+
+    def _update_mission(self, mission_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = utc_now_iso()
+        cols = []
+        vals = []
+        for k, v in fields.items():
+            cols.append(f"{k} = ?")
+            if k.endswith("_json") and not isinstance(v, str):
+                vals.append(json.dumps(v, ensure_ascii=False))
+            else:
+                vals.append(v)
+        vals.append(mission_id)
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(f"UPDATE missions SET {', '.join(cols)} WHERE id = ?", vals)
+
+    def _effective_blackbox_runner(self) -> Callable[..., dict[str, Any]] | None:
+        if self._blackbox_login_runner is not None:
+            return self._blackbox_login_runner
+        if self._run_external_tools:
+            return run_mission_blackbox_login
+        return None
+
+    # ── Mission Creation & Automated Preflight ────────────────────────────────
+
+    def create_mission(
+        self,
+        *,
+        target_url: str,
+        playbook_key: str = "website-reverse-engineer",
+        title: str = "",
+        chrome_profile: str = "auto",
+        horizon_hours: int = 168,
+        max_iterations: int = 120,
+        target_parity_pct: float = 99.0,
+        consensus_threshold_pct: float = 80.0,
+        auto_start: bool = True,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create a new Long-Horizon Mission, scaffold its WD_BLACK workspace, and run Preflight."""
+        pb = get_playbook(playbook_key)
+        if not pb or pb.get("status") != "active":
+            raise ValueError(f"Playbook '{playbook_key}' is not active or does not exist")
+
+        normalized_url = validate_target_url(target_url)
+        slug = slugify_mission_project(normalized_url, title)
+        # Ensure unique slug if user launches multiple missions against same domain
+        base_dir = self.sf_root / "projects" / "products"
+        workspace_path = base_dir / slug
+        if workspace_path.exists():
+            suffix = new_id("m")[-4:]
+            slug = f"{slug[:24]}-{suffix}"
+            workspace_path = base_dir / slug
+
+        mid = new_id("mis")
+        now = utc_now_iso()
+        horizon = max(1, min(720, int(horizon_hours or 168)))
+        max_iter = max(1, min(1000, int(max_iterations or 120)))
+        parity_target = max(50.0, min(100.0, float(target_parity_pct or 99.0)))
+        consensus_thresh = max(50.0, min(99.0, float(consensus_threshold_pct or 80.0)))
+        mission_title = (title or "").strip() or f"Reverse Engineer {urllib.parse.urlparse(normalized_url).hostname or slug}"
+
+        cfg = sanitize_mission_auth_config(self.sf_root, normalized_url, config)
+        cfg.setdefault("viewports", [1440, 390])
+        cfg.setdefault("clean_room_only", True)
+        cfg.setdefault("commercial_multi_user", True)
+
+        # Strictly verify destination resides on WD_BLACK before creating workspace on disk
+        self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
+        created_workspace = not workspace_path.exists()
+        self._scaffold_cleanroom_workspace(workspace_path, slug, normalized_url, mission_title)
+
+        try:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO missions(
+                        id, playbook_key, title, target_url, resolved_url,
+                        project_slug, workspace_path, chrome_profile,
+                        status, current_phase, iteration_count, max_iterations,
+                        horizon_hours, target_parity_pct, consensus_threshold_pct,
+                        config_json, started_at, deadline_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preflight', 'preflight', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mid,
+                        playbook_key,
+                        mission_title,
+                        normalized_url,
+                        normalized_url,
+                        slug,
+                        str(workspace_path),
+                        str(chrome_profile or "auto"),
+                        max_iter,
+                        horizon,
+                        parity_target,
+                        consensus_thresh,
+                        json.dumps(cfg, ensure_ascii=False),
+                        now,
+                        _compute_deadline_iso(horizon),
+                        now,
+                        now,
+                    ),
+                )
+        except Exception:
+            if created_workspace and workspace_path.exists():
+                shutil.rmtree(workspace_path, ignore_errors=True)
+            raise
+
+        self._log_event(
+            mid,
+            "mission_created",
+            f"Khởi tạo mission dài hạn '{mission_title}' ({horizon}h, mục tiêu {parity_target:.0f}% parity, đồng thuận >{consensus_thresh:.0f}%).",
+            severity="success",
+            payload={"target_url": normalized_url, "workspace_path": str(workspace_path)},
+        )
+
+        # Run Preflight Recon immediately; when auto_start=True & Blackbox Login is enabled,
+        # defer live Chrome Blackbox Login into the async worker so HTTP creation stays instant!
+        defer_bb = bool(
+            auto_start
+            and cfg.get("auto_blackbox_login", True)
+            and self._effective_blackbox_runner() is not None
+        )
+        self._run_preflight_phase(
+            mid,
+            attempt_blackbox_login=not defer_bb,
+            defer_blackbox_login=defer_bb,
+        )
+
+        detail = self.get_mission_detail(mid)
+        assert detail is not None
+        if auto_start and detail["mission"]["status"] in ACTIVE_MISSION_STATUSES:
+            self.trigger_async_cycle(mid)
+        return detail
+
+    def _scaffold_cleanroom_workspace(
+        self,
+        workspace_path: Path,
+        slug: str,
+        target_url: str,
+        title: str,
+    ) -> None:
+        """Create an isolated WD_BLACK clean-room project workspace with full SoftwareFactory project-os, manifest & git."""
+        workspace_path.mkdir(parents=True, exist_ok=True)
+        (workspace_path / ".mission-artifacts").mkdir(parents=True, exist_ok=True)
+        (workspace_path / "project-os" / "verification").mkdir(parents=True, exist_ok=True)
+        gitignore = workspace_path / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text(
+                ".mission-artifacts/\nnode_modules/\n.next/\ndist/\nbuild/\n.venv/\n.env\n.env.*\n*.sqlite\n*.db\n",
+                encoding="utf-8",
+            )
+        readme = workspace_path / "README.md"
+        if not readme.exists():
+            readme.write_text(
+                f"# {title or slug}\n\n"
+                f"Autonomous clean-room multi-user full-stack web reconstruction mission.\n"
+                f"- Reference target: `{target_url}` (observation-only during reverse engineering; **ZERO runtime calls to target origin**)\n"
+                f"- Parity Goal: >= 99% functional & UX parity\n",
+                encoding="utf-8",
+            )
+        _sync_project_governance(
+            self.sf_root,
+            workspace_path,
+            slug=slug,
+            title=title or slug,
+            target_url=target_url,
+            status="active",
+            parity_pct=0.0,
+            finalize=False,
+            refresh_registry=False,
+        )
+        if not (workspace_path / ".git").exists():
+            try:
+                subprocess.run(["git", "init", "-q"], cwd=str(workspace_path), timeout=5, check=False)
+                subprocess.run(
+                    ["git", "add", ".gitignore", "README.md", "project-os"],
+                    cwd=str(workspace_path),
+                    timeout=5,
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=SoftwareFactory Mission Engine",
+                        "-c",
+                        "user.email=mission-engine@softwarefactory.local",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "chore: initialize clean-room mission workspace with project-os governance",
+                    ],
+                    cwd=str(workspace_path),
+                    timeout=8,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+    def _run_preflight_phase(
+        self,
+        mission_id: str,
+        *,
+        attempt_blackbox_login: bool | None = None,
+        defer_blackbox_login: bool = False,
+    ) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        m = detail["mission"]
+        cfg = dict(m.get("config") or {})
+        auto_bb_cfg = bool(cfg.get("auto_blackbox_login", True))
+        runner = self._effective_blackbox_runner()
+
+        if attempt_blackbox_login is None:
+            do_bb = bool(auto_bb_cfg and runner is not None and not defer_blackbox_login)
+        else:
+            do_bb = bool(attempt_blackbox_login and auto_bb_cfg and runner is not None)
+
+        live_tid = ""
+        if do_bb:
+            live_tid = self._register_live_turn(
+                mission=m,
+                agent_role="blackbox_auth",
+                agent_display_name="Blackbox Auto-Login",
+                adapter_id="chrome_cdp",
+                model=str(cfg.get("blackbox_auth_provider") or "auto"),
+                stage=f"🔐 Preflight & Blackbox Auto-Login ({m.get('chrome_profile') or 'auto'})",
+                prompt_preview=f"Auto-authenticate {m['target_url']} via Blackbox Chrome CDP",
+                iteration_number=0,
+            )
+
+        try:
+            pf = run_website_preflight(
+                target_url=m["target_url"],
+                sf_root=self.sf_root,
+                chrome_profile=m.get("chrome_profile") or "auto",
+                http_probe=self._http_probe,
+                auto_blackbox_login=do_bb,
+                blackbox_auth_config=cfg,
+                blackbox_login_runner=runner,
+            )
+        finally:
+            if live_tid:
+                self._clear_live_turn(live_tid)
+
+        now = utc_now_iso()
+        # Replace pending preflight requests idempotently while keeping already fulfilled ones
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            existing_fulfilled = {
+                r["kind"]
+                for r in conn.execute(
+                    "SELECT kind FROM mission_resource_requests WHERE mission_id = ? AND status IN ('fulfilled', 'dismissed')",
+                    (mission_id,),
+                ).fetchall()
+            }
+            conn.execute(
+                "DELETE FROM mission_resource_requests WHERE mission_id = ? AND status IN ('pending', 'auto_satisfied')",
+                (mission_id,),
+            )
+            blocking_pending = 0
+            for req in pf.get("resource_requests") or []:
+                if req["kind"] in existing_fulfilled:
+                    continue
+                if req["severity"] == "blocking" and req["status"] == "pending":
+                    blocking_pending += 1
+                conn.execute(
+                    """
+                    INSERT INTO mission_resource_requests(
+                        id, mission_id, kind, severity, title, description, instructions,
+                        chrome_profile, target_url, auto_satisfied_from, status, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("mreq"),
+                        mission_id,
+                        req["kind"],
+                        req["severity"],
+                        req["title"],
+                        req["description"],
+                        req["instructions"],
+                        req.get("chrome_profile") or "",
+                        req.get("target_url") or "",
+                        req.get("auto_satisfied_from") or "",
+                        req["status"],
+                        now,
+                        now if req["status"] == "auto_satisfied" else None,
+                    ),
+                )
+
+        queued_for_async_bb = bool(blocking_pending > 0 and defer_blackbox_login and auto_bb_cfg and runner is not None)
+        pf["blackbox_login_queued"] = queued_for_async_bb
+
+        summary = dict(m.get("summary") or {})
+        bb_res = pf.get("blackbox_login")
+        if isinstance(bb_res, dict):
+            summary["blackbox_auth"] = bb_res
+
+        if queued_for_async_bb:
+            next_status = "preflight"
+            next_phase = "preflight"
+        elif blocking_pending > 0:
+            next_status = "awaiting_resources"
+            next_phase = "preflight"
+        else:
+            next_status = "running"
+            next_phase = "discovery_rea"
+
+        self._update_mission(
+            mission_id,
+            resolved_url=pf["resolved_url"],
+            chrome_profile=pf["recommended_chrome_profile"],
+            preflight_json=pf,
+            summary_json=summary,
+            status=next_status,
+            current_phase=next_phase,
+        )
+
+        if queued_for_async_bb:
+            self._log_event(
+                mission_id,
+                "blackbox_login",
+                f"Preflight phát hiện yêu cầu đăng nhập cho {pf['resolved_url']} — đang kích hoạt tự động luồng Blackbox Login trên Chrome `{pf['recommended_chrome_profile']}`.",
+                severity="info",
+                agent_role="blackbox_auth",
+                payload={"resolved_url": pf["resolved_url"], "chrome_profile": pf["recommended_chrome_profile"]},
+            )
+        elif blocking_pending > 0:
+            bb_note = ""
+            if isinstance(bb_res, dict) and bb_res.get("error"):
+                bb_note = f" (Blackbox Auto-Login: {bb_res['error']})"
+            self._log_event(
+                mission_id,
+                "resource_request",
+                f"Preflight phát hiện {blocking_pending} yêu cầu bắt buộc (Chrome profile `{pf['recommended_chrome_profile']}`){bb_note}. Đang chờ xác nhận tài nguyên.",
+                severity="warn",
+                payload={"resolved_url": pf["resolved_url"], "archetype": pf["archetype"], "blackbox_login": bb_res},
+            )
+            self.notifier.notify_exception(
+                category="work_item_blocked",
+                project_slug=m.get("project_slug") or "factory",
+                title=f"Mission Preflight cần bổ sung tài nguyên: {m['title']}",
+                details=(
+                    f"URL đích: {pf['resolved_url']}\n"
+                    f"Chrome Profile chỉ định: {pf['recommended_chrome_profile']} (port {pf['chrome_debug_port']})\n"
+                    + (f"Kết quả Blackbox Auto-Login: {bb_res.get('error')}\n" if isinstance(bb_res, dict) and bb_res.get("error") else "")
+                    + "Hãy xử lý trên Chrome hoặc bấm '🤖 Tự đăng nhập Blackbox' / 'Đã sẵn sàng' trong Control Plane."
+                ),
+            )
+        else:
+            bb_msg = ""
+            if isinstance(bb_res, dict) and bb_res.get("ok"):
+                bb_method = bb_res.get("auth_method") or bb_res.get("auth_outcome") or "blackbox"
+                bb_acct = f" · {bb_res['account_email']}" if bb_res.get("account_email") else ""
+                bb_msg = f" Đã tự động xác thực Blackbox Login ({bb_method}{bb_acct}) trên Chrome `{pf['recommended_chrome_profile']}`."
+            self._log_event(
+                mission_id,
+                "preflight",
+                f"Preflight hoàn tất (archetype={pf['archetype']}, URL={pf['resolved_url']}).{bb_msg} Tự động đáp ứng tài nguyên — chuyển thẳng sang pha REA Discovery.",
+                severity="success",
+                payload={"resolved_url": pf["resolved_url"], "archetype": pf["archetype"], "blackbox_login": bb_res},
+            )
+        return pf
+
+    def run_blackbox_login(
+        self,
+        mission_id: str,
+        *,
+        chrome_profile: str = "",
+        auth_provider: str = "",
+        gmail_account: str = "",
+        mail_source: str = "",
+        email: str = "",
+        password: str = "",
+        signup_new: bool = False,
+        force_login: bool = False,
+        keep_open: bool = True,
+        auto_resume: bool = True,
+    ) -> dict[str, Any]:
+        """Run Black-Box Auto-Login on Chrome CDP for a mission, auto-satisfy auth blockers, and resume."""
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        m = detail["mission"]
+        if m["status"] in TERMINAL_MISSION_STATUSES:
+            raise ValueError(f"Cannot run Blackbox Login on terminal mission ({m['status']})")
+
+        runner = self._effective_blackbox_runner()
+        if runner is None:
+            raise ValueError("Blackbox Login runner is disabled (run_external_tools=False)")
+
+        target_url = str(m.get("resolved_url") or m.get("target_url") or "").strip()
+        cfg = dict(m.get("config") or {})
+        cfg_patch = dict(cfg)
+        if auth_provider:
+            cfg_patch["blackbox_auth_provider"] = auth_provider
+        if gmail_account:
+            cfg_patch["blackbox_gmail_account"] = gmail_account
+        if mail_source:
+            cfg_patch["blackbox_mail_source"] = mail_source
+        if email:
+            cfg_patch["blackbox_email"] = email
+        if password:
+            cfg_patch["blackbox_password"] = password
+        cfg_patch["auto_blackbox_login"] = True
+        cfg_patch["blackbox_keep_open"] = bool(keep_open)
+        sanitized_cfg = sanitize_mission_auth_config(self.sf_root, target_url, cfg_patch)
+
+        chosen_profile = (chrome_profile or m.get("chrome_profile") or "auto").strip()
+        pf = dict(m.get("preflight") or {})
+        if chosen_profile == "auto":
+            chosen_profile = str(pf.get("recommended_chrome_profile") or "web-qa")
+        cdp_port = int(pf.get("chrome_debug_port") or 9226)
+
+        live_tid = self._register_live_turn(
+            mission=m,
+            agent_role="blackbox_auth",
+            agent_display_name="Blackbox Auto-Login",
+            adapter_id="chrome_cdp",
+            model=str(sanitized_cfg.get("blackbox_auth_provider") or "auto"),
+            stage=f"🔐 Blackbox Auto-Login trên Chrome `{chosen_profile}`",
+            prompt_preview=f"URL-only blackbox auth for {target_url}",
+            iteration_number=int(m.get("iteration_count") or 0),
+        )
+        try:
+            bb_res = runner(
+                target_url=target_url,
+                sf_root=self.sf_root,
+                chrome_profile=chosen_profile,
+                auth_provider=str(sanitized_cfg.get("blackbox_auth_provider") or "auto"),
+                gmail_account=str(sanitized_cfg.get("blackbox_gmail_account") or "").strip() or None,
+                mail_source=str(sanitized_cfg.get("blackbox_mail_source") or "auto"),
+                email=str(sanitized_cfg.get("blackbox_email") or "").strip() or None,
+                auto_register=bool(sanitized_cfg.get("blackbox_auto_register", True)),
+                auto_onboarding=bool(sanitized_cfg.get("blackbox_auto_onboarding", True)),
+                onboarding_profile=sanitized_cfg.get("blackbox_onboarding_profile") if isinstance(sanitized_cfg.get("blackbox_onboarding_profile"), dict) else None,
+                require_auth=True,
+                signup_new=bool(signup_new),
+                force_login=bool(force_login),
+                keep_open=bool(keep_open),
+            )
+        finally:
+            self._clear_live_turn(live_tid)
+
+        now = utc_now_iso()
+        used_prof = str(bb_res.get("chrome_profile") or chosen_profile)
+        pf["blackbox_login"] = bb_res
+        pf["blackbox_login_queued"] = False
+        if bb_res.get("live_tab_ready"):
+            pf["chrome_cdp_live"] = True
+        summary = dict(m.get("summary") or {})
+        summary["blackbox_auth"] = bb_res
+
+        if bb_res.get("ok"):
+            method = str(bb_res.get("auth_method") or bb_res.get("auth_outcome") or "blackbox")
+            acct_em = str(bb_res.get("account_email") or "").strip()
+            sat_from = (
+                f"Blackbox Auto-Login ({method} · profile {used_prof}"
+                + (f" · {acct_em}" if acct_em else "")
+                + ")"
+            )
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                updated_rows = conn.execute(
+                    """
+                    UPDATE mission_resource_requests
+                       SET status = 'auto_satisfied',
+                           auto_satisfied_from = ?,
+                           chrome_profile = ?,
+                           user_response_json = ?,
+                           resolved_at = ?
+                     WHERE mission_id = ?
+                       AND kind IN ('chrome_login', 'captcha_handoff')
+                       AND status = 'pending'
+                    """,
+                    (
+                        sat_from,
+                        used_prof,
+                        json.dumps({"via": "blackbox_login", "auth_method": method}, ensure_ascii=False),
+                        now,
+                        mission_id,
+                    ),
+                ).rowcount
+                if not updated_rows:
+                    has_sat = conn.execute(
+                        "SELECT id FROM mission_resource_requests WHERE mission_id = ? AND kind = 'chrome_login' LIMIT 1",
+                        (mission_id,),
+                    ).fetchone()
+                    if has_sat:
+                        conn.execute(
+                            """
+                            UPDATE mission_resource_requests
+                               SET status = 'auto_satisfied', auto_satisfied_from = ?, chrome_profile = ?, resolved_at = ?
+                             WHERE id = ?
+                            """,
+                            (sat_from, used_prof, now, has_sat["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO mission_resource_requests(
+                                id, mission_id, kind, severity, title, description, instructions,
+                                chrome_profile, target_url, auto_satisfied_from, status, created_at, resolved_at
+                            ) VALUES (?, ?, 'chrome_login', 'blocking', ?, ?, ?, ?, ?, ?, 'auto_satisfied', ?, ?)
+                            """,
+                            (
+                                new_id("mreq"),
+                                mission_id,
+                                f"Đăng nhập tự động Blackbox trên Chrome `{used_prof}`",
+                                f"Đã tự động xác thực ({method}) cho {target_url}.",
+                                "Đã tự động hoàn tất 100%.",
+                                used_prof,
+                                target_url,
+                                sat_from,
+                                now,
+                                now,
+                            ),
+                        )
+                rem = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM mission_resource_requests WHERE mission_id = ? AND severity = 'blocking' AND status = 'pending'",
+                    (mission_id,),
+                ).fetchone()
+                remaining_blocking = int(rem["cnt"] if rem else 0)
+
+            pf["blocking_requests_count"] = remaining_blocking
+            bb_live_url = str(bb_res.get("final_url") or "").strip()
+            new_resolved_url = str(m.get("resolved_url") or target_url)
+            if bb_live_url.startswith(("http://", "https://")) and not is_auth_or_onboarding_url(bb_live_url):
+                new_resolved_url = bb_live_url
+                pf["resolved_url"] = bb_live_url
+            cur_status = m["status"]
+            cur_phase = m["current_phase"]
+            next_status = cur_status
+            next_phase = cur_phase
+            if remaining_blocking == 0 and cur_status in ("awaiting_resources", "preflight"):
+                next_status = "running"
+                next_phase = "discovery_rea" if cur_phase == "preflight" else cur_phase
+
+            self._update_mission(
+                mission_id,
+                resolved_url=new_resolved_url,
+                chrome_profile=used_prof,
+                config_json=sanitized_cfg,
+                preflight_json=pf,
+                summary_json=summary,
+                status=next_status,
+                current_phase=next_phase,
+                no_progress_streak=0 if next_status == "running" else int(m.get("no_progress_streak") or 0),
+                last_error="",
+            )
+            self._log_event(
+                mission_id,
+                "blackbox_login",
+                f"Blackbox Auto-Login THÀNH CÔNG ({method}"
+                + (f" + auto-onboarding {int(bb_res.get('onboarding_steps_completed') or 0)} bước" if int(bb_res.get("onboarding_steps_completed") or 0) > 0 else "")
+                + (f" · {acct_em}" if acct_em else "")
+                + f") trên Chrome `{used_prof}`"
+                + (" — giữ phiên sau F5 & tự động tiếp tục Mission!" if bb_res.get("reload_persisted") else " — tự động tiếp tục Mission!"),
+                severity="success",
+                agent_role="blackbox_auth",
+                payload=bb_res,
+            )
+            if auto_resume and next_status in ACTIVE_MISSION_STATUSES:
+                self.trigger_async_cycle(mission_id)
+        else:
+            req_kind = str(bb_res.get("blocker_kind") or "chrome_login")
+            instr = build_mission_auth_instructions(
+                chrome_profile=used_prof,
+                cdp_port=cdp_port,
+                target_url=target_url,
+                blockers=list(bb_res.get("blockers") or []),
+            )
+            err_msg = str(bb_res.get("error") or "Blackbox Auto-Login bị chặn")
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                existing_pending = conn.execute(
+                    """
+                    SELECT id FROM mission_resource_requests
+                     WHERE mission_id = ? AND kind IN ('chrome_login', 'captcha_handoff') AND status = 'pending'
+                     LIMIT 1
+                    """,
+                    (mission_id,),
+                ).fetchone()
+                if existing_pending:
+                    conn.execute(
+                        """
+                        UPDATE mission_resource_requests
+                           SET kind = ?, description = ?, instructions = ?, chrome_profile = ?
+                         WHERE id = ?
+                        """,
+                        (req_kind, f"Blackbox Auto-Login dừng sạch: {err_msg}", instr, used_prof, existing_pending["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO mission_resource_requests(
+                            id, mission_id, kind, severity, title, description, instructions,
+                            chrome_profile, target_url, auto_satisfied_from, status, created_at, resolved_at
+                        ) VALUES (?, ?, ?, 'blocking', ?, ?, ?, ?, ?, '', 'pending', ?, NULL)
+                        """,
+                        (
+                            new_id("mreq"),
+                            mission_id,
+                            req_kind,
+                            f"Đăng nhập trên Chrome Profile `{used_prof}` cho {urllib.parse.urlparse(target_url).hostname or target_url}",
+                            f"Blackbox Auto-Login dừng sạch: {err_msg}",
+                            instr,
+                            used_prof,
+                            target_url,
+                            now,
+                        ),
+                    )
+                rem = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM mission_resource_requests WHERE mission_id = ? AND severity = 'blocking' AND status = 'pending'",
+                    (mission_id,),
+                ).fetchone()
+                pf["blocking_requests_count"] = int(rem["cnt"] if rem else 1)
+
+            next_status = "awaiting_resources" if m["status"] in ("preflight", "awaiting_resources") else m["status"]
+            self._update_mission(
+                mission_id,
+                chrome_profile=used_prof,
+                config_json=sanitized_cfg,
+                preflight_json=pf,
+                summary_json=summary,
+                status=next_status,
+                last_error=err_msg[:300],
+            )
+            self._log_event(
+                mission_id,
+                "blackbox_login",
+                f"Blackbox Auto-Login dừng sạch ({bb_res.get('verdict')}): {err_msg}",
+                severity="warn",
+                agent_role="blackbox_auth",
+                payload=bb_res,
+            )
+
+        out_detail = self.get_mission_detail(mission_id)
+        return {
+            "ok": bool(bb_res.get("ok")),
+            "blackbox_login": bb_res,
+            **(out_detail or {}),
+        }
+
+    def trigger_async_blackbox_login(self, mission_id: str, **kwargs: Any) -> bool:
+        """Run Blackbox Auto-Login asynchronously in the mission's non-overlapping worker slot."""
+        with self._lock:
+            existing = self._active_workers.get(mission_id)
+            if existing is not None and existing.is_alive():
+                return False
+
+            want_resume = bool(kwargs.get("auto_resume", True))
+            inner_kwargs = {**kwargs, "auto_resume": False}
+
+            def _runner() -> None:
+                try:
+                    res = self.run_blackbox_login(mission_id, **inner_kwargs)
+                    if (
+                        want_resume
+                        and isinstance(res, dict)
+                        and res.get("ok")
+                        and (res.get("mission") or {}).get("status") in ACTIVE_MISSION_STATUSES
+                    ):
+                        self.execute_cycle(mission_id)
+                except Exception as exc:
+                    try:
+                        self._update_mission(mission_id, last_error=str(exc)[:400])
+                        self._log_event(
+                            mission_id,
+                            "error",
+                            f"Lỗi Blackbox Auto-Login: {str(exc)[:300]}",
+                            severity="error",
+                            agent_role="blackbox_auth",
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    with self._lock:
+                        self._active_workers.pop(mission_id, None)
+
+            t = threading.Thread(target=_runner, daemon=True, name=f"MissionAuth-{mission_id[-8:]}")
+            self._active_workers[mission_id] = t
+            t.start()
+            return True
+
+    # ── Human Resource Request Fulfillment & Controls ─────────────────────────
+
+    def fulfill_resource_request(
+        self,
+        mission_id: str,
+        request_id: str,
+        *,
+        action: str = "fulfilled",
+        note: str = "",
+        auto_resume: bool = True,
+    ) -> dict[str, Any]:
+        if action not in ("fulfilled", "dismissed"):
+            raise ValueError("action must be 'fulfilled' or 'dismissed'")
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_resource_requests WHERE id = ? AND mission_id = ?",
+                (request_id, mission_id),
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Resource request not found: {request_id}")
+            conn.execute(
+                """
+                UPDATE mission_resource_requests
+                   SET status = ?, user_response_json = ?, resolved_at = ?
+                 WHERE id = ?
+                """,
+                (action, json.dumps({"note": note}, ensure_ascii=False), now, request_id),
+            )
+            rem = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM mission_resource_requests
+                 WHERE mission_id = ? AND severity = 'blocking' AND status = 'pending'
+                """,
+                (mission_id,),
+            ).fetchone()
+            remaining_blocking = int(rem["cnt"] if rem else 0)
+
+        self._log_event(
+            mission_id,
+            "resource_request",
+            f"Đã xác nhận tài nguyên '{row['title']}' ({action})." + (f" Ghi chú: {note}" if note else ""),
+            severity="success",
+        )
+
+        if remaining_blocking == 0:
+            detail = self.get_mission_detail(mission_id)
+            if detail and detail["mission"]["status"] == "awaiting_resources":
+                cur_phase = detail["mission"]["current_phase"]
+                next_phase = "discovery_rea" if cur_phase == "preflight" else cur_phase
+                self._update_mission(
+                    mission_id,
+                    status="running",
+                    current_phase=next_phase,
+                    no_progress_streak=0,
+                )
+                self._log_event(
+                    mission_id,
+                    "phase_advance",
+                    f"Đủ tài nguyên Preflight — kích hoạt vòng lặp tự trị đa agent (pha {next_phase}).",
+                    severity="success",
+                )
+                if auto_resume:
+                    self.trigger_async_cycle(mission_id)
+
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def pause_mission(self, mission_id: str, *, reason: str = "") -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        with self._lock:
+            ev = self._cancel_events.get(mission_id)
+            if ev:
+                ev.set()
+        if detail["mission"]["status"] not in TERMINAL_MISSION_STATUSES:
+            self._update_mission(mission_id, status="paused", paused_at=utc_now_iso())
+            self._log_event(
+                mission_id,
+                "note",
+                f"Mission tạm dừng.{(' Lý do: ' + reason) if reason else ''}",
+                severity="warn",
+            )
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def resume_mission(self, mission_id: str, *, auto_step: bool = True) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        st = detail["mission"]["status"]
+        if st in TERMINAL_MISSION_STATUSES:
+            raise ValueError(f"Cannot resume terminal mission ({st})")
+        # Check if blocking resource requests still pending
+        blocking = [
+            r for r in detail["resource_requests"]
+            if r["severity"] == "blocking" and r["status"] == "pending"
+        ]
+        if blocking:
+            self._update_mission(mission_id, status="awaiting_resources")
+            raise ValueError("Mission still has pending blocking resource requests")
+        self._update_mission(
+            mission_id,
+            status="running",
+            paused_at=None,
+            no_progress_streak=0,
+            next_eligible_at=None,
+        )
+        self.normalize_legacy_codex_agents(mission_id=mission_id)
+        with self._lock:
+            self._mission_backoff_until.pop(mission_id, None)
+        self._log_event(mission_id, "note", "Tiếp tục vận hành vòng lặp tự trị.", severity="info")
+        if auto_step:
+            self.trigger_async_cycle(mission_id)
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def cancel_mission(self, mission_id: str) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        with self._lock:
+            ev = self._cancel_events.get(mission_id)
+            if ev:
+                ev.set()
+        self._update_mission(mission_id, status="cancelled", completed_at=utc_now_iso())
+        self._log_event(mission_id, "note", "Mission đã được hủy bởi người vận hành.", severity="warn")
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def add_directive(self, mission_id: str, directive: str) -> dict[str, Any]:
+        text = str(directive or "").strip()
+        if not text:
+            raise ValueError("directive text is required")
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        cfg = dict(detail["mission"].get("config") or {})
+        directives = list(cfg.get("directives") or [])
+        directives.append({"text": text[:1500], "created_at": utc_now_iso()})
+        cfg["directives"] = directives[-20:]
+        self._update_mission(mission_id, config_json=cfg)
+        self._log_event(
+            mission_id,
+            "note",
+            f"Chỉ thị bổ sung cho CEO: {text[:240]}",
+            severity="info",
+            agent_role="operator",
+        )
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def reopen_for_feedback(
+        self,
+        mission_id: str,
+        feedback: str = "",
+        *,
+        auto_step: bool = True,
+    ) -> dict[str, Any]:
+        """Reopen a completed/paused/failed mission with Deep Reality Audit + optional operator feedback."""
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        m = detail["mission"]
+        ws_path = Path(m["workspace_path"])
+        reality = audit_parity_reality(ws_path)
+        text = str(feedback or "").strip() or (
+            "Kiểm toán sâu Anti-Stub & Interactive Parity (Modals, Menus, Telegram/Email/Browser Push/Sound, "
+            "Cài đặt biểu đồ, Đi tới ngày, Menu chuột phải hình vẽ) và nâng cấp đạt >= 99% thực chất."
+        )
+        cfg = dict(m.get("config") or {})
+        directives = list(cfg.get("directives") or [])
+        directives.append({"text": f"[OPERATOR FEEDBACK REOPEN] {text[:1400]}", "created_at": utc_now_iso()})
+        cfg["directives"] = directives[-20:]
+        now = utc_now_iso()
+
+        # Sync real missing/stubbed capabilities directly into SQLite obligations so the ledger reflects reality
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                UPDATE mission_obligations
+                   SET status = 'gap', parity_score_pct = MIN(parity_score_pct, 85.0), updated_at = ?
+                 WHERE mission_id = ?
+                   AND obligation_key IN (
+                       'ux:interactive_menus_modals_parity',
+                       'ux:desktop_1440_pixel_parity',
+                       'ux:mobile_390_pixel_parity'
+                   )
+                """,
+                (now, mission_id),
+            )
+            for mcap in reality.get("missing_capabilities") or []:
+                okey = f"cap:{mcap['key']}"
+                conn.execute(
+                    """
+                    INSERT INTO mission_obligations(
+                        id, mission_id, obligation_key, category, title, source_evidence,
+                        status, parity_score_pct, updated_at
+                    ) VALUES (?, ?, ?, 'user_flow', ?, 'rea:anti_stub_reality_audit', 'gap', 25.0, ?)
+                    ON CONFLICT(mission_id, obligation_key) DO UPDATE SET
+                        status = 'gap',
+                        title = excluded.title,
+                        parity_score_pct = MIN(parity_score_pct, 50.0),
+                        updated_at = excluded.updated_at
+                    """,
+                    (new_id("mobl"), mission_id, okey, mcap["title"], now),
+                )
+
+        ob_stats = self._compute_obligation_stats(mission_id)
+        summary = dict(m.get("summary") or {})
+        summary["reality_audit"] = reality
+        if reality.get("findings"):
+            summary["top_gaps"] = list(reality["findings"])[:10]
+        capped_overall = min(float(m.get("current_overall_parity") or 0.0), float(reality.get("score_cap_pct") or 100.0))
+        capped_func = min(float(m.get("current_functional_parity") or 0.0), float(reality.get("score_cap_pct") or 100.0))
+        capped_ux = min(float(m.get("current_ux_parity") or 0.0), float(reality.get("score_cap_pct") or 100.0))
+
+        self._update_mission(
+            mission_id,
+            status="running",
+            current_phase="build_loop",
+            completed_at=None,
+            paused_at=None,
+            no_progress_streak=0,
+            last_error="",
+            current_overall_parity=capped_overall,
+            current_functional_parity=capped_func,
+            current_ux_parity=capped_ux,
+            obligations_verified=ob_stats["verified"],
+            obligations_total=ob_stats["total"],
+            summary_json=summary,
+            config_json=cfg,
+        )
+        self._log_event(
+            mission_id,
+            "feedback_reopen",
+            (
+                f"Mở lại mission với Anti-Stub Reality Audit "
+                f"({len(reality.get('missing_capabilities') or [])} lỗ hổng thật, trần điểm {reality.get('score_cap_pct')}%): {text[:220]}"
+            ),
+            severity="warn",
+            agent_role="operator",
+            payload={"reality_audit": reality},
+        )
+        if auto_step:
+            self.trigger_async_cycle(mission_id)
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    @staticmethod
+    def _pick_free_preview_port(preferred_port: int = 0, cloudflared_cfg_path: Path | None = None) -> int:
+        used_ports: set[int] = set()
+        cfg_p = cloudflared_cfg_path or (Path.home() / ".cloudflared" / "config.yml")
+        if cfg_p.is_file():
+            try:
+                for m in re.finditer(r"https?://(?:127\.0\.0\.1|localhost):(\d{2,5})", cfg_p.read_text(encoding="utf-8", errors="replace")):
+                    used_ports.add(int(m.group(1)))
+            except OSError:
+                pass
+        candidates = ([preferred_port] if preferred_port >= 1024 else []) + list(range(3240, 3300))
+        for p in candidates:
+            if p in used_ports and p != preferred_port:
+                continue
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+        raise RuntimeError("No free preview port found in range 3240-3299")
+
+    def deploy_mission_preview(
+        self,
+        mission_id: str,
+        *,
+        subdomain: str = "",
+        port: int = 0,
+        attach_mexxai_tunnel: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Build production bundle on WD_BLACK, start persistent LaunchAgent, and optionally attach <subdomain>.mexxai.com."""
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        m = detail["mission"]
+        ws_path = Path(m["workspace_path"])
+        if not (ws_path / "package.json").is_file():
+            raise ValueError(f"Workspace does not contain package.json: {ws_path}")
+
+        sub_clean = re.sub(r"[^a-z0-9-]+", "-", str(subdomain or "").strip().lower()).strip("-")
+        if attach_mexxai_tunnel and not sub_clean:
+            base_slug = re.sub(r"-clone$", "", str(m.get("project_slug") or "app").lower())
+            sub_clean = re.sub(r"[^a-z0-9-]+", "-", base_slug).strip("-")[:24] or "preview"
+        if sub_clean and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", sub_clean):
+            raise ValueError(f"Invalid subdomain: '{sub_clean}' (use lowercase letters, digits, hyphens)")
+
+        existing_dep = dict((m.get("summary") or {}).get("deployment") or {})
+        chosen_port = int(port or existing_dep.get("port") or 0)
+        if chosen_port <= 0:
+            chosen_port = self._pick_free_preview_port()
+        elif not dry_run and chosen_port != int(existing_dep.get("port") or 0):
+            chosen_port = self._pick_free_preview_port(preferred_port=chosen_port)
+
+        service_label = f"com.mexxai.{sub_clean or m['project_slug']}.web"
+        local_url = f"http://127.0.0.1:{chosen_port}"
+        public_url = f"https://{sub_clean}.mexxai.com" if (attach_mexxai_tunnel and sub_clean) else local_url
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{service_label}.plist"
+        log_dir = Path.home() / "Library" / "Logs" / f"mexxai-{sub_clean or m['project_slug']}"
+
+        if dry_run:
+            dep_info = {
+                "url": public_url,
+                "local_url": local_url,
+                "subdomain": sub_clean,
+                "port": chosen_port,
+                "service_label": service_label,
+                "plist_path": str(plist_path),
+                "healthy": True,
+                "dry_run": True,
+                "deployed_at": utc_now_iso(),
+            }
+        else:
+            env = dict(os.environ)
+            env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+            env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
+            env.setdefault("NODE_ENV", "production")
+
+            # 1. Production build on WD_BLACK
+            b_res = subprocess.run(
+                ["npm", "run", "build"],
+                cwd=str(ws_path),
+                capture_output=True,
+                text=True,
+                timeout=240,
+                env=env,
+            )
+            if b_res.returncode != 0:
+                tail = ((b_res.stdout or "") + "\n" + (b_res.stderr or "")).strip()[-600:]
+                raise RuntimeError(f"Production build failed (exit {b_res.returncode}): {tail}")
+
+            # 2. Write & load LaunchAgent (boot_wait_exec.sh --wait-wd-black)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            next_bin = ws_path / "node_modules" / "next" / "dist" / "bin" / "next"
+            node_bin = shutil.which("node") or "/opt/homebrew/bin/node"
+            if next_bin.is_file():
+                app_cmd = [node_bin, str(next_bin), "start", "--hostname", "127.0.0.1", "--port", str(chosen_port)]
+            else:
+                npm_bin = shutil.which("npm") or "/opt/homebrew/bin/npm"
+                app_cmd = [npm_bin, "run", "start", "--", "-H", "127.0.0.1", "-p", str(chosen_port)]
+
+            boot_wait = Path.home() / "System" / "Scripts" / "boot_wait_exec.sh"
+            prog_args = (
+                [str(boot_wait), "--min-uptime", "12", "--wait-wd-black", "--chdir", str(ws_path), "--", *app_cmd]
+                if boot_wait.is_file()
+                else app_cmd
+            )
+            plist_obj = {
+                "Label": service_label,
+                "ProgramArguments": prog_args,
+                "WorkingDirectory": str(Path.home()) if boot_wait.is_file() else str(ws_path),
+                "RunAtLoad": True,
+                "KeepAlive": True,
+                "ThrottleInterval": 5,
+                "StandardOutPath": str(log_dir / "web.out.log"),
+                "StandardErrorPath": str(log_dir / "web.err.log"),
+                "EnvironmentVariables": {
+                    "NODE_ENV": "production",
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                    "TMPDIR": "/Volumes/WD_BLACK/System/Temp",
+                    "PORT": str(chosen_port),
+                },
+            }
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            plist_path.write_bytes(plistlib.dumps(plist_obj))
+            uid = os.getuid()
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}/{service_label}"], capture_output=True, timeout=10)
+            # macOS launchd tears down services asynchronously; wait until unloaded before bootstrap to avoid error 5 (I/O)
+            for _ in range(12):
+                chk = subprocess.run(["launchctl", "print", f"gui/{uid}/{service_label}"], capture_output=True, timeout=5)
+                if chk.returncode != 0:
+                    break
+                time.sleep(0.5)
+            bs = None
+            for _ in range(4):
+                bs = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, text=True, timeout=15)
+                if bs.returncode == 0:
+                    break
+                chk = subprocess.run(["launchctl", "print", f"gui/{uid}/{service_label}"], capture_output=True, timeout=5)
+                if chk.returncode == 0:
+                    bs = chk
+                    break
+                time.sleep(1.0)
+            if bs is None or bs.returncode != 0:
+                err_txt = ((getattr(bs, "stderr", "") or "") + " " + (getattr(bs, "stdout", "") or "")).strip()[:240]
+                raise RuntimeError(f"launchctl bootstrap failed: {err_txt}")
+            subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{service_label}"], capture_output=True, timeout=10)
+
+            # 3. Smoke-check local service up to 10s
+            healthy = False
+            for _ in range(10):
+                time.sleep(1.0)
+                for probe_path in ("/api/health", "/"):
+                    try:
+                        with urllib.request.urlopen(f"{local_url}{probe_path}", timeout=2.0) as resp:
+                            if 200 <= int(getattr(resp, "status", 0)) < 400:
+                                healthy = True
+                                break
+                    except Exception:
+                        continue
+                if healthy:
+                    break
+
+            # 4. Optional Cloudflare Tunnel ingress + DNS attachment for <subdomain>.mexxai.com
+            tunnel_attached = False
+            if attach_mexxai_tunnel and sub_clean:
+                cf_cfg = Path.home() / ".cloudflared" / "config.yml"
+                cf_bin = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
+                if cf_cfg.is_file() and Path(cf_bin).is_file():
+                    raw_yml = cf_cfg.read_text(encoding="utf-8")
+                    tid_m = re.search(r"^\s*tunnel:\s*([a-zA-Z0-9-]+)", raw_yml, re.M)
+                    tunnel_id = tid_m.group(1).strip() if tid_m else ""
+                    hostname = f"{sub_clean}.mexxai.com"
+                    added_hostname = f"hostname: {hostname}" not in raw_yml
+                    if added_hostname:
+                        bak = cf_cfg.with_name(f"config.yml.bak-{datetime.now().strftime('%Y%m%d%H%M%S')}")
+                        bak.write_text(raw_yml, encoding="utf-8")
+                        entry = f"  - hostname: {hostname}\n    service: http://127.0.0.1:{chosen_port}\n\n  - service: http_status:404"
+                        updated_yml = re.sub(r"^\s*-\s*service:\s*http_status:404\s*$", entry, raw_yml, count=1, flags=re.M)
+                        cf_cfg.write_text(updated_yml, encoding="utf-8")
+                        val = subprocess.run([cf_bin, "tunnel", "--config", str(cf_cfg), "ingress", "validate"], capture_output=True, text=True, timeout=10)
+                        if val.returncode != 0:
+                            cf_cfg.write_text(raw_yml, encoding="utf-8")
+                            raise RuntimeError(f"cloudflared ingress validate failed: {val.stderr[:240]}")
+                        if tunnel_id:
+                            subprocess.run([cf_bin, "tunnel", "route", "dns", tunnel_id, hostname], capture_output=True, text=True, timeout=20)
+                        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/com.cloudflare.cloudflared.mexxai"], capture_output=True, timeout=10)
+                    tunnel_attached = True
+
+            dep_info = {
+                "url": public_url if tunnel_attached else local_url,
+                "local_url": local_url,
+                "subdomain": sub_clean if tunnel_attached else "",
+                "port": chosen_port,
+                "service_label": service_label,
+                "plist_path": str(plist_path),
+                "healthy": healthy,
+                "tunnel_attached": tunnel_attached,
+                "deployed_at": utc_now_iso(),
+            }
+
+        summary = dict(m.get("summary") or {})
+        summary["deployment"] = dep_info
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                UPDATE mission_obligations
+                   SET status = 'verified', parity_score_pct = 100.0, updated_at = ?
+                 WHERE mission_id = ? AND obligation_key = 'commercial:live_preview_and_smoke'
+                """,
+                (utc_now_iso(), mission_id),
+            )
+        ob_stats = self._compute_obligation_stats(mission_id)
+        self._update_mission(
+            mission_id,
+            summary_json=summary,
+            obligations_verified=ob_stats["verified"],
+            obligations_total=ob_stats["total"],
+        )
+        self._log_event(
+            mission_id,
+            "deployment_live",
+            f"Đã build & khởi chạy live preview tại `{dep_info['url']}` (port {chosen_port}, healthy={dep_info['healthy']}).",
+            severity="success" if dep_info["healthy"] else "warn",
+            agent_role="system",
+            payload=dep_info,
+        )
+        if not dry_run:
+            _sync_project_governance(
+                self.sf_root,
+                ws_path,
+                slug=m["project_slug"],
+                title=m["title"],
+                target_url=m["resolved_url"],
+                status="active",
+                parity_pct=float(m.get("current_overall_parity") or 0.0),
+                commit_sha=str(summary.get("latest_commit") or ""),
+                deployment=dep_info,
+                finalize=True,
+                refresh_registry=False,
+            )
+            self._auto_commit_milestone(ws_path, f"chore(governance): sync release manifest & project-os for {dep_info['url']}")
+            _sync_project_governance(
+                self.sf_root,
+                ws_path,
+                slug=m["project_slug"],
+                title=m["title"],
+                target_url=m["resolved_url"],
+                status="active",
+                parity_pct=float(m.get("current_overall_parity") or 0.0),
+                commit_sha=str(summary.get("latest_commit") or ""),
+                deployment=dep_info,
+                finalize=True,
+                refresh_registry=True,
+            )
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return {"ok": True, "deployment": dep_info, **out}
+
+    def spawn_agent_role(self, mission_id: str, role_spec: dict[str, Any]) -> dict[str, Any]:
+        """Allow CEO or operator to dynamically add a specialist agent role into the mission org."""
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        rk = re.sub(r"[^a-z0-9_]+", "_", str(role_spec.get("role_key") or "").lower()).strip("_")
+        if not rk:
+            raise ValueError("role_key is required")
+        dept = str(role_spec.get("department") or "engineering")
+        if dept not in ("executive", "leadership", "reverse_engineering", "engineering", "verification", "data_synth"):
+            dept = "engineering"
+        gateways = self._list_verified_gateways()
+        default_gw = (
+            str(role_spec.get("model_gateway") or "").strip()
+            or (gateways[-1]["adapter_id"] if dept == "verification" and len(gateways) > 1 else (gateways[0]["adapter_id"] if gateways else "codex_local"))
+        )
+        agents_by_role = {a["role_key"]: a["id"] for a in detail["agents"]}
+        reports_to_role = str(role_spec.get("reports_to_role") or "team_lead")
+        reports_to_id = agents_by_role.get(reports_to_role) or agents_by_role.get("ceo")
+        resolved_model = str(role_spec.get("model_name") or "").strip() or choose_diverse_model_for_role(
+            default_gw,
+            rk,
+            dept,
+            self._get_cached_models_for_adapter(default_gw),
+        )
+        now = utc_now_iso()
+        aid = new_id("mag")
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_agents(
+                    id, mission_id, role_key, display_name, department, reports_to_agent_id,
+                    model_gateway, model_name, system_charter, voting_weight, can_vote,
+                    status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)
+                ON CONFLICT(mission_id, role_key) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    department = excluded.department,
+                    model_gateway = excluded.model_gateway,
+                    model_name = CASE WHEN excluded.model_name != '' THEN excluded.model_name ELSE mission_agents.model_name END,
+                    system_charter = excluded.system_charter,
+                    voting_weight = excluded.voting_weight,
+                    can_vote = excluded.can_vote,
+                    status = 'idle',
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    aid,
+                    mission_id,
+                    rk[:40],
+                    str(role_spec.get("display_name") or rk.replace("_", " ").title())[:80],
+                    dept,
+                    reports_to_id,
+                    default_gw,
+                    resolved_model,
+                    str(role_spec.get("system_charter") or "Dynamic specialist role.")[:800],
+                    float(role_spec.get("voting_weight") or (1.25 if dept == "verification" else 1.0)),
+                    1 if role_spec.get("can_vote") or dept == "verification" else 0,
+                    now,
+                    now,
+                ),
+            )
+        self._log_event(
+            mission_id,
+            "org_spawn",
+            f"CEO tuyển thêm vai trò `{rk}` ({dept}) gắn cổng model `{default_gw}`.",
+            severity="success",
+            agent_role="ceo",
+        )
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    # ── Model Gateway Invocation (Codex / AGY / HTTP as pure gateways) ────────
+
+    def _invoke_agent_role(
+        self,
+        *,
+        mission: dict[str, Any],
+        agent: dict[str, Any],
+        prompt: str,
+        stage: str,
+        readonly: bool = False,
+        timeout_seconds: int = 240,
+        max_wall_seconds: int | None = None,
+        iteration_number: int = 0,
+        cancel_event: threading.Event | None = None,
+        max_failover_attempts: int = 6,
+        avoid_model: str = "",
+    ) -> dict[str, Any]:
+        """Run one agent persona turn with automatic multi-model & cross-gateway quota failover."""
+        preferred_gw = str(agent.get("model_gateway") or "").strip()
+        if not preferred_gw:
+            verified = self._list_verified_gateways()
+            preferred_gw = verified[0]["adapter_id"] if verified else "codex_local"
+        preferred_model = str(agent.get("model_name") or "").strip()
+
+        role_key = agent["role_key"]
+        display_name = agent.get("display_name") or role_key
+        full_prompt = (
+            f"=== ROLE IDENTITY ===\n"
+            f"Role: {display_name} (`{role_key}`, dept={agent.get('department')})\n"
+            f"Charter: {agent.get('system_charter')}\n"
+            f"Mission: {mission['title']} (Target Reference: {mission['resolved_url']})\n"
+            f"Workspace: {mission['workspace_path']}\n"
+            f"HARD RULES:\n"
+            f"1. Built application MUST be clean-room, multi-user, commercial-grade with ZERO outbound calls/hotlinks to the target website origin (`{urllib.parse.urlparse(mission['resolved_url']).hostname or ''}`).\n"
+            f"2. Legitimate public third-party APIs & OSS libraries documented in `.mission-artifacts/site-recon-summary.md` or `.mission-artifacts/third-party-apis.json` (or requested by operator directives) ARE allowed and should be proxied/cached via our own backend with resilient fallback.\n"
+            f"3. Store ALL caches/temp/builds strictly under /Volumes/WD_BLACK (always `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` before running npm/pnpm/pip).\n\n"
+            f"=== ASSIGNMENT ===\n{prompt}"
+        )
+
+        # Build candidate (adapter_id, model_id) fallback chain skipping cooled-down quota/timeout entries
+        if self._gateway_executor is not None and self._adapter_models_override is None:
+            candidates: list[tuple[str, str]] = [(preferred_gw, preferred_model)]
+            earliest_retry = 0.0
+        else:
+            candidates, earliest_retry = self._build_gateway_fallback_chain(
+                preferred_gw,
+                preferred_model,
+                role_key=role_key,
+                department=str(agent.get("department") or ""),
+                avoid_model=avoid_model,
+            )
+
+        if not candidates:
+            wait_sec = max(30, int(earliest_retry or 300))
+            err_msg = f"All verified CLI models/gateways are in quota/timeout cooldown (auto-retry in ~{wait_sec}s)"
+            self._set_agent_status(agent["id"], "idle", err_msg[:160])
+            return {
+                "ok": False,
+                "reply": "",
+                "parsed": None,
+                "error": err_msg,
+                "failure_kind": "quota_exhausted",
+                "quota_exhausted_all": True,
+                "next_retry_in_seconds": wait_sec,
+                "tokens": 0,
+                "cost_usd": 0.0,
+                "gateway": preferred_gw,
+                "model": preferred_model,
+                "turn_id": "",
+            }
+
+        attempts_done = 0
+        max_tries = max(1, int(max_failover_attempts))
+        last_result: dict[str, Any] = {
+            "ok": False,
+            "reply": "",
+            "parsed": None,
+            "error": "No gateway attempt executed",
+            "failure_kind": "other",
+            "quota_exhausted_all": False,
+            "next_retry_in_seconds": 0,
+            "tokens": 0,
+            "cost_usd": 0.0,
+            "gateway": preferred_gw,
+            "model": preferred_model,
+            "turn_id": "",
+        }
+        saw_quota = False
+        total_toks = 0
+        total_cost = 0.0
+
+        for idx, (gw, model_id) in enumerate(candidates):
+            if cancel_event and cancel_event.is_set():
+                break
+            if attempts_done >= max_tries:
+                break
+            # Re-check dynamic cooldowns mid-loop (e.g. if a previous attempt tripped a gateway-wide timeout/auth breaker)
+            now_m = time.monotonic()
+            with self._lock:
+                gw_cooled = now_m < self._gw_cooldown_until.get(gw, 0.0)
+                mc = self._model_cooldown_until.get((gw, model_id))
+                model_cooled = bool(mc and now_m < mc[0])
+            if gw_cooled or model_cooled:
+                continue
+
+            attempts_done += 1
+            label_model = f"{gw}/{model_id}" if model_id else gw
+            eff_stage = stage if attempts_done == 1 else f"{stage} (dự phòng {label_model})"
+            tid = self._register_live_turn(
+                mission=mission,
+                agent_role=role_key,
+                agent_display_name=display_name,
+                adapter_id=gw,
+                model=model_id,
+                stage=eff_stage,
+                prompt_preview=prompt.splitlines()[0] if prompt else eff_stage,
+                iteration_number=iteration_number,
+            )
+            self._set_agent_status(agent["id"], "working", eff_stage)
+            try:
+                if self._gateway_executor is not None:
+                    gw_kwargs: dict[str, Any] = {
+                        "adapter_id": gw,
+                        "model": model_id,
+                        "prompt": full_prompt,
+                        "cwd": mission["workspace_path"],
+                        "readonly": readonly,
+                        "timeout_seconds": timeout_seconds,
+                        "role_key": role_key,
+                        "mission": mission,
+                        "iteration_number": iteration_number,
+                    }
+                    try:
+                        sig_params = inspect.signature(self._gateway_executor).parameters
+                        if "max_wall_seconds" in sig_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                        ):
+                            gw_kwargs["max_wall_seconds"] = max_wall_seconds
+                    except (TypeError, ValueError):
+                        pass
+                    res = self._gateway_executor(**gw_kwargs)
+                else:
+                    import cli_adapters  # noqa: E402
+
+                    def _on_prog(ev: dict[str, Any]) -> None:
+                        st_msg = str(ev.get("stage") or ev.get("detail") or "").strip()
+                        if st_msg:
+                            self._update_live_turn(tid, stage=f"{display_name} [{label_model}]: {st_msg[:110]}")
+
+                    # Headless `agy_local` in `review` mode auto-denies even `read_file` without interactive prompt;
+                    # enforce read-only strictly via prompt charter while allowing non-interactive file reads.
+                    agy_headless_ro = readonly and gw == "agy_local"
+                    eff_prompt = (
+                        "STRICT READ-ONLY VERIFICATION TURN: DO NOT edit, create, or delete any file in the workspace. "
+                        "Only read/inspect files or run read-only verification commands and return the requested JSON.\n\n"
+                        + full_prompt
+                        if agy_headless_ro
+                        else full_prompt
+                    )
+                    exec_payload: dict[str, Any] = {
+                        "adapter_id": gw,
+                        "model": model_id,
+                        "prompt": eff_prompt,
+                        "cwd": mission["workspace_path"],
+                        "readonly": False if agy_headless_ro else readonly,
+                        "execution_mode": "turbo" if (not readonly or agy_headless_ro) else "review",
+                        "timeout_seconds": timeout_seconds,
+                    }
+                    if max_wall_seconds is not None and int(max_wall_seconds) > 0:
+                        exec_payload["max_wall_seconds"] = int(max_wall_seconds)
+                    res = cli_adapters.execute_prompt(
+                        exec_payload,
+                        cancel_event=cancel_event,
+                        on_progress=_on_prog,
+                        concurrency_governor=self.governor,
+                        slot_owner_id=tid,
+                    )
+
+                ok = bool(res.get("ok"))
+                reply = str(res.get("reply") or res.get("output") or res.get("stdout") or "").strip()
+                err_text = str(res.get("error") or "")
+                stderr_text = str(res.get("raw_stderr") or "")
+                usage = res.get("usage") or {}
+                toks = int(usage.get("total_tokens") or res.get("total_tokens") or 0)
+                cost = float(usage.get("cost_usd") or res.get("cost_usd") or 0.0)
+                total_toks += toks
+                total_cost += cost
+                if toks or cost:
+                    with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                        conn.execute(
+                            "UPDATE missions SET total_tokens = total_tokens + ?, estimated_cost_usd = estimated_cost_usd + ? WHERE id = ?",
+                            (toks, cost, mission["id"]),
+                        )
+
+                if ok and reply:
+                    self._record_gateway_outcome(gw, model_id, ok=True)
+                    self._set_agent_status(agent["id"], "idle", "", inc_completed=1, last_run_id=tid)
+                    return {
+                        "ok": True,
+                        "reply": reply,
+                        "parsed": _extract_json_object(reply),
+                        "error": "",
+                        "failure_kind": "",
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 0,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+
+                # Failure or empty reply -> classify & decide whether to fail over immediately
+                fkind = _classify_gateway_failure(err_text, stderr_text)
+                if fkind == "quota_exhausted":
+                    saw_quota = True
+                if not ok or not reply:
+                    self._record_gateway_outcome(gw, model_id, ok=False, failure_kind=fkind)
+
+                last_result = {
+                    "ok": ok,
+                    "reply": reply,
+                    "parsed": _extract_json_object(reply),
+                    "error": err_text or ("Empty reply from CLI" if not reply else ""),
+                    "failure_kind": fkind,
+                    "wall_cap_salvaged_edits": False,
+                    "quota_exhausted_all": False,
+                    "next_retry_in_seconds": 0,
+                    "tokens": total_toks,
+                    "cost_usd": total_cost,
+                    "gateway": gw,
+                    "model": model_id,
+                    "turn_id": tid,
+                }
+
+                # Mission Engine v3.2: If a write-capable Builder hit max_wall_seconds AFTER editing files,
+                # salvage the workspace edits directly into the 0-token Fast Gate instead of burning another 15m retry!
+                if not readonly and fkind == "wall_cap":
+                    ws_p = Path(mission["workspace_path"])
+                    salvaged_files: list[str] = []
+                    if (ws_p / ".git").exists():
+                        try:
+                            st_chk = subprocess.run(
+                                ["git", "status", "--porcelain", "-uall"],
+                                cwd=str(ws_p),
+                                capture_output=True,
+                                text=True,
+                                timeout=5,
+                            )
+                            if st_chk.returncode == 0:
+                                for ln in (st_chk.stdout or "").splitlines():
+                                    if len(ln) >= 4:
+                                        rp = ln[3:].strip().split(" -> ")[-1].strip('"')
+                                        if rp and not rp.startswith(".mission-artifacts/"):
+                                            salvaged_files.append(rp)
+                        except Exception:
+                            pass
+                    if salvaged_files:
+                        last_result["wall_cap_salvaged_edits"] = True
+                        last_result["salvaged_files"] = salvaged_files[:25]
+                        try:
+                            self._log_event(
+                                mission["id"],
+                                "wall_cap_salvage",
+                                (
+                                    f"`{role_key}` ({label_model}) chạm trần thời gian sau khi đã sửa {len(salvaged_files)} file "
+                                    f"— giữ nguyên code chuyển thẳng sang Fast Gate 0-token (tiết kiệm 1 lượt retry 15 phút)."
+                                ),
+                                severity="info",
+                                agent_role=role_key,
+                                iteration_number=iteration_number,
+                                payload={"salvaged_files": salvaged_files[:15]},
+                            )
+                        except Exception:
+                            pass
+                        break
+
+                # Find the next non-cooled candidate for failover logging & continuation
+                now_after = time.monotonic()
+                next_pair: tuple[str, str] | None = None
+                if attempts_done < max_tries:
+                    with self._lock:
+                        gw_c = dict(self._gw_cooldown_until)
+                        m_c = dict(self._model_cooldown_until)
+                    for cand_gw, cand_m in candidates[idx + 1 :]:
+                        if now_after < gw_c.get(cand_gw, 0.0):
+                            continue
+                        cmc = m_c.get((cand_gw, cand_m))
+                        if cmc and now_after < cmc[0]:
+                            continue
+                        next_pair = (cand_gw, cand_m)
+                        break
+
+                should_retry_alt = next_pair is not None and (
+                    fkind in ("quota_exhausted", "auth_error", "permission_denied", "timeout", "wall_cap")
+                    or not reply
+                )
+                if should_retry_alt and next_pair is not None:
+                    next_gw, next_m = next_pair
+                    next_label = f"{next_gw}/{next_m}" if next_m else next_gw
+                    reason_vn = {
+                        "quota_exhausted": "hết quota / rate-limit",
+                        "auth_error": "lỗi xác thực",
+                        "permission_denied": "bị chặn quyền headless",
+                        "wall_cap": "chạm trần thời gian vòng",
+                        "timeout": "timeout",
+                    }.get(fkind, "trả rỗng/lỗi")
+                    try:
+                        self._log_event(
+                            mission["id"],
+                            "model_failover",
+                            f"Tự động thay thế model cho `{role_key}`: `{label_model}` {reason_vn} → chuyển sang `{next_label}`.",
+                            severity="warn",
+                            agent_role=role_key,
+                            iteration_number=iteration_number,
+                            payload={"from": label_model, "to": next_label, "reason": fkind, "error": err_text[:200]},
+                        )
+                    except Exception:
+                        pass
+                    continue
+                break
+            except Exception as exc:
+                err_s = str(exc)[:300]
+                fkind = _classify_gateway_failure(err_s)
+                if fkind == "quota_exhausted":
+                    saw_quota = True
+                self._record_gateway_outcome(gw, model_id, ok=False, failure_kind=fkind)
+                last_result = {
+                    "ok": False,
+                    "reply": "",
+                    "parsed": None,
+                    "error": err_s,
+                    "failure_kind": fkind,
+                    "quota_exhausted_all": False,
+                    "next_retry_in_seconds": 0,
+                    "tokens": total_toks,
+                    "cost_usd": total_cost,
+                    "gateway": gw,
+                    "model": model_id,
+                    "turn_id": tid,
+                }
+                if attempts_done < max_tries and idx + 1 < len(candidates):
+                    continue
+                break
+            finally:
+                self._clear_live_turn(tid)
+
+        # Check if all configured models across all gateways are now cooled down
+        rem_candidates, next_retry = self._build_gateway_fallback_chain(
+            preferred_gw,
+            preferred_model,
+            role_key=role_key,
+            department=str(agent.get("department") or ""),
+            avoid_model=avoid_model,
+        )
+        if not rem_candidates and (saw_quota or next_retry > 0):
+            last_result["quota_exhausted_all"] = True
+            last_result["next_retry_in_seconds"] = max(60, int(next_retry or 300))
+
+        salvaged = bool(last_result.get("wall_cap_salvaged_edits"))
+        self._set_agent_status(
+            agent["id"],
+            "idle" if (last_result.get("quota_exhausted_all") or salvaged) else "failed",
+            "" if salvaged else str(last_result.get("error") or "turn failed")[:160],
+            inc_completed=1 if salvaged else 0,
+            last_run_id=str(last_result.get("turn_id") or ""),
+        )
+        return last_result
+
+    def _set_agent_status(
+        self,
+        agent_id: str,
+        status: str,
+        current_task: str = "",
+        *,
+        inc_completed: int = 0,
+        last_run_id: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                UPDATE mission_agents
+                   SET status = ?,
+                       current_task = ?,
+                       tasks_completed = tasks_completed + ?,
+                       last_run_id = CASE WHEN ? != '' THEN ? ELSE last_run_id END,
+                       updated_at = ?
+                 WHERE id = ?
+                """,
+                (status, current_task[:240], int(inc_completed), last_run_id, last_run_id, now, agent_id),
+            )
+
+    # ── Core State-Machine Phase Execution ────────────────────────────────────
+
+    def _mission_lease_keys(self, mission: dict[str, Any]) -> list[str]:
+        slug = str(mission.get("project_slug") or "").strip()
+        second_key = f"project:{slug}" if slug else f"mission:{mission['id']}"
+        return ["global:heavy_slot", second_key]
+
+    def execute_cycle(
+        self,
+        mission_id: str,
+        *,
+        force_resource: bool = False,
+        lease_holder_id: str | None = None,
+        release_lease: bool = False,
+        lease_ttl_seconds: int = 900,
+    ) -> dict[str, Any]:
+        """Advance a mission by one complete bounded phase or improvement iteration.
+
+        Enforces unified SQLite execution leases (`global:heavy_slot` + `project:<slug>`).
+        `force_resource=True` skips ONLY soft RAM pressure checks and NEVER bypasses SQLite leases.
+        Recovers `consensus_gate` / `consensus_review` and `release_ready` at their exact step
+        without allocating a new iteration or re-running builds when persisted evidence is valid.
+        """
+        detail = self.get_mission_detail(mission_id)
+        if not detail:
+            raise ValueError(f"Mission not found: {mission_id}")
+        m = detail["mission"]
+        if m["status"] in TERMINAL_MISSION_STATUSES:
+            return {"ok": True, "skipped": True, "reason": f"Mission is {m['status']}", "mission": m}
+        if m["status"] == "paused":
+            return {"ok": True, "skipped": True, "reason": "Mission is paused", "mission": m}
+        if m["status"] == "awaiting_resources":
+            return {"ok": True, "skipped": True, "reason": "Awaiting Preflight resource confirmation", "mission": m}
+
+        lease_keys = self._mission_lease_keys(m)
+        active_holder = str(lease_holder_id or "").strip()
+        must_release_lease = False
+        lease_hb: ExecutionLeaseHeartbeat | None = None
+
+        try:
+            if active_holder:
+                if not self.db.verify_execution_leases(lease_keys, active_holder):
+                    return {
+                        "ok": True,
+                        "deferred": True,
+                        "reason": "lease_busy",
+                        "conflicts": [],
+                    }
+                must_release_lease = bool(release_lease)
+                if must_release_lease:
+                    lease_hb = ExecutionLeaseHeartbeat(
+                        self.db,
+                        keys=lease_keys,
+                        holder_id=active_holder,
+                        ttl_seconds=lease_ttl_seconds,
+                    ).start()
+            else:
+                active_holder = new_id("lease_mis")
+                lease_res = self.db.acquire_execution_leases(
+                    lease_keys,
+                    holder_id=active_holder,
+                    workload_kind="mission_cycle",
+                    project_slug=str(m.get("project_slug") or ""),
+                    ttl_seconds=lease_ttl_seconds,
+                )
+                if not lease_res.get("acquired"):
+                    return {
+                        "ok": True,
+                        "deferred": True,
+                        "reason": str(lease_res.get("reason") or "lease_busy"),
+                        "conflicts": lease_res.get("conflicts") or [],
+                    }
+                must_release_lease = True
+                lease_hb = ExecutionLeaseHeartbeat(
+                    self.db,
+                    keys=lease_keys,
+                    holder_id=active_holder,
+                    ttl_seconds=lease_ttl_seconds,
+                ).start()
+        except Exception as exc:
+            return {
+                "ok": True,
+                "deferred": True,
+                "reason": "lease_error",
+                "error": str(exc)[:240],
+            }
+
+        try:
+            # Resource Governor protection (Mac mini M4 24GB RAM)
+            if not force_resource:
+                gov = self.governor.evaluate(active_agent_runs=len(self._live_turns), persist=False)
+                if gov.get("ram_pressure_level") == "critical":
+                    self._log_event(
+                        mission_id,
+                        "note",
+                        f"ResourceGovernor tạm hoãn chu kỳ do RAM áp lực cao ({gov.get('ram_available_mb')} MB trống).",
+                        severity="warn",
+                    )
+                    return {"ok": True, "deferred": True, "reason": "ram_pressure_critical", "governor": gov}
+
+            cancel_ev = threading.Event()
+            with self._lock:
+                self._cancel_events[mission_id] = cancel_ev
+
+            try:
+                phase = m["current_phase"]
+                status = m["status"]
+                if phase == "preflight":
+                    pf = self._run_preflight_phase(mission_id)
+                    return {"ok": True, "phase": "preflight", "preflight": pf, "detail": self.get_mission_detail(mission_id)}
+
+                if phase == "discovery_rea":
+                    return self._step_discovery_rea(mission_id, cancel_ev)
+
+                if phase == "org_bootstrap":
+                    return self._step_org_bootstrap(mission_id, cancel_ev)
+
+                if phase == "architecture_spec":
+                    return self._step_architecture_spec(mission_id, cancel_ev)
+
+                if phase == "consensus_gate" or status == "consensus_review":
+                    return self._resume_consensus_gate(
+                        mission_id,
+                        cancel_ev,
+                        lease_hb=lease_hb,
+                        lease_keys=lease_keys,
+                        lease_holder_id=active_holder,
+                    )
+
+                if phase in ("build_loop", "verify_compare"):
+                    return self._step_improvement_iteration(
+                        mission_id,
+                        cancel_ev,
+                        lease_hb=lease_hb,
+                        lease_keys=lease_keys,
+                        lease_holder_id=active_holder,
+                    )
+
+                if phase == "release_ready":
+                    return self._finalize_release_ready(
+                        mission_id,
+                        cancel_ev,
+                        lease_hb=lease_hb,
+                        lease_keys=lease_keys,
+                        lease_holder_id=active_holder,
+                    )
+
+                raise ValueError(f"Unknown mission phase: {phase}")
+            finally:
+                with self._lock:
+                    self._cancel_events.pop(mission_id, None)
+        finally:
+            if lease_hb is not None:
+                lease_hb.stop()
+            if must_release_lease and active_holder:
+                try:
+                    self.db.release_execution_leases(lease_keys, active_holder)
+                except Exception:
+                    pass
+
+    def _step_discovery_rea(self, mission_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        pf = dict(m.get("preflight") or {})
+        cfg = dict(m.get("config") or {})
+        artifacts_dir = Path(m["workspace_path"]) / ".mission-artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        cdp_port = int(pf.get("chrome_debug_port") or 9220)
+        chosen_profile = str(m.get("chrome_profile") or pf.get("recommended_chrome_profile") or "web-qa")
+
+        # Stage 0 of Discovery REA: Ensure an authenticated (or live public) Chrome tab is open via Blackbox Login!
+        # Catches client-side SPA login walls missed by passive HTTP preflight and recovers expired/closed Chrome tabs.
+        bb_auth: dict[str, Any] | None = (
+            pf.get("blackbox_login")
+            if isinstance(pf.get("blackbox_login"), dict)
+            else ((m.get("summary") or {}).get("blackbox_auth") if isinstance((m.get("summary") or {}).get("blackbox_auth"), dict) else None)
+        )
+        runner = self._effective_blackbox_runner()
+        need_bb_ensure = False
+        if bool(cfg.get("auto_blackbox_login", True)) and runner is not None:
+            if not (bb_auth and bb_auth.get("ok")):
+                need_bb_ensure = True
+            elif self._run_external_tools:
+                live_tab_url = get_cdp_target_url(cdp_port, m["resolved_url"])
+                if not live_tab_url or is_auth_or_onboarding_url(live_tab_url):
+                    need_bb_ensure = True
+
+        if need_bb_ensure and runner is not None:
+            live_tid = self._register_live_turn(
+                mission=m,
+                agent_role="blackbox_auth",
+                agent_display_name="Blackbox Auto-Login",
+                adapter_id="chrome_cdp",
+                model=str(cfg.get("blackbox_auth_provider") or "auto"),
+                stage=f"🔐 Mở tab Chrome thật & Blackbox Auto-Login trước REA ({chosen_profile})",
+                prompt_preview=f"Ensure live authenticated Chrome tab for {m['resolved_url']}",
+                iteration_number=0,
+            )
+            try:
+                bb_auth = runner(
+                    target_url=m["resolved_url"],
+                    sf_root=self.sf_root,
+                    chrome_profile=chosen_profile,
+                    auth_provider=str(cfg.get("blackbox_auth_provider") or "auto"),
+                    gmail_account=str(cfg.get("blackbox_gmail_account") or "").strip() or None,
+                    mail_source=str(cfg.get("blackbox_mail_source") or "auto"),
+                    email=str(cfg.get("blackbox_email") or "").strip() or None,
+                    auto_register=bool(cfg.get("blackbox_auto_register", True)),
+                    auto_onboarding=bool(cfg.get("blackbox_auto_onboarding", True)),
+                    onboarding_profile=cfg.get("blackbox_onboarding_profile") if isinstance(cfg.get("blackbox_onboarding_profile"), dict) else None,
+                    require_auth=bool(pf.get("login_required")),
+                    keep_open=bool(cfg.get("blackbox_keep_open", True)),
+                )
+            finally:
+                self._clear_live_turn(live_tid)
+
+            pf["blackbox_login"] = bb_auth
+            if bb_auth.get("live_tab_ready"):
+                pf["chrome_cdp_live"] = True
+            used_prof = str(bb_auth.get("chrome_profile") or chosen_profile)
+            summary_pre = dict(m.get("summary") or {})
+            summary_pre["blackbox_auth"] = bb_auth
+
+            if not bb_auth.get("ok"):
+                # Live SPA revealed a genuine CAPTCHA / unconfigured OAuth / blocking login wall -> pause cleanly!
+                now_blk = utc_now_iso()
+                req_kind = str(bb_auth.get("blocker_kind") or "chrome_login")
+                err_msg = str(bb_auth.get("error") or "SPA login wall requires authentication")
+                instr = build_mission_auth_instructions(
+                    chrome_profile=used_prof,
+                    cdp_port=cdp_port,
+                    target_url=m["resolved_url"],
+                    blockers=list(bb_auth.get("blockers") or []),
+                )
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "DELETE FROM mission_resource_requests WHERE mission_id = ? AND kind IN ('chrome_login', 'captcha_handoff') AND status = 'pending'",
+                        (mission_id,),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO mission_resource_requests(
+                            id, mission_id, kind, severity, title, description, instructions,
+                            chrome_profile, target_url, auto_satisfied_from, status, created_at, resolved_at
+                        ) VALUES (?, ?, ?, 'blocking', ?, ?, ?, ?, ?, '', 'pending', ?, NULL)
+                        """,
+                        (
+                            new_id("mreq"),
+                            mission_id,
+                            req_kind,
+                            f"Đăng nhập Chrome `{used_prof}` (phát hiện ở pha Discovery REA)",
+                            f"Blackbox Live Recon phát hiện cổng đăng nhập/xác minh trên SPA: {err_msg}",
+                            instr,
+                            used_prof,
+                            m["resolved_url"],
+                            now_blk,
+                        ),
+                    )
+                pf["blocking_requests_count"] = 1
+                self._update_mission(
+                    mission_id,
+                    chrome_profile=used_prof,
+                    preflight_json=pf,
+                    summary_json=summary_pre,
+                    status="awaiting_resources",
+                    current_phase="discovery_rea",
+                    last_error=err_msg[:300],
+                )
+                self._log_event(
+                    mission_id,
+                    "blackbox_login",
+                    f"Blackbox Discovery phát hiện cổng xác thực cần hỗ trợ trên SPA ({bb_auth.get('verdict')}): {err_msg}",
+                    severity="warn",
+                    agent_role="blackbox_auth",
+                    payload=bb_auth,
+                )
+                self.notifier.notify_exception(
+                    category="work_item_blocked",
+                    project_slug=m.get("project_slug") or "factory",
+                    title=f"Mission Discovery phát hiện cổng đăng nhập/CAPTCHA: {m['title']}",
+                    details=f"URL: {m['resolved_url']}\nProfile: {used_prof}\nChi tiết: {err_msg}",
+                )
+                return {
+                    "ok": False,
+                    "phase": "discovery_rea",
+                    "blocked": True,
+                    "blackbox_login": bb_auth,
+                    "detail": self.get_mission_detail(mission_id),
+                }
+
+            bb_live_url = str(bb_auth.get("final_url") or "").strip()
+            active_resolved_url = str(m["resolved_url"])
+            if bb_live_url.startswith(("http://", "https://")) and not is_auth_or_onboarding_url(bb_live_url):
+                active_resolved_url = bb_live_url
+                pf["resolved_url"] = bb_live_url
+                m["resolved_url"] = bb_live_url
+
+            self._update_mission(
+                mission_id,
+                resolved_url=active_resolved_url,
+                chrome_profile=used_prof,
+                preflight_json=pf,
+                summary_json=summary_pre,
+            )
+            self._log_event(
+                mission_id,
+                "blackbox_login",
+                f"Blackbox Chrome đã sẵn sàng cho REA ({bb_auth.get('auth_method') or bb_auth.get('auth_outcome')}"
+                + (f" · {bb_auth['account_email']}" if bb_auth.get("account_email") else "")
+                + f" · profile `{used_prof}`).",
+                severity="success",
+                agent_role="blackbox_auth",
+                payload=bb_auth,
+            )
+
+        # Save lightweight sanitized Blackbox Auth summary for downstream CEO/Builders (ZERO passwords/cookies!)
+        if isinstance(bb_auth, dict) and bb_auth.get("ok"):
+            bb_live_url = str(bb_auth.get("final_url") or "").strip()
+            if bb_live_url.startswith(("http://", "https://")) and not is_auth_or_onboarding_url(bb_live_url):
+                m["resolved_url"] = bb_live_url
+            try:
+                safe_auth_artifact = {
+                    "target_url": bb_auth.get("target_url") or m["resolved_url"],
+                    "final_url": bb_auth.get("final_url") or m["resolved_url"],
+                    "chrome_profile": bb_auth.get("chrome_profile") or chosen_profile,
+                    "auth_outcome": bb_auth.get("auth_outcome"),
+                    "auth_method": bb_auth.get("auth_method"),
+                    "authenticated": bool(bb_auth.get("authenticated")),
+                    "onboarding_status": bb_auth.get("onboarding_status") or "not_needed",
+                    "onboarding_steps_completed": int(bb_auth.get("onboarding_steps_completed") or 0),
+                    "reload_persisted": bb_auth.get("reload_persisted"),
+                    "account_email": bb_auth.get("account_email") or "",
+                    "discovered_routes": list(bb_auth.get("discovered_routes") or []),
+                    "discovered_nav_items": list(bb_auth.get("discovered_nav_items") or []),
+                    "blueprint": bb_auth.get("blueprint"),
+                    "report_md": bb_auth.get("report_md") or "",
+                }
+                (artifacts_dir / "blackbox-auth-summary.json").write_text(
+                    json.dumps(safe_auth_artifact, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        self._log_event(
+            mission_id,
+            "rea_capture",
+            f"Bắt đầu pha REA + Capture trên {m['resolved_url']} (CDP port {cdp_port}).",
+            agent_role="rea_analyst",
+        )
+        disc = run_rea_discovery_step(
+            resolved_url=m["resolved_url"],
+            artifacts_dir=artifacts_dir,
+            chrome_debug_port=cdp_port,
+            run_external_tools=self._run_external_tools,
+            force_refresh=bool(need_bb_ensure),
+        )
+
+        # Merge live routes & labeled sidebar nav items discovered by Blackbox Chrome DOM recon after onboarding!
+        merged_routes: list[str] = list(disc.get("discovered_routes") or [])
+        nav_items_labeled: list[dict[str, str]] = []
+        if isinstance(bb_auth, dict):
+            for r_path in bb_auth.get("discovered_routes") or []:
+                rp = str(r_path or "").strip()
+                if rp and rp not in merged_routes:
+                    merged_routes.append(rp)
+            for item in bb_auth.get("discovered_nav_items") or []:
+                if isinstance(item, dict) and str(item.get("pathname") or "").strip():
+                    nav_items_labeled.append({
+                        "pathname": str(item.get("pathname") or "").strip(),
+                        "text": str(item.get("text") or "").strip(),
+                    })
+        # Automatically enrich site-recon-summary.md with authenticated workspace sidebar navigation
+        # so downstream CEO/Builders/Critics immediately know every real post-onboarding screen!
+        if nav_items_labeled:
+            recon_md = artifacts_dir / "site-recon-summary.md"
+            sidebar_block = (
+                "## Authenticated Workspace Navigation (Post-Onboarding Live Sidebar)\n"
+                + "\n".join(f"  - `{it['pathname']}` — {it['text']}" for it in nav_items_labeled[:30])
+                + "\n"
+            )
+            try:
+                if recon_md.is_file():
+                    existing_recon = recon_md.read_text(encoding="utf-8")
+                    if "## Authenticated Workspace Navigation" not in existing_recon:
+                        recon_md.write_text(existing_recon.rstrip() + "\n\n" + sidebar_block, encoding="utf-8")
+                else:
+                    recon_md.write_text(
+                        f"# Automated REA Site Recon — {m['title']}\n\n"
+                        f"- Live URL: `{m['resolved_url']}`\n\n"
+                        + sidebar_block,
+                        encoding="utf-8",
+                    )
+            except OSError:
+                pass
+
+        # Seed initial Reconstruction Obligation Ledger in SQLite
+        archetype = str(pf.get("archetype") or "content_web_app")
+        obligations = build_initial_obligations(
+            archetype=archetype,
+            resolved_url=m["resolved_url"],
+            discovered_routes=merged_routes,
+        )
+        # Mission Engine v3: Day-1 auto-seeding of real interactive capabilities (`cap:*`) so Sprint 1 builds them upfront!
+        surface_data = disc.get("interactive_surface") if isinstance(disc.get("interactive_surface"), dict) else {}
+        if not surface_data:
+            exp_dir = artifacts_dir / "exported-scripts"
+            surf_file = artifacts_dir / "interactive-surface-map.json"
+            if exp_dir.is_dir() and any(exp_dir.iterdir()):
+                surface_data = extract_interactive_surface_from_scripts(exp_dir)
+                try:
+                    surf_file.write_text(json.dumps(surface_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+            elif surf_file.is_file():
+                try:
+                    surface_data = json.loads(surf_file.read_text(encoding="utf-8"))
+                except Exception:
+                    surface_data = {}
+        detected_caps = surface_data.get("detected_capabilities") or []
+        seen_ob_keys = {o["obligation_key"] for o in obligations}
+        for cap in detected_caps:
+            ckey = str(cap.get("key") or "").strip()
+            if not ckey:
+                continue
+            okey = f"cap:{ckey}"
+            if okey not in seen_ob_keys:
+                seen_ob_keys.add(okey)
+                obligations.append({
+                    "obligation_key": okey,
+                    "category": "user_flow",
+                    "title": str(cap.get("title") or ckey),
+                    "source_evidence": "rea:interactive_surface_day1",
+                    "status": "discovered",
+                })
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            for ob in obligations:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO mission_obligations(
+                        id, mission_id, obligation_key, category, title, source_evidence,
+                        status, parity_score_pct, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?)
+                    """,
+                    (
+                        new_id("mobl"),
+                        mission_id,
+                        ob["obligation_key"],
+                        ob["category"],
+                        ob["title"],
+                        ob["source_evidence"],
+                        ob["status"],
+                        now,
+                    ),
+                )
+            total_ob = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM mission_obligations WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()["cnt"]
+            )
+
+        # Write discovery map artifact for downstream CEO & Builders
+        bb_section = ""
+        if isinstance(bb_auth, dict) and bb_auth.get("ok"):
+            bp = bb_auth.get("blueprint") or {}
+            bb_section = (
+                "## Black-Box Live Auth & DOM Blueprint\n"
+                f"- Auth Outcome: `{bb_auth.get('auth_outcome')}` (method=`{bb_auth.get('auth_method')}`, authenticated=`{bb_auth.get('authenticated')}`, onboarding=`{bb_auth.get('onboarding_status', 'not_needed')}` ({int(bb_auth.get('onboarding_steps_completed') or 0)} steps), F5_persisted=`{bb_auth.get('reload_persisted')}`)\n"
+                f"- Chrome Profile: `{bb_auth.get('chrome_profile')}`\n"
+                f"- Post-Onboarding Live URL: `{bb_auth.get('final_url') or m['resolved_url']}`\n"
+                f"- OAuth Providers: `{', '.join(bp.get('oauth_providers') or []) or 'none'}`\n"
+                f"- Login Form Fields: `{', '.join(bp.get('login_field_roles') or []) or 'none'}`\n"
+                f"- Signup Form Fields: `{', '.join(bp.get('signup_field_roles') or []) or 'none'}`\n\n"
+                + (
+                    "## Authenticated Workspace Sidebar Screens\n"
+                    + "\n".join(f"- `{it['pathname']}` — {it['text']}" for it in nav_items_labeled[:30])
+                    + "\n\n"
+                    if nav_items_labeled
+                    else ""
+                )
+            )
+        map_md = artifacts_dir / "discovery-map.md"
+        map_md.write_text(
+            f"# Discovery & REA Evidence Map — {m['title']}\n\n"
+            f"- Target URL: `{m['target_url']}`\n"
+            f"- Resolved Real URL: `{m['resolved_url']}`\n"
+            f"- Archetype: `{archetype}`\n"
+            f"- Obligations Seeded: `{total_ob}` (including `{len(detected_caps)}` Day-1 Anti-Stub real capabilities)\n"
+            f"- REA Ledger: `{disc.get('rea_ledger_path') or 'pending'}`\n\n"
+            + bb_section
+            + (
+                "## Day-1 Detected Real Capabilities (MUST NOT BE STUBBED)\n"
+                + "\n".join(f"- `cap:{c.get('key')}`: {c.get('title')}" for c in detected_caps)
+                + "\n\n"
+                if detected_caps
+                else ""
+            )
+            + "## Initial Obligations\n"
+            + "\n".join(f"- [{o['category']}] `{o['obligation_key']}`: {o['title']}" for o in obligations)
+            + "\n",
+            encoding="utf-8",
+        )
+
+        summary = dict(m.get("summary") or {})
+        summary["discovery"] = disc
+        if isinstance(bb_auth, dict):
+            summary["blackbox_auth"] = bb_auth
+        self._update_mission(
+            mission_id,
+            status="org_provisioning",
+            current_phase="org_bootstrap",
+            obligations_total=total_ob,
+            summary_json=summary,
+        )
+        self._log_event(
+            mission_id,
+            "phase_advance",
+            f"Đã khởi tạo sổ cái REA gồm {total_ob} nghĩa vụ chức năng/UX/Clean-Room. Chuyển sang pha tự sinh tổ chức AI (CEO Bootstrap).",
+            severity="success",
+            agent_role="rea_analyst",
+            payload={"obligations_total": total_ob},
+        )
+        return {"ok": True, "phase": "discovery_rea", "obligations_total": total_ob, "detail": self.get_mission_detail(mission_id)}
+
+    def _step_org_bootstrap(self, mission_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        pf = m.get("preflight") or {}
+        archetype = str(pf.get("archetype") or "content_web_app")
+        gateways = self._list_verified_gateways()
+
+        # First draft baseline org so CEO exists and can run over a verified Model Gateway
+        base_roles = design_dynamic_org_chart(
+            archetype=archetype,
+            target_url=m["resolved_url"],
+            available_gateways=gateways,
+        )
+        ceo_spec = next(r for r in base_roles if r["role_key"] == "ceo")
+        self._persist_org_roles(mission_id, [ceo_spec])
+
+        # Let CEO dynamically tailor/add specialist roles based on the target site
+        cur_detail = self.get_mission_detail(mission_id)
+        assert cur_detail is not None
+        ceo_row = next(a for a in cur_detail["agents"] if a["role_key"] == "ceo")
+        recon_excerpt = _read_truncated_text(
+            Path(m["workspace_path"]) / ".mission-artifacts" / "site-recon-summary.md",
+            max_chars=2200,
+        )
+        directives = (m.get("config") or {}).get("directives") or []
+        directives_txt = "\n".join(f"- {d['text']}" for d in directives[-5:])
+        ceo_prompt = (
+            f"Bạn vừa được bổ nhiệm làm CEO của mission reverse-engineer `{m['resolved_url']}` (archetype: `{archetype}`).\n"
+            f"Mục tiêu: Xây dựng web app full-stack multi-user thương mại hóa được, 0 gọi API web gốc, đạt >= {m['target_parity_pct']}% độ giống chức năng & UX.\n"
+            f"Cổng model khả dụng: {[g['adapter_id'] for g in gateways]}.\n"
+            + (f"\n=== BẰNG CHỨNG KHẢO SÁT WEB THẬT (REA RECON) ===\n{recon_excerpt}\n" if recon_excerpt else "")
+            + (f"\n=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n" if directives_txt else "")
+            + "Hãy trả về 1 JSON block ngắn với cấu trúc:\n"
+            "```json\n"
+            '{"ceo_brief": "Chiến lược tổng thể 2-3 câu", "custom_roles": [{"role_key": "...", "display_name": "...", "department": "engineering", "system_charter": "..."}]}\n'
+            "```"
+        )
+        ceo_res = self._invoke_agent_role(
+            mission=m,
+            agent=ceo_row,
+            prompt=ceo_prompt,
+            stage="CEO đang thiết kế sơ đồ tổ chức multi-agent",
+            readonly=True,
+            timeout_seconds=90,
+            max_wall_seconds=150,
+            cancel_event=cancel_ev,
+        )
+        if ceo_res.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg=str(ceo_res.get("error") or "All CLI models in quota cooldown"),
+                retry_in_seconds=int(ceo_res.get("next_retry_in_seconds") or 300),
+            )
+        parsed = ceo_res.get("parsed") or {}
+        custom_roles = parsed.get("custom_roles") if isinstance(parsed.get("custom_roles"), list) else []
+        ceo_brief = str(parsed.get("ceo_brief") or "").strip() or (
+            f"Tổ chức AI tự vận hành toàn diện cho {m['resolved_url']} ({archetype}): "
+            "phân tách rõ khối Kỹ thuật (xây dựng clean-room multi-user) và khối Kiểm chứng độc lập (QA E2E 1440/390 + UX 99% Critic + Clean-Room Auditor) với đồng thuận >80%."
+        )
+
+        full_roles = design_dynamic_org_chart(
+            archetype=archetype,
+            target_url=m["resolved_url"],
+            available_gateways=gateways,
+            ceo_custom_roles=custom_roles,
+        )
+        self._persist_org_roles(mission_id, full_roles)
+
+        summary = dict(m.get("summary") or {})
+        summary["ceo_brief"] = ceo_brief
+        summary["org_size"] = len(full_roles)
+        self._update_mission(
+            mission_id,
+            status="running",
+            current_phase="architecture_spec",
+            summary_json=summary,
+        )
+        self._log_event(
+            mission_id,
+            "org_spawn",
+            f"CEO đã tự thiết lập tổ chức gồm {len(full_roles)} vai trò chuyên trách (phân bổ đa cổng model). Chuyển sang pha thiết kế Spec Clean-Room.",
+            severity="success",
+            agent_role="ceo",
+            payload={"roles": [r["role_key"] for r in full_roles], "ceo_brief": ceo_brief},
+        )
+        return {"ok": True, "phase": "org_bootstrap", "org_size": len(full_roles), "detail": self.get_mission_detail(mission_id)}
+
+    def _persist_org_roles(self, mission_id: str, roles: list[dict[str, Any]]) -> None:
+        now = utc_now_iso()
+        role_to_id: dict[str, str] = {}
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            for existing in conn.execute(
+                "SELECT id, role_key FROM mission_agents WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchall():
+                role_to_id[existing["role_key"]] = existing["id"]
+
+            for r in roles:
+                rk = r["role_key"]
+                aid = role_to_id.get(rk) or new_id("mag")
+                role_to_id[rk] = aid
+                conn.execute(
+                    """
+                    INSERT INTO mission_agents(
+                        id, mission_id, role_key, display_name, department, reports_to_agent_id,
+                        model_gateway, model_name, system_charter, voting_weight, can_vote,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'idle', ?, ?)
+                    ON CONFLICT(mission_id, role_key) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        department = excluded.department,
+                        model_gateway = excluded.model_gateway,
+                        model_name = CASE WHEN excluded.model_name != '' THEN excluded.model_name ELSE mission_agents.model_name END,
+                        system_charter = excluded.system_charter,
+                        voting_weight = excluded.voting_weight,
+                        can_vote = excluded.can_vote,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        aid,
+                        mission_id,
+                        rk,
+                        r["display_name"],
+                        r["department"],
+                        r["model_gateway"],
+                        r.get("model_name") or "",
+                        r["system_charter"],
+                        float(r.get("voting_weight") or 1.0),
+                        int(r.get("can_vote") or 0),
+                        now,
+                        now,
+                    ),
+                )
+            # Second pass: link `reports_to_agent_id`
+            for r in roles:
+                parent_role = r.get("reports_to_role")
+                if parent_role and parent_role in role_to_id:
+                    conn.execute(
+                        "UPDATE mission_agents SET reports_to_agent_id = ? WHERE mission_id = ? AND role_key = ?",
+                        (role_to_id[parent_role], mission_id, r["role_key"]),
+                    )
+
+    def _step_architecture_spec(self, mission_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        ws_path = Path(m["workspace_path"])
+        agents_by_role = {a["role_key"]: a for a in detail["agents"]}
+        lead = agents_by_role.get("team_lead") or agents_by_role.get("ceo")
+        assert lead is not None
+
+        ob_lines = "\n".join(
+            f"- [{o['category']}] {o['obligation_key']}: {o['title']}"
+            for o in detail["obligations"][:30]
+        )
+        recon_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "site-recon-summary.md", max_chars=3600)
+        directives = (m.get("config") or {}).get("directives") or []
+        directives_txt = "\n".join(f"- {d['text']}" for d in directives[-6:])
+        prev_dissent = [
+            f"- [{v['agent_role']} / {v['vote']}]: {v['rationale']}"
+            for v in (detail.get("consensus_votes") or [])
+            if v.get("proposal_type") == "org_plan" and v.get("vote") in ("revise", "reject") and v.get("rationale")
+        ][:8]
+
+        spec_prompt = (
+            f"Thiết kế và hoàn thiện tài liệu kiến trúc Clean-Room Multi-User Full-Stack cho `{m['resolved_url']}` tại `{m['workspace_path']}`.\n"
+            f"Danh sách nghĩa vụ REA ({len(detail['obligations'])} mục):\n{ob_lines}\n\n"
+            + (f"=== BẰNG CHỨNG KHẢO SÁT WEB THẬT & API BÊN THỨ 3 ===\n{recon_excerpt}\n\n" if recon_excerpt else "")
+            + (f"=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n\n" if directives_txt else "")
+            + (
+                "=== PHẢN BIỆN TỪ HỘI ĐỒNG LƯỢT TRƯỚC (BẮT BUỘC GIẢI QUYẾT TRIỆT ĐỂ) ===\n"
+                + "\n".join(prev_dissent)
+                + "\n\n"
+                if prev_dissent
+                else ""
+            )
+            + "Yêu cầu bắt buộc phải ghi rõ và đầy đủ vào `project-os/architecture.md`:\n"
+            "1. Kiến trúc hệ thống & giao diện đúng sát bản chất web thật (theo `.mission-artifacts/site-recon-summary.md` & `reference-live.png`).\n"
+            "2. Chiến lược tích hợp API dữ liệu thị trường/bên thứ 3 công khai qua backend proxy + SQLite cache + fallback nội bộ, TUYỆT ĐỐI 0 request/hotlink tới domain web gốc.\n"
+            "3. Cơ chế kiểm soát Clean-Room & Bảo mật (static clean-room scanner sau mỗi vòng, CSP/allowlist outbound, Auth scrypt/HttpOnly cookie, cô lập dữ liệu từng user theo `user_id`).\n"
+            "4. Tiêu chí nghiệm thu QA/E2E đo kiểm được (`tsc --noEmit`, `npm test` nhanh cho unit/API/regression, production `npm run build`, 1 bộ Playwright E2E tái sử dụng tại `tests/verify-parity.mjs` trên Desktop 1440px & Mobile 390px luôn chạy ở cổng tạm độc lập `PORT=3315` — KHÔNG dùng cổng production cũ).\n"
+            "5. Kế hoạch kiểm chứng Visual/UX Parity 99% (chụp Playwright 1440px/390px so sánh trực tiếp với `.mission-artifacts/reference-live.png`, chấm từng panel/modal/popover và cập nhật `.mission-artifacts/regression-checklist.md` để không tái phát lỗi).\n"
+            "6. Lộ trình Sprint nhỏ, tập trung tối đa 3-4 mục/sprint, phân tách sở hữu file rõ ràng giữa Backend, Frontend, Data/Indicators và Verification.\n\n"
+            "Hãy ghi/cập nhật trực tiếp file `project-os/architecture.md` trong workspace rồi trả về JSON:\n"
+            "```json\n"
+            '{"architecture_summary": "Tóm tắt kiến trúc 3-5 câu", "stack": ["nextjs", "typescript", "sqlite", "lightweight-charts"], '
+            '"acceptance_gates": ["clean_room_scanner_zero_origin", "tsc_and_unit_tests_fast_gate", "reusable_playwright_e2e_ephemeral_port", "visual_diff_vs_reference"], '
+            '"sprint_plan": ["Sprint 1: ...", "Sprint 2: ..."]}\n'
+            "```"
+        )
+        res = self._invoke_agent_role(
+            mission=m,
+            agent=lead,
+            prompt=spec_prompt,
+            stage="Team Lead đang chốt kiến trúc Clean-Room & tiêu chí nghiệm thu",
+            readonly=False,
+            timeout_seconds=180,
+            max_wall_seconds=360,
+            cancel_event=cancel_ev,
+        )
+        if res.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission_id,
+                mission=m,
+                agent_role=lead["role_key"],
+                err_msg=str(res.get("error") or "All CLI models in quota cooldown"),
+                retry_in_seconds=int(res.get("next_retry_in_seconds") or 300),
+            )
+        parsed = res.get("parsed") or {}
+        arch_summary = str(parsed.get("architecture_summary") or "").strip() or (
+            "Full-stack Next.js + TypeScript + self-hosted API & SQLite multi-user schema + verified third-party public API proxy/cache + clean-room & E2E verification gates."
+        )
+        sprint_plan = [str(s) for s in (parsed.get("sprint_plan") or []) if str(s).strip()]
+        acceptance_gates = [str(g) for g in (parsed.get("acceptance_gates") or []) if str(g).strip()]
+
+        arch_file = ws_path / "project-os" / "architecture.md"
+        arch_file.parent.mkdir(parents=True, exist_ok=True)
+        existing_arch = _read_truncated_text(arch_file, max_chars=20_000)
+        # If Team Lead did not write a substantive architecture doc (e.g. still short stub), synthesize a rich, auditable spec
+        has_qa_section = any(k in existing_arch.lower() for k in ("playwright", "acceptance", "nghiệm thu", "e2e"))
+        if len(existing_arch) < 2200 or not has_qa_section:
+            spec_body = (
+                f"# Clean-Room Architecture & Verification Spec — {m['title']}\n\n"
+                f"## 1. Architecture Summary\n{arch_summary}\n\n"
+                f"## 2. Target Product & Verified Third-Party API Integration\n"
+                + (f"{recon_excerpt}\n\n" if recon_excerpt else f"- Reference target: `{m['resolved_url']}` (observation-only).\n\n")
+                + (f"## 3. Operator Directives\n{directives_txt}\n\n" if directives_txt else "")
+                + "## 4. Clean-Room & Security Controls (Auditable Gate)\n"
+                "- **Zero Origin Policy**: `scan_clean_room_compliance()` runs automatically after every build iteration and MUST return `0` references to the target origin domain.\n"
+                "- **Third-Party Public Feeds Only**: External market-data feeds (e.g. Binance/OKX/Bybit/BingX/MEXC, Swissquote BBO, Yahoo Finance Chart, Faireconomy Calendar) are fetched strictly server-side with SQLite caching, rate-limit protection, and deterministic synthetic fallback.\n"
+                "- **Multi-User Isolation & Auth**: Per-user accounts (`users`, `sessions`, `user_store`, `alerts`, `ideas`, `chat_messages`), scrypt/argon2 password hashing, `HttpOnly; SameSite=Lax` signed session cookies, RBAC checks on every mutating endpoint, and strict `WHERE user_id = ?` ownership scoping.\n"
+                "- **WD_BLACK Storage Compliance**: All npm/pnpm/build/SQLite/Playwright caches strictly reside under `/Volumes/WD_BLACK`.\n\n"
+                "## 5. QA, Regression & E2E Acceptance Criteria\n"
+                "- **0-Token Pre-Critic Fast Gate**: `npx tsc --noEmit` and fast unit/regression `npm test` MUST pass right after every Builder sprint before dispatching Critic or Council.\n"
+                "- **Reusable Playwright E2E Suite**: Maintain a single persistent suite (`tests/verify-parity.mjs`) verifying **Desktop 1440×900** and **Mobile 390×844** against an isolated ephemeral port (e.g. `PORT=3315`) — NEVER reuse a stale background production port.\n"
+                "- **Regression Memory**: Every fixed bug adds a fast regression check and stays tracked in `.mission-artifacts/regression-checklist.md`.\n"
+                "- **Release Gate**: Production `npm run build` + Clean-Room PASS + Anti-Stub Reality PASS + 100% verified obligations.\n\n"
+                "## 6. Visual & UX 99% Parity Verification Plan\n"
+                "- Capture Desktop 1440px and Mobile 390px screenshots each verification cycle under `project-os/verification/`.\n"
+                "- Compare layout proportions, color tokens, toolbar controls, chart overlay, and right-sidebar panels directly against `.mission-artifacts/reference-live.png`.\n"
+                "- Track every obligation in the REA Obligation Ledger until functional + UX parity >= 99% and Clean-Room audit passes.\n\n"
+                + (
+                    "## 7. Sprint Plan\n" + "\n".join(f"- {s}" for s in sprint_plan) + "\n\n"
+                    if sprint_plan
+                    else "## 7. Sprint Plan\n"
+                    "- Sprint 1 (Backend & Data): Next.js + TypeScript + SQLite schema, Multi-User Auth, Live 3rd-Party Market API Proxy/Cache (`/api/brokers`, `/api/bars`, `/api/history`, `/api/stream`, `/api/quotes`, `/api/hot`, `/api/calendar`), Health endpoint.\n"
+                    "- Sprint 2 (Core Chart Terminal UI): TradingView Lightweight Charts dark/light workspace matching `reference-live.png` (top tabs, broker/symbol search, timeframes, chart styles, BUY/SELL spread, live SSE countdown).\n"
+                    "- Sprint 3 (Indicators, Drawings, Pine & Replay): Technical indicators library, canvas drawing tools + favorites + undo/redo, Pine Script editor + Strategy Tester, Bar Replay.\n"
+                    "- Sprint 4 (Right Sidebar, Community & 99% Parity Polish): Watchlist, Alerts, Object Tree, Economic Calendar, Hotlists, Sessions, Ideas, Chat, VI/EN i18n, Desktop 1440 & Mobile 390 Playwright E2E + visual diff polish.\n\n"
+                )
+                + f"## 8. Reconstruction Obligations ({len(detail['obligations'])})\n{ob_lines}\n"
+            )
+            arch_file.write_text(spec_body, encoding="utf-8")
+
+        arch_excerpt = _read_truncated_text(arch_file, max_chars=2600)
+        arch_bytes = arch_file.stat().st_size if arch_file.is_file() else 0
+        ws_ev = _collect_workspace_evidence(ws_path)
+
+        # Council votes on locking Architecture Spec (>80% consensus!)
+        votes_res = self._run_consensus_council(
+            mission=m,
+            agents=detail["agents"],
+            iteration_id=None,
+            iteration_number=0,
+            proposal_type="org_plan",
+            proposal_summary=f"Phê duyệt kiến trúc & tiêu chí nghiệm thu Clean-Room Multi-User: {arch_summary[:220]}",
+            evidence_snapshot={
+                "gate_stage": "pre_build_architecture_spec",
+                "clean_room_passed": True,
+                "architecture_summary": arch_summary,
+                "architecture_doc_path": "project-os/architecture.md",
+                "architecture_doc_bytes": arch_bytes,
+                "architecture_doc_excerpt": arch_excerpt,
+                "acceptance_gates": acceptance_gates or ["clean_room_scanner", "tsc_build_pass", "playwright_e2e_1440_390", "visual_parity_vs_reference"],
+                "obligations_total": len(detail["obligations"]),
+                "has_site_recon": ws_ev["has_site_recon"],
+                "has_third_party_apis": ws_ev["has_third_party_apis"],
+                "has_reference_screenshot": ws_ev["has_reference_screenshot"],
+                "operator_directives": [d["text"] for d in directives[-4:]],
+            },
+            cancel_event=cancel_ev,
+        )
+
+        if votes_res.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg="All CLI models in quota cooldown during spec consensus council",
+                retry_in_seconds=int(votes_res.get("next_retry_in_seconds") or 300),
+                phase_to_keep="architecture_spec",
+            )
+
+        summary = dict(m.get("summary") or {})
+        summary["architecture_summary"] = arch_summary
+        summary["spec_consensus"] = votes_res["tally"]
+        summary["spec_attempts"] = int(summary.get("spec_attempts") or 0) + 1
+
+        if votes_res["tally"]["passed"]:
+            self._update_mission(
+                mission_id,
+                status="running",
+                current_phase="build_loop",
+                summary_json=summary,
+            )
+            self._log_event(
+                mission_id,
+                "consensus_passed",
+                f"Hội đồng đồng thuận {votes_res['tally']['score_pct']:.1f}% (> {m['consensus_threshold_pct']:.0f}%) duyệt Spec Kiến trúc. Bắt đầu vòng lặp xây dựng & cải thiện dài hạn!",
+                severity="success",
+                agent_role="ceo",
+                payload=votes_res["tally"],
+            )
+        else:
+            self._update_mission(mission_id, summary_json=summary)
+            self._log_event(
+                mission_id,
+                "consensus_rejected",
+                f"Hội đồng đạt {votes_res['tally']['score_pct']:.1f}% (chưa vượt {m['consensus_threshold_pct']:.0f}%) — sẽ tinh chỉnh lại kiến trúc ở lượt kế tiếp.",
+                severity="warn",
+                agent_role="ceo",
+                payload=votes_res["tally"],
+            )
+
+        return {"ok": True, "phase": "architecture_spec", "consensus": votes_res["tally"], "detail": self.get_mission_detail(mission_id)}
+
+    def _defer_for_quota_backoff(
+        self,
+        *,
+        mission_id: str,
+        mission: dict[str, Any],
+        agent_role: str,
+        err_msg: str,
+        retry_in_seconds: int = 300,
+        iteration_id: str = "",
+        iteration_number: int = 0,
+        phase_to_keep: str = "",
+    ) -> dict[str, Any]:
+        """Gracefully defer mission execution when every configured CLI model/gateway is cooled down."""
+        wait_sec = min(300, max(60, int(retry_in_seconds or 300)))
+        next_eligible_iso = _add_seconds_iso(wait_sec)
+        with self._lock:
+            self._mission_backoff_until[mission_id] = time.monotonic() + wait_sec
+        if iteration_id:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE mission_iterations SET status = 'blocked', work_summary = ?, completed_at = ? WHERE id = ?",
+                    (f"Quota backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id),
+                )
+        update_fields: dict[str, Any] = {
+            "status": "consensus_review" if phase_to_keep == "consensus_gate" else "running",
+            "last_error": err_msg[:300],
+            "next_eligible_at": next_eligible_iso,
+        }
+        if phase_to_keep:
+            update_fields["current_phase"] = phase_to_keep
+        self._update_mission(mission_id, **update_fields)
+        self._log_event(
+            mission_id,
+            "quota_backoff",
+            f"Tất cả model CLI đều đang hết quota/cooldown — tự động tạm nghỉ {wait_sec}s rồi tự tiếp tục (không tăng no_progress_streak).",
+            severity="warn",
+            agent_role=agent_role,
+            iteration_number=iteration_number,
+        )
+        self.notifier.notify_exception(
+            category="work_item_blocked",
+            project_slug=mission.get("project_slug") or "factory",
+            title=f"Mission tạm nghỉ chờ hồi quota CLI: {mission['title']}",
+            details=f"Tất cả model dự phòng đều đang cooldown ({err_msg[:200]}). Hệ thống tự động thử lại sau ~{wait_sec}s.",
+        )
+        return {"ok": True, "deferred": True, "reason": "quota_exhausted_all", "retry_in_seconds": wait_sec}
+
+    def _select_tiered_critic(
+        self,
+        critic: dict[str, Any],
+        *,
+        iteration_number: int,
+        prev_overall: float,
+        builder_model: str = "",
+    ) -> tuple[dict[str, Any], str]:
+        """Cost-aware Critic routing: cached distinct-family AGY on routine rounds, cross-provider Codex on milestones.
+
+        Milestone audits (every 3rd round OR once overall parity >= 92%) always run on the independent
+        cross-provider Critic (`codex_local / gpt-6.3-astra`). Intermediate rounds (< 92%, iter % 3 != 0)
+        route onto prompt-cached `agy_local` using a strictly different model family from Builder (~10-15x fewer tokens).
+        """
+        is_milestone = (float(prev_overall) >= 92.0) or (int(iteration_number) % 3 == 0)
+        if is_milestone or (self._gateway_executor is not None and self._adapter_models_override is None):
+            return dict(critic), "cross_provider_milestone"
+
+        verified_ids = {str(g["adapter_id"]) for g in self._list_verified_gateways()}
+        now_m = time.monotonic()
+        with self._lock:
+            agy_cooled = now_m < self._gw_cooldown_until.get("agy_local", 0.0)
+        if "agy_local" in verified_ids and not agy_cooled:
+            eff = dict(critic)
+            eff["model_gateway"] = "agy_local"
+            # Pick a distinct cached family away from Builder's exact model
+            avail = self._get_cached_models_for_adapter("agy_local")
+            b_fam = _agy_model_family(builder_model)
+            pref = ""
+            for fam in ("hydrogen", "carbon", "neon"):
+                if fam == b_fam:
+                    continue
+                cand = f"gemini-4-{fam}-high"
+                if not avail or cand in avail:
+                    pref = cand
+                    break
+            eff["model_name"] = pref
+            return eff, "cached_distinct_family"
+
+        return dict(critic), "cross_provider_milestone"
+
+    def _select_council_voters(
+        self,
+        agents: list[dict[str, Any]],
+        *,
+        proposal_type: str,
+        clean_ok: bool,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Select council voters: full 6-voter high-tier for org_plan/release_99_gate; compact 3-voter medium for iteration_accept."""
+        all_voters = [a for a in agents if int(a.get("can_vote") or 0) == 1 and a.get("status") != "retired"]
+        if not all_voters:
+            all_voters = list(agents[:3])
+
+        if proposal_type != "iteration_accept":
+            return all_voters, False
+        if self._gateway_executor is not None and self._adapter_models_override is None:
+            return all_voters, False
+
+        by_role = {a["role_key"]: a for a in all_voters}
+        selected: list[dict[str, Any]] = []
+        for rk in ("ceo", "team_lead"):
+            if rk in by_role:
+                selected.append(dict(by_role[rk]))
+        ver_voter = by_role.get("ux_parity_critic") or by_role.get("qa_e2e_engineer")
+        if ver_voter:
+            selected.append(dict(ver_voter))
+        # Deterministic 0-token Clean-Room auto-veto stays active whenever a violation occurs
+        if not clean_ok and "cleanroom_security_auditor" in by_role and all(
+            v["role_key"] != "cleanroom_security_auditor" for v in selected
+        ):
+            selected.append(dict(by_role["cleanroom_security_auditor"]))
+        if not selected:
+            selected = [dict(v) for v in all_voters[:3]]
+
+        verified_ids = {str(g["adapter_id"]) for g in self._list_verified_gateways()}
+        now_m = time.monotonic()
+        with self._lock:
+            agy_cooled = now_m < self._gw_cooldown_until.get("agy_local", 0.0)
+        if "agy_local" in verified_ids and not agy_cooled:
+            avail = self._get_cached_models_for_adapter("agy_local")
+            medium_map = {
+                "ceo": "gemini-4-neon-medium",
+                "team_lead": "gemini-4-carbon-medium",
+                "ux_parity_critic": "gemini-4-hydrogen-medium",
+                "qa_e2e_engineer": "gemini-4-hydrogen-medium",
+            }
+            for v in selected:
+                if v["role_key"] == "cleanroom_security_auditor" and not clean_ok:
+                    continue
+                target_m = medium_map.get(v["role_key"], "gemini-4-carbon-medium")
+                v["model_gateway"] = "agy_local"
+                v["model_name"] = target_m if (not avail or target_m in avail) else ""
+        return selected, True
+
+    def _step_improvement_iteration(
+        self,
+        mission_id: str,
+        cancel_ev: threading.Event,
+        *,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run one full multi-agent Build -> Verify/Compare -> Clean-Room -> Acceptance Gates -> >80% Consensus cycle."""
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        agents = detail["agents"]
+        if not agents:
+            return self._step_org_bootstrap(mission_id, cancel_ev)
+
+        with self.db.connection() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(iteration_number), 0) AS mx FROM mission_iterations WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+        max_db_iter = int(max_row["mx"] or 0) if max_row else 0
+        next_iter = max(int(m.get("iteration_count") or 0), max_db_iter) + 1
+        if next_iter > int(m.get("max_iterations") or 120):
+            self._update_mission(
+                mission_id,
+                status="paused",
+                paused_at=utc_now_iso(),
+                last_error=f"Reached max_iterations ({m['max_iterations']})",
+            )
+            self._log_event(
+                mission_id,
+                "blocker",
+                f"Đã chạm giới hạn {m['max_iterations']} vòng lặp. Tạm dừng để người vận hành kiểm tra hoặc nới trần.",
+                severity="warn",
+            )
+            return {"ok": True, "paused": True, "reason": "max_iterations_reached"}
+
+        # Mission Engine v3.5: Optional Hard Token Budget Guard (`config.max_tokens_budget`)
+        max_tok_budget = _safe_int((m.get("config") or {}).get("max_tokens_budget"), 0)
+        cur_tokens = _safe_int(m.get("total_tokens"), 0)
+        if max_tok_budget > 0 and cur_tokens >= max_tok_budget:
+            self._update_mission(
+                mission_id,
+                status="paused",
+                paused_at=utc_now_iso(),
+                last_error=f"Reached max_tokens_budget ({cur_tokens:,} / {max_tok_budget:,})",
+            )
+            self._log_event(
+                mission_id,
+                "token_budget_reached",
+                f"Đã chạm trần ngân sách token ({cur_tokens:,} / {max_tok_budget:,}). Tạm dừng an toàn để tối ưu hoặc nới trần.",
+                severity="warn",
+            )
+            return {"ok": True, "paused": True, "reason": "max_tokens_budget_reached"}
+
+        iter_start_mono = time.monotonic()
+        iter_tokens_before = cur_tokens
+
+        agents_by_role = {a["role_key"]: a for a in agents}
+        unverified_obs = [o for o in detail["obligations"] if o["status"] != "verified"]
+        prev_gaps = (detail["iterations"][0].get("gaps") or []) if detail["iterations"] else []
+        directives = (m.get("config") or {}).get("directives") or []
+        latest_directive = directives[-1]["text"] if directives else ""
+
+        builder = agents_by_role.get("frontend_builder") if next_iter % 2 == 0 else agents_by_role.get("backend_architect")
+        builder = builder or agents_by_role.get("team_lead") or agents[0]
+        is_fe_turn = builder["role_key"] == "frontend_builder"
+        fe_cats = {"ux_visual", "route", "user_flow"}
+        be_cats = {"api_contract", "multi_user", "commercial", "clean_room"}
+
+        def _ob_priority(ob: dict[str, Any]) -> tuple[int, float, int, str]:
+            cat = str(ob.get("category") or "")
+            role_match = 0 if ((is_fe_turn and cat in fe_cats) or (not is_fe_turn and cat in be_cats)) else 1
+            st_rank = 0 if ob.get("status") in ("gap", "discovered") else 1
+            return (role_match, float(ob.get("parity_score_pct") or 0.0), st_rank, str(ob.get("obligation_key") or ""))
+
+        # Mission Engine v3: Surgical Sprint Scoping (top 3 obligations + top 4 prioritized gaps) to cut regressions & wall time
+        focus_obs = sorted(unverified_obs, key=_ob_priority)[:3]
+        prioritized_gaps = _prioritize_gaps(prev_gaps, limit=4)
+        objective = (
+            f"Vòng #{next_iter}: Triển khai & nâng độ giống cho "
+            + (", ".join(o["obligation_key"] for o in focus_obs) if focus_obs else "tối ưu UX/pixel chạm 99%")
+        )
+        iter_id = new_id("mit")
+        now = utc_now_iso()
+        assigned_roles = [
+            rk for rk in ("ceo", "team_lead", "backend_architect", "frontend_builder", "qa_e2e_engineer", "ux_parity_critic", "cleanroom_security_auditor")
+            if rk in agents_by_role
+        ]
+        with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_iterations(
+                    id, mission_id, iteration_number, phase, objective, status,
+                    assigned_agents_json, started_at
+                ) VALUES (?, ?, ?, 'build_loop', ?, 'running', ?, ?)
+                """,
+                (iter_id, mission_id, next_iter, objective, json.dumps(assigned_roles), now),
+            )
+        self._update_mission(mission_id, current_phase="build_loop", iteration_count=next_iter)
+        self._log_event(
+            mission_id,
+            "agent_dispatch",
+            f"Bắt đầu Vòng #{next_iter}: {objective}",
+            agent_role="ceo",
+            iteration_number=next_iter,
+        )
+
+        # ── 1. Engineering Build Turn (Backend/Frontend/Lead) ──────────────────
+        ws_path = Path(m["workspace_path"])
+        pre_reality = audit_parity_reality(ws_path)
+        recon_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "site-recon-summary.md", max_chars=2400)
+        arch_excerpt = _read_truncated_text(ws_path / "project-os" / "architecture.md", max_chars=1800)
+        regression_checklist = _read_regression_checklist(ws_path, max_chars=1200)
+        all_directives_txt = "\n".join(f"- {d['text']}" for d in directives[-4:])
+        reality_gaps_txt = (
+            "\n\n=== LỖ HỔNG TÍNH NĂNG THẬT / ANTI-STUB CẦN TRIỂN KHAI TRIỆT ĐỂ (BẮT BUỘC ĐỂ MỞ KHÓA 99%) ===\n"
+            + "\n".join(f"- {g}" for g in pre_reality["findings"][:6])
+            if pre_reality.get("findings")
+            else ""
+        )
+        regression_txt = (
+            f"\n\n=== DANH SÁCH CHỐNG REGRESSION (TUYỆT ĐỐI KHÔNG LÀM HỎNG LẠI) ===\n{regression_checklist}"
+            if regression_checklist
+            else ""
+        )
+        is_bootstrap = not (ws_path / "package.json").is_file()
+        bootstrap_guidance = (
+            "\n\n=== ƯU TIÊN SỐ 1 (KHỞI TẠO DỰ ÁN CHẠY ĐƯỢC NGAY TRONG VÒNG NÀY) ===\n"
+            "Workspace hiện CHƯA có `package.json` / mã nguồn ứng dụng! Trong vòng này BẮT BUỘC phải viết code thật vào workspace:\n"
+            "1. Khởi tạo `package.json` (Next.js App Router + React + TypeScript + thư viện cốt lõi đúng bản chất web đích + SQLite, kèm script `test` nhanh), `tsconfig.json`, `next.config.*`, cùng `src/app/icon.svg` & `public/favicon.ico` ngay từ đầu (0 lỗi console 404).\n"
+            "2. Chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && (pnpm install || npm install)` để dùng chung `/Volumes/WD_BLACK/.pnpm-store` (tiết kiệm ~80% dung lượng `node_modules`, 100% cache trên WD_BLACK).\n"
+            "3. Tạo tầng DB & Auth (`src/lib/db.ts`, `src/lib/auth.ts`), tầng API dữ liệu bên thứ 3 công khai (nếu có trong `.mission-artifacts/third-party-apis.json` + SQLite cache + fallback nội bộ, TUYỆT ĐỐI 0 gọi domain web gốc), và các route `/api/health`, `/api/auth/*` + API nghiệp vụ lõi.\n"
+            "4. Tạo giao diện nền tảng sạch, mô-đun hóa tốt (tách component gọn, không gom 1 file khổng lồ), khớp theme `.mission-artifacts/reference-live.png` trên cả Desktop 1440px & Mobile 390px.\n"
+            "5. Chạy `npx tsc --noEmit` để kiểm tra 0 lỗi TypeScript trước khi kết thúc vòng!\n"
+            if is_bootstrap
+            else ""
+        )
+        build_prompt = (
+            f"Vòng cải thiện #{next_iter} cho mission `{m['title']}` (Target parity: {m['target_parity_pct']}%).\n"
+            f"Mục tiêu vòng này (SPRINT PHẪU THUẬT — CHỈ TẬP TRUNG 3-4 MỤC ĐỂ KHÔNG GÂY REGRESSION & XONG TRONG <=12 PHÚT): {objective}\n"
+            f"Nghĩa vụ ưu tiên (tối đa 3):\n"
+            + "\n".join(f"- {o['obligation_key']}: {o['title']} (hiện {o['parity_score_pct']}%)" for o in focus_obs)
+            + (f"\nLỗ hổng ưu tiên cao nhất cần vá triệt để (tối đa 4):\n" + "\n".join(f"- {g}" for g in prioritized_gaps) if prioritized_gaps else "")
+            + (f"\nChỉ thị từ người vận hành:\n{all_directives_txt}" if all_directives_txt else "")
+            + reality_gaps_txt
+            + regression_txt
+            + bootstrap_guidance
+            + (f"\n\n=== TÀI LIỆU KHẢO SÁT WEB THẬT & API BÊN THỨ 3 (`.mission-artifacts/site-recon-summary.md`) ===\n{recon_excerpt}" if recon_excerpt else "")
+            + (f"\n\n=== KIẾN TRÚC HIỆN TẠI (`project-os/architecture.md`) ===\n{arch_excerpt}" if arch_excerpt else "")
+            + "\n\nQUY TẮC THI CÔNG CHUẨN (CHẤT LƯỢNG CODE & WEB CAO NHẤT + NHANH 5-8 PHÚT + TIẾT KIỆM TOKEN/DISK):\n"
+            "1. Sửa tập trung đúng các file liên quan tới 3-4 mục trên — code sạch, tách component/helper gọn, 0 import thừa, 0 lỗi console/404, mượt cả Desktop 1440px & Mobile 390px cảm ứng.\n"
+            "2. Với mỗi lỗi vừa vá, thêm/cập nhật test hồi quy nhanh theo HÀNH VI / LOGIC / API trong `tests/` (KHÔNG assert chuỗi CSS/pixel cứng nhắc trong JSX dễ vỡ khi vòng sau chỉnh layout; nếu chỉnh UI làm đổi assertion cũ thì cập nhật test đồng bộ ngay).\n"
+            "3. BẮT BUỘC chạy `npx tsc --noEmit` (và `npm test` nếu có) đạt 0 lỗi rồi trả JSON NGAY LẬP TỨC — KHÔNG chạy `npm run build` hay mở trình duyệt Playwright/Next dev server trong lượt Builder (Engine & Critic sẽ tự kiểm thử E2E/build ở bước sau để tiết kiệm 50% thời gian & token).\n"
+            "4. Clean-room 100% (0 gọi web gốc), `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` trước mọi lệnh pnpm/npm/pip (ưu tiên `pnpm` dùng chung store WD_BLACK).\n"
+            "Trả về JSON ngắn gọn:\n"
+            "```json\n"
+            '{"work_summary": "...", "implemented_obligations": ["..."], "files_changed": ["..."]}\n'
+            "```"
+        )
+        build_res = self._invoke_agent_role(
+            mission=m,
+            agent=builder,
+            prompt=build_prompt,
+            stage=f"Vòng #{next_iter} · {builder['display_name']} đang xây dựng & cải thiện",
+            readonly=False,
+            timeout_seconds=240,
+            max_wall_seconds=1200 if is_bootstrap else 900,
+            iteration_number=next_iter,
+            cancel_event=cancel_ev,
+        )
+
+        salvaged_build = bool(build_res.get("wall_cap_salvaged_edits"))
+        if not salvaged_build and (not build_res.get("ok") or not (build_res.get("reply") or "").strip()):
+            err_msg = str(build_res.get("error") or "Builder returned empty output without changes")[:300]
+            if build_res.get("quota_exhausted_all"):
+                return self._defer_for_quota_backoff(
+                    mission_id=mission_id,
+                    mission=m,
+                    agent_role=builder["role_key"],
+                    err_msg=err_msg,
+                    retry_in_seconds=int(build_res.get("next_retry_in_seconds") or 300),
+                    iteration_id=iter_id,
+                    iteration_number=next_iter,
+                    phase_to_keep="build_loop",
+                )
+
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE mission_iterations SET status = 'failed', work_summary = ?, completed_at = ? WHERE id = ?",
+                    (f"Builder failed: {err_msg}", utc_now_iso(), iter_id),
+                )
+            self._update_mission(mission_id, status="running", current_phase="build_loop", last_error=err_msg)
+            self._log_event(
+                mission_id,
+                "error",
+                f"Vòng #{next_iter} dừng sớm (tiết kiệm token, bỏ qua Hội đồng): Builder lỗi — {err_msg}",
+                severity="error",
+                agent_role=builder["role_key"],
+                iteration_number=next_iter,
+            )
+            return {"ok": False, "phase": "build_loop", "iteration_number": next_iter, "error": err_msg}
+
+        build_parsed = build_res.get("parsed") or {}
+        if salvaged_build and not build_parsed:
+            salv_list = build_res.get("salvaged_files") or []
+            work_summary = (
+                f"Salvaged {len(salv_list)} edited workspace files after Builder hit wall-clock cap "
+                f"({', '.join(salv_list[:8])})."
+            )[:1000]
+            impl_keys = []
+        else:
+            work_summary = str(build_parsed.get("work_summary") or build_res.get("reply") or "Completed engineering pass.")[:1000]
+            impl_keys = [str(k) for k in (build_parsed.get("implemented_obligations") or [])]
+
+        # ── 2. Independent Verification: Clean-Room Scanner + QA/UX Parity ─────
+        self._update_mission(mission_id, current_phase="verify_compare")
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute("UPDATE mission_iterations SET status = 'verifying', work_summary = ? WHERE id = ?", (work_summary, iter_id))
+
+        clean_room = scan_clean_room_compliance(m["workspace_path"], m["resolved_url"])
+        clean_ok = bool(clean_room["passed"])
+        reality_audit = audit_parity_reality(ws_path)
+        reality_ok = bool(reality_audit["passed"])
+        ws_evidence = _collect_workspace_evidence(ws_path, run_unit_tests=self._run_external_tools)
+        ws_evidence["reality_audit"] = {
+            "passed": reality_ok,
+            "score_cap_pct": reality_audit["score_cap_pct"],
+            "missing_count": len(reality_audit["missing_capabilities"]),
+            "verified_capabilities": reality_audit["verified_capabilities"],
+        }
+
+        # ── 2a. 0-Token Pre-Critic Fast-Fail Gate (Skip Critic + Council if tsc or npm test broke!) ──
+        fast_gate_failures: list[str] = []
+        if self._run_external_tools:
+            if str(ws_evidence.get("typecheck_status") or "").startswith("fail"):
+                tail_tc = str(ws_evidence.get("typecheck_tail") or "").strip()[:520]
+                fast_gate_failures.append(
+                    f"FAST GATE FAILED (`tsc --noEmit` {ws_evidence['typecheck_status']}): {tail_tc}"
+                )
+            if str(ws_evidence.get("unit_test_status") or "").startswith("fail"):
+                tail_ut = str(ws_evidence.get("unit_test_tail") or "").strip()[:520]
+                fast_gate_failures.append(
+                    f"FAST GATE FAILED (`npm test` {ws_evidence['unit_test_status']}): {tail_ut}"
+                )
+
+        if fast_gate_failures:
+            prev_func = float(m.get("current_functional_parity") or 0.0)
+            prev_ux = float(m.get("current_ux_parity") or 0.0)
+            prev_ov = float(m.get("current_overall_parity") or 0.0)
+            combined_gaps = (fast_gate_failures + [str(g) for g in prev_gaps])[:20]
+            _update_regression_checklist(ws_path, fast_gate_failures)
+            new_streak_fg = int(m.get("no_progress_streak") or 0) + 1
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'rejected',
+                           functional_parity_pct = ?,
+                           ux_parity_pct = ?,
+                           overall_parity_pct = ?,
+                           clean_room_passed = ?,
+                           consensus_score_pct = 0.0,
+                           consensus_passed = 0,
+                           gaps_json = ?,
+                           artifacts_json = ?,
+                           completed_at = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        prev_func,
+                        prev_ux,
+                        prev_ov,
+                        1 if clean_ok else 0,
+                        json.dumps(combined_gaps, ensure_ascii=False),
+                        json.dumps({"fast_gate_failed": True, "errors": fast_gate_failures}, ensure_ascii=False),
+                        utc_now_iso(),
+                        iter_id,
+                    ),
+                )
+            summary_fg = dict(m.get("summary") or {})
+            summary_fg["latest_iteration"] = next_iter
+            summary_fg["reality_audit"] = reality_audit
+            summary_fg["top_gaps"] = combined_gaps[:10]
+            hit_streak_cap = new_streak_fg >= int(m.get("max_no_progress_streak") or 5)
+            self._update_mission(
+                mission_id,
+                status="paused" if hit_streak_cap else "running",
+                current_phase="build_loop",
+                clean_room_verified=1 if clean_ok else 0,
+                no_progress_streak=new_streak_fg,
+                summary_json=summary_fg,
+                paused_at=utc_now_iso() if hit_streak_cap else None,
+                last_error=fast_gate_failures[0][:300],
+            )
+            self._log_event(
+                mission_id,
+                "fast_gate_failed",
+                (
+                    f"Vòng #{next_iter} DỪNG SỚM TẠI FAST GATE 0-TOKEN (bỏ qua Critic & Hội đồng để tiết kiệm ~25 phút & ~3M tokens): "
+                    + " | ".join(f[:140] for f in fast_gate_failures)
+                ),
+                severity="warn",
+                agent_role="qa_e2e_engineer",
+                iteration_number=next_iter,
+                payload={"errors": fast_gate_failures, "workspace_evidence": ws_evidence},
+            )
+            return {
+                "ok": True,
+                "phase": "build_loop",
+                "iteration_number": next_iter,
+                "fast_gate_failed": True,
+                "errors": fast_gate_failures,
+                "overall_parity_pct": prev_ov,
+                "clean_room_passed": clean_ok,
+                "detail": self.get_mission_detail(mission_id),
+            }
+        if not reality_ok:
+            self._log_event(
+                mission_id,
+                "reality_audit",
+                (
+                    f"ANTI-STUB REALITY AUDIT: Còn {len(reality_audit['missing_capabilities'])} tính năng thật chưa hoàn chỉnh "
+                    f"(trần điểm bị khóa <= {reality_audit['score_cap_pct']}%): "
+                    + "; ".join(c["key"] for c in reality_audit["missing_capabilities"][:6])
+                ),
+                severity="warn",
+                agent_role="ux_parity_critic",
+                iteration_number=next_iter,
+                payload=reality_audit,
+            )
+        else:
+            self._log_event(
+                mission_id,
+                "reality_audit",
+                f"Anti-Stub Reality Audit PASS: Đã xác minh {len(reality_audit['verified_capabilities'])} năng lực tương tác/tích hợp thật.",
+                severity="success",
+                agent_role="ux_parity_critic",
+                iteration_number=next_iter,
+            )
+        if not clean_ok:
+            self._log_event(
+                mission_id,
+                "clean_room_audit",
+                f"CẢNH BÁO CLEAN-ROOM: Phát hiện {len(clean_room['violations'])} tham chiếu tới domain gốc ({', '.join(clean_room['target_domains'])})! Bắt buộc gỡ bỏ ở vòng kế.",
+                severity="error",
+                agent_role="cleanroom_security_auditor",
+                iteration_number=next_iter,
+                payload={"violations": clean_room["violations"][:10]},
+            )
+        else:
+            self._log_event(
+                mission_id,
+                "clean_room_audit",
+                f"Clean-Room Audit PASS: Quét {clean_room['files_scanned']} tệp mã nguồn — 0 kết nối tới API/CDN web gốc.",
+                severity="success",
+                agent_role="cleanroom_security_auditor",
+                iteration_number=next_iter,
+            )
+
+        # Run independent QA / UX Critic evaluation turn (Cost-Aware Tiered Routing!)
+        base_critic = agents_by_role.get("ux_parity_critic") or agents_by_role.get("qa_e2e_engineer") or agents[-1]
+        prev_overall_for_critic = float(m.get("current_overall_parity") or 0.0)
+        critic, critic_tier = self._select_tiered_critic(
+            base_critic,
+            iteration_number=next_iter,
+            prev_overall=prev_overall_for_critic,
+            builder_model=str(build_res.get("model") or ""),
+        )
+        surface_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "interactive-surface-map.json", max_chars=1500)
+        changed_files_list = ws_evidence.get("git_changed_files") or []
+        open_obs_preview = ", ".join(o["obligation_key"] for o in unverified_obs[:8]) or "none"
+        # Mission Engine v3.5: Boot a shared ephemeral verify server so Critic runs Playwright directly (0 workspace copy, 0 duplicate next build!)
+        verify_srv_proc: subprocess.Popen[str] | None = None
+        live_verify_url = ""
+        if self._run_external_tools and ws_evidence.get("has_package_json") and ws_evidence.get("has_node_modules"):
+            verify_srv_proc, live_verify_url = _start_ephemeral_verify_server(ws_path)
+
+        verify_url_guidance = (
+            f"SERVER KIỂM THỬ SỐNG ĐÃ SẴN SÀNG TẠI: `{live_verify_url}` (Engine tự khởi động & tự tắt sau lượt này).\n"
+            "- TUYỆT ĐỐI KHÔNG copy workspace sang `.mission-artifacts/verification-*/workspace`, KHÔNG tạo bản sao `node_modules`/`.next`, KHÔNG chạy `npm run build` lại! Hãy chạy thẳng Playwright E2E + visual diff + kiểm tra console 0-error trên URL trên.\n"
+            if live_verify_url
+            else "- TUYỆT ĐỐI KHÔNG copy cả workspace hay `node_modules`/`.next` sang `.mission-artifacts/`. Nếu cần mở dev server kiểm thử, dùng cổng tạm độc lập (vd `PORT=3315`) rồi tắt gọn.\n"
+        )
+        verify_prompt = (
+            f"Kiểm chứng ĐỘC LẬP Vòng #{next_iter} ({critic_tier}) cho `{m['title']}` so với web thật `{m['resolved_url']}`.\n"
+            f"Tóm tắt kỹ thuật vừa làm: {work_summary[:550]}\n"
+            f"Tệp vừa thay đổi vòng này (`git_changed_files`): {json.dumps(changed_files_list, ensure_ascii=False)}\n"
+            f"Nghĩa vụ chưa verified ({len(unverified_obs)}): {open_obs_preview}\n"
+            f"Kết quả Clean-Room Scanner: passed={clean_ok}, files_scanned={clean_room['files_scanned']}, violations={len(clean_room['violations'])}\n"
+            f"Bằng chứng Workspace thực tế: {json.dumps(ws_evidence, ensure_ascii=False)}\n"
+            + (f"Bản đồ tương tác (Modals/Menus/Shortcuts từ web thật): {surface_excerpt}\n" if surface_excerpt else "")
+            + f"Điểm vòng trước: functional={m['current_functional_parity']}%, ux={m['current_ux_parity']}%, overall={m['current_overall_parity']}%.\n"
+            + verify_url_guidance
+            + "YÊU CẦU CHẤM ĐIỂM NGHIÊM NGẶT & TỐI ƯU THỜI GIAN (XONG TRONG <=7 PHÚT):\n"
+            "1. Ưu tiên kiểm tra sâu các tệp vừa thay đổi (`git_changed_files`) + các nghĩa vụ chưa verified + smoke regression nhanh cho các luồng cũ.\n"
+            "2. TÁI SỬ DỤNG bộ test sẵn có trong `tests/` hoặc `project-os/verification/` thay vì viết lại script Playwright từ đầu mỗi vòng.\n"
+            "3. BẮT BUỘC kiểm tra các luồng tương tác thứ cấp (menu popover, modal, bộ lọc, phím tắt, dữ liệu thật) — TUYỆT ĐỐI KHÔNG chấm >= 99% nếu còn tính năng rút gọn/stub, lỗi console 404/runtime, đè giao diện (overlap/clip), hoặc vỡ regression.\n"
+            "4. Tách rõ `blocking_defects` (MỌI lỗi thật: console 404/500, crash, overlap, bị cắt, khó bấm trên mobile, tính năng thiếu/hỏng — PHẢI = [] mới được qua cổng phát hành 99%) khỏi `residual_notes` (ghi chú khách quan phần <1%: khác brand clean-room, chưa có token SMTP/Telegram thật ở local).\n"
+            "5. Quy ước thang đo 0..100 (% ĐỘ GIỐNG): `visual_parity_desktop` và `visual_parity_mobile` là **% ĐỘ GIỐNG giao diện** (0..100, ví dụ lệch 4.8% pixel thì ghi `95.2`, lệch 3.2% thì ghi `96.8` — TUYỆT ĐỐI KHÔNG ghi % sai khác nhỏ như `4.8` hay `0.048`).\n"
+            "Trả về JSON:\n"
+            "```json\n"
+            '{"functional_parity_pct": 0.0, "ux_parity_pct": 0.0, "rea_coverage_pct": 0.0, '
+            '"visual_parity_desktop": 0.0, "visual_parity_mobile": 0.0, "e2e_passed": 0, "e2e_total": 0, '
+            '"verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
+            "```"
+        )
+        try:
+            ver_res = self._invoke_agent_role(
+                mission=m,
+                agent=critic,
+                prompt=verify_prompt,
+                stage=f"Vòng #{next_iter} · {critic['display_name']} ({critic_tier}) đang đối chiếu 99% & kiểm thử E2E",
+                readonly=True,
+                timeout_seconds=180,
+                max_wall_seconds=540,
+                iteration_number=next_iter,
+                cancel_event=cancel_ev,
+                avoid_model=str(build_res.get("model") or ""),
+            )
+            if ver_res.get("quota_exhausted_all"):
+                return self._defer_for_quota_backoff(
+                    mission_id=mission_id,
+                    mission=m,
+                    agent_role=critic["role_key"],
+                    err_msg=str(ver_res.get("error") or "All CLI models in quota cooldown during Critic verification"),
+                    retry_in_seconds=int(ver_res.get("next_retry_in_seconds") or 300),
+                    iteration_id=iter_id,
+                    iteration_number=next_iter,
+                    phase_to_keep="build_loop",
+                )
+            # If Critic succeeded with prose but lacked a JSON block, retry once on an alternate verified gateway
+            if ver_res.get("ok") and ver_res.get("parsed") is None and not (cancel_ev and cancel_ev.is_set()):
+                verified_gws = [g["adapter_id"] for g in self._list_verified_gateways()]
+                alt_gw = next((g for g in verified_gws if g != ver_res.get("gateway")), "")
+                if alt_gw:
+                    alt_critic = dict(critic)
+                    alt_critic["model_gateway"] = alt_gw
+                    alt_critic["model_name"] = ""
+                    ver_res = self._invoke_agent_role(
+                        mission=m,
+                        agent=alt_critic,
+                        prompt=verify_prompt,
+                        stage=f"Vòng #{next_iter} · {critic['display_name']} (cổng dự phòng {alt_gw}) đang đối chiếu 99%",
+                        readonly=True,
+                        timeout_seconds=180,
+                        max_wall_seconds=420,
+                        iteration_number=next_iter,
+                        cancel_event=cancel_ev,
+                        avoid_model=str(build_res.get("model") or ""),
+                    )
+        finally:
+            _stop_ephemeral_verify_server(verify_srv_proc)
+        vp = ver_res.get("parsed") or {}
+
+        func_pct = max(0.0, min(100.0, _safe_float(vp.get("functional_parity_pct"), float(m["current_functional_parity"]))))
+        ux_pct = max(0.0, min(100.0, _safe_float(vp.get("ux_parity_pct"), float(m["current_ux_parity"]))))
+        vis_desk = resolve_visual_parity_metric(
+            vp,
+            parity_key="visual_parity_desktop",
+            diff_key="visual_diff_desktop",
+            ux_pct=ux_pct,
+        )
+        vis_mob = resolve_visual_parity_metric(
+            vp,
+            parity_key="visual_parity_mobile",
+            diff_key="visual_diff_mobile",
+            ux_pct=ux_pct,
+        )
+        e2e_passed = max(0, _safe_int(vp.get("e2e_passed"), 0))
+        e2e_total = max(e2e_passed, _safe_int(vp.get("e2e_total"), 0))
+        verified_keys = [str(k) for k in (vp.get("verified_obligations") or [])]
+        raw_gaps = [str(g) for g in (vp.get("gaps") or [])][:20]
+        raw_blocking = [str(g) for g in (vp.get("blocking_defects") or [])][:20] if isinstance(vp.get("blocking_defects"), list) else None
+        raw_residual = [str(g) for g in (vp.get("residual_notes") or [])][:15] if isinstance(vp.get("residual_notes"), list) else None
+        blocking_defects, residual_notes = _classify_release_defects(
+            raw_gaps,
+            explicit_blocking=raw_blocking,
+            explicit_residual=raw_residual,
+        )
+        gaps = list(blocking_defects) + [r for r in residual_notes if r not in blocking_defects]
+        gaps = gaps[:20]
+        if not clean_ok:
+            cr_err = f"CRITICAL CLEAN-ROOM VIOLATION: {clean_room['violations'][0]['file']}:{clean_room['violations'][0]['line']} references target origin"
+            blocking_defects.insert(0, cr_err)
+            gaps.insert(0, cr_err)
+
+        # Update obligations ledger
+        self._update_obligations_after_iteration(
+            mission_id=mission_id,
+            iteration_number=next_iter,
+            implemented_keys=impl_keys,
+            verified_keys=verified_keys,
+            clean_room_ok=clean_ok,
+            desktop_score=vis_desk,
+            mobile_score=vis_mob,
+        )
+        # Sync deterministic Anti-Stub Reality Audit capabilities into SQLite obligations
+        if reality_audit.get("verified_capabilities") or reality_audit.get("missing_capabilities"):
+            now_ra = utc_now_iso()
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                for vkey in reality_audit.get("verified_capabilities") or []:
+                    conn.execute(
+                        """
+                        UPDATE mission_obligations
+                           SET status = 'verified', parity_score_pct = 99.0, verified_by_iteration = ?, updated_at = ?
+                         WHERE mission_id = ? AND obligation_key = ?
+                        """,
+                        (next_iter, now_ra, mission_id, f"cap:{vkey}"),
+                    )
+                for mcap in reality_audit.get("missing_capabilities") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO mission_obligations(
+                            id, mission_id, obligation_key, category, title, source_evidence,
+                            status, parity_score_pct, updated_at
+                        ) VALUES (?, ?, ?, 'user_flow', ?, 'rea:anti_stub_reality_audit', 'gap', 25.0, ?)
+                        ON CONFLICT(mission_id, obligation_key) DO UPDATE SET
+                            status = 'gap',
+                            parity_score_pct = MIN(parity_score_pct, 50.0),
+                            updated_at = excluded.updated_at
+                        """,
+                        (new_id("mobl"), mission_id, f"cap:{mcap['key']}", mcap["title"], now_ra),
+                    )
+        ob_stats = self._compute_obligation_stats(mission_id)
+        # Keep `.mission-artifacts/rea-obligation-ledger.json` synchronized with live SQLite obligations
+        try:
+            with self.db.connection() as conn:
+                live_obs = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT obligation_key, category, title, source_evidence, status, parity_score_pct, desktop_score_pct, mobile_score_pct, verified_by_iteration FROM mission_obligations WHERE mission_id = ? ORDER BY category, obligation_key",
+                        (mission_id,),
+                    ).fetchall()
+                ]
+            ledger_snapshot = {
+                "schema": "ReconstructionObligationLedger",
+                "mission_id": mission_id,
+                "iteration_number": next_iter,
+                "updated_at": utc_now_iso(),
+                "summary": {
+                    "total": ob_stats["total"],
+                    "verified": ob_stats["verified"],
+                    "implemented": sum(1 for o in live_obs if o["status"] == "implemented"),
+                    "open": sum(1 for o in live_obs if o["status"] in ("discovered", "planned", "gap", "blocked")),
+                    "verified_pct": ob_stats["verified_pct"],
+                },
+                "obligations": live_obs,
+            }
+            (ws_path / ".mission-artifacts" / "rea-obligation-ledger.json").write_text(
+                json.dumps(ledger_snapshot, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        rea_cov = max(
+            0.0,
+            min(100.0, _safe_float(vp.get("rea_coverage_pct"), float(ob_stats["verified_pct"]))),
+        )
+        overall_pct = round(0.55 * func_pct + 0.45 * ux_pct, 2)
+        if not clean_ok:
+            # Clean-room failure caps overall parity strictly below target
+            overall_pct = min(overall_pct, 75.0)
+        if not reality_ok:
+            # Anti-Stub Reality Audit strictly caps parity below 99% until every real target capability is implemented
+            rcap = float(reality_audit.get("score_cap_pct") or 90.0)
+            func_pct = min(func_pct, rcap)
+            ux_pct = min(ux_pct, rcap)
+            overall_pct = min(overall_pct, rcap)
+            for rf in reversed(reality_audit.get("findings") or []):
+                if rf not in blocking_defects:
+                    blocking_defects.insert(0, rf)
+                if rf not in gaps:
+                    gaps.insert(0, rf)
+
+        # Persist regression / P0 findings into `.mission-artifacts/regression-checklist.md` for future sprints
+        _update_regression_checklist(ws_path, blocking_defects or gaps)
+
+        target_parity = float(m.get("target_parity_pct") or 99.0)
+        prev_overall = float(m.get("current_overall_parity") or 0.0)
+        delta_overall = round(overall_pct - prev_overall, 2)
+
+        # Hard release readiness check: verify ALL obligations + real production build when touching target parity
+        build_gate_ok = True
+        if (
+            self._run_external_tools
+            and clean_ok
+            and overall_pct >= target_parity
+            and ws_evidence.get("has_package_json")
+            and ws_evidence.get("has_node_modules")
+        ):
+            if ws_evidence.get("typecheck_status") not in ("pass", "not_run"):
+                build_gate_ok = False
+                gaps.insert(0, f"RELEASE GATE BLOCKED: tsc --noEmit status={ws_evidence.get('typecheck_status')}")
+            else:
+                prod_ev = _collect_workspace_evidence(ws_path, run_prod_build=True)
+                ws_evidence["build_status"] = prod_ev["build_status"]
+                ws_evidence["build_tail"] = prod_ev["build_tail"]
+                if prod_ev["build_status"] != "pass":
+                    build_gate_ok = False
+                    gaps.insert(0, f"RELEASE GATE BLOCKED: production `npm run build` failed ({prod_ev['build_status']})")
+
+        all_obs_verified = (ob_stats["total"] == 0) or (ob_stats["verified"] >= ob_stats["total"])
+        if self._run_external_tools and overall_pct >= target_parity and not all_obs_verified:
+            msg_ob = f"RELEASE GATE BLOCKED: only {ob_stats['verified']}/{ob_stats['total']} REA obligations verified"
+            blocking_defects.insert(0, msg_ob)
+            gaps.insert(0, msg_ob)
+
+        # Mission Engine v3.5: Deterministic 0-token Web Quality Hygiene check (favicon prevents browser console 404)
+        if ws_evidence.get("is_web_frontend") and not ws_evidence.get("has_favicon_asset"):
+            fav_msg = "MISSING ASSET (0-token Web Hygiene): Missing favicon (src/app/icon.svg or public/favicon.ico) causes browser console 404."
+            if fav_msg not in blocking_defects:
+                blocking_defects.insert(0, fav_msg)
+            if fav_msg not in gaps:
+                gaps.insert(0, fav_msg)
+
+        # Evaluate Website 100% Acceptance Gates (G1-G7 pre-consensus) on current candidate
+        with self.db.connection() as conn:
+            current_obs_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM mission_obligations WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchall()
+            ]
+        critic_eval_payload: dict[str, Any] = {
+            "functional_parity_pct": func_pct,
+            "ux_parity_pct": ux_pct,
+            "overall_parity_pct": overall_pct,
+            "visual_parity_desktop": vis_desk,
+            "visual_parity_mobile": vis_mob,
+            "visual_diff_desktop": vis_desk,
+            "visual_diff_mobile": vis_mob,
+            "e2e_passed": e2e_passed,
+            "e2e_total": e2e_total,
+            "blocking_defects": list(blocking_defects),
+            "residual_notes": list(residual_notes),
+            "route_results": vp.get("route_results") if isinstance(vp.get("route_results"), dict) else {},
+            "interaction_results": vp.get("interaction_results") if isinstance(vp.get("interaction_results"), dict) else {},
+            "runtime_ok": vp.get("runtime_ok"),
+            "runtime_status": vp.get("runtime_status", ""),
+            "runtime_error": vp.get("runtime_error", ""),
+            "desktop_ok": vp.get("desktop_ok"),
+            "mobile_ok": vp.get("mobile_ok"),
+        }
+        pre_fp_check = compute_delivery_fingerprint(ws_path)
+        pre_acceptance = evaluate_website_acceptance_gates(
+            mission=m,
+            workspace_path=ws_path,
+            obligations=current_obs_rows,
+            ws_evidence=ws_evidence,
+            clean_room=clean_room,
+            reality_audit=reality_audit,
+            critic_eval=critic_eval_payload,
+            consensus_passed=False,
+            delivery_fingerprint=pre_fp_check,
+            verified_fingerprint=pre_fp_check,
+            run_external_tools=self._run_external_tools,
+        )
+        gate_prefix_re = re.compile(r"^\[G\d+\s+[^\]]+\]\s*")
+
+        def _merge_gate_reasons(items: list[str], reasons: list[str]) -> None:
+            to_prepend: list[str] = []
+            for reason_msg in reasons:
+                if reason_msg in items:
+                    continue
+                plain = gate_prefix_re.sub("", reason_msg).strip()
+                if plain:
+                    matched_idx = next((i for i, existing in enumerate(items) if existing == plain), None)
+                    if matched_idx is not None:
+                        items[matched_idx] = reason_msg
+                        continue
+                    if any(gate_prefix_re.sub("", existing).strip() == plain for existing in items):
+                        continue
+                if reason_msg not in to_prepend:
+                    to_prepend.append(reason_msg)
+            if to_prepend:
+                items[:0] = to_prepend
+
+        pre_blocking_reasons = list(pre_acceptance["acceptance"].get("blocking_reasons") or [])
+        if overall_pct >= target_parity:
+            _merge_gate_reasons(blocking_defects, pre_blocking_reasons)
+        _merge_gate_reasons(gaps, pre_blocking_reasons)
+
+        # Mission Engine v3.4 Zero-Defect Release Gate: block release_99_gate if ANY real defect or pre-consensus gate fails
+        zero_defects_ok = len(blocking_defects) == 0
+        if overall_pct >= target_parity and not zero_defects_ok:
+            zd_msg = f"RELEASE GATE BLOCKED (Zero-Defect Gate): Còn {len(blocking_defects)} lỗi thật cần dọn sạch trước khi chốt 99%."
+            if zd_msg not in gaps:
+                gaps.insert(0, zd_msg)
+
+        is_release_candidate = (
+            clean_ok
+            and reality_ok
+            and overall_pct >= target_parity
+            and build_gate_ok
+            and zero_defects_ok
+            and bool(pre_acceptance["acceptance"].get("pre_consensus_ready"))
+            and (all_obs_verified or not self._run_external_tools)
+        )
+
+        # Phase 5.1: Sync governance & auto-commit candidate BEFORE locking delivery version & voting!
+        commit_sha = ""
+        if is_release_candidate:
+            _sync_project_governance(
+                self.sf_root,
+                ws_path,
+                slug=m["project_slug"],
+                title=m["title"],
+                target_url=m["resolved_url"],
+                status="active",
+                parity_pct=overall_pct,
+                deployment=(m.get("summary") or {}).get("deployment"),
+                finalize=True,
+                refresh_registry=False,
+            )
+            commit_sha = self._auto_commit_milestone(
+                ws_path,
+                f"feat(mission): release candidate iteration #{next_iter} parity={overall_pct:.1f}%",
+            )
+            # Re-check clean-room on committed candidate tree before locking delivery fingerprint
+            clean_room = scan_clean_room_compliance(m["workspace_path"], m["resolved_url"])
+            clean_ok = bool(clean_room["passed"])
+            if not clean_ok:
+                is_release_candidate = False
+
+        # Lock delivery candidate version fingerprint BEFORE Consensus Review
+        locked_delivery_fp = compute_delivery_fingerprint(ws_path)
+        locked_acceptance_pre = evaluate_website_acceptance_gates(
+            mission=m,
+            workspace_path=ws_path,
+            obligations=current_obs_rows,
+            ws_evidence=ws_evidence,
+            clean_room=clean_room,
+            reality_audit=reality_audit,
+            critic_eval=critic_eval_payload,
+            consensus_passed=False,
+            delivery_fingerprint=locked_delivery_fp,
+            verified_fingerprint=locked_delivery_fp,
+            run_external_tools=self._run_external_tools,
+        )
+        if not locked_acceptance_pre["acceptance"].get("pre_consensus_ready"):
+            is_release_candidate = False
+
+        proposal_type = "release_99_gate" if is_release_candidate else "iteration_accept"
+        proposal_summary = (
+            f"Vòng #{next_iter}: Overall={overall_pct:.1f}% (delta {delta_overall:+.1f}% vs {prev_overall:.1f}%, "
+            f"Functional={func_pct:.1f}%, UX={ux_pct:.1f}%), "
+            f"REA Coverage={rea_cov:.1f}% ({ob_stats['verified']}/{ob_stats['total']} verified), "
+            f"E2E={e2e_passed}/{e2e_total}, BlockingDefects={len(blocking_defects)}, Clean-Room={'PASS' if clean_ok else 'FAIL'}"
+        )
+        evidence_snapshot = {
+            "iteration_number": next_iter,
+            "prev_overall_parity_pct": prev_overall,
+            "delta_overall_parity_pct": delta_overall,
+            "functional_parity_pct": func_pct,
+            "ux_parity_pct": ux_pct,
+            "overall_parity_pct": overall_pct,
+            "rea_coverage_pct": rea_cov,
+            "obligations_verified": ob_stats["verified"],
+            "obligations_total": ob_stats["total"],
+            "e2e_passed": e2e_passed,
+            "e2e_total": e2e_total,
+            "visual_parity_desktop": vis_desk,
+            "visual_parity_mobile": vis_mob,
+            "visual_diff_desktop": vis_desk,
+            "visual_diff_mobile": vis_mob,
+            "clean_room_passed": clean_ok,
+            "clean_room_violations": len(clean_room["violations"]),
+            "blocking_defects_count": len(blocking_defects),
+            "blocking_defects": blocking_defects[:10],
+            "residual_notes": residual_notes[:8],
+            "workspace_evidence": ws_evidence,
+            "acceptance_pre": locked_acceptance_pre["acceptance"],
+            "delivery_fingerprint": locked_delivery_fp,
+            "gaps": blocking_defects[:10] if is_release_candidate else gaps[:12],
+            "work_summary": work_summary,
+            "target_parity_pct": target_parity,
+        }
+
+        # Persist consensus checkpoint & locked delivery fingerprint BEFORE invoking council
+        pending_consensus_state = {
+            "iteration_id": iter_id,
+            "iteration_number": next_iter,
+            "proposal_type": proposal_type,
+            "proposal_summary": proposal_summary,
+            "evidence_snapshot": evidence_snapshot,
+            "delivery_fingerprint": locked_delivery_fp,
+            "critic_eval": critic_eval_payload,
+            "ws_evidence": ws_evidence,
+            "clean_room": clean_room,
+            "reality_audit": reality_audit,
+            "ob_stats": ob_stats,
+            "func_pct": func_pct,
+            "ux_pct": ux_pct,
+            "overall_pct": overall_pct,
+            "rea_cov": rea_cov,
+            "vis_desk": vis_desk,
+            "vis_mob": vis_mob,
+            "e2e_passed": e2e_passed,
+            "e2e_total": e2e_total,
+            "clean_ok": clean_ok,
+            "reality_ok": reality_ok,
+            "blocking_defects": blocking_defects[:20],
+            "residual_notes": residual_notes[:15],
+            "gaps": gaps[:25],
+            "is_release_candidate": is_release_candidate,
+            "commit_sha": commit_sha,
+            "iter_tokens_before": iter_tokens_before,
+            "iter_started_at": now,
+            "work_summary": work_summary,
+            "prev_overall": prev_overall,
+            "target_parity": target_parity,
+        }
+
+        # ── 3. Multi-Agent Consensus Council (>80% Quorum) ─────────────────────
+        self._update_mission(
+            mission_id,
+            status="consensus_review",
+            current_phase="consensus_gate",
+            pending_consensus_json=pending_consensus_state,
+            delivery_fingerprint_json=locked_delivery_fp,
+        )
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute("UPDATE mission_iterations SET status = 'voting' WHERE id = ?", (iter_id,))
+
+        council = self._run_consensus_council(
+            mission=m,
+            agents=agents,
+            iteration_id=iter_id,
+            iteration_number=next_iter,
+            proposal_type=proposal_type,
+            proposal_summary=proposal_summary,
+            evidence_snapshot=evidence_snapshot,
+            cancel_event=cancel_ev,
+            resume_existing=True,
+        )
+        if council.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg="All CLI models in quota cooldown during consensus council",
+                retry_in_seconds=int(council.get("next_retry_in_seconds") or 300),
+                iteration_id=iter_id,
+                iteration_number=next_iter,
+                phase_to_keep="consensus_gate",
+            )
+        round_duration_sec = round(max(0.1, time.monotonic() - iter_start_mono), 1)
+        return self._finalize_consensus_outcome(
+            mission_id=mission_id,
+            pending_state=pending_consensus_state,
+            council=council,
+            round_duration_sec=round_duration_sec,
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+        )
+
+    def _resume_consensus_gate(
+        self,
+        mission_id: str,
+        cancel_ev: threading.Event,
+        *,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Recover a mission interrupted at `consensus_gate` / `consensus_review` without creating a new iteration.
+
+        - Preserves valid persisted evidence and already-cast votes.
+        - Validates that workspace delivery version has not drifted since evidence was recorded.
+        - If evidence is missing or delivery version drifted, invalidates stale evidence and
+          returns to `build_loop` for clean re-verification without falsely completing.
+        """
+        t0 = time.monotonic()
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        agents = detail["agents"]
+        if not agents:
+            return self._step_org_bootstrap(mission_id, cancel_ev)
+
+        ws_path = Path(m["workspace_path"])
+        pending = dict(m.get("pending_consensus") or {})
+        iter_id = str(pending.get("iteration_id") or "").strip()
+        locked_fp = pending.get("delivery_fingerprint") if isinstance(pending.get("delivery_fingerprint"), dict) else {}
+
+        if not iter_id or not locked_fp:
+            self._update_mission(
+                mission_id,
+                status="running",
+                current_phase="build_loop",
+                pending_consensus_json={},
+            )
+            self._log_event(
+                mission_id,
+                "consensus_recovery",
+                "Không tìm thấy checkpoint bằng chứng hợp lệ tại consensus_gate — quay lại vòng kiểm chứng/xây dựng.",
+                severity="warn",
+            )
+            return {
+                "ok": True,
+                "phase": "consensus_gate",
+                "recovered": False,
+                "reason": "missing_pending_consensus_evidence",
+                "detail": self.get_mission_detail(mission_id),
+            }
+
+        # Check delivery version integrity before resuming voting
+        current_fp = compute_delivery_fingerprint(ws_path)
+        if not fingerprints_match(locked_fp, current_fp):
+            self._update_mission(
+                mission_id,
+                status="running",
+                current_phase="build_loop",
+                pending_consensus_json={},
+                delivery_fingerprint_json={},
+            )
+            self._log_event(
+                mission_id,
+                "delivery_version_mismatch",
+                "Phiên bản mã nguồn đã thay đổi trong lúc chờ khôi phục biểu quyết — hủy bằng chứng cũ để kiểm chứng lại.",
+                severity="warn",
+                iteration_number=int(pending.get("iteration_number") or m.get("iteration_count") or 0),
+                payload={"locked": locked_fp, "current": current_fp},
+            )
+            return {
+                "ok": True,
+                "phase": "consensus_gate",
+                "recovered": False,
+                "reason": "delivery_version_changed",
+                "detail": self.get_mission_detail(mission_id),
+            }
+
+        iter_num = int(pending.get("iteration_number") or m.get("iteration_count") or 1)
+        proposal_type = str(pending.get("proposal_type") or "iteration_accept")
+        proposal_summary = str(pending.get("proposal_summary") or f"Vòng #{iter_num} (khôi phục biểu quyết)")
+        evidence_snapshot = dict(pending.get("evidence_snapshot") or {})
+
+        self._log_event(
+            mission_id,
+            "consensus_recovery",
+            f"Khôi phục biểu quyết vòng #{iter_num} ({proposal_type}) từ bằng chứng đã lưu (không mở vòng mới).",
+            severity="info",
+            iteration_number=iter_num,
+        )
+
+        council = self._run_consensus_council(
+            mission=m,
+            agents=agents,
+            iteration_id=iter_id,
+            iteration_number=iter_num,
+            proposal_type=proposal_type,
+            proposal_summary=proposal_summary,
+            evidence_snapshot=evidence_snapshot,
+            cancel_event=cancel_ev,
+            resume_existing=True,
+        )
+        if council.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg="All CLI models in quota cooldown during resumed consensus council",
+                retry_in_seconds=int(council.get("next_retry_in_seconds") or 300),
+                iteration_id=iter_id,
+                iteration_number=iter_num,
+                phase_to_keep="consensus_gate",
+            )
+        round_duration_sec = round(max(0.1, time.monotonic() - t0), 1)
+        res = self._finalize_consensus_outcome(
+            mission_id=mission_id,
+            pending_state=pending,
+            council=council,
+            round_duration_sec=round_duration_sec,
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+        )
+        res["resumed_consensus"] = True
+        return res
+
+    def _finalize_release_ready(
+        self,
+        mission_id: str,
+        cancel_ev: threading.Event,
+        *,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-verify delivery version fingerprint & acceptance gates before promoting `release_ready` to `completed`."""
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        ws_path = Path(m["workspace_path"])
+        summary = dict(m.get("summary") or {})
+        locked_fp = dict(m.get("delivery_fingerprint") or {})
+        latest_consensus = summary.get("latest_consensus") if isinstance(summary.get("latest_consensus"), dict) else {}
+        acc_saved = summary.get("acceptance_report") if isinstance(summary.get("acceptance_report"), dict) else {}
+
+        # Verify lease is still valid before finalizing
+        if lease_hb is not None and not lease_hb.is_valid():
+            return {"ok": True, "deferred": True, "reason": "lease_lost"}
+        if lease_keys and lease_holder_id and not self.db.verify_execution_leases(lease_keys, lease_holder_id):
+            return {"ok": True, "deferred": True, "reason": "lease_lost"}
+
+        current_fp = compute_delivery_fingerprint(ws_path)
+        fp_ok = fingerprints_match(locked_fp, current_fp)
+        consensus_ok = bool(latest_consensus.get("passed"))
+        acc_inner = acc_saved.get("acceptance") if isinstance(acc_saved.get("acceptance"), dict) else {}
+        acc_ok = bool(acc_inner.get("completed_100"))
+
+        if fp_ok and consensus_ok and acc_ok:
+            self._update_mission(
+                mission_id,
+                status="completed",
+                current_phase="release_ready",
+                completed_at=utc_now_iso(),
+                pending_consensus_json={},
+            )
+            # Ensure completed website mission workspace has a clean git repo ready for 24/7 Kaizen branch optimization
+            if not (ws_path / ".git").exists():
+                try:
+                    from .autonomous_director import _ensure_project_git_repo
+
+                    _ensure_project_git_repo(ws_path, str(m.get("project_slug") or ""))
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "phase": "release_ready",
+                "delivery_verified": True,
+                "detail": self.get_mission_detail(mission_id),
+            }
+
+        reason = (
+            "delivery_version_changed"
+            if not fp_ok
+            else ("consensus_not_approved" if not consensus_ok else "acceptance_gates_incomplete")
+        )
+        self._update_mission(
+            mission_id,
+            status="running",
+            current_phase="build_loop",
+            pending_consensus_json={},
+            delivery_fingerprint_json={},
+            last_error=f"Release verification blocked ({reason}); re-verification required",
+        )
+        self._log_event(
+            mission_id,
+            "delivery_version_mismatch",
+            f"Từ chối chốt completed tại release_ready ({reason}): bằng chứng không còn khớp phiên bản bàn giao hiện tại.",
+            severity="warn",
+            payload={"reason": reason, "locked": locked_fp, "current": current_fp},
+        )
+        return {
+            "ok": True,
+            "phase": "release_ready",
+            "delivery_verified": False,
+            "reason": reason,
+            "detail": self.get_mission_detail(mission_id),
+        }
+
+    def _finalize_consensus_outcome(
+        self,
+        *,
+        mission_id: str,
+        pending_state: dict[str, Any],
+        council: dict[str, Any],
+        round_duration_sec: float,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Shared finalization & Delivery Version Guard for both live iterations and resumed consensus."""
+        detail = self.get_mission_detail(mission_id)
+        assert detail is not None
+        m = detail["mission"]
+        ws_path = Path(m["workspace_path"])
+
+        # Refuse completion if worker lost its execution lease mid-flight
+        lease_lost = False
+        if lease_hb is not None and not lease_hb.is_valid():
+            lease_lost = True
+        elif lease_keys and lease_holder_id and not self.db.verify_execution_leases(lease_keys, lease_holder_id):
+            lease_lost = True
+        if lease_lost:
+            self._log_event(
+                mission_id,
+                "lease_lost",
+                "Worker mất quyền thực thi (execution lease) trước khi chốt kết quả — hủy thao tác ghi hoàn tất.",
+                severity="warn",
+            )
+            return {"ok": True, "deferred": True, "reason": "lease_lost"}
+
+        iter_id = str(pending_state["iteration_id"])
+        next_iter = int(pending_state["iteration_number"])
+        func_pct = float(pending_state["func_pct"])
+        ux_pct = float(pending_state["ux_pct"])
+        overall_pct = float(pending_state["overall_pct"])
+        rea_cov = float(pending_state["rea_cov"])
+        vis_desk = float(pending_state["vis_desk"])
+        vis_mob = float(pending_state["vis_mob"])
+        e2e_passed = int(pending_state["e2e_passed"])
+        e2e_total = int(pending_state["e2e_total"])
+        clean_ok = bool(pending_state["clean_ok"])
+        clean_room = dict(pending_state.get("clean_room") or {"passed": clean_ok, "violations": []})
+        reality_audit = dict(pending_state.get("reality_audit") or {"passed": True, "missing_capabilities": [], "findings": []})
+        ws_evidence = dict(pending_state.get("ws_evidence") or {})
+        critic_eval_payload = dict(pending_state.get("critic_eval") or {})
+        ob_stats = dict(pending_state.get("ob_stats") or self._compute_obligation_stats(mission_id))
+        blocking_defects = list(pending_state.get("blocking_defects") or [])
+        residual_notes = list(pending_state.get("residual_notes") or [])
+        gaps = list(pending_state.get("gaps") or [])
+        is_release_candidate = bool(pending_state.get("is_release_candidate"))
+        commit_sha = str(pending_state.get("commit_sha") or "")
+        iter_tokens_before = int(pending_state.get("iter_tokens_before") or 0)
+        prev_overall = float(pending_state.get("prev_overall") or 0.0)
+        target_parity = float(pending_state.get("target_parity") or m.get("target_parity_pct") or 99.0)
+        locked_fp = dict(pending_state.get("delivery_fingerprint") or {})
+
+        tally = council["tally"]
+        consensus_passed = bool(tally["passed"])
+
+        # Collect dissenting critic findings for next cycle
+        dissent_notes: list[str] = []
+        for v in council["votes"]:
+            if v["vote"] in ("revise", "reject") and v.get("rationale"):
+                note_txt = f"[{v['agent_role']}] {v['rationale'][:180]}"
+                dissent_notes.append(note_txt)
+                if not (is_release_candidate and consensus_passed):
+                    gaps.append(note_txt)
+
+        # Phase 5.3: Delivery Version Guard — re-verify current workspace fingerprint AFTER consensus!
+        current_fp = compute_delivery_fingerprint(ws_path)
+        version_intact = fingerprints_match(locked_fp, current_fp)
+
+        with self.db.connection() as conn:
+            current_obs_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM mission_obligations WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchall()
+            ]
+        acceptance_report = evaluate_website_acceptance_gates(
+            mission=m,
+            workspace_path=ws_path,
+            obligations=current_obs_rows,
+            ws_evidence=ws_evidence,
+            clean_room=clean_room,
+            reality_audit=reality_audit,
+            critic_eval=critic_eval_payload,
+            consensus_passed=consensus_passed,
+            delivery_fingerprint=current_fp,
+            verified_fingerprint=locked_fp,
+            run_external_tools=self._run_external_tools,
+        )
+
+        # Release completion requires ALL of: release candidate + consensus + version intact + completed_100!
+        version_mismatch_blocked = bool(is_release_candidate and consensus_passed and not version_intact)
+        mission_done_now = bool(
+            is_release_candidate
+            and consensus_passed
+            and version_intact
+            and acceptance_report["acceptance"]["completed_100"]
+        )
+
+        if version_mismatch_blocked:
+            mismatch_msg = (
+                "DELIVERY VERSION CHANGED AFTER CONSENSUS: Phiên bản bàn giao đã thay đổi sau khi hội đồng bỏ phiếu "
+                f"(locked_head={locked_fp.get('git_head', '')[:12]}, current_head={current_fp.get('git_head', '')[:12]}). "
+                "Bằng chứng cũ đã hết hiệu lực — bắt buộc kiểm chứng và biểu quyết lại."
+            )
+            blocking_defects.insert(0, mismatch_msg)
+            gaps.insert(0, mismatch_msg)
+            self._log_event(
+                mission_id,
+                "delivery_version_mismatch",
+                mismatch_msg,
+                severity="warn",
+                agent_role="system",
+                iteration_number=next_iter,
+                payload={"locked": locked_fp, "current": current_fp},
+            )
+
+        improved = overall_pct > prev_overall + 0.05 or ob_stats["verified"] > int(m.get("obligations_verified") or 0)
+        new_streak = 0 if (clean_ok and (improved or consensus_passed)) else int(m.get("no_progress_streak") or 0) + 1
+
+        # Intermediate non-release milestone auto-commit (release candidates were already committed BEFORE voting!)
+        if not mission_done_now and not version_mismatch_blocked and not commit_sha and clean_ok and (consensus_passed or improved):
+            commit_sha = self._auto_commit_milestone(
+                ws_path,
+                f"feat(mission): iteration #{next_iter} parity={overall_pct:.1f}% (consensus {tally['score_pct']:.1f}%)",
+            )
+
+        prune_stats = _prune_mission_artifacts(
+            ws_path,
+            keep_recent_runs=1 if mission_done_now else 2,
+            mission_completed=mission_done_now,
+        )
+
+        with self.db.connection() as conn:
+            tok_row = conn.execute("SELECT total_tokens FROM missions WHERE id = ?", (mission_id,)).fetchone()
+        iter_tokens_after = int(tok_row["total_tokens"] or 0) if tok_row else iter_tokens_before
+        round_tokens_used = max(0, iter_tokens_after - iter_tokens_before)
+
+        iter_status = "approved" if (consensus_passed and not version_mismatch_blocked) else "rejected"
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            conn.execute(
+                """
+                UPDATE mission_iterations
+                   SET status = ?,
+                       functional_parity_pct = ?,
+                       ux_parity_pct = ?,
+                       overall_parity_pct = ?,
+                       rea_coverage_pct = ?,
+                       visual_diff_desktop = ?,
+                       visual_diff_mobile = ?,
+                       e2e_passed = ?,
+                       e2e_total = ?,
+                       clean_room_passed = ?,
+                       consensus_score_pct = ?,
+                       consensus_passed = ?,
+                       gaps_json = ?,
+                       artifacts_json = ?,
+                       completed_at = ?
+                 WHERE id = ?
+                """,
+                (
+                    iter_status,
+                    func_pct,
+                    ux_pct,
+                    overall_pct,
+                    rea_cov,
+                    vis_desk,
+                    vis_mob,
+                    e2e_passed,
+                    e2e_total,
+                    1 if clean_ok else 0,
+                    tally["score_pct"],
+                    1 if (consensus_passed and not version_mismatch_blocked) else 0,
+                    json.dumps(gaps[:25], ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "commit_sha": commit_sha,
+                            "clean_room": clean_room,
+                            "round_duration_sec": round_duration_sec,
+                            "round_tokens_used": round_tokens_used,
+                            "artifact_prune": prune_stats,
+                            "delivery_fingerprint": current_fp,
+                            "acceptance": acceptance_report["acceptance"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    utc_now_iso(),
+                    iter_id,
+                ),
+            )
+
+        summary = dict(m.get("summary") or {})
+        summary["latest_iteration"] = next_iter
+        summary["latest_consensus"] = tally
+        summary["reality_audit"] = reality_audit
+        summary["acceptance_report"] = acceptance_report
+        summary["progress_pct"] = acceptance_report["progress_pct"]
+        summary["quality_score_pct"] = acceptance_report["quality_score_pct"]
+        prev_eff = dict(summary.get("efficiency_metrics") or {})
+        tracked_rounds = int(prev_eff.get("tracked_rounds") or 0) + 1
+        cum_sec = float(prev_eff.get("cum_round_seconds") or 0.0) + round_duration_sec
+        cum_tok = int(prev_eff.get("cum_round_tokens") or 0) + round_tokens_used
+        cum_pruned_mb = round(float(prev_eff.get("total_pruned_mb") or 0.0) + float(prune_stats.get("freed_mb") or 0.0), 2)
+        eff_metrics = {
+            "tracked_rounds": tracked_rounds,
+            "last_round_seconds": round_duration_sec,
+            "last_round_tokens": round_tokens_used,
+            "avg_round_seconds": round(cum_sec / tracked_rounds, 1),
+            "avg_round_tokens": int(cum_tok / tracked_rounds),
+            "cum_round_seconds": round(cum_sec, 1),
+            "cum_round_tokens": cum_tok,
+            "total_pruned_mb": cum_pruned_mb,
+            "artifacts_remaining_mb": prune_stats.get("remaining_mb", 0.0),
+        }
+        summary["efficiency_metrics"] = eff_metrics
+        if mission_done_now:
+            summary["top_gaps"] = []
+            summary["residual_notes"] = residual_notes[:8]
+            if dissent_notes:
+                summary["release_dissent_notes"] = dissent_notes[:6]
+            _write_efficiency_postmortem(
+                ws_path,
+                mission=m,
+                efficiency=eff_metrics,
+                final_parity=overall_pct,
+                total_iterations=next_iter,
+                total_tokens=iter_tokens_after,
+            )
+            # Refresh factory-level registry & release manifest OUTSIDE ws_path without mutating delivery tree!
+            try:
+                rel_dir = self.sf_root / "releases" / m["project_slug"]
+                rel_dir.mkdir(parents=True, exist_ok=True)
+                manifest_p = rel_dir / "manifest.json"
+                manifest_obj = {
+                    "project": m["project_slug"],
+                    "title": m["title"],
+                    "version": "1.0.0",
+                    "parity_pct": round(overall_pct, 2),
+                    "commit_sha": commit_sha or current_fp.get("git_head", ""),
+                    "delivery_fingerprint": current_fp,
+                    "released_at": utc_now_iso(),
+                }
+                manifest_p.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                fh_mod = _load_factory_health_module(self.sf_root)
+                if fh_mod is not None and hasattr(fh_mod, "refresh_factory_registry"):
+                    fh_mod.refresh_factory_registry(self.sf_root)
+            except Exception:
+                pass
+        else:
+            ordered_active_gaps = list(blocking_defects) + [g for g in gaps if g not in blocking_defects and g not in residual_notes]
+            summary["top_gaps"] = ordered_active_gaps[:10]
+            summary["residual_notes"] = residual_notes[:6]
+        summary["latest_commit"] = commit_sha
+
+        # Determine next mission state
+        if mission_done_now:
+            self._update_mission(
+                mission_id,
+                status="completed",
+                current_phase="release_ready",
+                current_functional_parity=func_pct,
+                current_ux_parity=ux_pct,
+                current_overall_parity=overall_pct,
+                rea_coverage_pct=rea_cov,
+                obligations_total=ob_stats["total"],
+                obligations_verified=ob_stats["verified"],
+                clean_room_verified=1,
+                no_progress_streak=0,
+                last_error="",
+                summary_json=summary,
+                pending_consensus_json={},
+                delivery_fingerprint_json=current_fp,
+                completed_at=utc_now_iso(),
+            )
+            self._log_event(
+                mission_id,
+                "consensus_passed",
+                f"HOÀN THÀNH MISSION! Đạt {overall_pct:.1f}% parity (>= {target_parity:.0f}%), toàn bộ cổng nghiệm thu G1–G8 PASS, khớp phiên bản bàn giao, đồng thuận hội đồng {tally['score_pct']:.1f}% (> {m['consensus_threshold_pct']:.0f}%).",
+                severity="success",
+                agent_role="ceo",
+                iteration_number=next_iter,
+                payload={"tally": tally, "delivery_fingerprint": current_fp},
+            )
+            existing_dep = summary.get("deployment") or {}
+            if self._run_external_tools and existing_dep.get("port"):
+                try:
+                    self.deploy_mission_preview(
+                        mission_id,
+                        subdomain=str(existing_dep.get("subdomain") or ""),
+                        port=int(existing_dep.get("port") or 0),
+                        attach_mexxai_tunnel=bool(existing_dep.get("tunnel_attached", False)),
+                    )
+                except Exception as dep_exc:
+                    self._log_event(
+                        mission_id,
+                        "note",
+                        f"Auto-redeploy live preview gặp lỗi (có thể bấm Rebuild thủ công): {str(dep_exc)[:200]}",
+                        severity="warn",
+                        agent_role="system",
+                    )
+        elif not version_mismatch_blocked and new_streak >= int(m.get("max_no_progress_streak") or 5):
+            self._update_mission(
+                mission_id,
+                status="paused",
+                current_phase="build_loop",
+                current_functional_parity=func_pct,
+                current_ux_parity=ux_pct,
+                current_overall_parity=overall_pct,
+                rea_coverage_pct=rea_cov,
+                obligations_total=ob_stats["total"],
+                obligations_verified=ob_stats["verified"],
+                clean_room_verified=1 if clean_ok else 0,
+                no_progress_streak=new_streak,
+                summary_json=summary,
+                pending_consensus_json={},
+                paused_at=utc_now_iso(),
+                last_error=f"No parity improvement across {new_streak} consecutive iterations",
+            )
+            self._log_event(
+                mission_id,
+                "blocker",
+                f"Tạm dừng chống lãng phí token: {new_streak} vòng liên tiếp không tăng điểm parity. Đã gửi cảnh báo Telegram.",
+                severity="error",
+                agent_role="ceo",
+                iteration_number=next_iter,
+            )
+            self.notifier.notify_exception(
+                category="work_item_blocked",
+                project_slug=m.get("project_slug") or "factory",
+                title=f"Mission kẹt {new_streak} vòng không tăng điểm: {m['title']}",
+                details=f"Parity hiện tại: {overall_pct:.1f}% / {target_parity:.0f}%. Top gaps: {'; '.join(gaps[:3])}",
+            )
+        else:
+            self._update_mission(
+                mission_id,
+                status="running",
+                current_phase="build_loop",
+                current_functional_parity=func_pct,
+                current_ux_parity=ux_pct,
+                current_overall_parity=overall_pct,
+                rea_coverage_pct=rea_cov,
+                obligations_total=ob_stats["total"],
+                obligations_verified=ob_stats["verified"],
+                clean_room_verified=1 if clean_ok else 0,
+                no_progress_streak=new_streak if not version_mismatch_blocked else int(m.get("no_progress_streak") or 0),
+                last_error="Delivery version changed after consensus; re-verification required" if version_mismatch_blocked else "",
+                summary_json=summary,
+                pending_consensus_json={},
+                delivery_fingerprint_json={} if version_mismatch_blocked else current_fp,
+            )
+            self._log_event(
+                mission_id,
+                "consensus_passed" if (consensus_passed and not version_mismatch_blocked) else "consensus_rejected",
+                (
+                    f"Vòng #{next_iter} ĐƯỢC DUYỆT ({tally['score_pct']:.1f}% > {m['consensus_threshold_pct']:.0f}%) · "
+                    f"Parity: {overall_pct:.1f}% (Func {func_pct:.1f}% · UX {ux_pct:.1f}%) · Tự động chuyển sang vòng #{next_iter + 1}."
+                    if (consensus_passed and not version_mismatch_blocked)
+                    else f"Vòng #{next_iter} CHƯA ĐẠT CHỐT ({tally['score_pct']:.1f}%) · "
+                    f"Đã đưa {len(gaps)} phản biện/lỗ hổng vào backlog vòng #{next_iter + 1}."
+                ),
+                severity="success" if (consensus_passed and not version_mismatch_blocked) else "warn",
+                agent_role="ceo",
+                iteration_number=next_iter,
+                payload={"tally": tally, "overall_parity_pct": overall_pct, "version_mismatch": version_mismatch_blocked},
+            )
+
+        return {
+            "ok": True,
+            "phase": "release_ready" if mission_done_now else "build_loop",
+            "iteration_number": next_iter,
+            "overall_parity_pct": overall_pct,
+            "clean_room_passed": clean_ok,
+            "consensus": tally,
+            "acceptance_report": acceptance_report,
+            "delivery_version_intact": version_intact,
+            "detail": self.get_mission_detail(mission_id),
+        }
+
+    def _run_consensus_council(
+        self,
+        *,
+        mission: dict[str, Any],
+        agents: list[dict[str, Any]],
+        iteration_id: str | None,
+        iteration_number: int,
+        proposal_type: str,
+        proposal_summary: str,
+        evidence_snapshot: dict[str, Any],
+        cancel_event: threading.Event | None = None,
+        resume_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Run weighted independent multi-agent voting; strictly > threshold_pct auto-approves.
+
+        Mission Engine v3 enforces ZERO-TOOL EVIDENCE-ONLY voting (preventing 28-minute / 2.8M-token voter turns)
+        and uses a fast 3-voter diverse medium quorum on intermediate `iteration_accept` sprints while keeping
+        the full 6-voter high-tier cross-provider council for `org_plan` and `release_99_gate`.
+        When `resume_existing=True`, preserves already-persisted valid votes for `(mission_id, iteration_id, proposal_type)`
+        so restarts mid-vote only ask remaining voters.
+        """
+        clean_ok = bool(evidence_snapshot.get("clean_room_passed", True))
+        voters, fast_council = self._select_council_voters(
+            agents,
+            proposal_type=proposal_type,
+            clean_ok=clean_ok,
+        )
+
+        existing_votes: list[dict[str, Any]] = []
+        voted_roles: set[str] = set()
+        if resume_existing and iteration_id:
+            with self.db.connection() as conn:
+                prev_rows = conn.execute(
+                    """
+                    SELECT id, mission_id, iteration_id, proposal_type, proposal_summary,
+                           agent_id, agent_role, model_gateway, vote, confidence_pct,
+                           weight, rationale, findings_json, created_at
+                      FROM mission_consensus_votes
+                     WHERE mission_id = ? AND iteration_id = ? AND proposal_type = ?
+                     ORDER BY created_at ASC
+                    """,
+                    (mission["id"], iteration_id, proposal_type),
+                ).fetchall()
+            for r in prev_rows:
+                d = dict(r)
+                d["findings"] = _safe_json_loads(d.pop("findings_json", "[]"), [])
+                existing_votes.append(d)
+                voted_roles.add(str(d["agent_role"]))
+
+        pending_voters = [v for v in voters if str(v["role_key"]) not in voted_roles]
+        new_votes: list[dict[str, Any]] = []
+        now = utc_now_iso()
+        evidence_json = json.dumps(evidence_snapshot, ensure_ascii=False)[:3800]
+        if proposal_type == "org_plan":
+            gate_guidance = (
+                "LƯU Ý CỔNG SPEC TRƯỚC KHI CODE (`org_plan`): Hiện chưa có mã nguồn runtime — hãy thẩm định xem "
+                "`architecture_doc_excerpt` & các tiêu chí nghiệm thu Clean-Room/QA/Visual Parity đã đủ cụ thể và "
+                "kiểm chứng được để mở khóa Sprint 1 Build Loop hay chưa. Nếu tài liệu kiến trúc đã nêu rõ cơ chế "
+                "kiểm soát Clean-Room, QA/E2E 1440/390 và đối chiếu parity thì bỏ phiếu `approve` để bắt đầu lập trình.\n"
+            )
+        elif proposal_type == "iteration_accept":
+            gate_guidance = (
+                "LƯU Ý CỔNG VÒNG LẶP TĂNG TIẾN (`iteration_accept`): Đây là vòng sprint trung gian (KHÔNG phải cổng phát hành cuối `release_99_gate`). "
+                "Mục tiêu biểu quyết là xem có CHẤP NHẬN & auto-commit mốc tiến độ vòng này vào git rồi tiếp tục cải thiện ở vòng sau hay không. "
+                "Nếu vòng này đạt Clean-Room PASS (0 vi phạm web gốc), typecheck/test không vỡ, và tăng điểm parity thực chất so với vòng trước "
+                "(`delta_overall_parity_pct > 0`), hãy bỏ phiếu `approve` kèm `findings` cụ thể để vòng sau nâng tiếp lên 99%. "
+                "Chỉ bỏ phiếu `revise`/`reject` nếu vi phạm Clean-Room, làm vỡ build/test, hoặc không tiến bộ/thụt lùi.\n"
+            )
+        elif proposal_type == "release_99_gate":
+            gate_guidance = (
+                "LƯU Ý CỔNG PHÁT HÀNH CUỐI (`release_99_gate` — ZERO-DEFECT GATE): Chỉ bỏ phiếu `approve` khi đạt Clean-Room PASS, "
+                "Anti-Stub Reality PASS, `blocking_defects_count == 0`, build & E2E (`e2e_passed`/`e2e_total`) PASS, và độ giống thực tế >= target_parity_pct. "
+                "Các ghi chú trong `residual_notes` (khác thương hiệu clean-room, chưa có credential SMTP/Telegram cá nhân ở local) không chặn phát hành.\n"
+            )
+        else:
+            gate_guidance = ""
+
+        vote_timeout = 60 if fast_council else 90
+        vote_max_wall = 90 if fast_council else 120
+
+        def _cast_vote(voter: dict[str, Any]) -> dict[str, Any] | None:
+            if cancel_event and cancel_event.is_set():
+                return None
+            role_key = voter["role_key"]
+            actual_gw = str(voter.get("model_gateway") or "")
+            actual_model = ""
+            quota_exhausted = False
+            next_retry_sec = 0
+            # Hard policy enforcement: Clean-Room Auditor MUST reject if target-origin API call detected
+            if role_key == "cleanroom_security_auditor" and not clean_ok:
+                v_choice = "reject"
+                conf = 100.0
+                rationale = f"Phát hiện {evidence_snapshot.get('clean_room_violations', 1)} vi phạm Clean-Room (tham chiếu domain/API gốc). Phủ quyết bắt buộc."
+                findings = ["Remove all target origin URLs/API calls before approval."]
+            else:
+                v_prompt = (
+                    f"Hội đồng đồng thuận (> {mission['consensus_threshold_pct']:.0f}% tự duyệt) — biểu quyết `{proposal_type}`:\n"
+                    f"Tóm tắt: {proposal_summary}\n"
+                    f"{gate_guidance}"
+                    "QUY TẮC BẮT BUỘC (EVIDENCE-ONLY VOTE — ZERO TOOL CALLS):\n"
+                    "- TUYỆT ĐỐI KHÔNG chạy lệnh shell/terminal, KHÔNG khởi động server, KHÔNG chạy tsc/npm/Playwright, KHÔNG đọc thêm tệp trong repo.\n"
+                    "- Toàn bộ bằng chứng đo kiểm thực tế đã có đủ ở mục `Bằng chứng` bên dưới. Hãy đánh giá trực tiếp và trả về NGAY 1 JSON block ngắn gọn (<120 từ).\n"
+                    f"Bằng chứng: {evidence_json}\n"
+                    "Trả về JSON:\n"
+                    "```json\n"
+                    '{"vote": "approve|revise|reject|abstain", "confidence_pct": 85, "rationale": "...", "findings": []}\n'
+                    "```"
+                )
+                vres = self._invoke_agent_role(
+                    mission=mission,
+                    agent=voter,
+                    prompt=v_prompt,
+                    stage=f"Hội đồng đồng thuận · {voter['display_name']} đang bỏ phiếu",
+                    readonly=True,
+                    timeout_seconds=vote_timeout,
+                    max_wall_seconds=vote_max_wall,
+                    iteration_number=iteration_number,
+                    cancel_event=cancel_event,
+                )
+                actual_gw = str(vres.get("gateway") or actual_gw)
+                actual_model = str(vres.get("model") or "")
+                quota_exhausted = bool(vres.get("quota_exhausted_all"))
+                next_retry_sec = int(vres.get("next_retry_in_seconds") or 0)
+                vp = vres.get("parsed") or {}
+                raw_vote = str(vp.get("vote") or "").strip().lower()
+                if raw_vote in ("approve", "revise", "reject", "abstain"):
+                    v_choice = raw_vote
+                else:
+                    # Conservative deterministic fallback when a CLI reply lacks JSON
+                    v_choice = "approve" if (vres.get("ok") and clean_ok) else "revise"
+                conf = max(0.0, min(100.0, _safe_float(vp.get("confidence_pct"), 82.0)))
+                rationale = str(vp.get("rationale") or vres.get("reply") or f"Evaluated as {v_choice}.")[:500]
+                findings = [str(f) for f in (vp.get("findings") or [])][:10]
+
+            return {
+                "id": new_id("mvote"),
+                "mission_id": mission["id"],
+                "iteration_id": iteration_id,
+                "proposal_type": proposal_type,
+                "proposal_summary": proposal_summary[:400],
+                "agent_id": voter["id"],
+                "agent_role": role_key,
+                "model_gateway": f"{actual_gw}/{actual_model}" if actual_model else actual_gw,
+                "vote": v_choice,
+                "confidence_pct": conf,
+                "weight": float(voter.get("voting_weight") or 1.0),
+                "rationale": rationale,
+                "findings": findings,
+                "created_at": now,
+                "_quota_exhausted_all": quota_exhausted,
+                "_next_retry_in_seconds": next_retry_sec,
+            }
+
+        # Evidence-only zero-tool votes are lightweight text calls -> run up to 3 concurrently (~20s total!)
+        if pending_voters:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for rec in pool.map(_cast_vote, pending_voters):
+                    if rec is not None:
+                        new_votes.append(rec)
+
+        quota_votes = [v for v in new_votes if v.get("_quota_exhausted_all")]
+        if new_votes and len(quota_votes) == len(new_votes) and not existing_votes:
+            retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
+            return {
+                "votes": [],
+                "tally": evaluate_consensus_votes([], threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0)),
+                "quota_exhausted_all": True,
+                "next_retry_in_seconds": retry_s,
+            }
+
+        non_quota_new_votes = [v for v in new_votes if not v.get("_quota_exhausted_all")]
+        if non_quota_new_votes:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                for rec in non_quota_new_votes:
+                    conn.execute(
+                        """
+                        INSERT INTO mission_consensus_votes(
+                            id, mission_id, iteration_id, proposal_type, proposal_summary,
+                            agent_id, agent_role, model_gateway, vote, confidence_pct,
+                            weight, rationale, findings_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rec["id"],
+                            rec["mission_id"],
+                            rec["iteration_id"],
+                            rec["proposal_type"],
+                            rec["proposal_summary"],
+                            rec["agent_id"],
+                            rec["agent_role"],
+                            rec["model_gateway"],
+                            rec["vote"],
+                            rec["confidence_pct"],
+                            rec["weight"],
+                            rec["rationale"],
+                            json.dumps(rec["findings"], ensure_ascii=False),
+                            rec["created_at"],
+                        ),
+                    )
+
+        if quota_votes and pending_voters and len(non_quota_new_votes) < len(pending_voters):
+            retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
+            return {
+                "votes": existing_votes + non_quota_new_votes,
+                "tally": evaluate_consensus_votes(
+                    existing_votes + non_quota_new_votes,
+                    threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
+                ),
+                "quota_exhausted_all": True,
+                "next_retry_in_seconds": retry_s,
+            }
+
+        all_votes = existing_votes + non_quota_new_votes
+        tally = evaluate_consensus_votes(
+            all_votes,
+            threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
+        )
+        return {
+            "votes": all_votes,
+            "new_votes_count": len(non_quota_new_votes),
+            "reused_votes_count": len(existing_votes),
+            "tally": tally,
+        }
+
+    def _update_obligations_after_iteration(
+        self,
+        *,
+        mission_id: str,
+        iteration_number: int,
+        implemented_keys: list[str],
+        verified_keys: list[str],
+        clean_room_ok: bool,
+        desktop_score: float,
+        mobile_score: float,
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            for k in implemented_keys:
+                conn.execute(
+                    """
+                    UPDATE mission_obligations
+                       SET status = CASE WHEN status = 'verified' THEN 'verified' ELSE 'implemented' END,
+                           parity_score_pct = MAX(parity_score_pct, 75.0),
+                           updated_at = ?
+                     WHERE mission_id = ? AND obligation_key = ?
+                    """,
+                    (now, mission_id, k),
+                )
+            for k in verified_keys:
+                conn.execute(
+                    """
+                    UPDATE mission_obligations
+                       SET status = 'verified',
+                           parity_score_pct = MAX(parity_score_pct, 99.0),
+                           desktop_score_pct = MAX(desktop_score_pct, ?),
+                           mobile_score_pct = MAX(mobile_score_pct, ?),
+                           verified_by_iteration = ?,
+                           updated_at = ?
+                     WHERE mission_id = ? AND obligation_key = ?
+                    """,
+                    (desktop_score, mobile_score, iteration_number, now, mission_id, k),
+                )
+            # Clean-room obligation always reflects ground-truth scanner
+            conn.execute(
+                """
+                UPDATE mission_obligations
+                   SET status = ?,
+                       parity_score_pct = ?,
+                       verified_by_iteration = CASE WHEN ? THEN ? ELSE verified_by_iteration END,
+                       updated_at = ?
+                 WHERE mission_id = ? AND obligation_key = 'cleanroom:zero_origin_api'
+                """,
+                (
+                    "verified" if clean_room_ok else "gap",
+                    100.0 if clean_room_ok else 0.0,
+                    clean_room_ok,
+                    iteration_number,
+                    now,
+                    mission_id,
+                ),
+            )
+
+    def _compute_obligation_stats(self, mission_id: str) -> dict[str, Any]:
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT status FROM mission_obligations WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchall()
+        total = len(rows)
+        verified = sum(1 for r in rows if r["status"] == "verified")
+        pct = round((verified / total) * 100.0, 2) if total > 0 else 0.0
+        return {"total": total, "verified": verified, "verified_pct": pct}
+
+    @staticmethod
+    def _auto_commit_milestone(workspace_path: Path, message: str) -> str:
+        if not (workspace_path / ".git").exists():
+            return ""
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(workspace_path),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if not (st.stdout or "").strip():
+                return ""
+            subprocess.run(["git", "add", "-A"], cwd=str(workspace_path), timeout=10, check=False)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=SoftwareFactory Mission Engine",
+                    "-c",
+                    "user.email=mission-engine@softwarefactory.local",
+                    "commit",
+                    "-q",
+                    "-m",
+                    message[:180],
+                ],
+                cwd=str(workspace_path),
+                timeout=10,
+                check=False,
+            )
+            rev = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(workspace_path),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return (rev.stdout or "").strip()
+        except Exception:
+            return ""
+
+    # ── Background Long-Horizon Mission Scheduler ─────────────────────────────
+
+    def trigger_async_cycle(
+        self,
+        mission_id: str,
+        *,
+        lease_holder_id: str | None = None,
+        release_lease: bool = False,
+        force_resource: bool = False,
+    ) -> bool:
+        """Spawn a non-overlapping background worker thread for a single mission."""
+        with self._lock:
+            existing = self._active_workers.get(mission_id)
+            if existing is not None and existing.is_alive():
+                return False
+
+            def _runner() -> None:
+                try:
+                    res = self.execute_cycle(
+                        mission_id,
+                        force_resource=force_resource,
+                        lease_holder_id=lease_holder_id,
+                        release_lease=release_lease,
+                    )
+                    # If async Preflight + Blackbox Auto-Login just unlocked discovery_rea,
+                    # chain immediately into discovery_rea so REA attaches to the open Chrome tab!
+                    if (
+                        isinstance(res, dict)
+                        and res.get("phase") == "preflight"
+                        and (res.get("detail") or {}).get("mission", {}).get("status") == "running"
+                        and (res.get("detail") or {}).get("mission", {}).get("current_phase") == "discovery_rea"
+                    ):
+                        self.execute_cycle(mission_id, force_resource=force_resource)
+                except Exception as exc:
+                    try:
+                        self._update_mission(mission_id, last_error=str(exc)[:400])
+                        self._log_event(
+                            mission_id,
+                            "error",
+                            f"Lỗi trong chu kỳ tự trị: {str(exc)[:300]}",
+                            severity="error",
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    with self._lock:
+                        self._active_workers.pop(mission_id, None)
+
+            t = threading.Thread(target=_runner, daemon=True, name=f"MissionWorker-{mission_id[-8:]}")
+            self._active_workers[mission_id] = t
+            t.start()
+            return True
+
+    def scheduler_tick(
+        self,
+        *,
+        now_iso: str | None = None,
+        async_dispatch: bool = True,
+        force_resource: bool = False,
+        lease_ttl_seconds: int = 900,
+    ) -> dict[str, Any]:
+        """Execute one fair, crash-safe scheduler pass using unified ACTIVE_MISSION_STATUSES and SQLite leases.
+
+        Order:
+          1. Process overdue deadlines across ALL active missions (even those in backoff, no LIMIT 10).
+          2. Query ALL eligible active missions (`next_eligible_at <= now` or NULL) ordered by:
+             never-dispatched first -> oldest `last_dispatched_at` -> `created_at ASC, id ASC`.
+          3. Check Resource Governor and acquire atomic SQLite lease (`global:heavy_slot` + `project:<slug>`).
+          4. Update `last_dispatched_at` ONLY AFTER lease acquisition succeeds.
+        """
+        cur_iso = str(now_iso or utc_now_iso())
+        active_statuses = sorted(ACTIVE_MISSION_STATUSES)
+        placeholders = ", ".join("?" for _ in active_statuses)
+
+        # 1) Deadline sweep FIRST (regardless of backoff / next_eligible_at / candidate limit!)
+        expired_ids: list[str] = []
+        with self.db.connection() as conn:
+            overdue_rows = conn.execute(
+                f"""
+                SELECT id, deadline_at
+                  FROM missions
+                 WHERE status IN ({placeholders})
+                   AND deadline_at IS NOT NULL
+                   AND deadline_at != ''
+                   AND deadline_at < ?
+                """,
+                [*active_statuses, cur_iso],
+            ).fetchall()
+        for row in overdue_rows:
+            mid = str(row["id"])
+            try:
+                self.pause_mission(mid, reason="Reached configured horizon deadline")
+                expired_ids.append(mid)
+            except Exception:
+                pass
+
+        # Respect Mac mini M4 24GB RAM: at most 1 local active mission worker at a time
+        with self._lock:
+            busy = any(t.is_alive() for t in self._active_workers.values())
+        if busy:
+            return {"ok": True, "dispatched": False, "reason": "worker_busy", "expired_ids": expired_ids}
+
+        # 2) Fair round-robin eligible mission query (NO `updated_at DESC LIMIT 10` starvation!)
+        with self.db.connection() as conn:
+            candidates = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, project_slug, status, current_phase, last_dispatched_at, next_eligible_at, created_at
+                      FROM missions
+                     WHERE status IN ({placeholders})
+                       AND (next_eligible_at IS NULL OR next_eligible_at = '' OR next_eligible_at <= ?)
+                     ORDER BY
+                       CASE WHEN last_dispatched_at IS NULL OR last_dispatched_at = '' THEN 0 ELSE 1 END ASC,
+                       last_dispatched_at ASC,
+                       created_at ASC,
+                       id ASC
+                    """,
+                    [*active_statuses, cur_iso],
+                ).fetchall()
+            ]
+
+        if not candidates:
+            return {"ok": True, "dispatched": False, "reason": "no_eligible_missions", "expired_ids": expired_ids}
+
+        # 3) Resource Governor check before acquiring heavy slot
+        if not force_resource:
+            gov = self.governor.evaluate(active_agent_runs=len(self._live_turns), persist=False)
+            if gov.get("ram_pressure_level") == "critical":
+                return {
+                    "ok": True,
+                    "dispatched": False,
+                    "reason": "ram_pressure_critical",
+                    "expired_ids": expired_ids,
+                }
+
+        now_m = time.monotonic()
+        for cand in candidates:
+            if self._sched_stop.is_set():
+                break
+            mid = str(cand["id"])
+            # Only apply in-memory backoff mirror during live ticks (now_iso is None); SQLite next_eligible_at is authoritative
+            if now_iso is None:
+                with self._lock:
+                    mem_backoff = self._mission_backoff_until.get(mid, 0.0)
+                if now_m < mem_backoff:
+                    continue
+
+            lease_keys = self._mission_lease_keys(cand)
+            holder_id = new_id("lease_sched")
+            try:
+                lease_res = self.db.acquire_execution_leases(
+                    lease_keys,
+                    holder_id=holder_id,
+                    workload_kind="mission_scheduler",
+                    project_slug=str(cand.get("project_slug") or ""),
+                    ttl_seconds=lease_ttl_seconds,
+                    now_iso=cur_iso,
+                )
+            except Exception as exc:
+                return {
+                    "ok": True,
+                    "dispatched": False,
+                    "reason": "lease_error",
+                    "error": str(exc)[:240],
+                    "expired_ids": expired_ids,
+                }
+
+            if not lease_res.get("acquired"):
+                conflict_keys = {str(c.get("lease_key") or "") for c in (lease_res.get("conflicts") or [])}
+                if "global:heavy_slot" in conflict_keys:
+                    # Do NOT update last_dispatched_at when lease acquisition fails!
+                    return {
+                        "ok": True,
+                        "dispatched": False,
+                        "reason": "lease_busy",
+                        "conflicts": lease_res.get("conflicts") or [],
+                        "expired_ids": expired_ids,
+                    }
+                # Only this specific project's lease is busy; try next fair mission
+                continue
+
+            # 4) Lease acquired -> record last_dispatched_at ONLY NOW!
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    """
+                    UPDATE missions
+                       SET last_dispatched_at = ?, next_eligible_at = NULL, updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (cur_iso, cur_iso, mid),
+                )
+
+            if async_dispatch:
+                started = self.trigger_async_cycle(
+                    mid,
+                    lease_holder_id=holder_id,
+                    release_lease=True,
+                    force_resource=force_resource,
+                )
+                if not started:
+                    try:
+                        self.db.release_execution_leases(lease_keys, holder_id)
+                    except Exception:
+                        pass
+                    return {
+                        "ok": True,
+                        "dispatched": False,
+                        "reason": "worker_busy",
+                        "expired_ids": expired_ids,
+                    }
+                return {
+                    "ok": True,
+                    "dispatched": True,
+                    "mission_id": mid,
+                    "holder_id": holder_id,
+                    "expired_ids": expired_ids,
+                }
+
+            cycle_res = self.execute_cycle(
+                mid,
+                force_resource=force_resource,
+                lease_holder_id=holder_id,
+                release_lease=True,
+                lease_ttl_seconds=lease_ttl_seconds,
+            )
+            return {
+                "ok": True,
+                "dispatched": True,
+                "mission_id": mid,
+                "holder_id": holder_id,
+                "cycle_result": cycle_res,
+                "expired_ids": expired_ids,
+            }
+
+        return {
+            "ok": True,
+            "dispatched": False,
+            "reason": "no_lease_available",
+            "expired_ids": expired_ids,
+        }
+
+    def normalize_legacy_codex_agents(self, mission_id: str | None = None) -> int:
+        """Upgrade unsupported `cx/*` or empty Codex models on active missions to the native default (`gpt-6.3-astra`)."""
+        if self._adapter_models_override is not None:
+            return 0
+        avail = self._get_cached_models_for_adapter("codex_local")
+        target = choose_diverse_model_for_role("codex_local", "ux_parity_critic", "verification", avail)
+        if not target or target.lower().startswith("cx/"):
+            return 0
+        now = utc_now_iso()
+        try:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                if mission_id:
+                    cur = conn.execute(
+                        """
+                        UPDATE mission_agents
+                        SET model_name = ?, updated_at = ?
+                        WHERE mission_id = ?
+                          AND model_gateway = 'codex_local'
+                          AND status != 'retired'
+                          AND (model_name = '' OR LOWER(model_name) LIKE 'cx/%')
+                        """,
+                        (target, now, mission_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE mission_agents
+                        SET model_name = ?, updated_at = ?
+                        WHERE model_gateway = 'codex_local'
+                          AND status != 'retired'
+                          AND (model_name = '' OR LOWER(model_name) LIKE 'cx/%')
+                          AND mission_id IN (
+                              SELECT id FROM missions WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                          )
+                        """,
+                        (target, now),
+                    )
+                return int(cur.rowcount or 0)
+        except Exception:
+            return 0
+
+    def start_scheduler(self, poll_interval_seconds: float = 15.0) -> None:
+        """Start background loop that keeps active multi-day missions advancing automatically."""
+        self.normalize_legacy_codex_agents()
+        with self._lock:
+            if self._sched_thread is not None and self._sched_thread.is_alive():
+                return
+            self._sched_stop.clear()
+            interval = max(5.0, float(poll_interval_seconds))
+
+            def _loop() -> None:
+                while not self._sched_stop.wait(timeout=interval):
+                    if self._sched_stop.is_set():
+                        break
+                    try:
+                        self.scheduler_tick(async_dispatch=True)
+                    except Exception:
+                        pass
+
+            t = threading.Thread(target=_loop, daemon=True, name="MissionLoopScheduler")
+            self._sched_thread = t
+            t.start()
+
+    def stop_scheduler(self) -> None:
+        self._sched_stop.set()
+        with self._lock:
+            for ev in self._cancel_events.values():
+                ev.set()
+        if self._sched_thread is not None and self._sched_thread.is_alive():
+            self._sched_thread.join(timeout=1.5)

@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Safe Timed Deploy / Graceful Reload for SoftwareFactory Dashboard & Control Plane.
+# Waits until no active agent/mission/preview child processes are mid-turn (unless --force),
+# verifies Python & JS syntax before stopping the old process, restarts on WD_BLACK logs,
+# and confirms the HTTP listener is healthy.
+set -euo pipefail
+
+SF_ROOT="${SF_ROOT:-/Volumes/WD_BLACK/Documents/SoftwareFactory}"
+PORT="${SF_DASHBOARD_PORT:-3456}"
+MAX_WAIT="${SF_RELOAD_MAX_WAIT_SECONDS:-600}"
+FORCE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --wait=*) MAX_WAIT="${arg#--wait=}" ;;
+  esac
+done
+
+if [[ ! -d "/Volumes/WD_BLACK/System" ]]; then
+  echo "❌ /Volumes/WD_BLACK/System is not mounted — refusing to start/write logs on internal SSD." >&2
+  exit 1
+fi
+
+if [[ -f "/Volumes/WD_BLACK/System/Scripts/wd_black_env.sh" ]]; then
+  # shellcheck source=/dev/null
+  source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+fi
+
+echo "🔍 Pre-deploy syntax verification..."
+python3 -m py_compile \
+  "$SF_ROOT/dashboard/server.py" \
+  "$SF_ROOT/dashboard/adapters/parsing.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_governor.py" \
+  "$SF_ROOT/dashboard/control_plane/orchestrator.py" \
+  "$SF_ROOT/dashboard/control_plane/routines.py" \
+  "$SF_ROOT/dashboard/control_plane/autonomous_director.py" \
+  "$SF_ROOT/dashboard/control_plane/factory_self_optimizer.py" \
+  "$SF_ROOT/dashboard/control_plane/kaizen_benchmark.py" \
+  "$SF_ROOT/dashboard/control_plane/kaizen_pareto.py" \
+  "$SF_ROOT/dashboard/control_plane/github_scout.py" \
+  "$SF_ROOT/dashboard/control_plane/mission_playbooks.py" \
+  "$SF_ROOT/dashboard/control_plane/runtime.py" \
+  "$SF_ROOT/dashboard/control_plane/telegram_agent.py" \
+  "$SF_ROOT/dashboard/routes/control_plane.py"
+if command -v node >/dev/null 2>&1; then
+  node --check "$SF_ROOT/dashboard/static/kaizen-control.js"
+  node --check "$SF_ROOT/dashboard/static/control-plane-pages.js"
+  node --check "$SF_ROOT/dashboard/static/agent-chat.js"
+fi
+
+OLD_PIDS=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" || true)
+
+if [[ -n "$OLD_PIDS" && "$FORCE" -eq 0 ]]; then
+  START_TS=$(date +%s)
+  while true; do
+    BUSY=""
+    for pid in $OLD_PIDS; do
+      CHILDREN=$(pgrep -P "$pid" -l 2>/dev/null | grep -Ei "agy|codex|claude|next|playwright|node" || true)
+      if [[ -n "$CHILDREN" ]]; then
+        BUSY="$CHILDREN"
+        break
+      fi
+    done
+    if [[ -z "$BUSY" ]]; then
+      break
+    fi
+    NOW_TS=$(date +%s)
+    ELAPSED=$((NOW_TS - START_TS))
+    if [[ "$ELAPSED" -ge "$MAX_WAIT" ]]; then
+      echo "⚠️ Timeout (${MAX_WAIT}s) waiting for active child jobs to finish. Re-run with --force to reload immediately." >&2
+      echo "$BUSY" >&2
+      exit 2
+    fi
+    if (( ELAPSED % 5 == 0 )); then
+      echo "⏳ Waiting for active Mission/Agent turn to complete before reload (${ELAPSED}s/${MAX_WAIT}s)..."
+    fi
+    sleep 1
+  done
+fi
+
+LAUNCHD_LABEL="com.softwarefactory.dashboard"
+UID_NUM=$(id -u)
+HAS_LAUNCHD=0
+if launchctl print "gui/${UID_NUM}/${LAUNCHD_LABEL}" >/dev/null 2>&1; then
+  HAS_LAUNCHD=1
+fi
+
+if [[ "$HAS_LAUNCHD" -eq 1 ]]; then
+  echo "🔄 Reloading launchd service ${LAUNCHD_LABEL} (gui/${UID_NUM})..."
+  launchctl kickstart -k "gui/${UID_NUM}/${LAUNCHD_LABEL}"
+else
+  if [[ -n "$OLD_PIDS" ]]; then
+    echo "🔄 Gracefully stopping existing dashboard server (PID: $OLD_PIDS)..."
+    for pid in $OLD_PIDS; do
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      STILL=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" || true)
+      [[ -z "$STILL" ]] && break
+      sleep 1
+    done
+    STILL=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" || true)
+    if [[ -n "$STILL" ]]; then
+      echo "⚠️ Force stopping unresponsive PID(s): $STILL"
+      kill -KILL $STILL 2>/dev/null || true
+      sleep 1
+    fi
+  fi
+
+  LOG_DIR="/Volumes/WD_BLACK/System/Logs"
+  mkdir -p "$LOG_DIR"
+  LOG_FILE="$LOG_DIR/sf-dashboard.log"
+
+  echo "🚀 Starting SoftwareFactory Dashboard on http://127.0.0.1:${PORT} (log: ${LOG_FILE})..."
+  nohup env SF_ROOT="$SF_ROOT" SF_DASHBOARD_PORT="$PORT" python3 -u "$SF_ROOT/dashboard/server.py" >> "$LOG_FILE" 2>&1 &
+fi
+
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:${PORT}/api/health" || echo "000")
+  if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "401" ]]; then
+    LIVE_PID=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" | head -n 1 || echo "?")
+    echo "✅ SoftwareFactory Dashboard deployed & listening (PID: ${LIVE_PID}, HTTP ${HTTP_CODE})"
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "❌ Dashboard did not become ready on port ${PORT}. Check /Volumes/WD_BLACK/System/Logs/sf-dashboard.log." >&2
+exit 1

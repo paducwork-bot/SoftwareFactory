@@ -37,27 +37,34 @@ DEFAULT_RETENTION_POLICY: dict[str, Any] = {
 }
 
 
-def _parse_json_field(raw: str | None, fallback: Any) -> Any:
+def _parse_json_field(raw: str | None, fallback: Any, *, expected_type: type | None = None) -> Any:
     if not raw:
         return fallback
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         return fallback
+    if expected_type is not None and not isinstance(parsed, expected_type):
+        return fallback
+    return parsed
 
 
 def _hydrate_policy(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
-    out["allowed_adapters"] = _parse_json_field(row.get("allowed_adapters_json"), [])
-    out["maintenance_schedule_obj"] = _parse_json_field(row.get("maintenance_schedule"), {})
-    out["high_risk_paths"] = _parse_json_field(row.get("high_risk_paths_json"), list(DEFAULT_HIGH_RISK_PATHS))
-    out["allowed_repair_override_list"] = _parse_json_field(row.get("allowed_repair_override"), [])
-    out["resource_limits"] = _parse_json_field(row.get("resource_limits_json"), {})
+    out["allowed_adapters"] = _parse_json_field(row.get("allowed_adapters_json"), [], expected_type=list)
+    out["maintenance_schedule_obj"] = _parse_json_field(row.get("maintenance_schedule"), {}, expected_type=dict)
+    out["high_risk_paths"] = _parse_json_field(
+        row.get("high_risk_paths_json"), list(DEFAULT_HIGH_RISK_PATHS), expected_type=list
+    )
+    out["allowed_repair_override_list"] = _parse_json_field(
+        row.get("allowed_repair_override"), [], expected_type=list
+    )
+    out["resource_limits"] = _parse_json_field(row.get("resource_limits_json"), {}, expected_type=dict)
     out["retention_policy"] = {
         **DEFAULT_RETENTION_POLICY,
-        **_parse_json_field(row.get("retention_policy_json"), {}),
+        **_parse_json_field(row.get("retention_policy_json"), {}, expected_type=dict),
     }
-    out["env_network_policy"] = _parse_json_field(row.get("env_network_policy_json"), {})
+    out["env_network_policy"] = _parse_json_field(row.get("env_network_policy_json"), {}, expected_type=dict)
     return out
 
 
@@ -113,15 +120,15 @@ class GovernanceStore:
             "daily_cost_usd_budget": lambda v: None if v is None or v == "" else float(v),
         }
         json_map = {
-            "allowed_adapters": "allowed_adapters_json",
-            "allowed_adapters_json": "allowed_adapters_json",
-            "maintenance_schedule": "maintenance_schedule",
-            "high_risk_paths": "high_risk_paths_json",
-            "high_risk_paths_json": "high_risk_paths_json",
-            "allowed_repair_override": "allowed_repair_override",
-            "resource_limits": "resource_limits_json",
-            "retention_policy": "retention_policy_json",
-            "env_network_policy": "env_network_policy_json",
+            "allowed_adapters": ("allowed_adapters_json", list),
+            "allowed_adapters_json": ("allowed_adapters_json", list),
+            "maintenance_schedule": ("maintenance_schedule", dict),
+            "high_risk_paths": ("high_risk_paths_json", list),
+            "high_risk_paths_json": ("high_risk_paths_json", list),
+            "allowed_repair_override": ("allowed_repair_override", list),
+            "resource_limits": ("resource_limits_json", dict),
+            "retention_policy": ("retention_policy_json", dict),
+            "env_network_policy": ("env_network_policy_json", dict),
         }
 
         sets: list[str] = []
@@ -136,10 +143,13 @@ class GovernanceStore:
                 sets.append(f"{k} = ?")
                 vals.append(coerced)
             elif k in json_map:
-                col = json_map[k]
+                col, expected_type = json_map[k]
                 jstr = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
-                # Validate valid JSON
-                json.loads(jstr)
+                parsed = json.loads(jstr)
+                if not isinstance(parsed, expected_type):
+                    raise ValueError(
+                        f"Policy field {k!r} must be a JSON {expected_type.__name__}, got {type(parsed).__name__}"
+                    )
                 sets.append(f"{col} = ?")
                 vals.append(jstr)
 

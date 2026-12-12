@@ -171,9 +171,162 @@ class KPIEngine:
                 r_params,
             ).fetchone()
 
+            # Token efficiency breakdowns (by project, run_kind/profile, adapter/model, execution_status)
+            r_alias_clauses: list[str] = []
+            if project_id:
+                r_alias_clauses.append("r.project_id = ?")
+            if from_iso:
+                r_alias_clauses.append("r.created_at >= ?")
+            if to_iso:
+                r_alias_clauses.append("r.created_at <= ?")
+            r_alias_where = f"WHERE {' AND '.join(r_alias_clauses)}" if r_alias_clauses else ""
+
+            tok_expr = "COALESCE(r.total_tokens, COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0))"
+            by_project_rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(p.slug, r.project_id) AS project_slug,
+                    COUNT(*) AS runs,
+                    SUM(CASE WHEN r.execution_status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_runs,
+                    SUM(CASE WHEN r.execution_status != 'succeeded' THEN 1 ELSE 0 END) AS non_succeeded_runs,
+                    COALESCE(SUM({tok_expr}), 0) AS total_tokens,
+                    COALESCE(SUM(COALESCE(r.cached_input_tokens, 0)), 0) AS cached_input_tokens
+                  FROM runs r
+                  LEFT JOIN projects_ref p ON p.project_id = r.project_id
+                  {r_alias_where}
+                 GROUP BY project_slug
+                 ORDER BY total_tokens DESC
+                """,
+                r_params,
+            ).fetchall()
+
+            by_kind_rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(r.run_kind, 'control_plane') AS run_kind,
+                    COALESCE(r.execution_profile, '') AS execution_profile,
+                    COUNT(*) AS runs,
+                    SUM(CASE WHEN r.execution_status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_runs,
+                    COALESCE(SUM({tok_expr}), 0) AS total_tokens,
+                    COALESCE(SUM(COALESCE(r.input_tokens, 0)), 0) AS input_tokens,
+                    COALESCE(SUM(COALESCE(r.output_tokens, 0)), 0) AS output_tokens,
+                    COALESCE(SUM(COALESCE(r.cached_input_tokens, 0)), 0) AS cached_input_tokens
+                  FROM runs r
+                  {r_alias_where}
+                 GROUP BY run_kind, execution_profile
+                 ORDER BY total_tokens DESC
+                """,
+                r_params,
+            ).fetchall()
+
+            by_adapter_rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(r.adapter_id, '') AS adapter_id,
+                    COALESCE(r.model, '') AS model,
+                    COUNT(*) AS runs,
+                    SUM(CASE WHEN r.execution_status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_runs,
+                    COALESCE(SUM({tok_expr}), 0) AS total_tokens,
+                    COALESCE(SUM(COALESCE(r.input_tokens, 0)), 0) AS input_tokens,
+                    COALESCE(SUM(COALESCE(r.output_tokens, 0)), 0) AS output_tokens,
+                    COALESCE(SUM(COALESCE(r.cached_input_tokens, 0)), 0) AS cached_input_tokens
+                  FROM runs r
+                  {r_alias_where}
+                 GROUP BY adapter_id, model
+                 ORDER BY total_tokens DESC
+                """,
+                r_params,
+            ).fetchall()
+
+            by_status_rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(r.execution_status, 'unknown') AS execution_status,
+                    COUNT(*) AS runs,
+                    COALESCE(SUM({tok_expr}), 0) AS total_tokens
+                  FROM runs r
+                  {r_alias_where}
+                 GROUP BY execution_status
+                 ORDER BY total_tokens DESC
+                """,
+                r_params,
+            ).fetchall()
+
+        def _calc_cache_rate(inp: int, cached: int) -> float | None:
+            if cached <= 0:
+                return 0.0 if inp > 0 else None
+            if inp <= 0:
+                return 1.0
+            if cached > inp:
+                return round(min(1.0, cached / (inp + cached)), 4)
+            return round(min(1.0, cached / inp), 4)
+
         in_tok = int(ledger["input_tokens"] or 0)
         cached_tok = int(ledger["cached_input_tokens"] or 0)
-        cache_hit_rate = round(cached_tok / in_tok, 4) if in_tok > 0 else None
+        all_tok = int(ledger["total_tokens"] or 0)
+        cache_hit_rate = _calc_cache_rate(in_tok, cached_tok)
+
+        succ_runs = sum(int(r["runs"] or 0) for r in by_status_rows if r["execution_status"] == "succeeded")
+        succ_tok = sum(int(r["total_tokens"] or 0) for r in by_status_rows if r["execution_status"] == "succeeded")
+        wasted_tok = max(0, all_tok - succ_tok)
+
+        token_efficiency = {
+            "avg_tokens_per_run": round(all_tok / int(ledger["total_runs"]), 1) if int(ledger["total_runs"] or 0) > 0 else None,
+            "tokens_per_succeeded_run": round(succ_tok / succ_runs, 1) if succ_runs > 0 else None,
+            "wasted_tokens_non_succeeded": wasted_tok,
+            "wasted_tokens_pct": round((wasted_tok / all_tok) * 100.0, 2) if all_tok > 0 else 0.0,
+            "by_project": [
+                {
+                    "project_slug": str(r["project_slug"] or ""),
+                    "runs": int(r["runs"] or 0),
+                    "succeeded_runs": int(r["succeeded_runs"] or 0),
+                    "non_succeeded_runs": int(r["non_succeeded_runs"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "avg_tokens_per_run": round(int(r["total_tokens"] or 0) / int(r["runs"]), 1) if int(r["runs"] or 0) > 0 else 0.0,
+                    "cached_input_tokens": int(r["cached_input_tokens"] or 0),
+                }
+                for r in by_project_rows
+            ],
+            "by_run_kind": [
+                {
+                    "run_kind": str(r["run_kind"] or ""),
+                    "execution_profile": str(r["execution_profile"] or ""),
+                    "runs": int(r["runs"] or 0),
+                    "succeeded_runs": int(r["succeeded_runs"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "avg_tokens_per_run": round(int(r["total_tokens"] or 0) / int(r["runs"]), 1) if int(r["runs"] or 0) > 0 else 0.0,
+                    "input_tokens": int(r["input_tokens"] or 0),
+                    "output_tokens": int(r["output_tokens"] or 0),
+                    "cached_input_tokens": int(r["cached_input_tokens"] or 0),
+                    "cache_hit_rate": _calc_cache_rate(int(r["input_tokens"] or 0), int(r["cached_input_tokens"] or 0)),
+                }
+                for r in by_kind_rows
+            ],
+            "by_adapter_model": [
+                {
+                    "adapter_id": str(r["adapter_id"] or ""),
+                    "model": str(r["model"] or ""),
+                    "runs": int(r["runs"] or 0),
+                    "succeeded_runs": int(r["succeeded_runs"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "avg_tokens_per_run": round(int(r["total_tokens"] or 0) / int(r["runs"]), 1) if int(r["runs"] or 0) > 0 else 0.0,
+                    "input_tokens": int(r["input_tokens"] or 0),
+                    "output_tokens": int(r["output_tokens"] or 0),
+                    "cached_input_tokens": int(r["cached_input_tokens"] or 0),
+                    "cache_hit_rate": _calc_cache_rate(int(r["input_tokens"] or 0), int(r["cached_input_tokens"] or 0)),
+                }
+                for r in by_adapter_rows
+            ],
+            "by_status": [
+                {
+                    "execution_status": str(r["execution_status"] or ""),
+                    "runs": int(r["runs"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "share_pct": round((int(r["total_tokens"] or 0) / all_tok) * 100.0, 2) if all_tok > 0 else 0.0,
+                }
+                for r in by_status_rows
+            ],
+        }
 
         return {
             "ok": True,
@@ -202,7 +355,7 @@ class KPIEngine:
                     "abandoned": status_counts.get("abandoned", 0),
                 },
                 "all_runs_count": int(ledger["total_runs"] or 0),
-                "all_runs_tokens": int(ledger["total_tokens"] or 0),
+                "all_runs_tokens": all_tok,
                 "all_runs_input_tokens": in_tok,
                 "all_runs_output_tokens": int(ledger["output_tokens"] or 0),
                 "all_runs_cached_input_tokens": cached_tok,
@@ -212,4 +365,5 @@ class KPIEngine:
                 "conversational_runs_tokens": int(ledger["conversational_tokens"] or 0),
                 "all_runs_cost_usd": round(float(ledger["total_cost_usd"] or 0.0), 6),
             },
+            "token_efficiency": token_efficiency,
         }

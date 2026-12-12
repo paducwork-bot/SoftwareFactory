@@ -388,6 +388,101 @@ class TestBackendApiAndSseContracts(unittest.TestCase):
         ):
             self.assertTrue(hasattr(tool_connectors, attr), f"tool_connectors missing re-export: {attr}")
 
+    def test_05_no_orphan_conversation_on_rejected_admission_and_discard_empty(self) -> None:
+        """Creating a conversation with require_admission must fail cleanly without inserting a row when blocked;
+        discard-empty must delete truly empty orphan conversations while protecting non-empty ones."""
+        # Switch governor to RAM-gate default with controllable probe
+        probe = {
+            "ram_available_mb": 3500,
+            "swap_used_mb": 0,
+            "cpu_load_1m": 1.0,
+            "wd_black_free_gb": 500.0,
+            "heavy_workloads": [],
+        }
+        self.cp.governor = ResourceGovernor(
+            self.cp.db,
+            self.guard,
+            thresholds=GovernorThresholds(),
+            host_probe=lambda: dict(probe),
+        )
+        self.cp.chat.governor = self.cp.governor
+        self.cp.run_manager.governor = self.cp.governor
+
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+            before = self.cp.chat.list_all_conversations(limit=50)
+            # 1) Under 4 GB RAM + require_admission=True -> rejected with 503 and ZERO DB row created!
+            st_rej, hdrs_rej, raw_rej = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/projects/factory/conversations",
+                headers=self.csrf,
+                body=json.dumps({
+                    "title": "Should Not Exist",
+                    "session_mode": "planning",
+                    "require_admission": True,
+                }).encode(),
+            )
+            self.assertEqual(st_rej, 503, raw_rej)
+            self.assertIn("retry-after", {k.lower() for k in hdrs_rej.keys()})
+            p_rej = json.loads(raw_rej)
+            self.assertTrue(p_rej["backpressure"])
+            self.assertIn("4.0 GB", p_rej["error"])
+            self.assertEqual(len(self.cp.chat.list_all_conversations(limit=50)), len(before))
+
+            # 2) Above 4 GB RAM -> conversation created; discard-empty deletes it + temp attachment folder!
+            probe["ram_available_mb"] = 8192
+            st_ok, _, raw_ok = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/projects/factory/conversations",
+                headers=self.csrf,
+                body=json.dumps({
+                    "title": "Orphan Empty Test",
+                    "session_mode": "planning",
+                    "require_admission": True,
+                }).encode(),
+            )
+            self.assertEqual(st_ok, 201, raw_ok)
+            orphan_id = json.loads(raw_ok)["conversation"]["id"]
+            att_dir = self.guard.config.review_snapshots_dir / "chat-attachments" / orphan_id
+            att_dir.mkdir(parents=True, exist_ok=True)
+            (att_dir / "tmp.png").write_bytes(b"fake")
+
+            st_del, _, raw_del = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                f"/api/conversations/{orphan_id}/discard-empty",
+                headers=self.csrf,
+                body=b"{}",
+            )
+            self.assertEqual(st_del, 200, raw_del)
+            self.assertTrue(json.loads(raw_del)["deleted"])
+            self.assertIsNone(self.cp.chat.get_conversation_detail(orphan_id))
+            self.assertFalse(att_dir.exists())
+
+            # 3) Non-empty conversation MUST NEVER be deleted by discard-empty!
+            st_ok2, _, raw_ok2 = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/projects/factory/conversations",
+                headers=self.csrf,
+                body=json.dumps({"title": "Has Messages"}).encode(),
+            )
+            self.assertEqual(st_ok2, 201, raw_ok2)
+            real_id = json.loads(raw_ok2)["conversation"]["id"]
+            self.cp.chat.append_message(conversation_id=real_id, sender="human", content="Real message")
+
+            st_keep, _, raw_keep = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                f"/api/conversations/{real_id}/discard-empty",
+                headers=self.csrf,
+                body=b"{}",
+            )
+            self.assertEqual(st_keep, 200, raw_keep)
+            self.assertFalse(json.loads(raw_keep)["deleted"])
+            self.assertIsNotNone(self.cp.chat.get_conversation_detail(real_id))
+
 
 if __name__ == "__main__":
     unittest.main()

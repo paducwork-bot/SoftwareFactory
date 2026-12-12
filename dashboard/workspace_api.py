@@ -8,8 +8,9 @@ interactive command execution endpoints for the VS Code-like Workspace UI.
 Security guarantees:
 - Every path is resolved against a validated canonical project directory and
   verified with Path.relative_to() to prevent symlink / path traversal escapes.
-- Secret files (.env*, *.pem, *.key, credentials, auth configs) are blocked
-  from read/write/search.
+- `.env*` files are readable/editable in the Workspace Editor (matching VS Code)
+  while remaining excluded from global search; keys/certs/auth configs
+  (*.pem, *.key, credentials, dashboard-auth.json) stay blocked everywhere.
 - Terminal execution always anchors cwd inside the project root, preserves
   WD_BLACK environment variables, and enforces timeouts + output caps.
 """
@@ -20,7 +21,10 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +136,8 @@ MAX_TERM_OUTPUT_CHARS = 32_000
 
 def detect_language(path: Path) -> str:
     name_l = path.name.lower()
+    if name_l == ".env" or name_l.startswith(".env."):
+        return "dotenv"
     if name_l == "dockerfile" or name_l.startswith("dockerfile."):
         return "dockerfile"
     if name_l == "makefile":
@@ -141,16 +147,29 @@ def detect_language(path: Path) -> str:
     return LANGUAGE_BY_EXT.get(path.suffix.lower(), "plaintext")
 
 
+def is_env_secret_name(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(".env") and low not in (
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+    )
+
+
 def is_blocked_relative_path(rel_parts: tuple[str, ...], name: str) -> bool:
     if BLOCKED_PARTS.intersection(rel_parts):
-        return True
-    if name.startswith(".env") and name not in (".env.example", ".env.sample", ".env.template"):
         return True
     if name in BLOCKED_FILENAMES:
         return True
     if Path(name).suffix.lower() in BLOCKED_SUFFIXES:
         return True
     return False
+
+
+def _strip_dot_slash(s: str) -> str:
+    while s.startswith("./"):
+        s = s[2:]
+    return s
 
 
 def resolve_project_path(
@@ -167,7 +186,7 @@ def resolve_project_path(
         return None, "Absolute paths are not allowed"
     if "\x00" in clean:
         return None, "Invalid path"
-    clean = clean.lstrip("./") if clean.startswith("./") else clean
+    clean = _strip_dot_slash(clean)
     clean = clean.strip("/")
 
     if not clean:
@@ -202,6 +221,55 @@ def resolve_project_path(
     return resolved, None
 
 
+def _resolve_entry_nofollow(
+    proj_dir: Path,
+    rel_path: str,
+    *,
+    must_exist: bool = True,
+) -> tuple[Path | None, str | None]:
+    """Resolve parent dir strictly inside proj_dir without following a leaf symlink."""
+    root = proj_dir.resolve()
+    clean = str(rel_path or "").strip().replace("\\", "/")
+    if clean.startswith("/"):
+        return None, "Absolute paths are not allowed"
+    if "\x00" in clean:
+        return None, "Invalid path"
+    clean = _strip_dot_slash(clean).strip("/")
+    if not clean:
+        return None, "Path is required"
+    parts = [p for p in clean.split("/") if p]
+    if any(p in ("..", ".") for p in parts):
+        return None, "Path traversal denied"
+
+    candidate = root.joinpath(*parts)
+    try:
+        parent = candidate.parent
+        if must_exist:
+            resolved_parent = parent.resolve(strict=True)
+            resolved_parent.relative_to(root)
+            target = resolved_parent / parts[-1]
+            if not target.exists() and not target.is_symlink():
+                return None, "Path not found"
+        else:
+            anc = parent
+            while not anc.exists() and anc != root and anc != anc.parent:
+                anc = anc.parent
+            resolved_anc = anc.resolve(strict=True)
+            resolved_anc.relative_to(root)
+            resolved_parent = parent.resolve(strict=False)
+            resolved_parent.relative_to(root)
+            target = resolved_parent / parts[-1]
+        rel = target.relative_to(root)
+    except FileNotFoundError:
+        return None, "Path not found"
+    except (OSError, ValueError):
+        return None, "Access denied"
+
+    if rel.parts and is_blocked_relative_path(rel.parts, target.name):
+        return None, "Access denied for protected file"
+    return target, None
+
+
 def _resolve_git_bin() -> str:
     for cand in (
         "/opt/homebrew/bin/git",
@@ -214,6 +282,16 @@ def _resolve_git_bin() -> str:
 
 
 _GIT_BIN = _resolve_git_bin()
+_RG_BIN = shutil.which("rg")
+_GIT_STATUS_MAP_LOCK = threading.Lock()
+_GIT_STATUS_MAP_CACHE: dict[str, tuple[float, dict[str, str], dict[str, str]]] = {}
+_GIT_STATUS_MAP_TTL = 2.5
+
+
+def _invalidate_git_status_cache(proj_dir: Path) -> None:
+    key = str(proj_dir.resolve())
+    with _GIT_STATUS_MAP_LOCK:
+        _GIT_STATUS_MAP_CACHE.pop(key, None)
 
 
 def _run_git(proj_dir: Path, args: list[str], timeout: int = 8) -> tuple[int, str, str]:
@@ -232,13 +310,40 @@ def _run_git(proj_dir: Path, args: list[str], timeout: int = 8) -> tuple[int, st
         return 1, "", str(exc)
 
 
-def _git_status_map(proj_dir: Path) -> dict[str, str]:
-    """Return map of rel_path -> compact git status code ('M', 'A', 'D', 'U', 'R')."""
+def _precompute_folder_git_map(git_map: dict[str, str]) -> dict[str, str]:
+    """Build folder_rel -> 'M' | 'U' in O(G * depth) once instead of O(D * G) per-folder scans."""
+    folder_map: dict[str, str] = {}
+    for fpath, code in git_map.items():
+        if "/" not in fpath:
+            continue
+        is_mod = code in ("M", "D", "R", "A")
+        idx = fpath.rfind("/")
+        while idx > 0:
+            folder = fpath[:idx]
+            prev = folder_map.get(folder)
+            if is_mod:
+                if prev == "M":
+                    break
+                folder_map[folder] = "M"
+            elif prev is None and code == "U":
+                folder_map[folder] = "U"
+            idx = folder.rfind("/")
+    return folder_map
+
+
+def _git_status_map_with_folders(proj_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+    """Return cached (file_git_map, folder_git_map) with 2.5s TTL so lazy folder expansion is instant."""
     if not (proj_dir / ".git").exists():
-        return {}
+        return {}, {}
+    key = str(proj_dir)
+    now = __import__("time").monotonic()
+    with _GIT_STATUS_MAP_LOCK:
+        hit = _GIT_STATUS_MAP_CACHE.get(key)
+        if hit and (now - hit[0]) < _GIT_STATUS_MAP_TTL:
+            return hit[1], hit[2]
     rc, out, _ = _run_git(proj_dir, ["status", "--porcelain=v1", "-uall"], timeout=5)
     if rc != 0:
-        return {}
+        return {}, {}
     mapping: dict[str, str] = {}
     for line in out.splitlines():
         if len(line) < 4:
@@ -259,6 +364,17 @@ def _git_status_map(proj_dir: Path) -> dict[str, str]:
         else:
             code = "M"
         mapping[fpath] = code
+    fmap = _precompute_folder_git_map(mapping)
+    with _GIT_STATUS_MAP_LOCK:
+        _GIT_STATUS_MAP_CACHE[key] = (__import__("time").monotonic(), mapping, fmap)
+        if len(_GIT_STATUS_MAP_CACHE) > 32:
+            _GIT_STATUS_MAP_CACHE.pop(next(iter(_GIT_STATUS_MAP_CACHE)), None)
+    return mapping, fmap
+
+
+def _git_status_map(proj_dir: Path) -> dict[str, str]:
+    """Return map of rel_path -> compact git status code ('M', 'A', 'D', 'U', 'R')."""
+    mapping, _ = _git_status_map_with_folders(proj_dir)
     return mapping
 
 
@@ -291,50 +407,57 @@ def workspace_tree(
         return {"ok": False, "error": "Not a directory"}
 
     root = proj_dir.resolve()
-    git_map = _git_status_map(root)
+    root_str = str(root)
+    root_prefix = root_str + os.sep
+    git_map, folder_git_map = _git_status_map_with_folders(root)
 
     def _scan_dir(cur: Path, cur_depth: int) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
+        dirs: list[tuple[str, str]] = []
+        files: list[tuple[str, str, os.DirEntry]] = []
         try:
-            items = list(cur.iterdir())
+            with os.scandir(cur) as it:
+                for de in it:
+                    name = de.name
+                    if name == ".DS_Store" or name == ".git":
+                        continue
+                    if not include_hidden and name.startswith("."):
+                        continue
+                    try:
+                        if de.is_symlink():
+                            resolved_item = Path(de.path).resolve(strict=True)
+                            rel_res = resolved_item.relative_to(root)
+                            if rel_res.parts and is_blocked_relative_path(rel_res.parts, resolved_item.name):
+                                continue
+                            if resolved_item.is_dir():
+                                continue
+                            files.append((name, de.path, de))
+                            continue
+                        if de.is_dir(follow_symlinks=False):
+                            dirs.append((name, de.path))
+                        else:
+                            files.append((name, de.path, de))
+                    except (OSError, ValueError):
+                        continue
         except OSError:
             return entries
 
-        dirs: list[Path] = []
-        files: list[Path] = []
-        for item in items:
-            name = item.name
-            if name == ".DS_Store":
-                continue
-            if not include_hidden and name.startswith("."):
-                continue
-            if name == ".git":
-                continue
-            try:
-                is_dir = item.is_dir()
-            except OSError:
-                continue
-            if is_dir:
-                dirs.append(item)
-            else:
-                files.append(item)
+        dirs.sort(key=lambda t: t[0].lower())
+        files.sort(key=lambda t: t[0].lower())
 
-        dirs.sort(key=lambda p: p.name.lower())
-        files.sort(key=lambda p: p.name.lower())
-
-        for d in dirs:
-            rel = d.relative_to(root).as_posix()
-            skipped = d.name in SKIP_TREE_DIRS or d.name.startswith(".chrome-")
+        for dname, dpath in dirs:
+            rel = dpath[len(root_prefix):].replace(os.sep, "/") if dpath.startswith(root_prefix) else Path(dpath).relative_to(root).as_posix()
+            skipped = dname in SKIP_TREE_DIRS or dname.startswith(".chrome-")
             node: dict[str, Any] = {
-                "name": d.name,
+                "name": dname,
                 "path": rel,
                 "kind": "dir",
                 "ignored": skipped,
-                "git": "" if skipped else _folder_git_indicator(rel, git_map),
+                "git": "" if skipped else folder_git_map.get(rel, ""),
                 "has_children": True,
             }
             if not skipped and cur_depth < depth:
-                children = _scan_dir(d, cur_depth + 1)
+                children = _scan_dir(Path(dpath), cur_depth + 1)
                 node["children"] = children
                 node["has_children"] = len(children) > 0
                 node["loaded"] = True
@@ -342,25 +465,26 @@ def workspace_tree(
                 node["loaded"] = False
             entries.append(node)
 
-        for f in files:
-            rel = f.relative_to(root).as_posix()
-            blocked = is_blocked_relative_path(f.relative_to(root).parts, f.name)
+        for fname, fpath, de in files:
+            rel = fpath[len(root_prefix):].replace(os.sep, "/") if fpath.startswith(root_prefix) else Path(fpath).relative_to(root).as_posix()
+            blocked = is_blocked_relative_path(tuple(rel.split("/")), fname)
             try:
-                st = f.stat()
+                st = de.stat(follow_symlinks=True)
                 size = st.st_size
                 mtime_ms = int(st.st_mtime * 1000)
             except OSError:
                 size = 0
                 mtime_ms = 0
             entries.append({
-                "name": f.name,
+                "name": fname,
                 "path": rel,
                 "kind": "file",
                 "size": size,
                 "mtime_ms": mtime_ms,
-                "language": detect_language(f),
+                "language": detect_language(Path(fname)),
                 "git": git_map.get(rel, ""),
                 "protected": blocked,
+                "sensitive": is_env_secret_name(fname),
             })
         return entries
 
@@ -369,6 +493,7 @@ def workspace_tree(
     return {
         "ok": True,
         "path": rel_out,
+        "root_path": str(root),
         "entries": nodes,
     }
 
@@ -382,7 +507,10 @@ def workspace_read_file(proj_dir: Path, rel_path: str) -> dict[str, Any]:
 
     root = proj_dir.resolve()
     rel = target.relative_to(root).as_posix()
-    st = target.stat()
+    try:
+        st = target.stat()
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
     size = st.st_size
     mtime_ms = int(st.st_mtime * 1000)
     suffix = target.suffix.lower()
@@ -401,7 +529,11 @@ def workspace_read_file(proj_dir: Path, rel_path: str) -> dict[str, Any]:
             "message": f"Binary image file ({size:,} bytes)",
         }
 
-    raw = target.read_bytes()
+    try:
+        with target.open("rb") as fh:
+            raw = fh.read(MAX_READ_BYTES + 1)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
     sample = raw[:4096]
     if b"\x00" in sample:
         return {
@@ -436,6 +568,7 @@ def workspace_read_file(proj_dir: Path, rel_path: str) -> dict[str, Any]:
         "truncated": truncated,
         "binary": False,
         "readonly": truncated,
+        "sensitive": is_env_secret_name(target.name),
     }
 
 
@@ -466,10 +599,22 @@ def workspace_save_file(
                 "error": "File changed on disk since opened. Reload or force save.",
             }
 
+    prev_mode: int | None = None
+    if target.exists():
+        try:
+            prev_mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            prev_mode = None
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.sf-tmp-{os.getpid()}"
+    tmp_path = target.parent / f".{target.name}.sf-tmp-{os.getpid()}-{threading.get_ident()}"
     try:
         tmp_path.write_bytes(encoded)
+        if prev_mode is not None:
+            try:
+                os.chmod(tmp_path, prev_mode)
+            except OSError:
+                pass
         os.replace(tmp_path, target)
     except OSError as exc:
         try:
@@ -479,6 +624,7 @@ def workspace_save_file(
         return {"ok": False, "error": str(exc)}
 
     st = target.stat()
+    _invalidate_git_status_cache(proj_dir)
     rel = target.relative_to(proj_dir.resolve()).as_posix()
     return {
         "ok": True,
@@ -511,24 +657,32 @@ def workspace_create_entry(
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 
+    _invalidate_git_status_cache(proj_dir)
     rel = target.relative_to(proj_dir.resolve()).as_posix()
     return {"ok": True, "path": rel, "kind": "dir" if target.is_dir() else "file"}
 
 
 def workspace_rename_entry(proj_dir: Path, old_rel: str, new_rel: str) -> dict[str, Any]:
-    src, err1 = resolve_project_path(proj_dir, old_rel, allow_root=False, must_exist=True)
+    src, err1 = _resolve_entry_nofollow(proj_dir, old_rel, must_exist=True)
     if err1 or src is None:
         return {"ok": False, "error": err1 or "Source not found"}
-    dst, err2 = resolve_project_path(proj_dir, new_rel, allow_root=False, must_exist=False)
+    dst, err2 = _resolve_entry_nofollow(proj_dir, new_rel, must_exist=False)
     if err2 or dst is None:
         return {"ok": False, "error": err2 or "Invalid destination"}
-    if dst.exists():
+    if dst.exists() or dst.is_symlink():
         return {"ok": False, "error": "Destination already exists"}
+    if src.is_dir() and not src.is_symlink():
+        try:
+            dst.resolve(strict=False).relative_to(src.resolve(strict=True))
+            return {"ok": False, "error": "Cannot move folder into itself"}
+        except ValueError:
+            pass
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+    _invalidate_git_status_cache(proj_dir)
     root = proj_dir.resolve()
     return {
         "ok": True,
@@ -537,20 +691,135 @@ def workspace_rename_entry(proj_dir: Path, old_rel: str, new_rel: str) -> dict[s
     }
 
 
+def _next_copy_destination(target_dir: Path, base_name: str, *, is_dir: bool) -> Path | None:
+    first = target_dir / base_name
+    if not first.exists() and not first.is_symlink():
+        return first
+    if is_dir or base_name.startswith(".") or "." not in base_name:
+        stem, suffix = base_name, ""
+    else:
+        p = Path(base_name)
+        stem, suffix = p.stem, p.suffix
+    for idx in range(1, 1000):
+        cand_name = f"{stem} copy{suffix}" if idx == 1 else f"{stem} copy {idx}{suffix}"
+        cand = target_dir / cand_name
+        if not cand.exists() and not cand.is_symlink():
+            return cand
+    return None
+
+
+def workspace_copy_entry(
+    proj_dir: Path,
+    src_rel: str,
+    dst_rel: str = "",
+    *,
+    dest_dir: str = "",
+) -> dict[str, Any]:
+    root = proj_dir.resolve()
+    src, err1 = _resolve_entry_nofollow(proj_dir, src_rel, must_exist=True)
+    if err1 or src is None:
+        return {"ok": False, "error": err1 or "Source not found"}
+    if src == root:
+        return {"ok": False, "error": "Cannot copy project root"}
+    if src.is_symlink():
+        try:
+            resolved_src = src.resolve(strict=True)
+            rel_res = resolved_src.relative_to(root)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "Access denied"}
+        if rel_res.parts and is_blocked_relative_path(rel_res.parts, resolved_src.name):
+            return {"ok": False, "error": "Access denied for protected file"}
+
+    is_dir = src.is_dir() and not src.is_symlink()
+
+    if str(dst_rel or "").strip():
+        dst, err2 = _resolve_entry_nofollow(proj_dir, dst_rel, must_exist=False)
+        if err2 or dst is None:
+            return {"ok": False, "error": err2 or "Invalid destination"}
+        if dst.exists() or dst.is_symlink():
+            return {"ok": False, "error": "Destination already exists"}
+    else:
+        target_dir, err_d = resolve_project_path(proj_dir, dest_dir, allow_root=True, must_exist=True)
+        if err_d or target_dir is None or not target_dir.is_dir():
+            return {"ok": False, "error": err_d or "Destination folder not found"}
+        cand = _next_copy_destination(target_dir, src.name, is_dir=is_dir)
+        if cand is None:
+            return {"ok": False, "error": "Could not allocate unique copy name"}
+        cand_rel = cand.relative_to(root).as_posix()
+        dst, err2 = _resolve_entry_nofollow(proj_dir, cand_rel, must_exist=False)
+        if err2 or dst is None:
+            return {"ok": False, "error": err2 or "Invalid destination"}
+
+    if is_dir:
+        try:
+            dst.resolve(strict=False).relative_to(src.resolve(strict=True))
+            return {"ok": False, "error": "Cannot copy folder into itself"}
+        except ValueError:
+            pass
+        max_copy_files = 2000
+        seen = 0
+        for dp, dnames, fnames in os.walk(src, followlinks=False):
+            dnames[:] = [d for d in dnames if d not in BLOCKED_PARTS and not (Path(dp) / d).is_symlink()]
+            seen += len(fnames)
+            if seen > max_copy_files:
+                return {"ok": False, "error": f"Folder too large to copy (> {max_copy_files} files)"}
+
+        def _copy_ignore(cur_dir: str, names: list[str]) -> set[str]:
+            ignored: set[str] = set()
+            cur_p = Path(cur_dir)
+            for nm in names:
+                item = cur_p / nm
+                if item.is_symlink():
+                    ignored.add(nm)
+                    continue
+                try:
+                    rel_parts = item.relative_to(root).parts
+                except ValueError:
+                    ignored.add(nm)
+                    continue
+                if is_blocked_relative_path(rel_parts, nm):
+                    ignored.add(nm)
+            return ignored
+
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, symlinks=False, ignore=_copy_ignore)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+    else:
+        try:
+            if src.stat().st_size > 50_000_000:
+                return {"ok": False, "error": "File exceeds 50 MB copy limit"}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "old_path": src.relative_to(root).as_posix(),
+        "new_path": dst.relative_to(root).as_posix(),
+        "kind": "dir" if dst.is_dir() else "file",
+    }
+
+
 def workspace_delete_entry(proj_dir: Path, rel_path: str) -> dict[str, Any]:
-    target, err = resolve_project_path(proj_dir, rel_path, allow_root=False, must_exist=True)
+    target, err = _resolve_entry_nofollow(proj_dir, rel_path, must_exist=True)
     if err or target is None:
         return {"ok": False, "error": err or "Path not found"}
     root = proj_dir.resolve()
     if target == root:
         return {"ok": False, "error": "Cannot delete project root"}
     try:
-        if target.is_dir():
+        if target.is_symlink():
+            target.unlink()
+        elif target.is_dir():
             shutil.rmtree(target)
         else:
             target.unlink()
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+    _invalidate_git_status_cache(proj_dir)
     return {"ok": True, "path": rel_path}
 
 
@@ -579,7 +848,7 @@ def workspace_search(
     truncated = False
     files_seen: set[str] = set()
 
-    rg_bin = shutil.which("rg")
+    rg_bin = _RG_BIN
     if rg_bin:
         cmd = [
             rg_bin,
@@ -588,24 +857,6 @@ def workspace_search(
             "512K",
             "--max-count",
             "25",
-            "--glob",
-            "!.git",
-            "--glob",
-            "!node_modules",
-            "--glob",
-            "!.next",
-            "--glob",
-            "!.venv",
-            "--glob",
-            "!dist",
-            "--glob",
-            "!build",
-            "--glob",
-            "!.env*",
-            "--glob",
-            "!*.pem",
-            "--glob",
-            "!*.key",
         ]
         if not case_sensitive:
             cmd.append("--ignore-case")
@@ -613,16 +864,52 @@ def workspace_search(
             cmd.append("--fixed-strings")
         if file_glob.strip():
             cmd.extend(["--glob", file_glob.strip()])
+        # Security exclusions MUST come AFTER user file_glob so ripgrep never overrides them
+        cmd.extend([
+            "--glob", "!.git",
+            "--glob", "!node_modules",
+            "--glob", "!.next",
+            "--glob", "!.venv",
+            "--glob", "!.venv-*",
+            "--glob", "!dist",
+            "--glob", "!build",
+            "--glob", "!.env*",
+            "--glob", "!*.pem",
+            "--glob", "!*.key",
+            "--glob", "!*.p8",
+            "--glob", "!*.p12",
+            "--glob", "!*.pfx",
+            "--glob", "!*.jks",
+            "--glob", "!*.enc",
+            "--glob", "!*.session",
+            "--glob", "!*.keystore",
+            "--glob", "!**/admin-data/**",
+            "--glob", "!**/credentials/**",
+            "--glob", "!**/Backups/**",
+            "--glob", "!tool-connectors-config.json",
+            "--glob", "!ai-cli-config.json",
+            "--glob", "!ai-cli-runs.json",
+            "--glob", "!dashboard-auth.json",
+        ])
         cmd.extend(["--", q, "."])
+        proc = None
         try:
-            proc = subprocess.run(
+            # Stream rg stdout and terminate immediately once limit is reached (avoids buffering MB of JSON!)
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(root),
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=8,
+                errors="replace",
             )
-            for line in proc.stdout.splitlines():
+            assert proc.stdout is not None
+            deadline = __import__("time").monotonic() + 8.0
+            for line in proc.stdout:
+                if __import__("time").monotonic() > deadline:
+                    truncated = True
+                    break
                 if not line.startswith("{"):
                     continue
                 try:
@@ -633,8 +920,15 @@ def workspace_search(
                     continue
                 data = ev.get("data") or {}
                 raw_path = (data.get("path") or {}).get("text") or ""
-                rel = raw_path.lstrip("./")
-                if not rel or is_blocked_relative_path(tuple(rel.split("/")), Path(rel).name):
+                rel = _strip_dot_slash(raw_path)
+                if (
+                    not rel
+                    or is_blocked_relative_path(tuple(rel.split("/")), Path(rel).name)
+                    or is_env_secret_name(Path(rel).name)
+                ):
+                    continue
+                full_cand = root / rel
+                if full_cand.is_symlink():
                     continue
                 line_num = int(data.get("line_number") or 1)
                 line_text = ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
@@ -657,31 +951,105 @@ def workspace_search(
                 "files_matched": len(files_seen),
                 "truncated": truncated,
             }
-        except (subprocess.TimeoutExpired, OSError):
+        except OSError:
             pass
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
 
-    # Pure-Python fallback
+    # Pure-Python fallback (os.scandir BFS + binary-ext skip + C-speed bytes prefilter before UTF-8 decode/regex)
+    # BFS visits shallow code files before deep data/asset subtrees so limit hits finish in milliseconds.
+    from collections import deque
     import fnmatch
 
+    _BINARY_SKIP_EXTS = {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".avif", ".svgz",
+        ".pdf", ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".crx", ".dmg", ".pkg",
+        ".mp3", ".mp4", ".mov", ".m4a", ".m4v", ".wav", ".ogg", ".webm", ".flac", ".avi",
+        ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".pyc", ".pyo", ".so", ".dylib", ".dll", ".exe", ".bin", ".wasm",
+        ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm",
+    }
+
     glob_pat = file_glob.strip()
-    for dp, dnames, fnames in os.walk(root):
-        dnames[:] = sorted(d for d in dnames if d not in SKIP_TREE_DIRS and not d.startswith(".chrome-"))
-        for fn in sorted(fnames):
-            full = Path(dp) / fn
-            rel = full.relative_to(root).as_posix()
-            if is_blocked_relative_path(tuple(rel.split("/")), fn):
+    ascii_needle: bytes | None = None
+    if not use_regex and q.isascii():
+        ascii_needle = q.encode("ascii") if case_sensitive else q.lower().encode("ascii")
+
+    queue: deque[tuple[str, tuple[str, ...]]] = deque([(str(root), ())])
+    while queue and not truncated:
+        cur_dir, rel_parts = queue.popleft()
+        subdirs: list[tuple[str, str, tuple[str, ...]]] = []
+        files: list[tuple[str, os.DirEntry]] = []
+        try:
+            with os.scandir(cur_dir) as it:
+                for de in it:
+                    name = de.name
+                    if de.is_symlink():
+                        continue
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            if (
+                                name not in SKIP_TREE_DIRS
+                                and name not in BLOCKED_PARTS
+                                and not name.startswith((".chrome-", ".venv", "venv-"))
+                            ):
+                                subdirs.append((name, de.path, rel_parts + (name,)))
+                        elif de.is_file(follow_symlinks=False):
+                            files.append((name, de))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        if subdirs:
+            subdirs.sort(key=lambda x: x[0])
+            for _nm, dpath, dparts in subdirs:
+                queue.append((dpath, dparts))
+
+        files.sort(key=lambda x: x[0])
+        for fn, de in files:
+            dot_idx = fn.rfind(".")
+            if dot_idx > 0 and fn[dot_idx:].lower() in _BINARY_SKIP_EXTS:
                 continue
+            fparts = rel_parts + (fn,)
+            if is_blocked_relative_path(fparts, fn) or is_env_secret_name(fn):
+                continue
+            rel = "/".join(fparts)
             if glob_pat and not (fnmatch.fnmatch(fn, glob_pat) or fnmatch.fnmatch(rel, glob_pat)):
                 continue
             try:
-                if full.stat().st_size > 512_000:
+                sz = de.stat(follow_symlinks=False).st_size
+                if sz == 0 or sz > 512_000:
                     continue
-                raw = full.read_bytes()
-                if b"\x00" in raw[:1024]:
-                    continue
-                text = raw.decode("utf-8", errors="ignore")
+                with open(de.path, "rb") as fh:
+                    raw = fh.read(512_000)
             except OSError:
                 continue
+            if b"\x00" in raw[:1024]:
+                continue
+            if ascii_needle is not None:
+                hay = raw if case_sensitive else raw.lower()
+                if ascii_needle not in hay:
+                    continue
+                text = raw.decode("utf-8", errors="ignore")
+            else:
+                text = raw.decode("utf-8", errors="ignore")
+                if not pattern.search(text):
+                    continue
             file_hits = 0
             for idx, line_text in enumerate(text.splitlines(), start=1):
                 m = pattern.search(line_text)
@@ -701,8 +1069,6 @@ def workspace_search(
                         break
             if truncated:
                 break
-        if truncated:
-            break
 
     return {
         "ok": True,
@@ -726,25 +1092,41 @@ def workspace_git_status(proj_dir: Path) -> dict[str, Any]:
             "commits": [],
         }
 
-    rc_b, out_b, _ = _run_git(root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    branch = out_b.strip() if rc_b == 0 else "HEAD"
+    # Collapse 4 sequential git subprocesses into 2 parallel ones (status --porcelain=v1 --branch + log)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_status = pool.submit(_run_git, root, ["status", "--porcelain=v1", "-b", "-uall"])
+        f_log = pool.submit(_run_git, root, ["log", "-n", "25", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar%x1f%aI"])
+        rc_s, out_s, _ = f_status.result()
+        rc_l, out_l, _ = f_log.result()
 
+    branch = "HEAD"
     ahead = 0
     behind = 0
-    rc_ab, out_ab, _ = _run_git(root, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
-    if rc_ab == 0 and out_ab.strip():
-        parts = out_ab.strip().split()
-        if len(parts) == 2:
-            try:
-                ahead = int(parts[0])
-                behind = int(parts[1])
-            except ValueError:
-                pass
-
-    rc_s, out_s, _ = _run_git(root, ["status", "--porcelain=v1", "-uall"])
     changes: list[dict[str, Any]] = []
     if rc_s == 0:
         for line in out_s.splitlines():
+            if line.startswith("## "):
+                hdr = line[3:].strip()
+                m_ab = re.search(r"\[(.*?)\]\s*$", hdr)
+                if m_ab:
+                    ab_txt = m_ab.group(1)
+                    m_a = re.search(r"ahead\s+(\d+)", ab_txt)
+                    m_b = re.search(r"behind\s+(\d+)", ab_txt)
+                    if m_a:
+                        ahead = int(m_a.group(1))
+                    if m_b:
+                        behind = int(m_b.group(1))
+                    hdr = hdr[:m_ab.start()].strip()
+                if hdr.startswith("No commits yet on "):
+                    branch = hdr[len("No commits yet on "):].strip()
+                elif "..." in hdr:
+                    branch = hdr.split("...", 1)[0].strip()
+                elif hdr.startswith("HEAD "):
+                    branch = "HEAD"
+                elif hdr:
+                    branch = hdr.split()[0]
+                continue
             if len(line) < 4:
                 continue
             x, y = line[0], line[1]
@@ -762,10 +1144,6 @@ def workspace_git_status(proj_dir: Path) -> dict[str, Any]:
                 "unstaged": y != " ",
             })
 
-    rc_l, out_l, _ = _run_git(
-        root,
-        ["log", "-n", "25", "--pretty=format:%h%x1f%s%x1f%an%x1f%ar%x1f%aI"],
-    )
     commits: list[dict[str, Any]] = []
     if rc_l == 0:
         for line in out_l.splitlines():
@@ -828,15 +1206,20 @@ def workspace_git_diff(proj_dir: Path, rel_path: str) -> dict[str, Any]:
 
     rc, out, _ = _run_git(root, ["diff", "HEAD", "--", rel])
     if not out.strip() and target.is_file():
-        # Possibly an untracked file — show synthetic added diff
-        try:
-            text = target.read_text(encoding="utf-8", errors="replace")[:200_000]
-            lines = text.splitlines()
-            diff_lines = [f"--- /dev/null", f"+++ b/{rel}", f"@@ -0,0 +1,{len(lines)} @@"]
-            diff_lines.extend(f"+{ln}" for ln in lines[:1200])
-            out = "\n".join(diff_lines)
-        except OSError:
-            out = ""
+        # Only synthesize added diff if the file is genuinely untracked (not clean tracked)
+        rc_ls, _, _ = _run_git(root, ["ls-files", "--error-unmatch", "--", rel])
+        if rc_ls != 0:
+            try:
+                with target.open("rb") as fh:
+                    raw_bytes = fh.read(200_000)
+                if b"\x00" not in raw_bytes[:4096]:
+                    text = raw_bytes.decode("utf-8", errors="replace")
+                    lines = text.splitlines()
+                    diff_lines = ["--- /dev/null", f"+++ b/{rel}", f"@@ -0,0 +1,{len(lines)} @@"]
+                    diff_lines.extend(f"+{ln}" for ln in lines[:1200])
+                    out = "\n".join(diff_lines)
+            except OSError:
+                out = ""
     return {
         "ok": True,
         "path": rel,
@@ -871,13 +1254,21 @@ def workspace_terminal_exec(
         else:
             cand = (cwd_path / raw_arg).resolve()
             try:
-                cand.relative_to(root)
+                rel_cand = cand.relative_to(root)
             except ValueError:
                 return {
                     "ok": True,
                     "exit_code": 1,
                     "stdout": "",
                     "stderr": f"cd: blocked — cannot leave project workspace ({root.name})\n",
+                    "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
+                }
+            if rel_cand.parts and is_blocked_relative_path(rel_cand.parts, cand.name):
+                return {
+                    "ok": True,
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"cd: blocked — protected directory ({raw_arg})\n",
                     "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
                 }
             if not cand.is_dir():
@@ -897,8 +1288,10 @@ def workspace_terminal_exec(
             "cwd": "" if new_cwd == root else new_cwd.relative_to(root).as_posix(),
         }
 
-    # Preserve WD_BLACK environment if present
+    # Preserve WD_BLACK environment while stripping dashboard auth secrets
     env = dict(os.environ)
+    for _secret_var in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
+        env.pop(_secret_var, None)
     wd_env_script = Path("/Volumes/WD_BLACK/System/Scripts/wd_black_env.sh")
     shell_cmd = cmd_str
     if wd_env_script.is_file():
@@ -906,33 +1299,65 @@ def workspace_terminal_exec(
 
     timeout_s = max(2, min(60, int(timeout or 25)))
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["/bin/zsh", "-c", shell_cmd],
             cwd=str(cwd_path),
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_s,
+            errors="replace",
             env=env,
+            start_new_session=True,
         )
-        stdout = (proc.stdout or "")[:MAX_TERM_OUTPUT_CHARS]
-        stderr = (proc.stderr or "")[:MAX_TERM_OUTPUT_CHARS]
-        return {
-            "ok": True,
-            "exit_code": proc.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-            "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
-        }
-    except subprocess.TimeoutExpired as exc:
-        out_t = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-        err_t = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
-        return {
-            "ok": True,
-            "exit_code": 124,
-            "stdout": out_t[:MAX_TERM_OUTPUT_CHARS],
-            "stderr": (err_t + f"\n[Timed out after {timeout_s}s]")[:MAX_TERM_OUTPUT_CHARS],
-            "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
-            "timed_out": True,
-        }
+        try:
+            out_raw, err_raw = proc.communicate(timeout=timeout_s)
+            stdout = (out_raw or "")[:MAX_TERM_OUTPUT_CHARS]
+            stderr = (err_raw or "")[:MAX_TERM_OUTPUT_CHARS]
+            return {
+                "ok": True,
+                "exit_code": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
+            }
+        except subprocess.TimeoutExpired:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            try:
+                if pgid and pgid > 0:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+            try:
+                out_t, err_t = proc.communicate(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    if pgid and pgid > 0:
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    out_t, err_t = proc.communicate(timeout=2.0)
+                except Exception:
+                    out_t, err_t = "", ""
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            return {
+                "ok": True,
+                "exit_code": 124,
+                "stdout": (out_t or "")[:MAX_TERM_OUTPUT_CHARS],
+                "stderr": ((err_t or "") + f"\n[Timed out after {timeout_s}s]")[:MAX_TERM_OUTPUT_CHARS],
+                "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
+                "timed_out": True,
+            }
     except OSError as exc:
         return {"ok": False, "error": str(exc)}

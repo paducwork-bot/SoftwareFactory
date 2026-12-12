@@ -17,10 +17,14 @@ Environment variable names are scanned strictly from `.env.example` / `.env.samp
 
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +58,7 @@ SKIP_DIRS = {
     ".ruff_cache",
     "playwright-report",
     "test-results",
+    ".mission-artifacts",
 }
 
 AUTH_SIGNAL_PATTERNS = [
@@ -103,8 +108,16 @@ EXTERNAL_DEP_MAP: list[tuple[str, str, str]] = [
     ("fastify", "Fastify", "backend"),
 ]
 
-_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE: collections.OrderedDict[str, tuple[float, dict[str, Any]]] = collections.OrderedDict()
 _CACHE_TTL_SECONDS = 30.0
+_CACHE_MAX_ENTRIES = 32
+
+
+def _strip_dot_slash(s: str) -> str:
+    while s.startswith("./"):
+        s = s[2:]
+    return s
 
 
 def _should_skip_dir(name: str) -> bool:
@@ -116,21 +129,51 @@ def _should_skip_dir(name: str) -> bool:
 
 
 def _walk_project_files(proj_dir: Path, max_files: int = 4000) -> list[Path]:
+    """Fast pruned os.scandir walker avoiding double lstat() calls per file."""
     files: list[Path] = []
     if not proj_dir.is_dir():
         return files
-    for dirpath, dirnames, filenames in os.walk(proj_dir):
-        dirnames[:] = sorted(d for d in dirnames if not _should_skip_dir(d))
-        for fn in filenames:
-            files.append(Path(dirpath) / fn)
+
+    def _walk(cur_path: str) -> None:
+        if len(files) >= max_files:
+            return
+        try:
+            with os.scandir(cur_path) as it:
+                dirs: list[tuple[str, str]] = []
+                local_files: list[tuple[str, str]] = []
+                for de in it:
+                    name = de.name
+                    try:
+                        if de.is_symlink():
+                            continue
+                        if de.is_dir(follow_symlinks=False):
+                            if not _should_skip_dir(name) and not name.startswith((".venv", "venv-")):
+                                dirs.append((name, de.path))
+                        elif de.is_file(follow_symlinks=False):
+                            local_files.append((name, de.path))
+                    except OSError:
+                        continue
+        except OSError:
+            return
+        local_files.sort(key=lambda pair: pair[0])
+        for _, fpath in local_files:
+            files.append(Path(fpath))
             if len(files) >= max_files:
-                return files
+                return
+        dirs.sort(key=lambda pair: pair[0])
+        for _, dpath in dirs:
+            _walk(dpath)
+            if len(files) >= max_files:
+                return
+
+    _walk(str(proj_dir))
     return files
 
 
 def _read_text_safe(path: Path, max_bytes: int = 256 * 1024) -> str:
     try:
-        data = path.read_bytes()[:max_bytes]
+        with path.open("rb") as fh:
+            data = fh.read(max_bytes)
         return data.decode("utf-8", errors="replace")
     except OSError:
         return ""
@@ -144,7 +187,7 @@ def _rel(path: Path, root: Path) -> str:
 
 
 def _match_path_to_features(rel_path: str, features: list[dict[str, Any]]) -> list[str]:
-    norm = rel_path.lstrip("./")
+    norm = _strip_dot_slash(rel_path)
     matched: list[str] = []
     for f in features:
         fid = f.get("id")
@@ -153,7 +196,7 @@ def _match_path_to_features(rel_path: str, features: list[dict[str, Any]]) -> li
         spec = f.get("spec") or {}
         hit = False
         for node in spec.get("flow") or []:
-            np = str(node.get("path") or "").lstrip("./")
+            np = _strip_dot_slash(str(node.get("path") or ""))
             if not np:
                 continue
             if norm == np or norm.endswith("/" + np) or np.endswith("/" + norm):
@@ -161,7 +204,7 @@ def _match_path_to_features(rel_path: str, features: list[dict[str, Any]]) -> li
                 break
         if not hit:
             for rp in spec.get("repairPaths") or []:
-                rp_clean = str(rp or "").lstrip("./").rstrip("/")
+                rp_clean = _strip_dot_slash(str(rp or "")).rstrip("/")
                 if not rp_clean:
                     continue
                 if norm == rp_clean or norm.startswith(rp_clean + "/") or norm.endswith("/" + rp_clean):
@@ -169,7 +212,7 @@ def _match_path_to_features(rel_path: str, features: list[dict[str, Any]]) -> li
                     break
         if not hit:
             for cov in spec.get("coverage") or []:
-                cp = str(cov.get("path") or "").lstrip("./")
+                cp = _strip_dot_slash(str(cov.get("path") or ""))
                 if cp and (norm == cp or norm.endswith("/" + cp)):
                     hit = True
                     break
@@ -178,9 +221,46 @@ def _match_path_to_features(rel_path: str, features: list[dict[str, Any]]) -> li
     return matched
 
 
+def _compute_shared_hotspots(features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    file_to_features: dict[str, set[str]] = {}
+    for f in features:
+        fid = f.get("id")
+        if not fid:
+            continue
+        for node in (f.get("spec") or {}).get("flow") or []:
+            np = _strip_dot_slash(str(node.get("path") or ""))
+            if np:
+                file_to_features.setdefault(np, set()).add(fid)
+    return [
+        {"path": p, "feature_ids": sorted(fset), "count": len(fset)}
+        for p, fset in sorted(file_to_features.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        if len(fset) >= 2
+    ][:15]
+
+
 # ── 1. Git Changes & Blast Radius Scanner ────────────────────────────────────
 
+_CACHED_GIT_BIN: str | None = None
+
+
+def _get_cached_git_bin() -> str:
+    global _CACHED_GIT_BIN
+    if _CACHED_GIT_BIN is not None:
+        return _CACHED_GIT_BIN
+    for cand in (
+        "/opt/homebrew/bin/git",
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+        "/usr/local/bin/git",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            _CACHED_GIT_BIN = cand
+            return cand
+    _CACHED_GIT_BIN = "git"
+    return _CACHED_GIT_BIN
+
+
 def _scan_changes_and_impact(proj_dir: Path, features: list[dict[str, Any]]) -> dict[str, Any]:
+    shared_hotspots = _compute_shared_hotspots(features)
     git_root = proj_dir
     if not (proj_dir / ".git").exists():
         # Check if app/ subfolder is the git repo
@@ -196,34 +276,46 @@ def _scan_changes_and_impact(proj_dir: Path, features: list[dict[str, Any]]) -> 
                 "recent_commits": [],
                 "impacted_features": [],
                 "unmapped_dirty_files": [],
+                "shared_hotspots": shared_hotspots,
             }
 
-    def _git_bin() -> str:
-        for cand in (
-            "/opt/homebrew/bin/git",
-            "/Library/Developer/CommandLineTools/usr/bin/git",
-            "/usr/local/bin/git",
-        ):
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
-        return "git"
-
-    git_bin = _git_bin()
+    git_bin = _get_cached_git_bin()
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
     def run_git(args: list[str]) -> str:
         try:
             r = subprocess.run(
-                [git_bin, "-C", str(git_root), *args],
+                [git_bin, "-C", str(git_root), "-c", "core.quotepath=false", *args],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=4,
+                env=git_env,
             )
             return r.stdout if r.returncode == 0 else ""
         except Exception:
             return ""
 
-    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).strip() or "HEAD"
-    status_out = run_git(["status", "--porcelain"])
+    # Read branch directly from .git/HEAD (0.02ms), run status & log in parallel
+    branch = ""
+    head_file = git_root / ".git" / "HEAD"
+    if head_file.is_file():
+        try:
+            htxt = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if htxt.startswith("ref: refs/heads/"):
+                branch = htxt[len("ref: refs/heads/"):]
+            elif htxt:
+                branch = "HEAD"
+        except OSError:
+            pass
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_status = pool.submit(run_git, ["status", "--porcelain=v1", "-uall"])
+        f_log = pool.submit(run_git, ["log", "-n", "8", "--pretty=format:%h|%ad|%an|%s", "--date=short"])
+        if not branch:
+            branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).strip() or "HEAD"
+        status_out = f_status.result()
+        log_out = f_log.result()
     prefix = "" if git_root == proj_dir else _rel(git_root, proj_dir) + "/"
 
     dirty_files: list[dict[str, Any]] = []
@@ -258,7 +350,6 @@ def _scan_changes_and_impact(proj_dir: Path, features: list[dict[str, Any]]) -> 
         else:
             unmapped_dirty.append(full_rel)
 
-    log_out = run_git(["log", "-n", "8", "--pretty=format:%h|%ad|%an|%s", "--date=short"])
     recent_commits: list[dict[str, Any]] = []
     for line in log_out.splitlines():
         parts = line.split("|", 3)
@@ -269,22 +360,6 @@ def _scan_changes_and_impact(proj_dir: Path, features: list[dict[str, Any]]) -> 
                 "author": parts[2],
                 "subject": parts[3],
             })
-
-    # Shared files across >=2 features (structural blast radius hotspots)
-    file_to_features: dict[str, set[str]] = {}
-    for f in features:
-        fid = f.get("id")
-        if not fid:
-            continue
-        for node in (f.get("spec") or {}).get("flow") or []:
-            np = str(node.get("path") or "").lstrip("./")
-            if np:
-                file_to_features.setdefault(np, set()).add(fid)
-    shared_hotspots = [
-        {"path": p, "feature_ids": sorted(fset), "count": len(fset)}
-        for p, fset in sorted(file_to_features.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-        if len(fset) >= 2
-    ][:15]
 
     impacted_features = [
         {"feature_id": fid, "files": flist, "count": len(flist)}
@@ -391,20 +466,68 @@ def _split_top_level_commas(body: str) -> list[str]:
 
 
 def _strip_sql_comments(sql: str) -> str:
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    sql = re.sub(r"--[^\n]*", "", sql)
-    return sql
+    """Strip SQL `--` and `/* ... */` comments only outside string/identifier literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    out.append(nxt)
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == '"':
+                if nxt == '"':
+                    out.append(nxt)
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+        elif ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+        elif ch == "-" and nxt == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def _scan_database(proj_dir: Path, files: list[Path], features: list[dict[str, Any]]) -> dict[str, Any]:
-    tables: dict[str, dict[str, Any]] = {}
+    tables: dict[tuple[str, str], dict[str, Any]] = {}
     relations: list[dict[str, Any]] = []
     rel_seen: set[tuple[str, str, str, str]] = set()
     migrations: list[str] = []
     engines: set[str] = set()
 
     def ensure_table(schema: str, name: str, source_file: str) -> dict[str, Any]:
-        key = name.lower()
+        key = (schema.lower(), name.lower())
         if key not in tables:
             tables[key] = {
                 "name": name,
@@ -518,10 +641,15 @@ def _scan_database(proj_dir: Path, files: list[Path], features: list[dict[str, A
 
         for im in _SQL_INDEX_RE.finditer(raw_sql):
             iname = im.group(1).strip('`"')
-            _, tname = _clean_ident(im.group(2))
-            key = tname.lower()
-            if key in tables and iname not in tables[key]["indexes"]:
-                tables[key]["indexes"].append(iname)
+            sc, tname = _clean_ident(im.group(2))
+            key = (sc.lower(), tname.lower())
+            target_tbl = tables.get(key)
+            if target_tbl is None and sc.lower() == "public":
+                matches_by_name = [t for (_, tn), t in tables.items() if tn == tname.lower()]
+                if len(matches_by_name) == 1:
+                    target_tbl = matches_by_name[0]
+            if target_tbl is not None and iname not in target_tbl["indexes"]:
+                target_tbl["indexes"].append(iname)
 
     # 2) Prisma schemas
     for pf in files:
@@ -601,13 +729,13 @@ _FASTAPI_ROUTE_RE = re.compile(
 
 def _derive_next_api_path(rel_path: str) -> str:
     # e.g. app/apps/web/src/app/api/chat/sessions/[id]/route.ts -> /api/chat/sessions/[id]
-    m = re.search(r"/app(/api(?:/.*)?)/route\.[jt]sx?$", "/" + rel_path)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"/app(/[^/].*)/route\.[jt]sx?$", "/" + rel_path)
-    if m2:
-        return m2.group(1)
-    return "/" + rel_path
+    norm = "/" + _strip_dot_slash(rel_path).lstrip("/")
+    idx = norm.rfind("/app/")
+    if idx != -1:
+        after = norm[idx + len("/app"):]
+        derived = re.sub(r"/route\.[jt]sx?$", "", after)
+        return derived or "/"
+    return norm
 
 
 def _inspect_route_signals(content: str) -> dict[str, Any]:
@@ -744,7 +872,14 @@ def _scan_architecture_and_env(proj_dir: Path, files: list[Path]) -> dict[str, A
                 pkg = json.loads(_read_text_safe(f))
             except Exception:
                 pkg = {}
-            deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+            if not isinstance(pkg, dict):
+                pkg = {}
+            raw_deps = pkg.get("dependencies")
+            raw_dev_deps = pkg.get("devDependencies")
+            deps = {
+                **(raw_deps if isinstance(raw_deps, dict) else {}),
+                **(raw_dev_deps if isinstance(raw_dev_deps, dict) else {}),
+            }
             pkg_name = str(pkg.get("name") or rel_dir or proj_dir.name)
             if "next" in deps:
                 add_surface("web", f"Next.js Web ({pkg_name})", rel_dir or ".")
@@ -887,14 +1022,24 @@ def _build_quality_readiness(
             "detail": f"{fstats.get('approved', 0)}/{total_f} features approved · 0 open notes",
         })
 
+    has_git = bool(changes.get("has_git"))
     dirty_cnt = changes.get("dirty_count", 0)
-    checks.append({
-        "id": "git_clean",
-        "label": "Working Tree sạch trước khi release",
-        "status": "pass" if dirty_cnt == 0 else ("warn" if dirty_cnt <= 5 else "fail"),
-        "provenance": "observed",
-        "detail": "Clean working tree" if dirty_cnt == 0 else f"{dirty_cnt} file chưa commit ({len(changes.get('impacted_features') or [])} features bị chạm)",
-    })
+    if not has_git:
+        checks.append({
+            "id": "git_clean",
+            "label": "Working Tree sạch trước khi release",
+            "status": "warn",
+            "provenance": "observed",
+            "detail": "Không phát hiện kho Git (.git) — skipped working tree check",
+        })
+    else:
+        checks.append({
+            "id": "git_clean",
+            "label": "Working Tree sạch trước khi release",
+            "status": "pass" if dirty_cnt == 0 else ("warn" if dirty_cnt <= 5 else "fail"),
+            "provenance": "observed",
+            "detail": "Clean working tree" if dirty_cnt == 0 else f"{dirty_cnt} file chưa commit ({len(changes.get('impacted_features') or [])} features bị chạm)",
+        })
 
     checks.append({
         "id": "tests",
@@ -914,13 +1059,23 @@ def _build_quality_readiness(
             "detail": f"{api_map.get('mapped', 0)}/{api_map.get('total', 0)} endpoints đã map ({unmapped_api} chưa gắn feature)",
         })
 
-    checks.append({
-        "id": "secrets",
-        "label": "Không lộ Secrets trong Git",
-        "status": "pass" if proj_meta.get("no_secrets_committed", True) else "fail",
-        "provenance": "verified",
-        "detail": "Passed secret scan" if proj_meta.get("no_secrets_committed", True) else "Phát hiện nghi vấn secret trong repo",
-    })
+    if "no_secrets_committed" not in proj_meta or proj_meta.get("no_secrets_committed") is None:
+        checks.append({
+            "id": "secrets",
+            "label": "Không lộ Secrets trong Git",
+            "status": "warn",
+            "provenance": "observed",
+            "detail": "Chưa có kết quả quét secret (skipped)",
+        })
+    else:
+        sec_ok = bool(proj_meta.get("no_secrets_committed"))
+        checks.append({
+            "id": "secrets",
+            "label": "Không lộ Secrets trong Git",
+            "status": "pass" if sec_ok else "fail",
+            "provenance": "verified",
+            "detail": "Passed secret scan" if sec_ok else "Phát hiện nghi vấn secret trong repo",
+        })
 
     if warnings > 0:
         checks.append({
@@ -951,6 +1106,18 @@ def _build_quality_readiness(
 
 # ── Public Entrypoint ────────────────────────────────────────────────────────
 
+def _overview_cache_key(project_name: str, proj_dir: Path, proj_meta: dict[str, Any], feat_payload: dict[str, Any]) -> str:
+    try:
+        blob = json.dumps(
+            {"name": project_name, "dir": str(proj_dir), "meta": proj_meta, "feat": feat_payload},
+            sort_keys=True,
+            default=str,
+        )
+    except Exception:
+        blob = f"{project_name}|{proj_dir}"
+    return f"{project_name}:{hashlib.sha1(blob.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+
+
 def scan_project_overview(
     project_name: str,
     proj_dir: Path,
@@ -959,15 +1126,22 @@ def scan_project_overview(
     force: bool = False,
 ) -> dict[str, Any]:
     now = time.time()
-    cached = _CACHE.get(project_name)
-    if not force and cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
-        return cached[1]
+    cache_key = _overview_cache_key(project_name, proj_dir, proj_meta, feat_payload)
+    if not force:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
+                _CACHE.move_to_end(cache_key)
+                return cached[1]
 
     t0 = time.time()
     features = feat_payload.get("features") or []
-    files = _walk_project_files(proj_dir)
-
-    changes = _scan_changes_and_impact(proj_dir, features)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_files = pool.submit(_walk_project_files, proj_dir)
+        f_changes = pool.submit(_scan_changes_and_impact, proj_dir, features)
+        files = f_files.result()
+        changes = f_changes.result()
     database = _scan_database(proj_dir, files, features)
     api_map = _scan_api_boundaries(proj_dir, files, features)
     architecture = _scan_architecture_and_env(proj_dir, files)
@@ -1017,5 +1191,9 @@ def scan_project_overview(
         "scan_ms": round((time.time() - t0) * 1000, 1),
     }
 
-    _CACHE[project_name] = (now, result)
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (now, result)
+        _CACHE.move_to_end(cache_key)
+        while len(_CACHE) > _CACHE_MAX_ENTRIES:
+            _CACHE.popitem(last=False)
     return result

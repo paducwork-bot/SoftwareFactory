@@ -93,9 +93,10 @@ def _sbpl_quote(path_str: str) -> str:
 
 def _path_rule(path_str: str) -> str:
     p = Path(path_str)
+    resolved = p.resolve(strict=False)
     if p.is_file():
-        return f"(literal {_sbpl_quote(str(p.resolve()))})"
-    return f"(subpath {_sbpl_quote(str(p.resolve() if p.exists() else p))})"
+        return f"(literal {_sbpl_quote(str(resolved))})"
+    return f"(subpath {_sbpl_quote(str(resolved))})"
 
 
 def build_sbpl_profile(
@@ -163,8 +164,9 @@ def build_sbpl_profile(
         for p in other_scope.get("read_dirs", []):
             if not p or p in own_paths:
                 continue
-            # Avoid denying parent of own path (e.g. ~/.gemini vs ~/.gemini/antigravity)
-            if any(op.startswith(p + "/") or p.startswith(op + "/") for op in own_paths):
+            # Avoid denying parent of own path (e.g. ~/.gemini vs ~/.gemini/antigravity),
+            # while still denying child directories belonging to other adapters!
+            if any(op.startswith(p + "/") for op in own_paths):
                 continue
             hard_deny_read.append(p)
 
@@ -239,6 +241,12 @@ def build_sbpl_profile(
         lines.append("")
         lines.append(";; 6. Enforce offline network policy (deny outbound)")
         lines.append("(deny network-outbound)")
+    elif network_policy == "adapter_only":
+        lines.append("")
+        lines.append(";; 6. Enforce adapter_only network policy (deny outbound localhost except Ollama for ollama_local)")
+        lines.append('(deny network-outbound (remote ip "localhost:*"))')
+        if adapter_id == "ollama_local":
+            lines.append('(allow network-outbound (remote tcp "localhost:11434"))')
     lines.append("")
     return "\n".join(lines)
 
@@ -434,9 +442,12 @@ class SandboxGate:
     def _save_boot_attestation(self, report: dict[str, Any]) -> None:
         if self._attestation_path is None or not report.get("ok"):
             return
+        boot_id = str(get_host_boot_id() or "").strip()
+        if not boot_id or boot_id == "unknown":
+            return
         try:
             payload = {
-                "host_boot_id": get_host_boot_id(),
+                "host_boot_id": boot_id,
                 "policy_version": SANDBOX_POLICY_VERSION,
                 "volume_root": str(self.volume_root.resolve()),
                 "verified_at": self.verified_at,
@@ -453,6 +464,9 @@ class SandboxGate:
         """Restore `verified=True` ONLY if a valid empirical attestation exists for THIS exact host boot."""
         if not self.enabled or not MacOSSeatbeltSandbox.is_available():
             return False
+        current_boot = str(get_host_boot_id() or "").strip()
+        if not current_boot or current_boot == "unknown":
+            return False
         if self._attestation_path is None or not self._attestation_path.is_file():
             return False
         try:
@@ -461,7 +475,7 @@ class SandboxGate:
             return False
         if not isinstance(data, dict):
             return False
-        if data.get("host_boot_id") != get_host_boot_id():
+        if str(data.get("host_boot_id") or "").strip() != current_boot:
             return False
         if data.get("policy_version") != SANDBOX_POLICY_VERSION:
             return False

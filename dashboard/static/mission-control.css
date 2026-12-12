@@ -1,0 +1,575 @@
+/* Phase 8: Long-Horizon Autonomous Mission Control (Mixed with Execution Control Plane) */
+
+.mc-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+/* ── Toolchain Badges (inside 4th KPI card & launcher) ── */
+.mc-tool-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mc-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+.mc-tool-pill.is-ok {
+  border-color: rgba(63, 185, 80, 0.45);
+  color: var(--green);
+  background: rgba(63, 185, 80, 0.08);
+}
+.mc-tool-pill.is-warn {
+  border-color: rgba(210, 153, 34, 0.45);
+  color: var(--yellow);
+  background: rgba(210, 153, 34, 0.08);
+}
+
+/* ── Mission Launcher Card ── */
+.mc-launcher {
+  border: 1px solid rgba(88, 166, 255, 0.35);
+  background: linear-gradient(180deg, rgba(88, 166, 255, 0.06) 0%, var(--bg2) 48%);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+.mc-launcher-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.mc-launcher-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mc-launcher-title h3 {
+  margin: 0;
+  font-size: 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mc-launcher-sub {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.mc-playbook-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+@media (max-width: 860px) {
+  .mc-playbook-strip {
+    grid-template-columns: 1fr;
+  }
+}
+.mc-playbook-card {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mc-playbook-card.is-selected {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.07);
+}
+.mc-playbook-card.is-planned {
+  opacity: 0.65;
+  cursor: default;
+  border-style: dashed;
+}
+.mc-playbook-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.mc-playbook-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.mc-playbook-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.mc-launch-form {
+  display: grid;
+  grid-template-columns: minmax(240px, 2.2fr) minmax(160px, 1.1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+@media (max-width: 960px) {
+  .mc-launch-form {
+    grid-template-columns: 1fr;
+  }
+}
+.mc-launch-form .input-dark {
+  height: 36px;
+  padding: 0 11px;
+  font-size: 13px;
+  width: 100%;
+  box-sizing: border-box;
+}
+.mc-launch-btn {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.mc-launch-opts {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mc-opt-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mc-opt-group select,
+.mc-opt-group input {
+  height: 26px;
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+
+/* ── Mission Switcher Strip ── */
+.mc-mission-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.mc-mission-tile {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg2);
+  padding: 11px 13px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mc-mission-tile:hover {
+  border-color: rgba(88, 166, 255, 0.55);
+}
+.mc-mission-tile.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.35);
+}
+.mc-mission-tile.is-blocked {
+  border-left: 3px solid var(--yellow);
+}
+.mc-tile-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.mc-tile-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-tile-url {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-progress-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg3);
+  overflow: hidden;
+}
+.mc-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--green));
+  transition: width 0.25s ease;
+}
+.mc-progress-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--text);
+  opacity: 0.7;
+}
+.mc-tile-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  gap: 6px;
+}
+
+/* ── Active Mission Detail Command Card ── */
+.mc-detail-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg2);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.mc-detail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mc-detail-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.mc-detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mc-detail-title-row h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.mc-detail-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mc-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ── Preflight / Resource Request Banner ── */
+.mc-preflight-box {
+  border: 1px solid rgba(210, 153, 34, 0.45);
+  border-left: 4px solid var(--yellow);
+  border-radius: 9px;
+  background: rgba(210, 153, 34, 0.07);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mc-preflight-box.is-clear {
+  border-color: rgba(63, 185, 80, 0.35);
+  border-left-color: var(--green);
+  background: rgba(63, 185, 80, 0.05);
+}
+.mc-req-row {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 10px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.mc-req-main {
+  flex: 1 1 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mc-req-instructions {
+  font-size: 11.5px;
+  color: var(--text);
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  white-space: pre-line;
+  margin-top: 4px;
+  line-height: 1.45;
+}
+.mc-req-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ── 8-Stage Phase Pipeline Stepper ── */
+.mc-stepper {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 1020px) {
+  .mc-stepper {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.mc-step {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  padding: 7px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mc-step.is-done {
+  border-color: rgba(63, 185, 80, 0.45);
+  color: var(--green);
+  background: rgba(63, 185, 80, 0.06);
+}
+.mc-step.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.1);
+  font-weight: 700;
+}
+.mc-step-idx {
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+/* ── Mission Sub-Tabs ── */
+.mc-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+.mc-tab {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mc-tab.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.12);
+}
+
+/* ── Parity Scorecard Grid ── */
+.mc-parity-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 1020px) {
+  .mc-parity-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.mc-parity-tile {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mc-parity-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.35px;
+}
+.mc-parity-val {
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Dynamic AI Org Chart Grid ── */
+.mc-org-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  gap: 10px;
+}
+.mc-agent-card {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mc-agent-card.is-working {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.25);
+}
+.mc-agent-card.dept-verification {
+  border-left: 3px solid var(--green);
+}
+.mc-agent-card.dept-executive {
+  border-left: 3px solid var(--yellow);
+}
+.mc-agent-card.dept-reverse_engineering {
+  border-left: 3px solid var(--cyan);
+}
+.mc-agent-card.dept-engineering {
+  border-left: 3px solid var(--accent);
+}
+.mc-agent-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px;
+}
+.mc-agent-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.mc-agent-charter {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.mc-agent-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+}
+
+/* ── Consensus Meter ── */
+.mc-quorum-bar {
+  position: relative;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--bg3);
+  overflow: visible;
+  margin: 8px 0 4px;
+}
+.mc-quorum-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.mc-quorum-line {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 2px;
+  background: var(--yellow);
+}
+.mc-quorum-tag {
+  position: absolute;
+  top: -20px;
+  transform: translateX(-50%);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--yellow);
+  white-space: nowrap;
+}
+
+/* ── Directive & Spawn Inline Forms ── */
+.mc-inline-form {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.mc-inline-form .input-dark {
+  flex: 1 1 220px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* ── Event Feed ── */
+.mc-event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+}
+.mc-event-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.mc-event-row.sev-error {
+  border-left: 3px solid var(--red);
+}
+.mc-event-row.sev-warn {
+  border-left: 3px solid var(--yellow);
+}
+.mc-event-row.sev-success {
+  border-left: 3px solid var(--green);
+}

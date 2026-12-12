@@ -4,11 +4,16 @@
 
 ## System Architecture
 
-```txt
-[Describe your system's high-level architecture here]
-
-Client → API → Database
+```mermaid
+flowchart LR
+    Client["Client / Surface"] --> API["API / Control Plane"]
+    API --> DB["Database / Storage"]
 ```
+
+> Use inline `mermaid` blocks for system topology here (and in `specs/active/*.md`
+> only for complex multi-stage pipelines, scoring models, or state machines).
+> Keep folder trees in plain `txt`, skip diagrams for simple CRUD flows, and
+> never place diagrams in always-read bootstrap files (`AGENTS.md`, `current-state.md`).
 
 ## Tech Stack
 

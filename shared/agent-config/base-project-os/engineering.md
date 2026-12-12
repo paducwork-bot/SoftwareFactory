@@ -35,6 +35,8 @@
 - Do not include secret values.
 - Mark missing details as `Unknown / Not currently defined`.
 - Prefer canonical Project OS files over duplicate local summaries.
+- Use inline `mermaid` diagrams in `architecture.md` for system topology, and in `specs/active/*.md` only for complex multi-stage pipelines, scoring models, or state machines.
+- Do not create standalone diagram folders, do not add diagrams for simple CRUD flows, and never place diagrams in always-read bootstrap files (`AGENTS.md`, `current-state.md`); update or delete diagrams whenever behavior drifts.
 
 ## Testing Rules
 

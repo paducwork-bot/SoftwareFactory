@@ -27,6 +27,14 @@ PHASE1_PILOT_BASELINE_TOKENS = 223_221  # Empirical Phase 1 measurement on chat.
 _SYMBOL_LINE_RE = re.compile(
     r"^\s*(?:export\s+)?(?:async\s+)?(?:def|class|function|interface|type|const\s+[A-Za-z0-9_]+\s*=\s*(?:async\s*)?\(|CREATE\s+TABLE)\b"
 )
+_SAFE_FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _strip_dot_slash(p: str) -> str:
+    s = p
+    while s.startswith("./"):
+        s = s[2:]
+    return s
 
 
 def estimate_tokens(text: str) -> int:
@@ -36,32 +44,58 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text.encode("utf-8")) + 3) // 4)
 
 
+_MAX_EXCERPT_READ_BYTES = 262_144  # 256 KiB hard I/O read ceiling per file for smart code excerpts
+_SHA256_CHUNK_BYTES = 65_536
+
+
 def _file_sha256_short(path: Path) -> str:
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_SHA256_CHUNK_BYTES)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()[:16]
     except OSError:
         return ""
 
 
-def _read_capped(path: Path, max_chars: int) -> tuple[str, bool]:
+def _read_text_bounded(path: Path, max_bytes: int) -> tuple[str, bool]:
+    """Read at most `max_bytes` from `path` so oversized/minified files never spike RAM."""
+    limit = max(1024, int(max_bytes))
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(limit + 1)
     except OSError:
         return "", False
+    hit_byte_cap = len(raw_bytes) > limit
+    if hit_byte_cap:
+        raw_bytes = raw_bytes[:limit]
+    return raw_bytes.decode("utf-8", errors="replace"), hit_byte_cap
+
+
+def _read_capped(path: Path, max_chars: int) -> tuple[str, bool]:
+    # Bound I/O read at 4 bytes/char (worst-case UTF-8) + redaction headroom
+    read_cap = max(4096, int(max_chars) * 4 + 1024)
+    raw, hit_byte_cap = _read_text_bounded(path, read_cap)
+    if not raw and not hit_byte_cap:
+        return "", False
     redacted = redact_secrets(raw)
-    if len(redacted) <= max_chars:
+    if not hit_byte_cap and len(redacted) <= max_chars:
         return redacted, False
     return redacted[:max_chars] + "\n... [truncated by ContextCompiler]", True
 
 
 def _extract_smart_code_excerpt(path: Path, max_chars: int) -> tuple[str, bool]:
-    """Extract symbol outline + core implementation body instead of only leading license/import headers."""
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    """Extract symbol outline + core implementation body with bounded file I/O."""
+    read_cap = min(_MAX_EXCERPT_READ_BYTES, max(32_768, int(max_chars) * 8))
+    raw, hit_byte_cap = _read_text_bounded(path, read_cap)
+    if not raw and not hit_byte_cap:
         return "", False
     redacted = redact_secrets(raw)
-    if len(redacted) <= max_chars:
+    if not hit_byte_cap and len(redacted) <= max_chars:
         return redacted, False
 
     lines = redacted.splitlines()
@@ -132,9 +166,11 @@ class ContextCompiler:
         *,
         compiler_version: str = COMPILER_VERSION,
         status_provider: Callable[[str], str] | None = None,
+        resource_brief_provider: Callable[[str], str] | None = None,
     ) -> None:
         self.compiler_version = compiler_version
         self.status_provider = status_provider
+        self.resource_brief_provider = resource_brief_provider
 
     def compile_context(
         self,
@@ -152,12 +188,13 @@ class ContextCompiler:
     ) -> dict[str, Any]:
         """Assemble a strictly budgeted context pack and return provenance & token stats."""
         pdir = Path(project_dir)
+        pdir_resolved = pdir.resolve()
         char_budget = max(1200, int(token_budget) * 4)
         sections: list[str] = []
         refs: list[dict[str, Any]] = []
         truncated_sections: list[str] = []
         used_chars = 0
-        excluded_set = {str(p).strip().lstrip("./") for p in (excluded_files or []) if str(p).strip()}
+        excluded_set = {_strip_dot_slash(str(p).strip()) for p in (excluded_files or []) if str(p).strip()}
 
         # Reserve guaranteed budget for Operator Instructions FIRST so earlier sections can never starve them!
         reserved_instr_chars = 0
@@ -187,18 +224,24 @@ class ContextCompiler:
 
         # 1) Feature Spec (highest priority when feature-scoped)
         spec: dict[str, Any] = {}
-        if feature_id:
-            spec_p = pdir / "project-os" / "verification" / "features" / f"{feature_id}.json"
+        safe_fid = (
+            feature_id
+            if (feature_id and ".." not in feature_id and "/" not in feature_id and "\\" not in feature_id and _SAFE_FEATURE_ID_RE.match(feature_id))
+            else None
+        )
+        if safe_fid:
+            spec_p = pdir / "project-os" / "verification" / "features" / f"{safe_fid}.json"
             if spec_p.is_file():
                 try:
+                    spec_p.resolve().relative_to(pdir_resolved)
                     spec = json.loads(spec_p.read_text(encoding="utf-8"))
                     refs.append({
                         "kind": "feature_spec",
-                        "path": f"project-os/verification/features/{feature_id}.json",
+                        "path": f"project-os/verification/features/{safe_fid}.json",
                         "sha256": _file_sha256_short(spec_p),
                     })
                     spec_lines = [
-                        f"- Feature: `{feature_id}` (owner={spec.get('owner', '')}, profile={execution_profile})",
+                        f"- Feature: `{safe_fid}` (owner={spec.get('owner', '')}, profile={execution_profile})",
                         f"- RepairPaths: {', '.join(spec.get('repairPaths') or [])}",
                         f"- Test: {spec.get('test') or '(none)'}",
                         "- Flow nodes:",
@@ -208,8 +251,8 @@ class ContextCompiler:
                     spec_lines.append("- Scenarios:")
                     for sc in (spec.get("scenarios") or [])[:8]:
                         spec_lines.append(f"  * `{sc.get('id')}` [{sc.get('lane')}]: {sc.get('expect', '')}")
-                    _append_section("feature_spec", f"Feature Spec ({feature_id})", "\n".join(spec_lines), max_share=0.25)
-                except (OSError, json.JSONDecodeError):
+                    _append_section("feature_spec", f"Feature Spec ({safe_fid})", "\n".join(spec_lines), max_share=0.25)
+                except (OSError, ValueError, json.JSONDecodeError):
                     pass
 
         # 2) Conversation Transfer Summary with Automatic Older-Turn Compaction (AC-14)
@@ -247,15 +290,27 @@ class ContextCompiler:
                 max_share=0.28,
             )
 
-        # 3) Feature Context Card
+        # 3) Feature Context Card (enforce containment inside pdir AND block symlinks to sensitive files)
         if spec.get("context"):
-            ctx_p = pdir / str(spec["context"])
-            if ctx_p.is_file() and not is_sensitive_path(str(spec["context"])):
-                txt, cut = _read_capped(ctx_p, min(4000, char_budget // 4))
-                refs.append({"kind": "context_card", "path": str(spec["context"]), "sha256": _file_sha256_short(ctx_p)})
-                _append_section("context_card", f"Feature Context Card (`{spec['context']}`)", txt, max_share=0.20)
-                if cut and "context_card" not in truncated_sections:
-                    truncated_sections.append("context_card")
+            raw_ctx = _strip_dot_slash(str(spec["context"]).strip())
+            ctx_p = pdir / raw_ctx
+            if raw_ctx and not is_sensitive_path(raw_ctx):
+                try:
+                    ctx_resolved = ctx_p.resolve()
+                    ctx_rel_resolved = ctx_resolved.relative_to(pdir_resolved).as_posix()
+                except (OSError, ValueError):
+                    ctx_resolved = None
+                    ctx_rel_resolved = ""
+                if (
+                    ctx_resolved is not None
+                    and ctx_resolved.is_file()
+                    and not is_sensitive_path(ctx_rel_resolved)
+                ):
+                    txt, cut = _read_capped(ctx_resolved, min(4000, char_budget // 4))
+                    refs.append({"kind": "context_card", "path": raw_ctx, "sha256": _file_sha256_short(ctx_resolved)})
+                    _append_section("context_card", f"Feature Context Card (`{raw_ctx}`)", txt, max_share=0.20)
+                    if cut and "context_card" not in truncated_sections:
+                        truncated_sections.append("context_card")
 
         # 4) Live Dashboard / Project Telemetry & Project OS Current State
         status_md = str(live_status_summary or "").strip()
@@ -297,10 +352,11 @@ class ContextCompiler:
                     _append_section(kind, title, txt, max_share=share)
 
         # 5) Open Human Review Notes (never miss operator feedback!)
-        if feature_id:
-            rev_p = pdir / "project-os" / "verification" / "reviews" / f"{feature_id}.review.json"
+        if safe_fid:
+            rev_p = pdir / "project-os" / "verification" / "reviews" / f"{safe_fid}.review.json"
             if rev_p.is_file():
                 try:
+                    rev_p.resolve().relative_to(pdir_resolved)
                     rev = json.loads(rev_p.read_text(encoding="utf-8"))
                     open_notes = [n for n in (rev.get("humanReview", {}).get("notes") or []) if n.get("status") == "open"]
                     if open_notes:
@@ -308,19 +364,19 @@ class ContextCompiler:
                             f"- [{n.get('severity')}] {n.get('targetType')}:{n.get('targetId')}: {n.get('text')}"
                             for n in open_notes[:10]
                         ]
-                        refs.append({"kind": "review_notes", "path": f"project-os/verification/reviews/{feature_id}.review.json", "sha256": _file_sha256_short(rev_p)})
+                        refs.append({"kind": "review_notes", "path": f"project-os/verification/reviews/{safe_fid}.review.json", "sha256": _file_sha256_short(rev_p)})
                         _append_section("open_notes", "Open Human Review Notes", "\n".join(note_lines), max_share=0.12)
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError, json.JSONDecodeError):
                     pass
 
         # 6) Key Flow Node & Pinned Source Excerpts (symbol-aware smart extraction, zero secrets)
         candidate_files: list[str] = []
         for pf in (pinned_files or []):
-            clean = str(pf).strip().lstrip("./")
+            clean = _strip_dot_slash(str(pf).strip())
             if clean and clean not in candidate_files:
                 candidate_files.append(clean)
         for node in (spec.get("flow") or []):
-            rel = str(node.get("path") or "").strip().lstrip("./")
+            rel = _strip_dot_slash(str(node.get("path") or "").strip())
             if rel and rel not in candidate_files:
                 candidate_files.append(rel)
 
@@ -330,10 +386,12 @@ class ContextCompiler:
             for rel in candidate_files:
                 if rel in seen_src or rel in excluded_set or is_sensitive_path(rel):
                     continue
-                fp = (pdir / rel).resolve()
                 try:
-                    fp.relative_to(pdir.resolve())
-                except ValueError:
+                    fp = (pdir / rel).resolve()
+                    rel_resolved = fp.relative_to(pdir_resolved).as_posix()
+                except (OSError, ValueError):
+                    continue
+                if is_sensitive_path(rel_resolved):
                     continue
                 if not fp.is_file():
                     continue
@@ -358,6 +416,26 @@ class ContextCompiler:
                 _append_section("active_tools", "Connected Factory Tools & MCP", tools_md, max_share=0.08)
         except Exception:
             pass
+
+        # 8) Verified SoftwareFactory Capability Champions, Proven Stack & Anti-List
+        if self.resource_brief_provider is not None:
+            try:
+                brief_md = str(self.resource_brief_provider(project_slug) or "").strip()
+                if brief_md:
+                    safe_brief = redact_secrets(brief_md)
+                    refs.append({
+                        "kind": "factory_tooling_brief",
+                        "path": "shared/resource-registry/registry.json",
+                        "sha256": hashlib.sha256(safe_brief.encode("utf-8")).hexdigest()[:16],
+                    })
+                    _append_section(
+                        "factory_tooling_brief",
+                        "Verified Factory Stack & Capability Champions",
+                        safe_brief,
+                        max_share=0.10,
+                    )
+            except Exception:
+                pass
 
         compiled_text = "\n\n".join(sections)
         est_tokens = estimate_tokens(compiled_text)

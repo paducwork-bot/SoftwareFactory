@@ -1,0 +1,122 @@
+{
+  "version": "2.0.0",
+  "policy": {
+    "track_a_direct_code": "Only repos directly upgrading a SoftwareFactory Capability Slot may be cloned into WD_BLACK sandbox, statically safety-audited, and executed head-to-head against the current slot champion. Winners replace losers; losers are deleted immediately.",
+    "track_b_idea_watchlist": "High-signal off-track repos (future product ideas, adjacent AI/SaaS/media experiments) are NEVER cloned or installed — only recorded concisely in knowledge-base/tech-radar/github-watchlist.md with a future_trigger.",
+    "include_user_starred": true,
+    "user_starred_limit": 30,
+    "anti_entropy_cap": {
+      "max_primaries_per_slot": 1,
+      "max_fallbacks_per_slot": 1,
+      "max_watchlist_entries": 50,
+      "loser_cooldown_days": 60
+    }
+  },
+  "profiles": [
+    {
+      "id": "web-reverse-engineering-v2",
+      "track": "direct_code",
+      "slot_key": "web-reverse-engineering",
+      "queries": [
+        "topic:reverse-engineering web cdp har stars:>150 pushed:>{pushed_after:120}",
+        "\"website clone\" OR \"reverse engineer\" playwright cdp stars:>120 pushed:>{pushed_after:120}",
+        "cdp har capture OR web reconstruct created:>{created_after:180} stars:40..2500"
+      ],
+      "min_stars": 80,
+      "max_candidates": 15
+    },
+    {
+      "id": "visual-parity-diff-v2",
+      "track": "direct_code",
+      "slot_key": "visual-parity-diff",
+      "queries": [
+        "topic:visual-regression OR \"screenshot diff\" playwright stars:>150 pushed:>{pushed_after:120}",
+        "dom snapshot visual diff ui parity stars:>100 pushed:>{pushed_after:120}",
+        "\"visual regression\" OR \"visual diff\" created:>{created_after:180} stars:40..2500"
+      ],
+      "min_stars": 80,
+      "max_candidates": 15
+    },
+    {
+      "id": "code-pruning-analysis-v2",
+      "track": "direct_code",
+      "slot_key": "code-pruning-analysis",
+      "queries": [
+        "\"dead code\" OR \"unused exports\" typescript OR python analyzer stars:>200 pushed:>{pushed_after:120}",
+        "bundle analyzer OR code deduplication cli stars:>200 pushed:>{pushed_after:120}",
+        "\"dead code\" OR \"unused dependencies\" created:>{created_after:180} stars:50..3000"
+      ],
+      "min_stars": 100,
+      "max_candidates": 15
+    },
+    {
+      "id": "web-perf-benchmark-v2",
+      "track": "direct_code",
+      "slot_key": "web-perf-benchmark",
+      "queries": [
+        "lighthouse OR \"core web vitals\" cli benchmark performance stars:>200 pushed:>{pushed_after:120}",
+        "http load benchmark cli rust OR go OR typescript stars:>400 pushed:>{pushed_after:120}",
+        "\"web vitals\" OR \"http benchmark\" created:>{created_after:180} stars:50..3000"
+      ],
+      "min_stars": 150,
+      "max_candidates": 15
+    },
+    {
+      "id": "browser-automation-v2",
+      "track": "direct_code",
+      "slot_key": "browser-automation",
+      "queries": [
+        "topic:browser-automation cdp OR playwright agent stars:>250 pushed:>{pushed_after:90}",
+        "\"browser automation\" OR \"headless chrome\" mcp OR cdp created:>{created_after:180} stars:60..4000"
+      ],
+      "min_stars": 150,
+      "max_candidates": 15
+    },
+    {
+      "id": "agent-skills-orchestration-v2",
+      "track": "direct_code",
+      "slot_key": "agent-skills-orchestration",
+      "queries": [
+        "topic:agent-skills OR \"coding agent\" mcp skills stars:>150 pushed:>{pushed_after:90}",
+        "context compression OR ast code indexing llm agent stars:>120 pushed:>{pushed_after:90}",
+        "\"SKILL.md\" OR topic:claude-code OR topic:mcp-server created:>{created_after:180} stars:50..4000"
+      ],
+      "min_stars": 80,
+      "max_candidates": 15
+    },
+    {
+      "id": "testing-verification-harness-v2",
+      "track": "direct_code",
+      "slot_key": "testing-verification-harness",
+      "queries": [
+        "\"test runner\" OR \"e2e testing\" OR \"contract testing\" cli stars:>250 pushed:>{pushed_after:120}",
+        "\"mutation testing\" OR \"snapshot testing\" created:>{created_after:180} stars:50..3000"
+      ],
+      "min_stars": 100,
+      "max_candidates": 15
+    },
+    {
+      "id": "architecture-blueprints-v2",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "queries": [
+        "\"control plane\" OR \"agent orchestration\" local-first stars:>400 pushed:>{pushed_after:90}",
+        "topic:local-first OR topic:workflow-engine developer-tools stars:>500 created:>{created_after:365}"
+      ],
+      "min_stars": 300,
+      "max_candidates": 12
+    },
+    {
+      "id": "idea-watchlist-radar-v2",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "queries": [
+        "stars:>1200 pushed:>{pushed_after:45} topic:ai-agents",
+        "stars:>1200 pushed:>{pushed_after:45} topic:saas OR topic:developer-tools",
+        "created:>{created_after:90} stars:>500 topic:ai-agents OR topic:developer-tools"
+      ],
+      "min_stars": 500,
+      "max_candidates": 15
+    }
+  ]
+}

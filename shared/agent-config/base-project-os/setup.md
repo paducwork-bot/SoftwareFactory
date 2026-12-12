@@ -22,8 +22,9 @@ cd "$SF_ROOT/projects/<category>/<project-name>"
 # 3. Set up environment
 # cp .env.example .env
 
-# 4. Link shared chrome profile (if needed)
-# sf chrome use <profile-name>
+# 4. Chrome profile (if needed — NEVER store inside project repo)
+#    Use shared profile (port 9220):  sf chrome open shared
+#    Or create dedicated profile:     sf chrome create <project-name> --project projects/<cat>/<project-name>
 
 # 5. Start development server
 # npm run dev / python main.py
@@ -38,10 +39,13 @@ cd "$SF_ROOT/projects/<category>/<project-name>"
 ## Shared Resources
 
 ```bash
-# Link chrome profile
-sf chrome use automation
+# Use centralized shared Chrome profile (port 9220) or create a dedicated one
+sf chrome list
+sf chrome path shared
+# If this project needs isolated sessions/cron/extensions:
+# sf chrome create <project-name> --project projects/<category>/<project-name>
 
-# Check available shared libs
+# Check available shared libs (incl. shared/libs/chrome-manager/chrome_session.py)
 ls ../../shared/libs/
 
 # Check available skills
