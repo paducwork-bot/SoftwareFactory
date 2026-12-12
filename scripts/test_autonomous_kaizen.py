@@ -2291,6 +2291,133 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertIsNone(st["auto_deploy"]["pending"])
         self.assertIsNotNone(st["auto_deploy"]["last_deploy"])
 
+    def test_22_coordinated_deploy_barrier_and_backlog_first_drain(self) -> None:
+        """Verify Factory-Wide Coordinated Deploy Barrier pauses Missions+Kaizen until all turns finish, and Backlog-First clears Deferred/Rejected before Brand-New."""
+        from control_plane.mission_engine import MissionEngine
+
+        # 1) Factory-Wide Deploy Barrier coordinates BOTH Kaizen Director AND MissionEngine
+        missions = MissionEngine(
+            self.db,
+            self.guard,
+            self.director.governor,
+            sf_root=SF_ROOT,
+            deploy_coordinator=self.director.deploy_coord,
+        )
+        self.director.missions = missions
+        self.director.set_director_config(enabled=True)
+
+        deployed: list[dict] = []
+        self.director._deploy_fn = lambda p: (deployed.append(dict(p)) or {"ok": True})
+        self.director._queue_factory_auto_deploy(merged_sha="cafebabe9999", cycle_id="kcyc_coord_1", title="Coordinated upgrade")
+        self.assertTrue(self.director.deploy_coord.is_draining())
+
+        # Simulate active Mission turn -> MissionEngine refuses NEW turns, and Director waits for Mission to finish!
+        with missions._lock:
+            missions._live_turns["mis_running_1"] = {"mission_id": "mis_running_1"}
+        m_tick = missions.scheduler_tick(async_dispatch=False)
+        self.assertFalse(m_tick.get("dispatched"))
+        self.assertEqual(m_tick.get("reason"), "draining_for_coordinated_deploy")
+
+        d_tick = self.director.tick_once(force_resource=True, spawn_parallel=True)
+        self.assertEqual(d_tick["results"][0]["reason"], "draining_for_coordinated_deploy")
+        self.assertTrue(any("mission_engine" in w for w in (d_tick["results"][0].get("waiting_on") or [])))
+        self.assertEqual(deployed, [], "MUST NOT deploy while MissionEngine has an active in-flight turn!")
+
+        # Mission turn finishes & signals idle -> coordinated deploy fires automatically!
+        with missions._lock:
+            missions._live_turns.pop("mis_running_1", None)
+        missions.deploy_coord.notify_party_idle("mission_engine")
+        self.assertEqual(len(deployed), 1)
+        self.assertEqual(deployed[0]["sha"], "cafebabe9999")
+        self.assertFalse(self.director.deploy_coord.is_draining())
+
+        # 2) Strict Backlog-First Policy on `factory`: Tier 0 (Deferred) -> Tier 1 (Discarded) BEFORE Tier 2 (Brand-New even with higher ROI!)
+        now = "2026-12-12T15:00:00.000000Z"
+        seeded = self.director._upsert_opportunities(
+            "factory",
+            [
+                {
+                    "fingerprint": "bf_new_high_roi",
+                    "axis": "energy",
+                    "playbook_key": "energy-architecture-hardener",
+                    "category": "factory_reliability_fix",
+                    "title": "Brand-new high-ROI task (must WAIT until backlog cleared)",
+                    "target_paths": ["dashboard/control_plane/kpi.py"],
+                    "expected_gain_pct": 40.0,
+                    "estimated_tokens": 10000,
+                    "roi_score": 9.9,
+                },
+                {
+                    "fingerprint": "bf_rejected_mid_roi",
+                    "axis": "energy",
+                    "playbook_key": "energy-architecture-hardener",
+                    "category": "factory_reliability_fix",
+                    "title": "Previously discarded task (Tier 1)",
+                    "target_paths": ["dashboard/control_plane/db.py"],
+                    "expected_gain_pct": 15.0,
+                    "estimated_tokens": 15000,
+                    "roi_score": 2.0,
+                },
+                {
+                    "fingerprint": "bf_deferred_low_roi",
+                    "axis": "time",
+                    "playbook_key": "turbo-speed-optimizer",
+                    "category": "factory_reliability_fix",
+                    "title": "Previously deferred/interrupted task (Tier 0)",
+                    "target_paths": ["dashboard/control_plane/routines.py"],
+                    "expected_gain_pct": 10.0,
+                    "estimated_tokens": 15000,
+                    "roi_score": 1.0,
+                },
+            ],
+        )
+        by_fp = {o["fingerprint"]: o for o in seeded}
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles (id, project_slug, opportunity_id, axis, playbook_key, merge_policy, status, summary, immutable_guard_json, started_at, created_at)
+                VALUES ('kcyc_prev_def', 'factory', ?, 'time', 'turbo-speed-optimizer', 'auto_merge_main', 'deferred', 'Interrupted by server restart', '{}', ?, ?)
+                """,
+                (by_fp["bf_deferred_low_roi"]["id"], now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles (id, project_slug, opportunity_id, axis, playbook_key, merge_policy, status, summary, immutable_guard_json, started_at, created_at)
+                VALUES ('kcyc_prev_disc', 'factory', ?, 'energy', 'energy-architecture-hardener', 'auto_merge_main', 'discarded', 'Immutable violation', '{"violations":[{"path":"scripts/test_x.py"}]}', ?, ?)
+                """,
+                (by_fp["bf_rejected_mid_roi"]["id"], now, now),
+            )
+            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_def', attempt_count = 1 WHERE id = ?", (by_fp["bf_deferred_low_roi"]["id"],))
+            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id = 'kcyc_prev_disc', attempt_count = 1, status = 'cooldown', cooldown_until = '2099-01-01T00:00:00Z' WHERE id = ?", (by_fp["bf_rejected_mid_roi"]["id"],))
+
+        # Claim #1 MUST pick Tier 0 (deferred) over ROI-9.9 brand-new!
+        c1, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c1")
+        self.assertIsNotNone(c1)
+        assert c1 is not None
+        self.assertEqual(c1["fingerprint"], "bf_deferred_low_roi")
+
+        # Claim #2: Tier 1 (discarded) is still in cooldown, NO other Tier 0/1 open -> auto-wakes Tier 1 instead of touching brand-new ROI-9.9!
+        # Also verify postmortem helper extracts prior immutable violation cleanly!
+        c2, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c2")
+        self.assertIsNotNone(c2)
+        assert c2 is not None
+        self.assertEqual(c2["fingerprint"], "bf_rejected_mid_roi")
+        pm = self.director._get_last_cycle_postmortem({"last_cycle_id": "kcyc_prev_disc"})
+        self.assertIn("scripts/test_x.py", pm)
+
+        # Claim #3 while Tier 0 & Tier 1 are still running -> MUST NOT jump ahead to brand-new Tier 2!
+        c3, reason3 = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c3")
+        self.assertIsNone(c3)
+        self.assertEqual(reason3, "no_eligible_opportunity")
+
+        # Once Tier 0 & Tier 1 finish (`merged`), Tier 2 (brand-new) is now eligible!
+        self.director._set_opportunity_state(by_fp["bf_deferred_low_roi"]["id"], status="merged", cycle_id="kcyc_c1")
+        self.director._set_opportunity_state(by_fp["bf_rejected_mid_roi"]["id"], status="merged", cycle_id="kcyc_c2")
+        c4, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c4")
+        self.assertIsNotNone(c4)
+        assert c4 is not None
+        self.assertEqual(c4["fingerprint"], "bf_new_high_roi")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ from .chat_service import ChatService
 from .context_compiler import ContextCompiler
 from .contracts import CompositeCursor, DiskHeadroomMode, ExecutionProfile, utc_now_iso
 from .db import ControlPlaneDB
+from .deploy_coordinator import DeployCoordinator
 from .github_scout import GitHubScoutEngine
 from .governance_store import GovernanceStore
 from .host_cleanup import HostCleanupEngine
@@ -124,12 +125,16 @@ class ControlPlaneRuntime:
             fix_runner=self.fix_runner,
             active_runs_provider=lambda: len(self.run_manager._list_non_terminal_active_runs()),
         )
+        self.deploy_coord = DeployCoordinator(
+            barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
+        )
         self.missions = MissionEngine(
             self.db,
             self.guard,
             self.governor,
             sf_root=sf_root,
             notifier=self.notifier,
+            deploy_coordinator=self.deploy_coord,
         )
         self.scout = GitHubScoutEngine(
             self.db,
@@ -147,6 +152,7 @@ class ControlPlaneRuntime:
             scout_engine=self.scout,
             sf_root=sf_root,
             notifier=self.notifier,
+            deploy_coordinator=self.deploy_coord,
         )
 
     def _on_run_finished(self, run_id: str) -> None:
@@ -267,6 +273,7 @@ class ControlPlaneRuntime:
             self.harness.seed_unverified_catalog()
             self.scout.ensure_default_slots()
             self.sandbox_gate.load_boot_attestation()
+            self.deploy_coord.clear_on_boot()
             rec = self.reconcile_on_startup() if reconcile else {}
             self._initialized = True
             return {"ok": True, "reconciliation": rec}

@@ -581,7 +581,22 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 detail = cp.missions.pause_mission(mission_id, reason=str(body.get("reason") or "").strip())
                 handler._json_response({"ok": True, **detail})
             elif len(parts) == 2 and action == "resume":
-                detail = cp.missions.resume_mission(mission_id, auto_step=bool(body.get("auto_step", True)))
+                max_iter_arg = (
+                    srv._parse_int_param(body.get("max_iterations"), 120, min_val=1, max_val=1000, name="max_iterations")
+                    if body.get("max_iterations") is not None and str(body.get("max_iterations")).strip() != ""
+                    else None
+                )
+                extra_iter_arg = (
+                    srv._parse_int_param(body.get("extra_iterations"), 40, min_val=1, max_val=500, name="extra_iterations")
+                    if body.get("extra_iterations") is not None and str(body.get("extra_iterations")).strip() != ""
+                    else None
+                )
+                detail = cp.missions.resume_mission(
+                    mission_id,
+                    auto_step=bool(body.get("auto_step", True)),
+                    max_iterations=max_iter_arg,
+                    extra_iterations=extra_iter_arg,
+                )
                 handler._json_response({"ok": True, **detail})
             elif len(parts) == 2 and action == "cancel":
                 detail = cp.missions.cancel_mission(mission_id)

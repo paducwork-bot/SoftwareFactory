@@ -67,7 +67,7 @@ from .mission_playbooks import (
     strip_zero_defect_clauses,
     validate_target_url,
 )
-from .resource_governor import ResourceGovernor
+from .resource_governor import ConcurrencyLimitError, ResourceGovernor
 from .routines import TelegramExceptionNotifier
 from .storage_guard import StorageGuard
 
@@ -152,6 +152,22 @@ _AUTH_ERROR_TOKENS = (
 _AUTH_STATUS_RE = re.compile(r"(?:http|status|error|code|failed|error_code)[^\n]{0,20}\b(?:401|403)\b", re.I)
 _TIMEOUT_ERROR_TOKENS = ("timed out", "timeout", "deadline", "wall-clock")
 _PERM_ERROR_TOKENS = ("no output produced", "auto-denied", "permission that headless")
+_RESOURCE_BUSY_TOKENS = (
+    "đã đạt giới hạn chạy đồng thời",
+    "hệ thống đang chịu tải cao",
+    "ram vật lý còn",
+    "concurrency limit",
+    "slots nền đang bận",
+    "tạm dừng mở thêm tác vụ mới",
+)
+_LLM_MISSION_PHASES = (
+    "org_bootstrap",
+    "architecture_spec",
+    "build_loop",
+    "verify_compare",
+    "consensus_gate",
+)
+DEFAULT_RESUME_EXTEND_ITERATIONS = 40
 _MODEL_UNSUPPORTED_TOKENS = (
     "model is not supported",
     "unsupported model",
@@ -191,6 +207,8 @@ def _classify_gateway_failure(error_text: str, stderr_text: str = "") -> str:
     """Classify a CLI/HTTP gateway failure to pick the right cooldown & fallback policy."""
     err_low = (error_text or "").lower()
     combined = f"{error_text or ''}\n{stderr_text or ''}".lower()
+    if any(t in combined for t in _RESOURCE_BUSY_TOKENS):
+        return "resource_busy"
     if any(t in combined for t in _QUOTA_ERROR_TOKENS) or _QUOTA_STATUS_RE.search(combined):
         return "quota_exhausted"
     # Unsupported/deprecated model ID (e.g. cx/* proxy profile on ChatGPT Codex) is model-specific, never gateway-wide auth failure
@@ -1409,12 +1427,14 @@ class MissionEngine:
         http_probe: Callable[[str], dict[str, Any]] | None = None,
         blackbox_login_runner: Callable[..., dict[str, Any]] | None = None,
         run_external_tools: bool = True,
+        deploy_coordinator: Any = None,
     ) -> None:
         self.db = db
         self.guard = storage_guard
         self.governor = governor
         self.sf_root = Path(sf_root or SF_ROOT_DEFAULT).resolve()
         self.notifier = notifier or TelegramExceptionNotifier()
+        self.deploy_coord = deploy_coordinator
         self._gateway_executor = gateway_executor
         self._http_probe = http_probe
         self._blackbox_login_runner = blackbox_login_runner
@@ -2712,11 +2732,19 @@ class MissionEngine:
         assert out is not None
         return out
 
-    def resume_mission(self, mission_id: str, *, auto_step: bool = True) -> dict[str, Any]:
+    def resume_mission(
+        self,
+        mission_id: str,
+        *,
+        auto_step: bool = True,
+        max_iterations: int | None = None,
+        extra_iterations: int | None = None,
+    ) -> dict[str, Any]:
         detail = self.get_mission_detail(mission_id)
         if not detail:
             raise ValueError(f"Mission not found: {mission_id}")
-        st = detail["mission"]["status"]
+        m = detail["mission"]
+        st = m["status"]
         if st in TERMINAL_MISSION_STATUSES:
             raise ValueError(f"Cannot resume terminal mission ({st})")
         # Check if blocking resource requests still pending
@@ -2727,17 +2755,51 @@ class MissionEngine:
         if blocking:
             self._update_mission(mission_id, status="awaiting_resources")
             raise ValueError("Mission still has pending blocking resource requests")
-        self._update_mission(
-            mission_id,
-            status="running",
-            paused_at=None,
-            no_progress_streak=0,
-            next_eligible_at=None,
-        )
+
+        with self.db.connection() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(iteration_number), 0) AS mx FROM mission_iterations WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+        max_db_iter = int(max_row["mx"] or 0) if max_row else 0
+        cur_iter = max(int(m.get("iteration_count") or 0), max_db_iter)
+        cur_max = max(1, int(m.get("max_iterations") or 120))
+        new_max = cur_max
+
+        if max_iterations is not None:
+            requested_max = max(1, min(1000, int(max_iterations)))
+            new_max = max(cur_max, requested_max)
+        elif extra_iterations is not None and int(extra_iterations) > 0:
+            new_max = min(1000, max(cur_max, cur_iter) + int(extra_iterations))
+        elif cur_iter >= cur_max:
+            if cur_max >= 1000:
+                raise ValueError("Mission already reached absolute max_iterations ceiling (1000)")
+            new_max = min(1000, cur_iter + DEFAULT_RESUME_EXTEND_ITERATIONS)
+
+        update_kwargs: dict[str, Any] = {
+            "status": "running",
+            "paused_at": None,
+            "no_progress_streak": 0,
+            "next_eligible_at": None,
+        }
+        if new_max != cur_max:
+            update_kwargs["max_iterations"] = new_max
+            if "max_iterations" in str(m.get("last_error") or "").lower():
+                update_kwargs["last_error"] = ""
+        self._update_mission(mission_id, **update_kwargs)
         self.normalize_legacy_codex_agents(mission_id=mission_id)
         with self._lock:
             self._mission_backoff_until.pop(mission_id, None)
-        self._log_event(mission_id, "note", "Tiếp tục vận hành vòng lặp tự trị.", severity="info")
+        if new_max > cur_max:
+            self._log_event(
+                mission_id,
+                "note",
+                f"Tiếp tục vận hành vòng lặp tự trị (tự động nới trần vòng lặp: {cur_max} → {new_max} vòng).",
+                severity="info",
+                payload={"previous_max_iterations": cur_max, "max_iterations": new_max, "current_iteration": cur_iter},
+            )
+        else:
+            self._log_event(mission_id, "note", "Tiếp tục vận hành vòng lặp tự trị.", severity="info")
         if auto_step:
             self.trigger_async_cycle(mission_id)
         out = self.get_mission_detail(mission_id)
@@ -3426,6 +3488,24 @@ class MissionEngine:
 
                 # Failure or empty reply -> classify & decide whether to fail over immediately
                 fkind = _classify_gateway_failure(err_text, stderr_text)
+                if fkind == "resource_busy":
+                    last_result = {
+                        "ok": False,
+                        "reply": "",
+                        "parsed": None,
+                        "error": err_text or "ResourceGovernor slot busy",
+                        "failure_kind": "resource_busy",
+                        "resource_busy": True,
+                        "wall_cap_salvaged_edits": False,
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 30,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+                    break
                 if fkind == "quota_exhausted":
                     saw_quota = True
                 if not ok or not reply:
@@ -3437,6 +3517,7 @@ class MissionEngine:
                     "parsed": _extract_json_object(reply),
                     "error": err_text or ("Empty reply from CLI" if not reply else ""),
                     "failure_kind": fkind,
+                    "resource_busy": False,
                     "wall_cap_salvaged_edits": False,
                     "quota_exhausted_all": False,
                     "next_retry_in_seconds": 0,
@@ -3533,9 +3614,45 @@ class MissionEngine:
                         pass
                     continue
                 break
+            except ConcurrencyLimitError as exc:
+                err_s = str(exc)[:300]
+                # Local host RAM/slot contention is NOT a gateway/model fault: do not cool down or fail over across models.
+                last_result = {
+                    "ok": False,
+                    "reply": "",
+                    "parsed": None,
+                    "error": err_s,
+                    "failure_kind": "resource_busy",
+                    "resource_busy": True,
+                    "quota_exhausted_all": False,
+                    "next_retry_in_seconds": 30,
+                    "tokens": total_toks,
+                    "cost_usd": total_cost,
+                    "gateway": gw,
+                    "model": model_id,
+                    "turn_id": tid,
+                }
+                break
             except Exception as exc:
                 err_s = str(exc)[:300]
                 fkind = _classify_gateway_failure(err_s)
+                if fkind == "resource_busy":
+                    last_result = {
+                        "ok": False,
+                        "reply": "",
+                        "parsed": None,
+                        "error": err_s,
+                        "failure_kind": "resource_busy",
+                        "resource_busy": True,
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 30,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+                    break
                 if fkind == "quota_exhausted":
                     saw_quota = True
                 self._record_gateway_outcome(gw, model_id, ok=False, failure_kind=fkind)
@@ -3545,6 +3662,7 @@ class MissionEngine:
                     "parsed": None,
                     "error": err_s,
                     "failure_kind": fkind,
+                    "resource_busy": False,
                     "quota_exhausted_all": False,
                     "next_retry_in_seconds": 0,
                     "tokens": total_toks,
@@ -3560,22 +3678,23 @@ class MissionEngine:
                 self._clear_live_turn(tid)
 
         # Check if all configured models across all gateways are now cooled down
-        rem_candidates, next_retry = self._build_gateway_fallback_chain(
-            preferred_gw,
-            preferred_model,
-            role_key=role_key,
-            department=str(agent.get("department") or ""),
-            avoid_model=avoid_model,
-        )
-        if not rem_candidates and (saw_quota or next_retry > 0):
-            last_result["quota_exhausted_all"] = True
-            last_result["next_retry_in_seconds"] = max(60, int(next_retry or 300))
+        if not last_result.get("resource_busy"):
+            rem_candidates, next_retry = self._build_gateway_fallback_chain(
+                preferred_gw,
+                preferred_model,
+                role_key=role_key,
+                department=str(agent.get("department") or ""),
+                avoid_model=avoid_model,
+            )
+            if not rem_candidates and (saw_quota or next_retry > 0):
+                last_result["quota_exhausted_all"] = True
+                last_result["next_retry_in_seconds"] = max(60, int(next_retry or 300))
 
         salvaged = bool(last_result.get("wall_cap_salvaged_edits"))
         self._set_agent_status(
             agent["id"],
-            "idle" if (last_result.get("quota_exhausted_all") or salvaged) else "failed",
-            "" if salvaged else str(last_result.get("error") or "turn failed")[:160],
+            "idle" if (last_result.get("quota_exhausted_all") or last_result.get("resource_busy") or salvaged) else "failed",
+            "" if (salvaged or last_result.get("resource_busy")) else str(last_result.get("error") or "turn failed")[:160],
             inc_completed=1 if salvaged else 0,
             last_run_id=str(last_result.get("turn_id") or ""),
         )
@@ -3694,8 +3813,11 @@ class MissionEngine:
 
         try:
             # Resource Governor protection (Mac mini M4 24GB RAM)
+            phase = m["current_phase"]
+            status = m["status"]
+            needs_cli_slot = phase in _LLM_MISSION_PHASES or status == "consensus_review"
             if not force_resource:
-                gov = self.governor.evaluate(active_agent_runs=len(self._live_turns), persist=False)
+                free_slots, gov = self.governor.available_slots("cli_adapter", persist=False)
                 if gov.get("ram_pressure_level") == "critical":
                     self._log_event(
                         mission_id,
@@ -3704,14 +3826,30 @@ class MissionEngine:
                         severity="warn",
                     )
                     return {"ok": True, "deferred": True, "reason": "ram_pressure_critical", "governor": gov}
+                if needs_cli_slot and free_slots <= 0:
+                    reasons_hint = "; ".join(str(r) for r in (gov.get("reasons") or []))
+                    level_lbl = str(gov.get("ram_pressure_level") or "warn")
+                    err_hint = (
+                        f"ResourceGovernor tạm hoãn do hết slot chạy nền (mức {level_lbl}"
+                        + (f"; {reasons_hint}" if reasons_hint else "")
+                        + ")"
+                    )
+                    res_def = self._defer_for_resource_busy(
+                        mission_id=mission_id,
+                        mission=m,
+                        agent_role="system",
+                        err_msg=err_hint,
+                        retry_in_seconds=30,
+                        phase_to_keep="consensus_gate" if (phase == "consensus_gate" or status == "consensus_review") else phase,
+                    )
+                    res_def["governor"] = gov
+                    return res_def
 
             cancel_ev = threading.Event()
             with self._lock:
                 self._cancel_events[mission_id] = cancel_ev
 
             try:
-                phase = m["current_phase"]
-                status = m["status"]
                 if phase == "preflight":
                     pf = self._run_preflight_phase(mission_id)
                     return {"ok": True, "phase": "preflight", "preflight": pf, "detail": self.get_mission_detail(mission_id)}
@@ -4180,6 +4318,15 @@ class MissionEngine:
             max_wall_seconds=150,
             cancel_event=cancel_ev,
         )
+        if ceo_res.get("resource_busy"):
+            return self._defer_for_resource_busy(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg=str(ceo_res.get("error") or "ResourceGovernor slot busy"),
+                retry_in_seconds=int(ceo_res.get("next_retry_in_seconds") or 30),
+                phase_to_keep="org_bootstrap",
+            )
         if ceo_res.get("quota_exhausted_all"):
             return self._defer_for_quota_backoff(
                 mission_id=mission_id,
@@ -4335,6 +4482,15 @@ class MissionEngine:
             max_wall_seconds=360,
             cancel_event=cancel_ev,
         )
+        if res.get("resource_busy"):
+            return self._defer_for_resource_busy(
+                mission_id=mission_id,
+                mission=m,
+                agent_role=lead["role_key"],
+                err_msg=str(res.get("error") or "ResourceGovernor slot busy"),
+                retry_in_seconds=int(res.get("next_retry_in_seconds") or 30),
+                phase_to_keep="architecture_spec",
+            )
         if res.get("quota_exhausted_all"):
             return self._defer_for_quota_backoff(
                 mission_id=mission_id,
@@ -4418,6 +4574,15 @@ class MissionEngine:
             cancel_event=cancel_ev,
         )
 
+        if votes_res.get("resource_busy"):
+            return self._defer_for_resource_busy(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg=str(votes_res.get("error") or "ResourceGovernor slot busy during spec consensus council"),
+                retry_in_seconds=int(votes_res.get("next_retry_in_seconds") or 30),
+                phase_to_keep="architecture_spec",
+            )
         if votes_res.get("quota_exhausted_all"):
             return self._defer_for_quota_backoff(
                 mission_id=mission_id,
@@ -4507,6 +4672,87 @@ class MissionEngine:
             details=f"Tất cả model dự phòng đều đang cooldown ({err_msg[:200]}). Hệ thống tự động thử lại sau ~{wait_sec}s.",
         )
         return {"ok": True, "deferred": True, "reason": "quota_exhausted_all", "retry_in_seconds": wait_sec}
+
+    def _defer_for_resource_busy(
+        self,
+        *,
+        mission_id: str,
+        mission: dict[str, Any],
+        agent_role: str,
+        err_msg: str,
+        retry_in_seconds: int = 45,
+        iteration_id: str = "",
+        iteration_number: int = 0,
+        phase_to_keep: str = "",
+        rollback_iteration: bool = False,
+        prev_iteration_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Gracefully defer when ResourceGovernor rejects admission (busy slot / RAM pressure) without burning iterations."""
+        wait_sec = min(120, max(15, int(retry_in_seconds or 45)))
+        next_eligible_iso = _add_seconds_iso(wait_sec)
+        with self._lock:
+            self._mission_backoff_until[mission_id] = time.monotonic() + wait_sec
+
+        rolled_back = False
+        restored_iter_count: int | None = None
+        if rollback_iteration and iteration_id:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                vcnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM mission_consensus_votes WHERE iteration_id = ?",
+                    (iteration_id,),
+                ).fetchone()
+                if not vcnt or int(vcnt["c"] or 0) == 0:
+                    conn.execute("DELETE FROM mission_iterations WHERE id = ?", (iteration_id,))
+                    rolled_back = True
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(iteration_number), 0) AS mx FROM mission_iterations WHERE mission_id = ?",
+                        (mission_id,),
+                    ).fetchone()
+                    max_rem = int(max_row["mx"] or 0) if max_row else 0
+                    if prev_iteration_count is not None:
+                        restored_iter_count = max(max_rem, max(0, int(prev_iteration_count)))
+                    else:
+                        restored_iter_count = max_rem
+                else:
+                    conn.execute(
+                        "UPDATE mission_iterations SET status = 'blocked', work_summary = ?, completed_at = ? WHERE id = ?",
+                        (f"Resource backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id),
+                    )
+        elif iteration_id and phase_to_keep != "consensus_gate":
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE mission_iterations SET status = 'blocked', work_summary = ?, completed_at = ? WHERE id = ?",
+                    (f"Resource backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id),
+                )
+
+        update_fields: dict[str, Any] = {
+            "status": "consensus_review" if phase_to_keep == "consensus_gate" else "running",
+            "last_error": err_msg[:300],
+            "next_eligible_at": next_eligible_iso,
+        }
+        if phase_to_keep:
+            update_fields["current_phase"] = phase_to_keep
+        if rolled_back and restored_iter_count is not None:
+            update_fields["iteration_count"] = restored_iter_count
+        self._update_mission(mission_id, **update_fields)
+        self._log_event(
+            mission_id,
+            "resource_backoff",
+            (
+                f"Slot/RAM đang bận ({err_msg[:180]}) — tự động tạm nghỉ {wait_sec}s rồi thử lại "
+                f"(không tính vòng lặp, không tăng no_progress_streak)."
+            ),
+            severity="warn",
+            agent_role=agent_role,
+            iteration_number=0 if rolled_back else iteration_number,
+        )
+        return {
+            "ok": True,
+            "deferred": True,
+            "reason": "resource_slot_busy",
+            "retry_in_seconds": wait_sec,
+            "iteration_rolled_back": rolled_back,
+        }
 
     def _select_tiered_critic(
         self,
@@ -4625,7 +4871,8 @@ class MissionEngine:
                 (mission_id,),
             ).fetchone()
         max_db_iter = int(max_row["mx"] or 0) if max_row else 0
-        next_iter = max(int(m.get("iteration_count") or 0), max_db_iter) + 1
+        prev_iter_count = max(int(m.get("iteration_count") or 0), max_db_iter)
+        next_iter = prev_iter_count + 1
         if next_iter > int(m.get("max_iterations") or 120):
             self._update_mission(
                 mission_id,
@@ -4779,6 +5026,19 @@ class MissionEngine:
         salvaged_build = bool(build_res.get("wall_cap_salvaged_edits"))
         if not salvaged_build and (not build_res.get("ok") or not (build_res.get("reply") or "").strip()):
             err_msg = str(build_res.get("error") or "Builder returned empty output without changes")[:300]
+            if build_res.get("resource_busy"):
+                return self._defer_for_resource_busy(
+                    mission_id=mission_id,
+                    mission=m,
+                    agent_role=builder["role_key"],
+                    err_msg=err_msg,
+                    retry_in_seconds=int(build_res.get("next_retry_in_seconds") or 45),
+                    iteration_id=iter_id,
+                    iteration_number=next_iter,
+                    phase_to_keep="build_loop",
+                    rollback_iteration=True,
+                    prev_iteration_count=prev_iter_count,
+                )
             if build_res.get("quota_exhausted_all"):
                 return self._defer_for_quota_backoff(
                     mission_id=mission_id,
@@ -5024,6 +5284,19 @@ class MissionEngine:
                 cancel_event=cancel_ev,
                 avoid_model=str(build_res.get("model") or ""),
             )
+            if ver_res.get("resource_busy"):
+                return self._defer_for_resource_busy(
+                    mission_id=mission_id,
+                    mission=m,
+                    agent_role=critic["role_key"],
+                    err_msg=str(ver_res.get("error") or "ResourceGovernor slot busy during Critic verification"),
+                    retry_in_seconds=int(ver_res.get("next_retry_in_seconds") or 45),
+                    iteration_id=iter_id,
+                    iteration_number=next_iter,
+                    phase_to_keep="build_loop",
+                    rollback_iteration=True,
+                    prev_iteration_count=prev_iter_count,
+                )
             if ver_res.get("quota_exhausted_all"):
                 return self._defer_for_quota_backoff(
                     mission_id=mission_id,
@@ -5441,6 +5714,18 @@ class MissionEngine:
             cancel_event=cancel_ev,
             resume_existing=True,
         )
+        if council.get("resource_busy"):
+            return self._defer_for_resource_busy(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg=str(council.get("error") or "ResourceGovernor slot busy during consensus council"),
+                retry_in_seconds=int(council.get("next_retry_in_seconds") or 45),
+                iteration_id=iter_id,
+                iteration_number=next_iter,
+                phase_to_keep="consensus_gate",
+                rollback_iteration=False,
+            )
         if council.get("quota_exhausted_all"):
             return self._defer_for_quota_backoff(
                 mission_id=mission_id,
@@ -5563,6 +5848,18 @@ class MissionEngine:
             cancel_event=cancel_ev,
             resume_existing=True,
         )
+        if council.get("resource_busy"):
+            return self._defer_for_resource_busy(
+                mission_id=mission_id,
+                mission=m,
+                agent_role="ceo",
+                err_msg=str(council.get("error") or "ResourceGovernor slot busy during resumed consensus council"),
+                retry_in_seconds=int(council.get("next_retry_in_seconds") or 45),
+                iteration_id=iter_id,
+                iteration_number=iter_num,
+                phase_to_keep="consensus_gate",
+                rollback_iteration=False,
+            )
         if council.get("quota_exhausted_all"):
             return self._defer_for_quota_backoff(
                 mission_id=mission_id,
@@ -6140,6 +6437,8 @@ class MissionEngine:
             actual_gw = str(voter.get("model_gateway") or "")
             actual_model = ""
             quota_exhausted = False
+            resource_busy = False
+            resource_err = ""
             next_retry_sec = 0
             # Hard policy enforcement: Clean-Room Auditor MUST reject if target-origin API call detected
             if role_key == "cleanroom_security_auditor" and not clean_ok:
@@ -6175,6 +6474,8 @@ class MissionEngine:
                 actual_gw = str(vres.get("gateway") or actual_gw)
                 actual_model = str(vres.get("model") or "")
                 quota_exhausted = bool(vres.get("quota_exhausted_all"))
+                resource_busy = bool(vres.get("resource_busy"))
+                resource_err = str(vres.get("error") or "")
                 next_retry_sec = int(vres.get("next_retry_in_seconds") or 0)
                 vp = vres.get("parsed") or {}
                 raw_vote = str(vp.get("vote") or "").strip().lower()
@@ -6203,17 +6504,34 @@ class MissionEngine:
                 "findings": findings,
                 "created_at": now,
                 "_quota_exhausted_all": quota_exhausted,
+                "_resource_busy": resource_busy,
+                "_resource_error": resource_err,
                 "_next_retry_in_seconds": next_retry_sec,
             }
 
-        # Evidence-only zero-tool votes are lightweight text calls -> run up to 3 concurrently (~20s total!)
+        # Evidence-only zero-tool votes are lightweight text calls -> run up to 3 concurrently,
+        # capped by currently available ResourceGovernor background slots so voters never collide on warn pressure.
         if pending_voters:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                for rec in pool.map(_cast_vote, pending_voters):
+            vote_workers = 3
+            if self._gateway_executor is None:
+                try:
+                    free_cli, _ = self.governor.available_slots("cli_adapter", persist=False)
+                    vote_workers = max(1, min(3, int(free_cli)))
+                except Exception:
+                    vote_workers = 1
+            if vote_workers <= 1 or len(pending_voters) <= 1:
+                for voter in pending_voters:
+                    rec = _cast_vote(voter)
                     if rec is not None:
                         new_votes.append(rec)
+            else:
+                with ThreadPoolExecutor(max_workers=vote_workers) as pool:
+                    for rec in pool.map(_cast_vote, pending_voters):
+                        if rec is not None:
+                            new_votes.append(rec)
 
         quota_votes = [v for v in new_votes if v.get("_quota_exhausted_all")]
+        busy_votes = [v for v in new_votes if v.get("_resource_busy")]
         if new_votes and len(quota_votes) == len(new_votes) and not existing_votes:
             retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
             return {
@@ -6223,7 +6541,10 @@ class MissionEngine:
                 "next_retry_in_seconds": retry_s,
             }
 
-        non_quota_new_votes = [v for v in new_votes if not v.get("_quota_exhausted_all")]
+        non_quota_new_votes = [
+            v for v in new_votes
+            if not v.get("_quota_exhausted_all") and not v.get("_resource_busy")
+        ]
         if non_quota_new_votes:
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 for rec in non_quota_new_votes:
@@ -6252,6 +6573,20 @@ class MissionEngine:
                             rec["created_at"],
                         ),
                     )
+
+        if busy_votes and pending_voters and len(non_quota_new_votes) < len(pending_voters):
+            retry_s = min((int(v.get("_next_retry_in_seconds") or 30) for v in busy_votes), default=30)
+            err_sample = next((str(v.get("_resource_error") or "") for v in busy_votes if v.get("_resource_error")), "")
+            return {
+                "votes": existing_votes + non_quota_new_votes,
+                "tally": evaluate_consensus_votes(
+                    existing_votes + non_quota_new_votes,
+                    threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
+                ),
+                "resource_busy": True,
+                "error": err_sample or "ResourceGovernor slot busy during consensus council",
+                "next_retry_in_seconds": retry_s,
+            }
 
         if quota_votes and pending_voters and len(non_quota_new_votes) < len(pending_voters):
             retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
@@ -6435,6 +6770,11 @@ class MissionEngine:
                 finally:
                     with self._lock:
                         self._active_workers.pop(mission_id, None)
+                    if self.deploy_coord is not None:
+                        try:
+                            self.deploy_coord.notify_party_idle("mission_engine")
+                        except Exception:
+                            pass
 
             t = threading.Thread(target=_runner, daemon=True, name=f"MissionWorker-{mission_id[-8:]}")
             self._active_workers[mission_id] = t
@@ -6490,6 +6830,15 @@ class MissionEngine:
         if busy:
             return {"ok": True, "dispatched": False, "reason": "worker_busy", "expired_ids": expired_ids}
 
+        # Coordinated Deploy Barrier: stop starting NEW mission turns when a factory-wide deploy is draining
+        if now_iso is None and self.deploy_coord is not None and self.deploy_coord.is_draining():
+            return {
+                "ok": True,
+                "dispatched": False,
+                "reason": "draining_for_coordinated_deploy",
+                "expired_ids": expired_ids,
+            }
+
         # 2) Fair round-robin eligible mission query (NO `updated_at DESC LIMIT 10` starvation!)
         with self.db.connection() as conn:
             candidates = [
@@ -6514,8 +6863,9 @@ class MissionEngine:
             return {"ok": True, "dispatched": False, "reason": "no_eligible_missions", "expired_ids": expired_ids}
 
         # 3) Resource Governor check before acquiring heavy slot
+        cli_slots_free: int | None = None
         if not force_resource:
-            gov = self.governor.evaluate(active_agent_runs=len(self._live_turns), persist=False)
+            cli_slots_free, gov = self.governor.available_slots("cli_adapter", persist=False)
             if gov.get("ram_pressure_level") == "critical":
                 return {
                     "ok": True,
@@ -6525,6 +6875,7 @@ class MissionEngine:
                 }
 
         now_m = time.monotonic()
+        skipped_for_slot_busy = False
         for cand in candidates:
             if self._sched_stop.is_set():
                 break
@@ -6535,6 +6886,14 @@ class MissionEngine:
                     mem_backoff = self._mission_backoff_until.get(mid, 0.0)
                 if now_m < mem_backoff:
                     continue
+
+            needs_cli_slot = (
+                str(cand.get("current_phase") or "") in _LLM_MISSION_PHASES
+                or str(cand.get("status") or "") == "consensus_review"
+            )
+            if not force_resource and needs_cli_slot and cli_slots_free is not None and cli_slots_free <= 0:
+                skipped_for_slot_busy = True
+                continue
 
             lease_keys = self._mission_lease_keys(cand)
             holder_id = new_id("lease_sched")
@@ -6626,7 +6985,7 @@ class MissionEngine:
         return {
             "ok": True,
             "dispatched": False,
-            "reason": "no_lease_available",
+            "reason": "resource_slot_busy" if skipped_for_slot_busy else "no_lease_available",
             "expired_ids": expired_ids,
         }
 

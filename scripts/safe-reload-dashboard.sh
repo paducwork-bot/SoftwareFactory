@@ -37,6 +37,7 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/control_plane/retention.py" \
   "$SF_ROOT/dashboard/control_plane/routines.py" \
   "$SF_ROOT/dashboard/control_plane/autonomous_director.py" \
+  "$SF_ROOT/dashboard/control_plane/deploy_coordinator.py" \
   "$SF_ROOT/dashboard/control_plane/factory_self_optimizer.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_benchmark.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_pareto.py" \
@@ -52,8 +53,60 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 OLD_PIDS=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" || true)
+BARRIER_FILE="/Volumes/WD_BLACK/System/Temp/sf-deploy-barrier.json"
+WROTE_BARRIER=0
+
+cleanup_barrier_on_abort() {
+  if [[ "$WROTE_BARRIER" -eq 1 && -f "$BARRIER_FILE" ]]; then
+    python3 - "$BARRIER_FILE" <<'PY' >/dev/null 2>&1 || true
+import json, sys, os
+from datetime import datetime, timezone
+p = sys.argv[1]
+try:
+    cur = json.loads(open(p).read())
+    if cur.get("requested_by") == "safe_reload_cli":
+        cur["status"] = "idle"
+        cur["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        tmp = p + ".tmp"
+        open(tmp, "w").write(json.dumps(cur, indent=2))
+        os.replace(tmp, p)
+except Exception:
+    pass
+PY
+  fi
+}
 
 if [[ -n "$OLD_PIDS" && "$FORCE" -eq 0 ]]; then
+  # Broadcast Factory-wide deploy drain barrier so Kaizen, Missions, Chat & Scout finish current turns & stop starting new ones!
+  if [[ ! -f "$BARRIER_FILE" ]] || ! grep -q '"status": *"draining"\|"status": *"deploying"' "$BARRIER_FILE" 2>/dev/null; then
+    python3 - "$BARRIER_FILE" "$SF_ROOT" <<'PY' >/dev/null 2>&1 || true
+import json, sys, os, subprocess
+from datetime import datetime, timezone
+p, root = sys.argv[1], sys.argv[2]
+sha = ""
+try:
+    sha = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True, timeout=5).strip()
+except Exception:
+    pass
+now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+os.makedirs(os.path.dirname(p), exist_ok=True)
+payload = {
+    "status": "draining",
+    "target_sha": sha,
+    "requested_by": "safe_reload_cli",
+    "reason": "Coordinated graceful deploy via safe-reload-dashboard.sh",
+    "parties_notified": ["kaizen_director", "mission_engine", "github_scout", "chat_jobs"],
+    "requested_at": now,
+    "updated_at": now,
+}
+tmp = p + ".tmp"
+open(tmp, "w").write(json.dumps(payload, indent=2))
+os.replace(tmp, p)
+PY
+    WROTE_BARRIER=1
+    trap cleanup_barrier_on_abort EXIT INT TERM
+    echo "🚦 Đã báo tín hiệu hẹn Deploy tới toàn bộ các bên (Kaizen / Missions / Chat / Scout) — đợi hoàn thành các lượt đang chạy..."
+  fi
   START_TS=$(date +%s)
   while true; do
     BUSY=""
@@ -74,11 +127,13 @@ if [[ -n "$OLD_PIDS" && "$FORCE" -eq 0 ]]; then
       echo "$BUSY" >&2
       exit 2
     fi
-    if (( ELAPSED % 5 == 0 )); then
-      echo "⏳ Waiting for active Mission/Agent turn to complete before reload (${ELAPSED}s/${MAX_WAIT}s)..."
+    if (( ELAPSED % 10 == 0 )); then
+      echo "⏳ Đang chờ các vòng đang chạy chốt xong trước khi cùng Deploy (${ELAPSED}s/${MAX_WAIT}s)..."
     fi
     sleep 1
   done
+  WROTE_BARRIER=0
+  trap - EXIT INT TERM
 fi
 
 LAUNCHD_LABEL="com.softwarefactory.dashboard"

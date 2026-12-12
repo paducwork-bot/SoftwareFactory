@@ -206,6 +206,11 @@ def evaluate_pareto_ratchet(
         "time": abs(float(tol.get("max_time_regression_pct", 5.0))),
         "energy": abs(float(tol.get("max_energy_regression_pct", 5.0))),
     }
+    # In `reliability_upgrade` mode, adding defensive checks/hardening naturally adds modest LOC/context
+    # without deleting existing code — keep strict 0-test-failure & immutable guards while allowing up to 12% LOC/context headroom.
+    if mode == "reliability_upgrade":
+        tol_map["space"] = max(tol_map["space"], 12.0)
+        tol_map["energy"] = max(tol_map["energy"], 12.0)
     regressions: list[str] = []
     for other_axis in ("space", "time", "energy"):
         if mode == "metric_3d" and other_axis == axis:

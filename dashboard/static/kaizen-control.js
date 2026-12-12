@@ -242,7 +242,7 @@ function fmtTickReason(reason) {
   if (r === 'parallel_slots_full' || r === 'running_at_capacity') return 'đang chạy đủ luồng song song';
   if (r === 'running_active_cycles') return 'đang chạy các vòng hiện tại';
   if (r === 'target_paths_overlap_running') return 'chờ luồng khác nhả file trùng';
-  if (r === 'draining_for_auto_deploy') return 'đang chờ chốt luồng để Auto-Deploy bản mới';
+  if (r === 'draining_for_auto_deploy' || r === 'draining_for_coordinated_deploy') return 'đang hẹn các bên chốt lượt để cùng Deploy';
   if (r.startsWith('parallel_dispatched')) return r.replace('parallel_dispatched', 'đã kích hoạt song song');
   return r;
 }
@@ -357,7 +357,10 @@ function renderKaizenPanel() {
   const missionGoal = String(dir.mission_goal || 'Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session chat/planning, human feedback, lỗi thực tế và luồng làm lại website theo link để chuẩn hóa mọi luồng build app web, check lỗi và tự tối ưu.');
   const sigCounts = kzState.statusData.signal_counts || (dir.last_signal_digest && dir.last_signal_digest.summary_counts) || {};
   const autoDeploy = kzState.statusData.auto_deploy || {};
-  const pendingDeploy = autoDeploy.pending || null;
+  const deployCoord = kzState.statusData.deploy_coordination || {};
+  const pendingDeploy = deployCoord.active ? deployCoord : (autoDeploy.pending || null);
+  const deployWaiting = Array.isArray(deployCoord.waiting_on) ? deployCoord.waiting_on : [];
+  const backlogStatus = kzState.statusData.backlog_status || {};
   const policyLabel = prof.merge_policy === 'auto_branch'
     ? '⎇ AUTO-BRANCH + GitHub Push (Duyệt người khi Merge main)'
     : prof.merge_policy === 'auto_merge_main'
@@ -372,7 +375,8 @@ function renderKaizenPanel() {
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
           ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
           ${prof.merge_policy === 'auto_merge_main' ? kzPill('🚀 Auto-Merge + Deploy', 'is-ok') : ''}
-          ${pendingDeploy ? kzPill(`⏳ Auto-Deploy ${String(pendingDeploy.sha || '').slice(0, 7)}`, 'is-cyan') : ''}
+          ${backlogStatus.backlog_drain_mode ? kzPill(`🧹 Dọn backlog cũ: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.rejected_count || 0} drop`, 'is-warn') : ''}
+          ${pendingDeploy ? kzPill(`🚦 Hẹn Deploy ${String(pendingDeploy.target_sha || pendingDeploy.sha || '').slice(0, 7)}${deployWaiting.length ? ` (chờ ${deployWaiting.join(', ')})` : ''}`, 'is-cyan') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
           ${pendingApprovals.length ? kzPill(`${pendingApprovals.length} chờ merge`, 'is-warn') : ''}
         </div>

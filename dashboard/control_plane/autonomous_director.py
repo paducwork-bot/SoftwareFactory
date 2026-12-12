@@ -32,6 +32,7 @@ from .approval_service import _get_repo_merge_lock
 from .context_compiler import ContextCompiler
 from .contracts import ConcurrencyLimitError, DiskHeadroomMode, new_id, utc_now_iso
 from .db import ControlPlaneDB, ExecutionLeaseHeartbeat
+from .deploy_coordinator import DeployCoordinator
 from .factory_self_optimizer import (
     DEFAULT_FACTORY_MISSION_GOAL,
     VALID_FOCUS_MODES,
@@ -367,13 +368,15 @@ def _live_repo_dirty_paths(git_root: Path) -> list[str]:
         rel = entry["path"]
         if xy == "??" and _is_benign_build_path(rel):
             continue
-        # Ignore transient runtime sqlite/logs & auto-generated Kaizen ledgers so self-distillation never blocks auto-merge
+        # Ignore transient runtime sqlite/logs & auto-generated Kaizen/Radar ledgers so auto-updates never block auto-merge
         if (
             rel.startswith(("data/", ".mission-artifacts/"))
             or rel.endswith(".tsbuildinfo")
             or rel in (
                 "knowledge-base/lessons-learned/kaizen-auto-log.md",
                 "knowledge-base/lessons-learned/factory-self-audit-log.md",
+                "knowledge-base/tech-radar/multi-source-digest.md",
+                "knowledge-base/tech-radar/github-watchlist.md",
             )
         ):
             continue
@@ -529,6 +532,7 @@ class FactoryMetaDirector:
         sf_root: Path = SF_ROOT,
         notifier: TelegramExceptionNotifier | None = None,
         min_free_ram_mb: int | None = None,
+        deploy_coordinator: DeployCoordinator | None = None,
     ) -> None:
         self.db = db
         self.guard = storage_guard
@@ -539,6 +543,9 @@ class FactoryMetaDirector:
         self.sf_root = Path(sf_root)
         self.notifier = notifier or TelegramExceptionNotifier()
         self.compiler = ContextCompiler()
+        self.deploy_coord = deploy_coordinator or DeployCoordinator(
+            barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
+        )
         self.min_free_ram_mb = max(
             1024,
             int(min_free_ram_mb if min_free_ram_mb is not None else DEFAULT_MIN_FREE_RAM_MB),
@@ -559,6 +566,7 @@ class FactoryMetaDirector:
         self._sched_wake = threading.Event()
         self._sched_thread: threading.Thread | None = None
         self._last_manual_dispatch: dict[str, Any] | None = None
+        self.deploy_coord.register_idle_callback(lambda _party: self._maybe_trigger_factory_auto_deploy())
 
     # ── Live Active Runs Visibility (Control Plane `/api/runs/active`) ────────
 
@@ -1894,6 +1902,8 @@ class FactoryMetaDirector:
         signal_digest = state.get("last_signal_digest") or {}
         codex_quota = self._get_codex_quota_snapshot()
         critic_failover = self._get_critic_failover_status(use_live_quota_probe=True)
+        deploy_coord_status = self.deploy_coord.get_status(active_counts=self._collect_active_deploy_parties())
+        backlog_status = self._get_backlog_status("factory")
         return {
             "ok": True,
             "director": state,
@@ -1906,10 +1916,12 @@ class FactoryMetaDirector:
             "gateway_routing": routing,
             "codex_quota": codex_quota,
             "critic_failover": critic_failover,
+            "deploy_coordination": deploy_coord_status,
+            "backlog_status": backlog_status,
             "auto_deploy": {
                 "enabled": True,
-                "pending": pending_deploy,
-                "last_deploy": last_deploy,
+                "pending": pending_deploy or (deploy_coord_status if deploy_coord_status.get("active") else None),
+                "last_deploy": last_deploy or deploy_coord_status.get("last_deployed"),
             },
             "profiles": profiles,
             "open_opportunities_count": open_opps,
@@ -1966,7 +1978,15 @@ class FactoryMetaDirector:
                     """
                     SELECT * FROM kaizen_opportunities
                      WHERE project_slug = ?
-                     ORDER BY CASE WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 0 ELSE 1 END ASC,
+                     ORDER BY CASE
+                                WHEN EXISTS (
+                                    SELECT 1 FROM kaizen_cycles lc
+                                     WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                       AND lc.status IN ('deferred', 'exported')
+                                ) THEN 0
+                                WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
+                                ELSE 2
+                              END ASC,
                               roi_score DESC, updated_at DESC
                      LIMIT 30
                     """,
@@ -2106,6 +2126,97 @@ class FactoryMetaDirector:
             pass
         return sorted(locked)
 
+    def _get_backlog_status(self, project_slug: str = "factory") -> dict[str, Any]:
+        """Summarize unresolved Deferred/Interrupted (Tier 0), Rejected/Failed (Tier 1), and Brand-New (Tier 2) backlog."""
+        out = {
+            "deferred_count": 0,
+            "rejected_count": 0,
+            "new_count": 0,
+            "unresolved_backlog_count": 0,
+            "backlog_drain_mode": False,
+        }
+        try:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT o.status, o.last_cycle_id,
+                           (SELECT c.status FROM kaizen_cycles c WHERE c.id = o.last_cycle_id) AS last_cyc_status
+                      FROM kaizen_opportunities o
+                     WHERE o.project_slug = ?
+                       AND o.status IN ('open', 'running', 'cooldown')
+                       AND o.attempt_count < ?
+                    """,
+                    (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                ).fetchall()
+            for r in rows:
+                lcid = str(r["last_cycle_id"] or "").strip()
+                lcst = str(r["last_cyc_status"] or "").strip().lower()
+                if not lcid:
+                    out["new_count"] += 1
+                elif lcst in ("deferred", "exported", "running"):
+                    out["deferred_count"] += 1
+                else:
+                    out["rejected_count"] += 1
+            out["unresolved_backlog_count"] = out["deferred_count"] + out["rejected_count"]
+            out["backlog_drain_mode"] = out["unresolved_backlog_count"] > 0
+        except Exception:
+            pass
+        return out
+
+    def _get_last_cycle_postmortem(self, opportunity: dict[str, Any]) -> str:
+        """Build a concise postmortem from an opportunity's prior rejected/failed cycle so retries never repeat the same mistake."""
+        prev_cid = str(opportunity.get("last_cycle_id") or "").strip()
+        if not prev_cid:
+            return ""
+        try:
+            with self.db.connection() as conn:
+                row = conn.execute(
+                    """
+                    SELECT status, summary, immutable_guard_json, pareto_verdict_json, council_verdict_json
+                      FROM kaizen_cycles
+                     WHERE id = ?
+                    """,
+                    (prev_cid,),
+                ).fetchone()
+            if not row or str(row["status"] or "") not in ("discarded", "failed", "rolled_back"):
+                return ""
+            lines: list[str] = []
+            summ = str(row["summary"] or "").strip()
+            if summ:
+                lines.append(f"- Prior outcome ({row['status']}): {summ[:300]}")
+            ig = _safe_json_loads(row["immutable_guard_json"], {})
+            viol_paths = [
+                str(v.get("path") or "")
+                for v in (ig.get("violations") or [])
+                if isinstance(v, dict) and v.get("path")
+            ]
+            if viol_paths:
+                lines.append(
+                    f"- HARD PROHIBITION from prior attempt: NEVER modify/create {json.dumps(viol_paths[:6])} (caused immutable harness rejection)."
+                )
+            pv = _safe_json_loads(row["pareto_verdict_json"], {})
+            if pv and pv.get("accepted") is False and pv.get("reasons"):
+                lines.append(f"- Prior Pareto failure: {'; '.join(str(x) for x in (pv.get('reasons') or [])[:3])[:260]}")
+            cv = _safe_json_loads(row["council_verdict_json"], {})
+            req_fixes: list[str] = []
+            for vt in (cv.get("votes") or []):
+                if isinstance(vt, dict) and vt.get("external_cli_reviewed") and vt.get("vote") != "approve":
+                    for fx in (vt.get("required_fixes") or [])[:4]:
+                        fxs = str(fx or "").strip()
+                        if fxs and fxs not in req_fixes:
+                            req_fixes.append(fxs[:220])
+            if req_fixes:
+                lines.append(f"- Prior Critic required fixes: {json.dumps(req_fixes[:4], ensure_ascii=False)}")
+            if not lines:
+                return ""
+            return (
+                "\n=== PRIOR ATTEMPT POSTMORTEM (FIX THE ROOT CAUSE — DO NOT REPEAT THIS MISTAKE) ===\n"
+                + "\n".join(lines)
+                + "\n"
+            )
+        except Exception:
+            return ""
+
     def _claim_next_opportunity(
         self,
         project_slug: str,
@@ -2131,7 +2242,16 @@ class FactoryMetaDirector:
                         live_sibling_paths.add(p)
 
         with self.db.transaction() as conn:
-            # Re-open expired cooldown opportunities
+            # 0) Auto-retire exhausted opportunities (`attempt_count >= max`) so dead items never rot in backlog
+            conn.execute(
+                """
+                UPDATE kaizen_opportunities
+                   SET status = 'superseded', cooldown_until = NULL, updated_at = ?
+                 WHERE project_slug = ? AND status IN ('open', 'cooldown') AND attempt_count >= ?
+                """,
+                (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+            )
+            # 1) Re-open expired cooldown opportunities
             conn.execute(
                 """
                 UPDATE kaizen_opportunities
@@ -2141,6 +2261,53 @@ class FactoryMetaDirector:
                 """,
                 (now, project_slug, now),
             )
+            # 2) Strict Backlog-First Policy on `factory`: ALWAYS finish Deferred/Interrupted (Tier 0)
+            #    and Rejected/Discarded/Failed (Tier 1) items BEFORE starting ANY brand-new Tier 2 item!
+            unresolved_backlog = 0
+            if project_slug == "factory" and not opportunity_id:
+                unresolved_backlog = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM kaizen_opportunities
+                         WHERE project_slug = ?
+                           AND status IN ('open', 'running', 'cooldown')
+                           AND attempt_count < ?
+                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                        """,
+                        (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                    ).fetchone()[0]
+                )
+                if unresolved_backlog > 0:
+                    open_backlog = int(
+                        conn.execute(
+                            """
+                            SELECT COUNT(*) FROM kaizen_opportunities
+                             WHERE project_slug = ?
+                               AND status = 'open'
+                               AND attempt_count < ?
+                               AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                            """,
+                            (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                        ).fetchone()[0]
+                    )
+                    if open_backlog == 0:
+                        # Wake fixable cooled-down deferred/rejected backlog items immediately so we drain them instead of idling!
+                        conn.execute(
+                            """
+                            UPDATE kaizen_opportunities
+                               SET status = 'open', cooldown_until = NULL, updated_at = ?
+                             WHERE project_slug = ?
+                               AND status = 'cooldown'
+                               AND attempt_count < ?
+                               AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM kaizen_cycles lc
+                                    WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                      AND lc.status = 'exported'
+                               )
+                            """,
+                            (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                        )
             running_rows = conn.execute(
                 "SELECT id, target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
                 (project_slug,),
@@ -2184,6 +2351,8 @@ class FactoryMetaDirector:
 
             clauses = ["project_slug = ?", "status = 'open'", "attempt_count < ?"]
             params: list[Any] = [project_slug, _MAX_OPPORTUNITY_ATTEMPTS]
+            if project_slug == "factory" and unresolved_backlog > 0:
+                clauses.append("last_cycle_id IS NOT NULL AND last_cycle_id != ''")
             if axis and axis in ("space", "time", "energy"):
                 clauses.append("axis = ?")
                 params.append(axis)
@@ -2191,7 +2360,15 @@ class FactoryMetaDirector:
                 f"""
                 SELECT * FROM kaizen_opportunities
                  WHERE {' AND '.join(clauses)}
-                 ORDER BY CASE WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 0 ELSE 1 END ASC,
+                 ORDER BY CASE
+                            WHEN EXISTS (
+                                SELECT 1 FROM kaizen_cycles lc
+                                 WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                   AND lc.status IN ('deferred', 'exported')
+                            ) THEN 0
+                            WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
+                            ELSE 2
+                          END ASC,
                           roi_score DESC, attempt_count ASC, created_at ASC
                  LIMIT 32
                 """,
@@ -2760,6 +2937,7 @@ class FactoryMetaDirector:
                     + "Keep what the reviewer approved, fix EVERY specific issue/line cited above, and verify tests pass (0 failures) without touching immutable test files.\n"
                 )
 
+        prior_postmortem = self._get_last_cycle_postmortem(opportunity) if revision_round == 1 else ""
         sibling_locked = self._sibling_locked_paths(opportunity["project_slug"], exclude_cycle_id=cycle_id)
         sibling_lane_rule = (
             f"4. PARALLEL FILE-OWNERSHIP ISOLATION: NEVER modify these files currently locked by sibling parallel workers: {json.dumps(sibling_locked[:20])}. Stay strictly within your Target Paths.\n"
@@ -2774,6 +2952,7 @@ class FactoryMetaDirector:
             f"Description: {opportunity.get('description', '')}\n"
             f"Target Paths: {json.dumps(eff_targets or [])}\n"
             f"Evidence: {json.dumps(opportunity.get('evidence') or {}, ensure_ascii=False)[:1800]}\n"
+            f"{prior_postmortem}"
             f"{critique_section}"
             f"{revision_section}\n"
             "STRICT INVARIANTS (HARD REJECT IF VIOLATED):\n"
@@ -4345,12 +4524,25 @@ class FactoryMetaDirector:
                 ),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
-        self._set_opportunity_state(
-            opp["id"],
-            status="cooldown",
-            cycle_id=cycle_id,
-            cooldown_minutes=int(profile.get("cooldown_minutes") or 60),
-        )
+            opp_att_row = conn.execute("SELECT attempt_count FROM kaizen_opportunities WHERE id = ?", (opp["id"],)).fetchone()
+            cur_attempts = int((opp_att_row["attempt_count"] if opp_att_row else opp.get("attempt_count")) or 0)
+        is_pre_reject = bool((council_verdict or {}).get("astra_pre_rejected"))
+        if cur_attempts >= _MAX_OPPORTUNITY_ATTEMPTS or (is_pre_reject and project_slug == "factory"):
+            # Cleanly retire permanently rejected / exhausted opportunities so backlog drains cleanly to 0
+            self._set_opportunity_state(
+                opp["id"],
+                status="superseded",
+                cycle_id=cycle_id,
+                cooldown_minutes=None,
+            )
+        else:
+            cd_min = min(5, int(profile.get("cooldown_minutes") or 60)) if project_slug == "factory" else int(profile.get("cooldown_minutes") or 60)
+            self._set_opportunity_state(
+                opp["id"],
+                status="cooldown",
+                cycle_id=cycle_id,
+                cooldown_minutes=cd_min,
+            )
         self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, discarded_delta=1)
         return {"ok": True, "merged": False, "cycle": self._hydrate_cycle(row)}
 
@@ -4902,47 +5094,106 @@ class FactoryMetaDirector:
             return _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
         return {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "output": "No verify_command configured"}
 
-    def _queue_factory_auto_deploy(self, *, merged_sha: str, cycle_id: str, title: str = "") -> None:
-        now = utc_now_iso()
+    def _collect_active_deploy_parties(self) -> dict[str, int]:
+        """Count active in-flight turns across EVERY SoftwareFactory party before coordinated deploy."""
         with self._lock:
-            cur = self._pending_factory_deploy
-            if cur is None:
-                self._pending_factory_deploy = {
-                    "sha": merged_sha,
-                    "cycle_ids": [cycle_id],
-                    "titles": [title[:120]] if title else [],
-                    "queued_at": now,
-                    "deploying": False,
-                }
-            else:
-                cur["sha"] = merged_sha
-                if cycle_id and cycle_id not in cur["cycle_ids"]:
-                    cur["cycle_ids"].append(cycle_id)
-                if title and title[:120] not in cur["titles"]:
-                    cur["titles"].append(title[:120])
+            kaizen_cnt = len(self._active_cycle_slots) + self._pending_worker_spawns
+        mission_cnt = 0
+        if self.missions is not None:
+            try:
+                with self.missions._lock:
+                    m_ids = set(self.missions._live_turns.keys()) | set(self.missions._active_workers.keys())
+                mission_cnt = len(m_ids)
+            except Exception:
+                mission_cnt = 0
+        chat_cnt = 0
+        scout_cnt = 0
+        if self._deploy_fn is None:
+            try:
+                with self.db.connection() as conn:
+                    chat_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'cancelling')"
+                        ).fetchone()[0]
+                        or 0
+                    )
+            except Exception:
+                chat_cnt = 0
+            try:
+                scout_cnt = sum(
+                    1
+                    for r in self.db.list_execution_leases()
+                    if str(r.get("lease_key") or "") == "singleton:daily_scout"
+                )
+            except Exception:
+                scout_cnt = 0
+        return {
+            "kaizen_director": kaizen_cnt,
+            "mission_engine": mission_cnt,
+            "chat_jobs": chat_cnt,
+            "github_scout": scout_cnt,
+        }
+
+    def _queue_factory_auto_deploy(self, *, merged_sha: str, cycle_id: str, title: str = "") -> None:
+        """Broadcast Factory-wide deploy drain notice so all parties finish current turns & deploy together."""
+        payload = self.deploy_coord.request_deploy(
+            target_sha=merged_sha,
+            requested_by="kaizen_director",
+            cycle_id=cycle_id,
+            title=title,
+            reason=f"Verified auto-merge {merged_sha[:10]} into main — waiting for all parties to finish current turn",
+        )
+        with self._lock:
+            self._pending_factory_deploy = {
+                "sha": payload.get("target_sha") or merged_sha,
+                "cycle_ids": list(payload.get("cycle_ids") or []),
+                "titles": list(payload.get("titles") or []),
+                "queued_at": payload.get("requested_at") or utc_now_iso(),
+                "deploying": payload.get("status") == "deploying",
+            }
 
     def _has_active_chat_jobs(self) -> bool:
         try:
             with self.db.connection() as conn:
                 cnt = conn.execute(
-                    "SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'queued')"
+                    "SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'cancelling')"
                 ).fetchone()[0]
                 return int(cnt or 0) > 0
         except Exception:
             return False
 
     def _maybe_trigger_factory_auto_deploy(self) -> dict[str, Any] | None:
-        """Launch zero-downtime `safe-reload-dashboard.sh` once all parallel Kaizen slots & chat jobs drain."""
+        """Execute coordinated deploy ONLY once Kaizen, Missions, Chat Jobs & Scout ALL finish their current turns."""
+        if not self.deploy_coord.is_draining():
+            return None
+        counts = self._collect_active_deploy_parties()
+        st = self.deploy_coord.get_status(active_counts=counts)
+        if st.get("status") == "deploying":
+            return None
+        if st.get("waiting_on"):
+            reason = (
+                "draining_active_kaizen_workers"
+                if counts.get("kaizen_director", 0) > 0 and counts.get("mission_engine", 0) == 0
+                else f"waiting_for_parties: {', '.join(st['waiting_on'])}"
+            )
+            return {
+                "triggered": False,
+                "reason": reason,
+                "waiting_on": st["waiting_on"],
+                "active_counts": counts,
+                "pending": st,
+            }
+
+        locked_payload = self.deploy_coord.mark_deploying()
+        if locked_payload is None:
+            return None
+        payload = {
+            **locked_payload,
+            "sha": str(locked_payload.get("target_sha") or ""),
+        }
         with self._lock:
-            pend = self._pending_factory_deploy
-            if not pend or pend.get("deploying"):
-                return None
-            if len(self._active_cycle_slots) > 0 or self._pending_worker_spawns > 0:
-                return {"triggered": False, "reason": "draining_active_kaizen_workers", "pending": dict(pend)}
-            if self._deploy_fn is None and self._has_active_chat_jobs():
-                return {"triggered": False, "reason": "waiting_active_chat_jobs", "pending": dict(pend)}
-            pend["deploying"] = True
-            payload = dict(pend)
+            if self._pending_factory_deploy is not None:
+                self._pending_factory_deploy["deploying"] = True
 
         # Injectable test hook
         if self._deploy_fn is not None:
@@ -4950,16 +5201,21 @@ class FactoryMetaDirector:
                 res = self._deploy_fn(payload) or {"ok": True}
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)[:240]}
-            with self._lock:
-                self._last_factory_deploy = {**payload, "deployed_at": utc_now_iso(), "result": res}
-                if res.get("ok"):
+            if res.get("ok"):
+                rec = self.deploy_coord.mark_deployed(deployed_sha=payload["sha"], result=res)
+                with self._lock:
+                    self._last_factory_deploy = rec
                     self._pending_factory_deploy = None
-                elif self._pending_factory_deploy is not None:
-                    self._pending_factory_deploy["deploying"] = False
+            else:
+                self.deploy_coord.revert_to_draining(error=str(res.get("error") or "deploy failed"))
+                with self._lock:
+                    if self._pending_factory_deploy is not None:
+                        self._pending_factory_deploy["deploying"] = False
             return {"triggered": True, "ok": bool(res.get("ok")), "payload": payload, "result": res}
 
         script_path = self.sf_root / "scripts" / "safe-reload-dashboard.sh"
         if not script_path.is_file():
+            self.deploy_coord.mark_deployed(deployed_sha=payload["sha"], result={"ok": False, "reason": "reload_script_missing"})
             with self._lock:
                 self._pending_factory_deploy = None
             return {"triggered": False, "reason": "reload_script_missing"}
@@ -4977,8 +5233,8 @@ class FactoryMetaDirector:
             try:
                 with log_file.open("a", encoding="utf-8") as lf:
                     lf.write(
-                        f"\n=== [{utc_now_iso()}] Kaizen Auto-Deploy SHA={payload.get('sha', '')[:10]} "
-                        f"cycles={payload.get('cycle_ids')} ===\n"
+                        f"\n=== [{utc_now_iso()}] Coordinated Auto-Deploy SHA={payload.get('sha', '')[:10]} "
+                        f"cycles={payload.get('cycle_ids')} (all parties drained: {counts}) ===\n"
                     )
                     lf.flush()
                     proc = subprocess.Popen(
@@ -4995,18 +5251,19 @@ class FactoryMetaDirector:
             except Exception:
                 ok_dep = False
             finally:
-                with self._lock:
-                    self._last_factory_deploy = {
-                        **payload,
-                        "deployed_at": utc_now_iso(),
-                        "ok": ok_dep,
-                        "returncode": rc_code,
-                    }
-                    if ok_dep:
+                if ok_dep:
+                    rec = self.deploy_coord.mark_deployed(
+                        deployed_sha=payload["sha"],
+                        result={"ok": True, "returncode": rc_code},
+                    )
+                    with self._lock:
+                        self._last_factory_deploy = rec
                         self._pending_factory_deploy = None
-                    elif self._pending_factory_deploy is not None:
-                        # Retry cleanly on next scheduler tick if wait timed out (rc=2)
-                        self._pending_factory_deploy["deploying"] = False
+                else:
+                    self.deploy_coord.revert_to_draining(error=f"safe-reload exited rc={rc_code}")
+                    with self._lock:
+                        if self._pending_factory_deploy is not None:
+                            self._pending_factory_deploy["deploying"] = False
 
         threading.Thread(
             target=_spawn_detached_reload,
@@ -5366,7 +5623,28 @@ class FactoryMetaDirector:
             "knowledge_radar": None,
         }
 
-        # 0) Factory-First 0-Token Multi-Source Signal Mining (sessions, human feedback, errors, website missions)
+        # 0) Factory-Wide Coordinated Deploy Rendezvous Gate:
+        # If ANY party requested a deploy (`DeployCoordinator.is_draining()`), DO NOT start Scout,
+        # Self-Audit, or new Kaizen cycles — wait until ALL parties finish their current turns and deploy together!
+        if self.deploy_coord.is_draining():
+            dep_res = self._maybe_trigger_factory_auto_deploy()
+            tick_summary["auto_deploy"] = dep_res
+            tick_summary["results"].append({
+                "project_slug": "factory",
+                "deferred": False,
+                "merged": False,
+                "spawned": 0,
+                "reason": "draining_for_coordinated_deploy",
+                "waiting_on": (dep_res or {}).get("waiting_on") or [],
+            })
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE kaizen_director_state SET last_tick_at = ?, last_tick_summary_json = ?, updated_at = ? WHERE id = 'global'",
+                    (now, json.dumps(tick_summary, ensure_ascii=False, default=str)[:8000], now),
+                )
+            return {"ok": True, **tick_summary}
+
+        # 0b) Factory-First 0-Token Multi-Source Signal Mining (sessions, human feedback, errors, website missions)
         if factory_has_git:
             try:
                 sig_res = self.refresh_factory_self_signals()
@@ -5528,8 +5806,17 @@ class FactoryMetaDirector:
                             })
                             break
 
-                    # Re-open expired cooldowns & greedily count strictly file-disjoint open opportunities
+                    # Re-open expired cooldowns, enforce Backlog-First gate (clear Deferred/Rejected before Brand-New),
+                    # and greedily count strictly file-disjoint open opportunities
                     with self.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE kaizen_opportunities
+                               SET status = 'superseded', cooldown_until = NULL, updated_at = ?
+                             WHERE project_slug = ? AND status IN ('open', 'cooldown') AND attempt_count >= ?
+                            """,
+                            (now, slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                        )
                         conn.execute(
                             """
                             UPDATE kaizen_opportunities
@@ -5539,15 +5826,65 @@ class FactoryMetaDirector:
                             """,
                             (now, slug, now),
                         )
+                        backlog_only_clause = ""
+                        if slug == "factory":
+                            unresolved_bl = int(
+                                conn.execute(
+                                    """
+                                    SELECT COUNT(*) FROM kaizen_opportunities
+                                     WHERE project_slug = ?
+                                       AND status IN ('open', 'running', 'cooldown')
+                                       AND attempt_count < ?
+                                       AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                                    """,
+                                    (slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                                ).fetchone()[0]
+                            )
+                            if unresolved_bl > 0:
+                                open_bl = int(
+                                    conn.execute(
+                                        """
+                                        SELECT COUNT(*) FROM kaizen_opportunities
+                                         WHERE project_slug = ? AND status = 'open' AND attempt_count < ?
+                                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                                        """,
+                                        (slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                                    ).fetchone()[0]
+                                )
+                                if open_bl == 0:
+                                    conn.execute(
+                                        """
+                                        UPDATE kaizen_opportunities
+                                           SET status = 'open', cooldown_until = NULL, updated_at = ?
+                                         WHERE project_slug = ? AND status = 'cooldown' AND attempt_count < ?
+                                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
+                                           AND NOT EXISTS (
+                                               SELECT 1 FROM kaizen_cycles lc
+                                                WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                                  AND lc.status = 'exported'
+                                           )
+                                        """,
+                                        (now, slug, _MAX_OPPORTUNITY_ATTEMPTS),
+                                    )
+                                backlog_only_clause = "AND last_cycle_id IS NOT NULL AND last_cycle_id != ''"
                         running_opp_rows = conn.execute(
                             "SELECT target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
                             (slug,),
                         ).fetchall()
                         open_opp_rows = conn.execute(
-                            """
+                            f"""
                             SELECT id, target_paths_json FROM kaizen_opportunities
                              WHERE project_slug = ? AND status = 'open' AND attempt_count < ?
-                             ORDER BY CASE WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 0 ELSE 1 END ASC,
+                             {backlog_only_clause}
+                             ORDER BY CASE
+                                        WHEN EXISTS (
+                                            SELECT 1 FROM kaizen_cycles lc
+                                             WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                               AND lc.status IN ('deferred', 'exported')
+                                        ) THEN 0
+                                        WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
+                                        ELSE 2
+                                      END ASC,
                                       roi_score DESC, attempt_count ASC, created_at ASC
                              LIMIT 32
                             """,

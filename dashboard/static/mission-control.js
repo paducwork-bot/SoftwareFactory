@@ -792,7 +792,7 @@ function renderSelectedMissionHtml() {
           ${!isTerminal && !isAwaiting ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-step" ${m.worker_active ? 'disabled' : ''}>⚡ Chạy 1 vòng ngay</button>` : ''}
           ${!isTerminal ? `<button type="button" class="btn btn-xs" id="mc-act-blackbox-login" ${m.worker_active ? 'disabled' : ''}>🔐 Blackbox Login</button>` : ''}
           ${m.status === 'completed' ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-reaudit-rerun">🔄 Kiểm toán thật &amp; Chạy lại 99%</button>` : ''}
-          ${isPaused ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-resume">▶ Tiếp tục</button>` : ''}
+          ${isPaused ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-resume">${Number(m.iteration_count || 0) >= Number(m.max_iterations || 120) ? '▶ Tiếp tục (+40 vòng)' : '▶ Tiếp tục'}</button>` : ''}
           ${!isTerminal && !isPaused ? `<button type="button" class="btn btn-xs" id="mc-act-pause">⏸ Tạm dừng</button>` : ''}
           <button type="button" class="btn btn-xs" id="mc-act-preflight">🔍 Quét lại Preflight</button>
           ${!isTerminal ? `<button type="button" class="btn btn-xs" style="color:var(--red);border-color:rgba(248,81,73,.4)" id="mc-act-cancel">⏹ Hủy</button>` : ''}
@@ -1011,12 +1011,15 @@ function bindEvents() {
   });
 
   root.querySelector('#mc-act-resume')?.addEventListener('click', async () => {
+    const prevMax = Number(state.selectedDetail?.mission?.max_iterations || 0);
     const { data } = await mcApi(`/api/missions/${encodeURIComponent(mid)}/resume`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ auto_step: true }),
     });
-    window.toast?.(data?.ok ? '▶ Đã tiếp tục Mission tự chạy' : `❌ ${data?.error}`, data?.ok ? 'var(--green)' : 'var(--red)');
+    const nextMax = Number(data?.mission?.max_iterations || 0);
+    const extNote = nextMax > prevMax ? ` (đã nới trần lên ${nextMax} vòng)` : '';
+    window.toast?.(data?.ok ? `▶ Đã tiếp tục Mission tự chạy${extNote}` : `❌ ${data?.error}`, data?.ok ? 'var(--green)' : 'var(--red)');
     await refreshMissionData();
     state.onMutated?.();
   });

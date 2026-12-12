@@ -2206,6 +2206,188 @@ class TestPhase8MissionControl(unittest.TestCase):
         self.assertEqual(r2["acceptance_report"]["acceptance"]["gates"]["G5_interaction"]["status"], "passed")
         self.assertEqual(r2["acceptance_report"]["acceptance"]["gates"]["G6_visual"]["status"], "passed")
 
+    def test_18_resource_busy_never_burns_iterations_and_resume_extends_max_iterations(self) -> None:
+        from control_plane.mission_engine import DEFAULT_RESUME_EXTEND_ITERATIONS, MissionEngine  # noqa: E402
+        from control_plane.resource_governor import ConcurrencyLimitError  # noqa: E402
+
+        calls: list[tuple[str, str, str]] = []
+        mode = {"behavior": "normal"}
+
+        def fake_gateway(
+            *,
+            adapter_id: str,
+            model: str,
+            prompt: str,
+            cwd: str,
+            readonly: bool,
+            timeout_seconds: int,
+            role_key: str,
+            mission: dict,
+            iteration_number: int,
+        ) -> dict:
+            calls.append((role_key, adapter_id, model))
+            if role_key == "ceo" and "custom_roles" in prompt:
+                return {"ok": True, "reply": '```json\n{"ceo_brief": "Org OK", "custom_roles": []}\n```', "usage": {"total_tokens": 20}}
+            if role_key == "team_lead" and "architecture_summary" in prompt:
+                return {"ok": True, "reply": '```json\n{"architecture_summary": "Spec OK"}\n```', "usage": {"total_tokens": 20}}
+            if mode["behavior"] == "builder_busy" and not readonly:
+                raise ConcurrencyLimitError(
+                    "Đã đạt giới hạn chạy đồng thời (1/1 slots nền đang bận, mức warn) (Swap 5100MB >= 4096MB). Vui lòng chờ tác vụ khác hoàn tất.",
+                    admitted_slots=1,
+                    active_slots=1,
+                    pressure_level="warn",
+                    kind="cli_adapter",
+                )
+            if mode["behavior"] == "council_busy" and "biểu quyết" in prompt:
+                raise ConcurrencyLimitError(
+                    "Đã đạt giới hạn chạy đồng thời (1/1 slots nền đang bận, mức warn).",
+                    admitted_slots=1,
+                    active_slots=1,
+                    pressure_level="warn",
+                    kind="cli_adapter",
+                )
+            if not readonly:
+                return {"ok": True, "reply": '```json\n{"work_summary": "Improved UI", "implemented_obligations": []}\n```', "usage": {"total_tokens": 30}}
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+                return {
+                    "ok": True,
+                    "reply": json.dumps({
+                        "functional_parity_pct": 95.0,
+                        "ux_parity_pct": 94.0,
+                        "rea_coverage_pct": 100.0,
+                        "visual_parity_desktop": 95.0,
+                        "visual_parity_mobile": 95.0,
+                        "e2e_passed": 5,
+                        "e2e_total": 5,
+                        "blocking_defects": [],
+                        "gaps": ["Minor polish"],
+                    }),
+                    "usage": {"total_tokens": 25},
+                }
+            if "biểu quyết" in prompt:
+                return {"ok": True, "reply": '```json\n{"vote": "approve", "confidence_pct": 92, "rationale": "Progress OK"}\n```', "usage": {"total_tokens": 15}}
+            return {"ok": True, "reply": "{}", "usage": {"total_tokens": 10}}
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=fake_gateway,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>BusyTest</title><body>app</body></html>", "error": ""},
+            run_external_tools=False,
+        )
+        engine._adapter_models_override = {
+            "agy_local": ["gemini-4-neon-high", "gemini-4-carbon-high"],
+            "codex_local": ["gpt-6.3-astra"],
+        }
+        created = engine.create_mission(
+            target_url="https://slot-guard.example/",
+            max_iterations=2,
+            auto_start=False,
+        )
+        mid = created["mission"]["id"]
+        engine.execute_cycle(mid, force_resource=True)  # P2 discovery
+        engine.execute_cycle(mid, force_resource=True)  # P3 org
+        engine.execute_cycle(mid, force_resource=True)  # P4 spec
+
+        # 1. Builder hits ConcurrencyLimitError -> single attempt (no model failover / cooldown), iteration rolled back!
+        mode["behavior"] = "builder_busy"
+        calls.clear()
+        res_busy = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(res_busy.get("ok"))
+        self.assertTrue(res_busy.get("deferred"))
+        self.assertEqual(res_busy.get("reason"), "resource_slot_busy")
+        self.assertTrue(res_busy.get("iteration_rolled_back"))
+        self.assertEqual(len(calls), 1, f"Expected no cross-model failover on ConcurrencyLimitError, got {calls}")
+        self.assertEqual(engine.gateway_quota_status()["cooled_models"], [])
+        self.assertEqual(engine.gateway_quota_status()["cooled_gateways"], [])
+
+        d_busy = engine.get_mission_detail(mid)
+        assert d_busy is not None
+        self.assertEqual(d_busy["mission"]["status"], "running")
+        self.assertEqual(d_busy["mission"]["iteration_count"], 0)
+        self.assertEqual(d_busy["mission"]["no_progress_streak"], 0)
+        self.assertEqual(len(d_busy["iterations"]), 0)
+        self.assertTrue(bool(d_busy["mission"].get("next_eligible_at")))
+        self.assertTrue(any(e["event_type"] == "resource_backoff" for e in d_busy["events"]))
+
+        # Clear backoff & verify tick_active_missions / execute_cycle pre-dispatch slot guard
+        engine._update_mission(mid, next_eligible_at=None)
+        engine._mission_backoff_until.pop(mid, None)
+        orig_avail = self.gov.available_slots
+        self.gov.available_slots = lambda kind=None, persist=False: (0, {"ram_pressure_level": "warn", "reasons": ["Swap 5100MB >= 4096MB"]})  # type: ignore[method-assign]
+        try:
+            tick_busy = engine.scheduler_tick(async_dispatch=False, force_resource=False)
+            self.assertFalse(tick_busy.get("dispatched"))
+            self.assertEqual(tick_busy.get("reason"), "resource_slot_busy")
+
+            cyc_busy = engine.execute_cycle(mid, force_resource=False)
+            self.assertTrue(cyc_busy.get("deferred"))
+            self.assertEqual(cyc_busy.get("reason"), "resource_slot_busy")
+            d_pre = engine.get_mission_detail(mid)
+            assert d_pre is not None
+            self.assertEqual(d_pre["mission"]["iteration_count"], 0)
+            self.assertEqual(len(d_pre["iterations"]), 0)
+        finally:
+            self.gov.available_slots = orig_avail  # type: ignore[method-assign]
+
+        # 2. Council hits ConcurrencyLimitError -> preserves consensus_gate checkpoint & records 0 fake revise votes
+        engine._update_mission(mid, next_eligible_at=None)
+        engine._mission_backoff_until.pop(mid, None)
+        mode["behavior"] = "council_busy"
+        res_cb = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(res_cb.get("deferred"))
+        self.assertEqual(res_cb.get("reason"), "resource_slot_busy")
+        d_cb = engine.get_mission_detail(mid)
+        assert d_cb is not None
+        self.assertEqual(d_cb["mission"]["status"], "consensus_review")
+        self.assertEqual(d_cb["mission"]["current_phase"], "consensus_gate")
+        self.assertEqual(d_cb["mission"]["iteration_count"], 1)
+        iter1_id = d_cb["iterations"][0]["id"]
+        iter1_votes = [v for v in d_cb["consensus_votes"] if v.get("iteration_id") == iter1_id]
+        self.assertEqual(len(iter1_votes), 0, "Resource-busy council must NOT persist fake revise votes")
+
+        # Recover consensus_gate cleanly without creating a new iteration
+        engine._update_mission(mid, next_eligible_at=None)
+        engine._mission_backoff_until.pop(mid, None)
+        mode["behavior"] = "normal"
+        res_rec = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(res_rec.get("ok"))
+        self.assertTrue(res_rec.get("resumed_consensus"))
+        d_rec = engine.get_mission_detail(mid)
+        assert d_rec is not None
+        self.assertEqual(d_rec["mission"]["iteration_count"], 1)
+        self.assertEqual(d_rec["mission"]["status"], "running")
+
+        # 3. Complete iter #2, hit max_iterations=2 -> pauses; resume_mission auto-extends max_iterations!
+        r_iter2 = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(r_iter2.get("ok"))
+        r_cap = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(r_cap.get("paused"))
+        self.assertEqual(r_cap.get("reason"), "max_iterations_reached")
+        d_cap = engine.get_mission_detail(mid)
+        assert d_cap is not None
+        self.assertEqual(d_cap["mission"]["status"], "paused")
+        self.assertEqual(d_cap["mission"]["iteration_count"], 2)
+        self.assertEqual(d_cap["mission"]["max_iterations"], 2)
+
+        resumed = engine.resume_mission(mid, auto_step=False)
+        self.assertEqual(resumed["mission"]["status"], "running")
+        self.assertEqual(resumed["mission"]["max_iterations"], 2 + DEFAULT_RESUME_EXTEND_ITERATIONS)
+        self.assertEqual(resumed["mission"]["last_error"], "")
+
+        # Next cycle executes iter #3 cleanly instead of re-pausing!
+        r_iter3 = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(r_iter3.get("ok"))
+        self.assertFalse(r_iter3.get("paused", False))
+        self.assertEqual(r_iter3.get("iteration_number"), 3)
+
+        # Explicit max_iterations override on resume works too
+        engine.pause_mission(mid, reason="manual check")
+        resumed_explicit = engine.resume_mission(mid, auto_step=False, max_iterations=200)
+        self.assertEqual(resumed_explicit["mission"]["max_iterations"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()
