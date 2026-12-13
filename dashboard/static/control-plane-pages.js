@@ -4,7 +4,7 @@
 import { openDiffApprovalModal } from './diff-approval.js?v=3';
 import { renderAntigravityChat } from './agent-chat.js?v=29';
 import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=5';
-import { mountKaizenControl } from './kaizen-control.js?v=17';
+import { mountKaizenControl } from './kaizen-control.js?v=18';
 
 const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
 
