@@ -141,6 +141,7 @@ _AGY_CRITIC_FALLBACK_MODELS: tuple[str, ...] = (
 )
 DIRECTOR_SINGLETON_LEASE_KEY = "singleton:kaizen_director"
 DIRECTOR_SLOT_LEASE_PREFIX = "kaizen_director:slot:"
+KAIZEN_SYNC_BRANCH = (os.environ.get("SF_KAIZEN_SYNC_BRANCH") or "kaizen/live").strip() or "kaizen/live"
 _NOISY_STATIC_CATEGORIES_FOR_FACTORY: frozenset[str] = frozenset({
     "modularize_oversized_files",
     "duplicate_code_consolidation",
@@ -563,6 +564,7 @@ class FactoryMetaDirector:
         self._pending_factory_deploy: dict[str, Any] | None = None
         self._last_factory_deploy: dict[str, Any] | None = None
         self._deploy_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        self._push_fn: Callable[..., dict[str, Any]] | None = None
         self._sched_stop = threading.Event()
         self._sched_wake = threading.Event()
         self._sched_thread: threading.Thread | None = None
@@ -1918,6 +1920,7 @@ class FactoryMetaDirector:
         critic_failover = self._get_critic_failover_status(use_live_quota_probe=True)
         deploy_coord_status = self.deploy_coord.get_status(active_counts=self._collect_active_deploy_parties())
         backlog_status = self._get_backlog_status("factory")
+        git_sync = self.get_git_sync_status("factory")
         return {
             "ok": True,
             "director": state,
@@ -1931,6 +1934,7 @@ class FactoryMetaDirector:
             "codex_quota": codex_quota,
             "critic_failover": critic_failover,
             "deploy_coordination": deploy_coord_status,
+            "git_sync": git_sync,
             "backlog_status": backlog_status,
             "auto_deploy": {
                 "enabled": True,
@@ -2043,6 +2047,7 @@ class FactoryMetaDirector:
             "successful_cycles": successful_cycles,
             "cycle_status_counts": status_counts,
             "pending_merge_approvals": self.list_pending_merge_approvals(project_slug),
+            "git_sync": self.get_git_sync_status(project_slug),
             "director": self._ensure_director_row(),
         }
 
@@ -3023,6 +3028,8 @@ class FactoryMetaDirector:
             if sibling_locked
             else ""
         )
+        verify_cmd_hint = str(profile.get("verify_command") or "").strip()
+        verify_cmd_line = f"Verification Command: {verify_cmd_hint}\n" if verify_cmd_hint else ""
         prompt = (
             f"You are the {specialist['display_name']} for SoftwareFactory Zero-Human Kaizen.\n"
             f"{factory_goal_section}"
@@ -3030,6 +3037,7 @@ class FactoryMetaDirector:
             f"Task: {opportunity['title']}\n"
             f"Description: {opportunity.get('description', '')}\n"
             f"Target Paths: {json.dumps(eff_targets or [])}\n"
+            f"{verify_cmd_line}"
             f"Evidence: {json.dumps(opportunity.get('evidence') or {}, ensure_ascii=False)[:1800]}\n"
             f"{prior_postmortem}"
             f"{critique_section}"
@@ -3997,6 +4005,7 @@ class FactoryMetaDirector:
                 eff_max_rounds = 1
 
             revision_feedback: dict[str, Any] | None = None
+            prev_verify_failure_sig: tuple[Any, ...] | None = None
             round_num = 0
             imm_guard: dict[str, Any] = {}
             cand_report: dict[str, Any] = {}
@@ -4224,12 +4233,36 @@ class FactoryMetaDirector:
                 )
                 if not pareto_verdict["accepted"]:
                     cand_details = cand_report.get("details") or {}
+                    cand_checks = cand_details.get("checks") if isinstance(cand_details.get("checks"), dict) else {}
+                    fallback_check_tail = "\n".join(
+                        f"[{cname}] {str(cdata.get('summary') or '').strip()}"
+                        for cname, cdata in cand_checks.items()
+                        if isinstance(cdata, dict)
+                        and not cdata.get("ok", True)
+                        and str(cdata.get("summary") or "").strip()
+                    )
                     test_tail = str(
                         cand_details.get("verify_output_tail")
                         or cand_details.get("test_output_tail")
+                        or cand_details.get("typecheck_output_tail")
+                        or cand_details.get("lint_output_tail")
                         or cand_details.get("test_stderr")
+                        or fallback_check_tail
                         or ""
-                    )[:2000]
+                    )[:2400]
+                    cur_verify_failure_sig = (
+                        str(pareto_verdict.get("verdict") or ""),
+                        tuple(str(r) for r in (pareto_verdict.get("reasons") or [])),
+                        int(cand_metrics.get("test_failed") or 0),
+                        int(cand_metrics.get("type_errors") or 0),
+                        int(cand_metrics.get("lint_errors") or 0),
+                        test_tail.strip()[-500:],
+                    )
+                    repeated_same_verify_failure = (
+                        prev_verify_failure_sig is not None
+                        and cur_verify_failure_sig == prev_verify_failure_sig
+                    )
+                    prev_verify_failure_sig = cur_verify_failure_sig
                     debate_transcript.append({
                         "round": round_num,
                         "phase": "verification_failed",
@@ -4237,9 +4270,11 @@ class FactoryMetaDirector:
                         "verdict": str(pareto_verdict.get("verdict") or "rejected"),
                         "reasons": list(pareto_verdict.get("reasons") or []),
                         "test_tail": test_tail[:800],
+                        **({"short_circuited_repeated_failure": True} if repeated_same_verify_failure else {}),
                     })
                     can_repair_verify = (
                         round_num < eff_max_rounds
+                        and not repeated_same_verify_failure
                         and (
                             int(cand_metrics.get("test_failed") or 0) > 0
                             or int(cand_metrics.get("type_errors") or 0) > 0
@@ -4898,39 +4933,31 @@ class FactoryMetaDirector:
         with lock:
             dirty_paths = _live_repo_dirty_paths(git_root)
             if merge_policy == "auto_branch" or dirty_paths:
-                # Branch-first workflow: create separate optimization branch, auto-push to GitHub & open PR,
-                # NEVER merge into `main` until a human explicitly approves!
+                # Staged local branch workflow: NEVER push individual `kaizen/*` branches or open
+                # per-optimization GitHub PRs! Stage locally and wait for the synchronized rest-round
+                # batch merge + deploy + GitHub push (auto `origin/kaizen` or 1-click `Merge tổng → main`).
                 export_branch = f"kaizen/{opp['axis']}-{cycle_id.split('_')[-1][:8]}"
                 run_git(git_root, ["branch", "-f", export_branch, wt_branch])
-                gains = pareto_verdict.get("axis_gains_pct") or {}
-                pr_body = (
-                    f"## Autonomous Kaizen Optimization (`{project_slug}`)\n\n"
-                    f"- **Cycle**: `{cycle_id}` · **Axis**: `{opp['axis'].upper()}`\n"
-                    f"- **Action**: {opp['title']}\n"
-                    f"- **3D Pareto Gains**: Space `{gains.get('space', 0):+.2f}%` | Time `{gains.get('time', 0):+.2f}%` | Energy `{gains.get('energy', 0):+.2f}%`\n"
-                    f"- **Council Approval**: `{council_pct:.1f}%`"
-                    + (" (reviewed by **GPT-6.3-Astra**)" if council_verdict.get("astra_reviewed") else "")
-                    + "\n\n> ⚠️ Auto-merged to `main` is disabled by policy. Review & click **Approve & Merge → main** in Dashboard or Telegram."
-                )
-                push_res = self._ensure_github_remote_and_push(
-                    git_root=git_root,
-                    project_slug=project_slug,
-                    branch_name=export_branch,
-                    pr_title=f"kaizen({opp['axis']}): {opp['title'][:72]}",
-                    pr_body=pr_body,
-                    push_fn=push_fn,
-                )
-                pushed_remote = str(push_res.get("pushed_remote") or "")
-                pr_url = str(push_res.get("pr_url") or "")
+                pushed_remote = ""
+                pr_url = ""
+                pushed_now = False
+                if push_fn is not None:
+                    # Explicit test/caller hook override only
+                    push_res = self._ensure_github_remote_and_push(
+                        git_root=git_root,
+                        project_slug=project_slug,
+                        branch_name=export_branch,
+                        pr_title=f"kaizen({opp['axis']}): {opp['title'][:72]}",
+                        pr_body="",
+                        push_fn=push_fn,
+                    )
+                    pushed_remote = str(push_res.get("pushed_remote") or "")
+                    pr_url = str(push_res.get("pr_url") or "")
+                    pushed_now = bool(push_res.get("pushed"))
                 dur_ms = int((time.monotonic() - t0) * 1000.0)
-                push_note = (
-                    f", pushed {pushed_remote}" + (f", PR {pr_url}" if pr_url else "")
-                    if push_res.get("pushed")
-                    else (f", push pending: {push_res.get('error') or push_res.get('reason') or 'local only'}")
-                )
                 reason = (
-                    f"Branch {export_branch} ready for human merge approval{push_note}"
-                    + (f" (live repo had {len(dirty_paths)} uncommitted path(s))" if dirty_paths else "")
+                    f"Đã lưu nhánh cục bộ {export_branch} — gom chờ lượt đồng bộ Deploy & Push GitHub"
+                    + (f" (repo đang có {len(dirty_paths)} file chưa commit)" if dirty_paths else "")
                 )
                 with self.db.transaction() as conn:
                     conn.execute(
@@ -4959,7 +4986,7 @@ class FactoryMetaDirector:
                         ),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
-                # Put opportunity into long cooldown while awaiting human approval so Director moves on to next win
+                # Put opportunity into long cooldown while staged for batch sync so Director moves on to next win
                 self._set_opportunity_state(
                     opp["id"],
                     status="cooldown",
@@ -4967,21 +4994,21 @@ class FactoryMetaDirector:
                     cooldown_minutes=max(720, int(profile.get("cooldown_minutes") or 60) * 12),
                 )
                 self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1)
+                pending_cnt = len(self.list_pending_merge_approvals(project_slug))
                 self.notifier.notify_exception(
                     category="awaiting_approval",
                     project_slug=project_slug,
                     feature_id=f"kaizen.{opp['axis']}",
                     run_id=cycle_id,
-                    title=f"Kaizen branch chờ duyệt Merge → main ({project_slug})",
+                    title=f"Kaizen đã gom {pending_cnt} tối ưu chờ đồng bộ ({project_slug})",
                     details=(
-                        f"Branch: {export_branch}\n"
-                        + (f"GitHub: {pr_url or pushed_remote}\n" if (pr_url or pushed_remote) else "")
-                        + f"Gain: {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}% · Council {council_pct:.1f}%"
+                        f"Nhánh cục bộ: {export_branch} (chưa push lẻ lên GitHub)\n"
+                        f"Gain: {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}% · Council {council_pct:.1f}%\n"
+                        f"Bấm 1 nút bên dưới khi muốn mở lượt nghỉ gộp tổng → main, Deploy & Push."
                     ),
                     reply_markup={
                         "inline_keyboard": [[
-                            {"text": "✅ Approve & Merge → main", "callback_data": f"cb:kaizen_approve:{cycle_id}"},
-                            {"text": "❌ Reject Branch", "callback_data": f"cb:kaizen_reject:{cycle_id}"},
+                            {"text": f"🚀 Merge tổng → main & Sync ({pending_cnt})", "callback_data": f"cb:kaizen_sync_main:{project_slug}"},
                         ]]
                     },
                 )
@@ -4990,7 +5017,8 @@ class FactoryMetaDirector:
                     "merged": False,
                     "exported": True,
                     "awaiting_merge_approval": True,
-                    "pushed": bool(push_res.get("pushed")),
+                    "pushed": pushed_now,
+                    "push_deferred_to_deploy": not pushed_now,
                     "pushed_remote": pushed_remote,
                     "pr_url": pr_url,
                     "cycle": self._hydrate_cycle(row),
@@ -5098,18 +5126,12 @@ class FactoryMetaDirector:
                 return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
 
             merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+            # NEVER push to GitHub after a single optimization mid-flight!
+            # GitHub push (`origin/kaizen` auto, or `origin/main` on 1-click batch merge)
+            # is strictly synchronized with the coordinated Deploy rest round (`DeployCoordinator`).
             main_pushed = False
-            if "unittest" not in sys.modules or push_fn is not None:
-                try:
-                    rem = run_git(git_root, ["remote", "get-url", "origin"])
-                    if rem.returncode == 0 and rem.stdout.strip():
-                        cur_br = run_git(git_root, ["branch", "--show-current"]).stdout.strip() or "main"
-                        pr = run_git(git_root, ["push", "origin", cur_br], timeout=60.0)
-                        main_pushed = pr.returncode == 0
-                except Exception:
-                    main_pushed = False
 
-        # Post-Merge H1 PASSED! Promote frontier snapshot, auto-distill knowledge & queue zero-downtime auto-deploy for `factory`
+        # Post-Merge H1 PASSED! Promote frontier snapshot, auto-distill knowledge & queue coordinated Deploy + `origin/kaizen` push
         promoted_snap = self._save_snapshot(
             project_slug=project_slug,
             metrics={**cand_metrics, "git_sha": merged_sha},
@@ -5127,15 +5149,20 @@ class FactoryMetaDirector:
             tokens_used=tokens_used,
         )
         deploy_queued = False
-        if project_slug == "factory" and ("unittest" not in sys.modules or self._deploy_fn is not None):
-            self._queue_factory_auto_deploy(merged_sha=merged_sha, cycle_id=cycle_id, title=opp["title"])
+        if project_slug == "factory" and ("unittest" not in sys.modules or self._deploy_fn is not None or self._push_fn is not None):
+            self._queue_factory_auto_deploy(
+                merged_sha=merged_sha,
+                cycle_id=cycle_id,
+                title=opp["title"],
+                sync_target="kaizen",
+                merge_pending=True,
+            )
             deploy_queued = True
         dur_ms = int((time.monotonic() - t0) * 1000.0)
         summary = (
-            f"Merged {merged_sha[:10]} into main — {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}%, "
-            f"Council {council_pct:.1f}%, Post-Merge H1 PASS"
-            + (", pushed origin/main" if main_pushed else "")
-            + (", Auto-Deploy queued" if deploy_queued else "")
+            f"Merged {merged_sha[:10]} cục bộ — {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}%, "
+            f"Council {council_pct:.1f}%, H1 PASS"
+            + (f", chờ lượt nghỉ Deploy & Push origin/{KAIZEN_SYNC_BRANCH}" if deploy_queued else ", chờ lượt đồng bộ Push")
         )
         with self.db.transaction() as conn:
             conn.execute(
@@ -5171,6 +5198,7 @@ class FactoryMetaDirector:
             "merged": True,
             "rolled_back": False,
             "main_pushed": main_pushed,
+            "push_deferred_to_deploy": True,
             "auto_deploy_queued": deploy_queued,
             "cycle": self._hydrate_cycle(row),
         }
@@ -5271,23 +5299,615 @@ class FactoryMetaDirector:
             "github_scout": scout_cnt,
         }
 
-    def _queue_factory_auto_deploy(self, *, merged_sha: str, cycle_id: str, title: str = "") -> None:
-        """Broadcast Factory-wide deploy drain notice so all parties finish current turns & deploy together."""
+    def get_git_sync_status(self, project_slug: str = "factory") -> dict[str, Any]:
+        """Return lightweight 0-token local Git sync telemetry for `kaizen` & `main` branches."""
+        pending = self.list_pending_merge_approvals(project_slug)
+        base: dict[str, Any] = {
+            "project_slug": project_slug,
+            "has_git": False,
+            "current_branch": "main",
+            "head_sha": "",
+            "has_origin": False,
+            "kaizen_branch": KAIZEN_SYNC_BRANCH,
+            "kaizen_remote_ref": f"origin/{KAIZEN_SYNC_BRANCH}",
+            "kaizen_remote_exists": False,
+            "kaizen_ahead_count": 0,
+            "main_remote_exists": False,
+            "main_ahead_count": 0,
+            "dirty_paths": [],
+            "dirty_count": 0,
+            "pending_exported_count": len(pending),
+            "needs_kaizen_sync": False,
+            "needs_main_merge": len(pending) > 0,
+        }
+        try:
+            pdir = self._resolve_project_dir(project_slug)
+            git_root = resolve_git_root(pdir)
+            if not (git_root / ".git").exists():
+                return base
+            cur_br_res = run_git(git_root, ["branch", "--show-current"], timeout=5.0)
+            cur_br = (cur_br_res.stdout or "").strip() or "main"
+            head_res = run_git(git_root, ["rev-parse", "HEAD"], timeout=5.0)
+            head_sha = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            rem_res = run_git(git_root, ["remote", "get-url", "origin"], timeout=5.0)
+            has_origin = bool(rem_res.returncode == 0 and (rem_res.stdout or "").strip())
+
+            kaizen_remote_exists = False
+            kaizen_ahead = 0
+            main_remote_exists = False
+            main_ahead = 0
+            if has_origin and head_sha:
+                kz_remote_ref = f"refs/remotes/origin/{KAIZEN_SYNC_BRANCH}"
+                kz_ref = run_git(git_root, ["rev-parse", "--verify", kz_remote_ref], timeout=5.0)
+                if kz_ref.returncode == 0:
+                    kaizen_remote_exists = True
+                    cnt_r = run_git(git_root, ["rev-list", "--count", f"{kz_remote_ref}..HEAD"], timeout=5.0)
+                    if cnt_r.returncode == 0:
+                        try:
+                            kaizen_ahead = int((cnt_r.stdout or "0").strip())
+                        except ValueError:
+                            kaizen_ahead = 0
+                else:
+                    kaizen_ahead = 1
+
+                m_ref_name = f"refs/remotes/origin/{cur_br}"
+                m_ref = run_git(git_root, ["rev-parse", "--verify", m_ref_name], timeout=5.0)
+                if m_ref.returncode == 0:
+                    main_remote_exists = True
+                    cnt_m = run_git(git_root, ["rev-list", "--count", f"{m_ref_name}..HEAD"], timeout=5.0)
+                    if cnt_m.returncode == 0:
+                        try:
+                            main_ahead = int((cnt_m.stdout or "0").strip())
+                        except ValueError:
+                            main_ahead = 0
+                else:
+                    main_ahead = 1
+
+            dirty = _live_repo_dirty_paths(git_root)
+            base.update({
+                "has_git": True,
+                "current_branch": cur_br,
+                "head_sha": head_sha,
+                "has_origin": has_origin,
+                "kaizen_remote_exists": kaizen_remote_exists,
+                "kaizen_ahead_count": kaizen_ahead,
+                "main_remote_exists": main_remote_exists,
+                "main_ahead_count": main_ahead,
+                "dirty_paths": dirty[:8],
+                "dirty_count": len(dirty),
+                "needs_kaizen_sync": bool(has_origin and (not kaizen_remote_exists or kaizen_ahead > 0 or len(pending) > 0)),
+                "needs_main_merge": bool(len(pending) > 0 or (has_origin and main_ahead > 0)),
+            })
+        except Exception:
+            pass
+        return base
+
+    def _push_synced_branches(
+        self,
+        *,
+        git_root: Path,
+        project_slug: str,
+        sync_target: str = "kaizen",
+        push_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Synchronized rest-round GitHub push: ALWAYS updates single `origin/kaizen` branch;
+        pushes `origin/main` ONLY when `sync_target == 'main'` (never creates per-cycle branches/PRs)."""
+        norm_target = "main" if str(sync_target or "").strip().lower() == "main" else "kaizen"
+        effective_push_fn = push_fn or self._push_fn
+        if effective_push_fn is not None:
+            return effective_push_fn(
+                git_root=git_root,
+                project_slug=project_slug,
+                sync_target=norm_target,
+            )
+        if os.environ.get("SF_KAIZEN_AUTO_PUSH", "1").strip().lower() in ("0", "false", "no"):
+            return {
+                "ok": True,
+                "pushed": False,
+                "sync_target": norm_target,
+                "kaizen_pushed": False,
+                "main_pushed": False,
+                "pushed_remote": "",
+                "reason": "auto_push_disabled",
+                "error": "",
+            }
+        if not (git_root / ".git").exists():
+            return {
+                "ok": True,
+                "pushed": False,
+                "sync_target": norm_target,
+                "kaizen_pushed": False,
+                "main_pushed": False,
+                "pushed_remote": "",
+                "reason": "no_git_repo",
+                "error": "",
+            }
+        rem = run_git(git_root, ["remote", "get-url", "origin"], timeout=10.0)
+        remote_url = (rem.stdout or "").strip() if rem.returncode == 0 else ""
+        if not remote_url:
+            return {
+                "ok": True,
+                "pushed": False,
+                "sync_target": norm_target,
+                "kaizen_pushed": False,
+                "main_pushed": False,
+                "pushed_remote": "",
+                "reason": "no_origin_remote",
+                "error": "",
+            }
+        # Never hit real network remotes during unittest unless explicitly testing with local bare repo
+        is_network_remote = remote_url.startswith(("http://", "https://", "ssh://", "git@"))
+        if "unittest" in sys.modules and is_network_remote:
+            return {
+                "ok": True,
+                "pushed": False,
+                "sync_target": norm_target,
+                "kaizen_pushed": False,
+                "main_pushed": False,
+                "pushed_remote": "",
+                "reason": "unittest_remote_skipped",
+                "error": "",
+            }
+
+        head_res = run_git(git_root, ["rev-parse", "HEAD"], timeout=10.0)
+        head_sha = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+        cur_br_res = run_git(git_root, ["branch", "--show-current"], timeout=10.0)
+        cur_br = (cur_br_res.stdout or "").strip() or "main"
+
+        # 1) Update single rolling local `kaizen/live` branch to HEAD and push `origin/kaizen/live`
+        # Using `kaizen/live` avoids Git D/F ref-lock conflicts with staged or legacy `kaizen/<axis>-<id>` branches!
+        kz_branch = KAIZEN_SYNC_BRANCH
+        kz_remote_label = f"origin/{kz_branch}"
+        if cur_br != kz_branch and head_sha:
+            br_res = run_git(git_root, ["branch", "-f", kz_branch, head_sha], timeout=15.0)
+            if br_res.returncode != 0:
+                return {
+                    "ok": False,
+                    "pushed": False,
+                    "sync_target": norm_target,
+                    "sha": head_sha,
+                    "remote_url": remote_url,
+                    "kaizen_pushed": False,
+                    "kaizen_remote": "",
+                    "main_pushed": False,
+                    "main_remote": "",
+                    "pushed_remote": "",
+                    "reason": "",
+                    "error": (br_res.stderr or br_res.stdout or f"git branch -f {kz_branch} failed").strip()[:260],
+                }
+        kz_push = run_git(git_root, ["push", "-u", "origin", kz_branch], timeout=60.0)
+        if kz_push.returncode != 0:
+            kz_push = run_git(git_root, ["push", "-u", "origin", kz_branch, "--force-with-lease"], timeout=60.0)
+        kaizen_pushed = kz_push.returncode == 0
+        kaizen_error = "" if kaizen_pushed else (kz_push.stderr or kz_push.stdout or f"git push origin {kz_branch} failed").strip()[:260]
+
+        # 2) Push `origin/main` (strict fast-forward — NEVER force-push `main`) ONLY when sync_target == "main"
+        main_pushed = False
+        main_error = ""
+        if norm_target == "main":
+            m_push = run_git(git_root, ["push", "-u", "origin", cur_br], timeout=60.0)
+            main_pushed = m_push.returncode == 0
+            main_error = "" if main_pushed else (m_push.stderr or m_push.stdout or f"git push origin {cur_br} failed").strip()[:260]
+
+        # 3) Record pushed_remote on merged cycles cleanly
+        try:
+            with self.db.transaction() as conn:
+                if main_pushed:
+                    conn.execute(
+                        """
+                        UPDATE kaizen_cycles
+                           SET pushed_remote = ?
+                         WHERE project_slug = ? AND status = 'merged'
+                           AND (pushed_remote = '' OR pushed_remote = ? OR pushed_remote = 'origin/kaizen')
+                        """,
+                        (f"origin/{cur_br}", project_slug, kz_remote_label),
+                    )
+                elif kaizen_pushed:
+                    conn.execute(
+                        """
+                        UPDATE kaizen_cycles
+                           SET pushed_remote = ?
+                         WHERE project_slug = ? AND status = 'merged'
+                           AND pushed_remote = ''
+                        """,
+                        (kz_remote_label, project_slug),
+                    )
+        except Exception:
+            pass
+
+        ok = main_pushed if norm_target == "main" else kaizen_pushed
+        pushed_remote = f"origin/{cur_br}" if main_pushed else (kz_remote_label if kaizen_pushed else "")
+        return {
+            "ok": ok,
+            "pushed": bool(kaizen_pushed or main_pushed),
+            "sync_target": norm_target,
+            "sha": head_sha,
+            "remote_url": remote_url,
+            "kaizen_branch": kz_branch,
+            "kaizen_pushed": kaizen_pushed,
+            "kaizen_remote": kz_remote_label if kaizen_pushed else "",
+            "main_pushed": main_pushed,
+            "main_remote": f"origin/{cur_br}" if main_pushed else "",
+            "pushed_remote": pushed_remote,
+            "reason": "",
+            "error": (main_error if (norm_target == "main" and not main_pushed) else kaizen_error),
+        }
+
+    def _apply_single_exported_branch(
+        self,
+        git_root: Path,
+        export_branch: str,
+        *,
+        approved_by: str = "operator",
+    ) -> dict[str, Any]:
+        """Apply one staged local `kaizen/*` branch onto current HEAD (overlay-aware cherry-pick or merge)."""
+        chk = run_git(git_root, ["rev-parse", "--verify", export_branch], timeout=10.0)
+        if chk.returncode != 0:
+            return {"ok": False, "already_merged": False, "error": f"Branch {export_branch} not found locally"}
+        anc = run_git(git_root, ["merge-base", "--is-ancestor", export_branch, "HEAD"], timeout=10.0)
+        if anc.returncode == 0:
+            return {"ok": True, "already_merged": True, "error": ""}
+
+        parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{export_branch}^"])
+        is_overlay_branch = (
+            parent_msg_res.returncode == 0
+            and parent_msg_res.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
+        )
+        if is_overlay_branch:
+            m_res = run_git(
+                git_root,
+                [
+                    "-c", "user.name=SoftwareFactory Kaizen",
+                    "-c", "user.email=kaizen@softwarefactory.local",
+                    "cherry-pick", export_branch,
+                ],
+            )
+            if m_res.returncode != 0:
+                run_git(git_root, ["cherry-pick", "--abort"])
+                return {
+                    "ok": False,
+                    "already_merged": False,
+                    "error": f"Cherry-pick conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
+                }
+            return {"ok": True, "already_merged": False, "error": ""}
+
+        m_res = run_git(git_root, ["merge", "--ff-only", export_branch])
+        if m_res.returncode != 0:
+            m_res = run_git(
+                git_root,
+                [
+                    "-c", "user.name=SoftwareFactory Kaizen",
+                    "-c", "user.email=kaizen@softwarefactory.local",
+                    "merge", "--no-ff", "-m", f"Merge {export_branch} (batch sync by {approved_by})", export_branch,
+                ],
+            )
+        if m_res.returncode != 0:
+            run_git(git_root, ["merge", "--abort"])
+            return {
+                "ok": False,
+                "already_merged": False,
+                "error": f"Merge conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
+            }
+        return {"ok": True, "already_merged": False, "error": ""}
+
+    def _finalize_merged_batch_cycles(
+        self,
+        *,
+        cycles: list[dict[str, Any]],
+        project_slug: str,
+        git_root: Path,
+        merged_sha: str,
+        h1_res: dict[str, Any],
+        approved_by: str,
+        now: str,
+    ) -> list[dict[str, Any]]:
+        """Persist DB updates, frontier promotion, lesson distillation, and branch cleanup for a verified batch merge."""
+        if not cycles:
+            return []
+        last_snap_id = ""
+        finalized: list[dict[str, Any]] = []
+        for cyc in cycles:
+            cid = str(cyc["id"])
+            exp_branch = str(cyc.get("exported_branch") or "")
+            if cyc.get("candidate_snapshot_id"):
+                last_snap_id = str(cyc["candidate_snapshot_id"])
+            opp_row = None
+            if cyc.get("opportunity_id"):
+                with self.db.connection() as conn:
+                    r_opp = conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (cyc["opportunity_id"],)).fetchone()
+                    if r_opp:
+                        opp_row = self._hydrate_opportunity(dict(r_opp))
+            distilled_rel = ""
+            if opp_row:
+                distilled_rel = self._distill_verified_win(
+                    cycle_id=cid,
+                    project_slug=project_slug,
+                    opportunity=opp_row,
+                    merged_sha=merged_sha,
+                    pareto_verdict=cyc.get("pareto_verdict") or {},
+                    tokens_used=int(cyc.get("tokens_used") or 0),
+                )
+                self._set_opportunity_state(opp_row["id"], status="merged", cycle_id=cid)
+            summary = f"Gộp tổng ({approved_by}) → {merged_sha[:10]} (H1 PASS, đồng bộ Deploy & Push)"
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE kaizen_cycles
+                       SET status = 'merged', merged_sha = ?, approval_status = 'approved_merged',
+                           approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                           distilled_note_path = ?, summary = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        merged_sha,
+                        approved_by,
+                        now,
+                        json.dumps(h1_res, ensure_ascii=False),
+                        distilled_rel,
+                        summary,
+                        cid,
+                    ),
+                )
+                row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cid,)).fetchone())
+            finalized.append(self._hydrate_cycle(row))
+            if exp_branch:
+                run_git(git_root, ["branch", "-D", exp_branch])
+        if last_snap_id:
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE kaizen_snapshots SET is_frontier = 0 WHERE project_slug = ? AND is_frontier = 1", (project_slug,))
+                conn.execute(
+                    "UPDATE kaizen_snapshots SET is_frontier = 1, git_sha = ?, trigger_kind = 'merged' WHERE id = ?",
+                    (merged_sha, last_snap_id),
+                )
+        self._record_director_usage(merged_delta=len(finalized))
+        return finalized
+
+    def batch_merge_pending_cycles(
+        self,
+        project_slug: str = "factory",
+        *,
+        approved_by: str = "operator",
+        post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Batch-merge ALL staged local `kaizen/*` branches into live `main` in one synchronized pass.
+
+        Happy path runs Post-Merge H1 verification ONCE across the combined batch; if H1 fails, rolls back
+        to `pre_head` and replays step-by-step to isolate and roll back ONLY the offending branch(es).
+        """
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM kaizen_cycles
+                 WHERE project_slug = ?
+                   AND status = 'exported'
+                   AND exported_branch != ''
+                   AND (approval_status = 'awaiting_merge_approval' OR approval_status = '')
+                 ORDER BY created_at ASC
+                """,
+                (project_slug,),
+            ).fetchall()
+        pending = [self._hydrate_cycle(dict(r)) for r in rows]
+        profile = self.get_or_create_profile(project_slug)
+        pdir = self._resolve_project_dir(project_slug)
+        git_root = resolve_git_root(pdir)
+        now = utc_now_iso()
+
+        if not (git_root / ".git").exists():
+            return {
+                "ok": True,
+                "project_slug": project_slug,
+                "merged_count": 0,
+                "merged_cycle_ids": [],
+                "rolled_back_cycle_ids": [],
+                "skipped_conflicts": [],
+                "merged_sha": "",
+            }
+        cur_head = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+        if not pending:
+            return {
+                "ok": True,
+                "project_slug": project_slug,
+                "merged_count": 0,
+                "merged_cycle_ids": [],
+                "rolled_back_cycle_ids": [],
+                "skipped_conflicts": [],
+                "merged_sha": cur_head,
+            }
+
+        lock = _get_repo_merge_lock(git_root)
+        with lock:
+            dirty_paths = _live_repo_dirty_paths(git_root)
+            if dirty_paths:
+                return {
+                    "ok": False,
+                    "project_slug": project_slug,
+                    "merged_count": 0,
+                    "merged_cycle_ids": [],
+                    "rolled_back_cycle_ids": [],
+                    "skipped_conflicts": [],
+                    "dirty_paths": dirty_paths,
+                    "error": f"Live repo đang có {len(dirty_paths)} file chưa commit ({', '.join(dirty_paths[:4])}); hãy commit hoặc stash trước khi merge tổng vào main.",
+                }
+
+            batch_pre_head = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+            applied: list[dict[str, Any]] = []
+            skipped_conflicts: list[dict[str, Any]] = []
+            combined_touched: list[str] = []
+
+            for cyc in pending:
+                exp_branch = str(cyc["exported_branch"])
+                app_res = self._apply_single_exported_branch(git_root, exp_branch, approved_by=approved_by)
+                if not app_res["ok"]:
+                    skipped_conflicts.append({
+                        "cycle_id": cyc["id"],
+                        "branch": exp_branch,
+                        "error": app_res["error"],
+                    })
+                    continue
+                applied.append(cyc)
+                for p in ((cyc.get("immutable_guard") or {}).get("touched_paths") or []):
+                    if str(p) not in combined_touched:
+                        combined_touched.append(str(p))
+
+            if not applied:
+                return {
+                    "ok": False,
+                    "project_slug": project_slug,
+                    "merged_count": 0,
+                    "merged_cycle_ids": [],
+                    "rolled_back_cycle_ids": [],
+                    "skipped_conflicts": skipped_conflicts,
+                    "merged_sha": batch_pre_head,
+                    "error": skipped_conflicts[0]["error"] if skipped_conflicts else "No branches merged",
+                }
+
+            def _verify_paths(paths: list[str]) -> dict[str, Any]:
+                if post_merge_verify_fn is not None:
+                    return post_merge_verify_fn(git_root, profile)
+                return self._run_post_merge_h1_checks(git_root, project_slug, profile, paths)
+
+            h1_res = _verify_paths(combined_touched)
+            merged_cycles: list[dict[str, Any]] = []
+            rolled_back_ids: list[str] = []
+
+            if h1_res.get("ok"):
+                merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+                merged_cycles = self._finalize_merged_batch_cycles(
+                    cycles=applied,
+                    project_slug=project_slug,
+                    git_root=git_root,
+                    merged_sha=merged_sha,
+                    h1_res=h1_res,
+                    approved_by=approved_by,
+                    now=now,
+                )
+            else:
+                # Roll back combined batch and isolate exact offending branch(es)
+                run_git(git_root, ["reset", "--hard", batch_pre_head])
+                if len(applied) == 1:
+                    bad = applied[0]
+                    rb_reason = f"Batch Post-Merge H1 failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE kaizen_cycles
+                               SET status = 'rolled_back', approval_status = 'rolled_back',
+                                   approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                                   rollback_reason = ?, summary = ?
+                             WHERE id = ?
+                            """,
+                            (approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after batch merge H1 failure", bad["id"]),
+                        )
+                    self._record_director_usage(rollback_delta=1)
+                    rolled_back_ids.append(bad["id"])
+                    merged_sha = batch_pre_head
+                else:
+                    good_cycles: list[dict[str, Any]] = []
+                    last_good_h1: dict[str, Any] = {"ok": True}
+                    for cyc in applied:
+                        step_pre = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+                        step_app = self._apply_single_exported_branch(git_root, str(cyc["exported_branch"]), approved_by=approved_by)
+                        if not step_app["ok"]:
+                            skipped_conflicts.append({
+                                "cycle_id": cyc["id"],
+                                "branch": str(cyc["exported_branch"]),
+                                "error": step_app["error"],
+                            })
+                            continue
+                        step_paths = list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
+                        step_h1 = _verify_paths(step_paths)
+                        if step_h1.get("ok"):
+                            good_cycles.append(cyc)
+                            last_good_h1 = step_h1
+                        else:
+                            run_git(git_root, ["reset", "--hard", step_pre])
+                            rb_reason = f"Batch isolation H1 failed (rc={step_h1.get('returncode')}): {str(step_h1.get('output') or '')[-300:]}"
+                            with self.db.transaction() as conn:
+                                conn.execute(
+                                    """
+                                    UPDATE kaizen_cycles
+                                       SET status = 'rolled_back', approval_status = 'rolled_back',
+                                           approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                                           rollback_reason = ?, summary = ?
+                                     WHERE id = ?
+                                    """,
+                                    (approved_by, now, json.dumps(step_h1, ensure_ascii=False), rb_reason[:600], "Auto-rolled back during batch H1 isolation", cyc["id"]),
+                                )
+                            self._record_director_usage(rollback_delta=1)
+                            rolled_back_ids.append(cyc["id"])
+                    merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
+                    if good_cycles:
+                        merged_cycles = self._finalize_merged_batch_cycles(
+                            cycles=good_cycles,
+                            project_slug=project_slug,
+                            git_root=git_root,
+                            merged_sha=merged_sha,
+                            h1_res=last_good_h1,
+                            approved_by=approved_by,
+                            now=now,
+                        )
+
+        return {
+            "ok": bool(merged_cycles or not rolled_back_ids),
+            "project_slug": project_slug,
+            "merged_count": len(merged_cycles),
+            "merged_cycle_ids": [c["id"] for c in merged_cycles],
+            "rolled_back_cycle_ids": rolled_back_ids,
+            "skipped_conflicts": skipped_conflicts,
+            "merged_sha": merged_sha,
+            "error": (
+                ""
+                if merged_cycles
+                else (
+                    "Post-Merge H1 failed — đã tự động rollback an toàn"
+                    if rolled_back_ids
+                    else (skipped_conflicts[0]["error"] if skipped_conflicts else "")
+                )
+            ),
+        }
+
+    def _queue_factory_auto_deploy(
+        self,
+        *,
+        merged_sha: str,
+        cycle_id: str = "",
+        title: str = "",
+        sync_target: str = "kaizen",
+        merge_pending: bool = True,
+        approved_by: str = "",
+        requested_by: str = "kaizen_director",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Broadcast Factory-wide rest-round barrier so all parties finish current turns, then deploy & push together."""
+        norm_target = "main" if str(sync_target or "").strip().lower() == "main" else "kaizen"
+        default_reason = (
+            f"Lượt nghỉ đồng bộ Merge tổng → main, Deploy & Push origin/main ({merged_sha[:10]})"
+            if norm_target == "main"
+            else f"Lượt nghỉ đồng bộ Deploy & Push origin/kaizen ({merged_sha[:10]})"
+        )
         payload = self.deploy_coord.request_deploy(
             target_sha=merged_sha,
-            requested_by="kaizen_director",
+            requested_by=requested_by,
             cycle_id=cycle_id,
             title=title,
-            reason=f"Verified auto-merge {merged_sha[:10]} into main — waiting for all parties to finish current turn",
+            reason=reason or default_reason,
+            sync_target=norm_target,
+            merge_pending=merge_pending,
+            approved_by=approved_by,
+            project_slug="factory",
         )
         with self._lock:
             self._pending_factory_deploy = {
                 "sha": payload.get("target_sha") or merged_sha,
+                "sync_target": payload.get("sync_target") or norm_target,
+                "merge_pending": bool(payload.get("merge_pending")),
+                "approved_by": str(payload.get("approved_by") or ""),
                 "cycle_ids": list(payload.get("cycle_ids") or []),
                 "titles": list(payload.get("titles") or []),
                 "queued_at": payload.get("requested_at") or utc_now_iso(),
                 "deploying": payload.get("status") == "deploying",
             }
+        return payload
 
     def _has_active_chat_jobs(self) -> bool:
         try:
@@ -5299,8 +5919,13 @@ class FactoryMetaDirector:
         except Exception:
             return False
 
-    def _maybe_trigger_factory_auto_deploy(self) -> dict[str, Any] | None:
-        """Execute coordinated deploy ONLY once Kaizen, Missions, Chat Jobs & Scout ALL finish their current turns."""
+    def _maybe_trigger_factory_auto_deploy(
+        self,
+        *,
+        push_fn: Callable[..., dict[str, Any]] | None = None,
+        post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Execute coordinated rest-round Batch Merge + GitHub Push + Live Deploy ONLY once ALL parties are idle."""
         if not self.deploy_coord.is_draining():
             return None
         counts = self._collect_active_deploy_parties()
@@ -5324,22 +5949,136 @@ class FactoryMetaDirector:
         locked_payload = self.deploy_coord.mark_deploying()
         if locked_payload is None:
             return None
-        payload = {
-            **locked_payload,
-            "sha": str(locked_payload.get("target_sha") or ""),
-        }
+
+        sync_target = "main" if str(locked_payload.get("sync_target") or "").strip().lower() == "main" else "kaizen"
+        merge_pending = bool(locked_payload.get("merge_pending"))
+        approved_by = str(locked_payload.get("approved_by") or ("auto_kaizen" if sync_target == "kaizen" else "operator"))
+        target_sha = str(locked_payload.get("target_sha") or "")
+
         with self._lock:
             if self._pending_factory_deploy is not None:
                 self._pending_factory_deploy["deploying"] = True
 
-        # Injectable test hook
+        # Step 1: Synchronized Batch Merge of staged local `kaizen/*` branches inside the rest round
+        batch_merge_res: dict[str, Any] = {
+            "ok": True,
+            "merged_count": 0,
+            "merged_cycle_ids": [],
+            "rolled_back_cycle_ids": [],
+            "skipped_conflicts": [],
+            "merged_sha": target_sha,
+        }
+        has_factory_git = (self.sf_root / ".git").exists()
+        if has_factory_git:
+            pending_exported = self.list_pending_merge_approvals("factory")
+            if pending_exported:
+                prof = self.get_or_create_profile("factory")
+                should_merge = (sync_target == "main") or (
+                    merge_pending
+                    and prof.get("merge_policy") == "auto_merge_main"
+                    and not _live_repo_dirty_paths(self.sf_root)
+                )
+                if should_merge:
+                    batch_merge_res = self.batch_merge_pending_cycles(
+                        "factory",
+                        approved_by=approved_by,
+                        post_merge_verify_fn=post_merge_verify_fn,
+                    )
+                    if sync_target == "main" and not batch_merge_res.get("ok"):
+                        err_msg = str(batch_merge_res.get("error") or "Batch merge failed")
+                        self.deploy_coord.cancel_deploy(error=err_msg)
+                        with self._lock:
+                            self._pending_factory_deploy = None
+                        return {
+                            "triggered": False,
+                            "ok": False,
+                            "error": err_msg,
+                            "dirty_paths": batch_merge_res.get("dirty_paths") or [],
+                            "batch_merge": batch_merge_res,
+                        }
+            if batch_merge_res.get("merged_count", 0) > 0 and batch_merge_res.get("merged_sha"):
+                target_sha = str(batch_merge_res["merged_sha"])
+            elif not target_sha:
+                head_r = run_git(self.sf_root, ["rev-parse", "HEAD"], timeout=5.0)
+                if head_r.returncode == 0 and head_r.stdout.strip():
+                    target_sha = head_r.stdout.strip()
+
+        # Step 2: Synchronized GitHub Push (`origin/kaizen` ALWAYS; `origin/main` when sync_target == 'main')
+        # MUST run BEFORE safe-reload-dashboard.sh restarts the server process!
+        git_push_res: dict[str, Any] = {
+            "ok": True,
+            "pushed": False,
+            "sync_target": sync_target,
+            "kaizen_pushed": False,
+            "main_pushed": False,
+            "pushed_remote": "",
+            "reason": "no_git_repo",
+            "error": "",
+        }
+        if has_factory_git or push_fn is not None or self._push_fn is not None:
+            git_push_res = self._push_synced_branches(
+                git_root=self.sf_root,
+                project_slug="factory",
+                sync_target=sync_target,
+                push_fn=push_fn,
+            )
+
+        # Persist pre-restart batch_merge + git_push results onto the barrier file so they survive server reload
+        self.deploy_coord.record_sync_progress(
+            target_sha=target_sha,
+            batch_merge=batch_merge_res,
+            git_push=git_push_res,
+        )
+
+        # If operator explicitly requested `main` push with 0 new local merges and git push failed hard, abort reload & surface error
+        hard_push_failure = (
+            sync_target == "main"
+            and int(batch_merge_res.get("merged_count") or 0) == 0
+            and not git_push_res.get("ok")
+            and not git_push_res.get("reason")
+            and bool(git_push_res.get("error"))
+            and self._deploy_fn is None
+        )
+        if hard_push_failure:
+            err_msg = str(git_push_res.get("error") or "GitHub push failed")
+            self.deploy_coord.cancel_deploy(error=err_msg)
+            with self._lock:
+                self._pending_factory_deploy = None
+            return {
+                "triggered": True,
+                "ok": False,
+                "error": err_msg,
+                "batch_merge": batch_merge_res,
+                "git_push": git_push_res,
+            }
+
+        merged_cids = list(locked_payload.get("cycle_ids") or [])
+        for cid in (batch_merge_res.get("merged_cycle_ids") or []):
+            if cid not in merged_cids:
+                merged_cids.append(cid)
+        payload = {
+            **locked_payload,
+            "sha": target_sha,
+            "target_sha": target_sha,
+            "sync_target": sync_target,
+            "cycle_ids": merged_cids,
+            "batch_merge": batch_merge_res,
+            "git_push": git_push_res,
+        }
+
+        # Step 3: Synchronized Live Deploy (injectable test hook or detached safe-reload-dashboard.sh)
         if self._deploy_fn is not None:
             try:
                 res = self._deploy_fn(payload) or {"ok": True}
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)[:240]}
             if res.get("ok"):
-                rec = self.deploy_coord.mark_deployed(deployed_sha=payload["sha"], result=res)
+                rec = self.deploy_coord.mark_deployed(
+                    deployed_sha=payload["sha"],
+                    result=res,
+                    batch_merge=batch_merge_res,
+                    git_push=git_push_res,
+                )
                 with self._lock:
                     self._last_factory_deploy = rec
                     self._pending_factory_deploy = None
@@ -5348,14 +6087,35 @@ class FactoryMetaDirector:
                 with self._lock:
                     if self._pending_factory_deploy is not None:
                         self._pending_factory_deploy["deploying"] = False
-            return {"triggered": True, "ok": bool(res.get("ok")), "payload": payload, "result": res}
+            return {
+                "triggered": True,
+                "ok": bool(res.get("ok")),
+                "payload": payload,
+                "batch_merge": batch_merge_res,
+                "git_push": git_push_res,
+                "result": res,
+            }
 
         script_path = self.sf_root / "scripts" / "safe-reload-dashboard.sh"
         if not script_path.is_file():
-            self.deploy_coord.mark_deployed(deployed_sha=payload["sha"], result={"ok": False, "reason": "reload_script_missing"})
+            rec = self.deploy_coord.mark_deployed(
+                deployed_sha=payload["sha"],
+                result={"ok": True, "reason": "reload_script_missing"},
+                batch_merge=batch_merge_res,
+                git_push=git_push_res,
+            )
             with self._lock:
+                self._last_factory_deploy = rec
                 self._pending_factory_deploy = None
-            return {"triggered": False, "reason": "reload_script_missing"}
+            return {
+                "triggered": True,
+                "reload_skipped": True,
+                "ok": bool(git_push_res.get("ok", True) or bool(git_push_res.get("reason"))),
+                "reason": "reload_script_missing",
+                "batch_merge": batch_merge_res,
+                "git_push": git_push_res,
+                "payload": payload,
+            }
 
         log_dir = Path("/Volumes/WD_BLACK/System/Logs")
         try:
@@ -5370,7 +6130,8 @@ class FactoryMetaDirector:
             try:
                 with log_file.open("a", encoding="utf-8") as lf:
                     lf.write(
-                        f"\n=== [{utc_now_iso()}] Coordinated Auto-Deploy SHA={payload.get('sha', '')[:10]} "
+                        f"\n=== [{utc_now_iso()}] Coordinated Sync Deploy ({sync_target}) SHA={payload.get('sha', '')[:10]} "
+                        f"batch_merged={batch_merge_res.get('merged_count', 0)} pushed={git_push_res.get('pushed_remote') or 'none'} "
                         f"cycles={payload.get('cycle_ids')} (all parties drained: {counts}) ===\n"
                     )
                     lf.flush()
@@ -5392,6 +6153,8 @@ class FactoryMetaDirector:
                     rec = self.deploy_coord.mark_deployed(
                         deployed_sha=payload["sha"],
                         result={"ok": True, "returncode": rc_code},
+                        batch_merge=batch_merge_res,
+                        git_push=git_push_res,
                     )
                     with self._lock:
                         self._last_factory_deploy = rec
@@ -5407,7 +6170,154 @@ class FactoryMetaDirector:
             daemon=True,
             name=f"KaizenAutoDeploy-{str(payload.get('sha') or '')[:8]}",
         ).start()
-        return {"triggered": True, "ok": True, "payload": payload}
+        return {
+            "triggered": True,
+            "ok": True,
+            "payload": payload,
+            "batch_merge": batch_merge_res,
+            "git_push": git_push_res,
+        }
+
+    def request_sync_merge_deploy(
+        self,
+        project_slug: str = "factory",
+        *,
+        sync_target: str = "main",
+        approved_by: str = "dashboard_ui",
+        push_fn: Callable[..., dict[str, Any]] | None = None,
+        post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Single-button synchronized batch merge + rest-round deploy + GitHub push (`kaizen` or `main`)."""
+        norm_target = str(sync_target or "main").strip().lower()
+        if norm_target not in ("kaizen", "main"):
+            raise ValueError(f"Invalid sync_target: {sync_target!r} (expected 'kaizen' or 'main')")
+
+        pdir = self._resolve_project_dir(project_slug)
+        git_root = resolve_git_root(pdir)
+        pending = self.list_pending_merge_approvals(project_slug)
+        if pending and (git_root / ".git").exists():
+            dirty_paths = _live_repo_dirty_paths(git_root)
+            if dirty_paths:
+                return {
+                    "ok": False,
+                    "queued": False,
+                    "error": f"Live repo đang có {len(dirty_paths)} file chưa commit ({', '.join(dirty_paths[:4])}); hãy commit hoặc stash trước khi merge tổng.",
+                    "dirty_paths": dirty_paths,
+                    "pending_exported_count": len(pending),
+                }
+
+        # Non-factory downstream projects: batch-merge + synchronized single GitHub push immediately (no dashboard reload)
+        if project_slug != "factory":
+            bm = self.batch_merge_pending_cycles(
+                project_slug,
+                approved_by=approved_by,
+                post_merge_verify_fn=post_merge_verify_fn,
+            )
+            if pending and not bm.get("ok"):
+                return {
+                    "ok": False,
+                    "queued": False,
+                    "project_slug": project_slug,
+                    "sync_target": norm_target,
+                    "batch_merge": bm,
+                    "error": str(bm.get("error") or "Batch merge failed"),
+                    "dirty_paths": bm.get("dirty_paths") or [],
+                }
+            gp = self._push_synced_branches(
+                git_root=git_root,
+                project_slug=project_slug,
+                sync_target=norm_target,
+                push_fn=push_fn,
+            )
+            return {
+                "ok": bool(gp.get("ok", True) or bool(gp.get("reason"))),
+                "queued": False,
+                "triggered": True,
+                "status": "completed",
+                "project_slug": project_slug,
+                "sync_target": norm_target,
+                "batch_merge": bm,
+                "git_push": gp,
+                "git_sync": self.get_git_sync_status(project_slug),
+                "error": "" if (gp.get("ok", True) or bool(gp.get("reason"))) else str(gp.get("error") or "GitHub push failed"),
+            }
+
+        # Factory: enter (or upgrade) the coordinated rest-round barrier (`DeployCoordinator`)
+        head_sha = ""
+        if (git_root / ".git").exists():
+            hr = run_git(git_root, ["rev-parse", "HEAD"], timeout=5.0)
+            if hr.returncode == 0:
+                head_sha = hr.stdout.strip()
+        self._queue_factory_auto_deploy(
+            merged_sha=head_sha,
+            sync_target=norm_target,
+            merge_pending=True,
+            approved_by=approved_by,
+            requested_by=f"operator_sync_{norm_target}",
+            reason=(
+                f"Lượt nghỉ đồng bộ Merge tổng → main, Deploy & Push GitHub ({approved_by})"
+                if norm_target == "main"
+                else f"Lượt nghỉ đồng bộ Deploy & Push origin/kaizen ({approved_by})"
+            ),
+        )
+        dep_res = self._maybe_trigger_factory_auto_deploy(
+            push_fn=push_fn,
+            post_merge_verify_fn=post_merge_verify_fn,
+        )
+        counts = self._collect_active_deploy_parties()
+        dc_status = self.deploy_coord.get_status(active_counts=counts)
+        if dep_res is None:
+            return {
+                "ok": True,
+                "queued": True,
+                "status": dc_status.get("status") or "deploying",
+                "project_slug": "factory",
+                "sync_target": norm_target,
+                "waiting_on": dc_status.get("waiting_on") or [],
+                "pending_exported_count": len(pending),
+                "git_sync": self.get_git_sync_status("factory"),
+                "deploy_coordination": dc_status,
+            }
+        if not dep_res.get("triggered"):
+            if dep_res.get("ok") is False:
+                return {
+                    "ok": False,
+                    "queued": False,
+                    "status": "error",
+                    "project_slug": "factory",
+                    "sync_target": norm_target,
+                    "error": str(dep_res.get("error") or "Sync failed"),
+                    "dirty_paths": dep_res.get("dirty_paths") or [],
+                    "batch_merge": dep_res.get("batch_merge"),
+                    "git_sync": self.get_git_sync_status("factory"),
+                    "deploy_coordination": dc_status,
+                }
+            return {
+                "ok": True,
+                "queued": True,
+                "status": "draining",
+                "project_slug": "factory",
+                "sync_target": norm_target,
+                "reason": str(dep_res.get("reason") or "waiting_for_parties"),
+                "waiting_on": dep_res.get("waiting_on") or [],
+                "pending_exported_count": len(pending),
+                "git_sync": self.get_git_sync_status("factory"),
+                "deploy_coordination": dc_status,
+            }
+        return {
+            "ok": bool(dep_res.get("ok", True)),
+            "queued": False,
+            "triggered": True,
+            "status": "deploying" if self.deploy_coord.is_draining() else "completed",
+            "project_slug": "factory",
+            "sync_target": norm_target,
+            "batch_merge": dep_res.get("batch_merge"),
+            "git_push": dep_res.get("git_push"),
+            "deploy": dep_res,
+            "error": str(dep_res.get("error") or ""),
+            "git_sync": self.get_git_sync_status("factory"),
+            "deploy_coordination": dc_status,
+        }
 
     # ── Human Approval Gate for Merging Exported Branches into `main` ─────────
 

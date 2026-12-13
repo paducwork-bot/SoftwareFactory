@@ -26,11 +26,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
-if str(SF_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT / "scripts"))
-if str(SF_ROOT / "dashboard") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT / "dashboard"))
+_MODULE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SF_ROOT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
+if str(_MODULE_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_MODULE_REPO_ROOT / "scripts"))
+if str(_MODULE_REPO_ROOT / "dashboard") not in sys.path:
+    sys.path.insert(0, str(_MODULE_REPO_ROOT / "dashboard"))
 
 import factory_health  # noqa: E402
 
@@ -581,6 +582,39 @@ class SoftwareFactoryTelegramAgent:
         if data.startswith("cb:use:"):
             slug = data[len("cb:use:"):].strip()
             return self._dispatch_command_or_task(token, admin_id, f"/use {slug}")
+        if data.startswith("cb:kaizen_sync_main:"):
+            slug = data[len("cb:kaizen_sync_main:"):].strip() or "factory"
+            try:
+                res = self.cp.kaizen.request_sync_merge_deploy(
+                    slug,
+                    sync_target="main",
+                    approved_by=f"telegram:{admin_id}",
+                )
+                if res.get("queued"):
+                    waiting = ", ".join(res.get("waiting_on") or [])
+                    msg = (
+                        f"🚦 Đã mở lượt nghỉ đồng bộ `{slug}` → `main`."
+                        + (f"\nĐang chờ chốt lượt: {waiting}" if waiting else "")
+                        + "\nSau khi xong sẽ tự động Merge tổng, Deploy & Push `origin/main`."
+                    )
+                elif res.get("ok"):
+                    bm = res.get("batch_merge") or {}
+                    gp = res.get("git_push") or {}
+                    merged_cnt = int(bm.get("merged_count") or 0)
+                    sha = str(bm.get("merged_sha") or gp.get("sha") or "")[:10]
+                    msg = f"✅ Đã đồng bộ `{slug}` → `main` (`{sha}`): gộp {merged_cnt} nhánh"
+                    if gp.get("main_pushed"):
+                        msg += f", đã push `origin/main` & `{gp.get('kaizen_remote') or 'origin/kaizen/live'}`"
+                    elif gp.get("kaizen_pushed"):
+                        msg += f", đã push `{gp.get('kaizen_remote') or 'origin/kaizen/live'}`"
+                    if slug == "factory":
+                        msg += ", đang reload Deploy live."
+                else:
+                    msg = f"⚠️ Chưa thể đồng bộ `{slug}` → `main`: {res.get('error') or 'unknown'}"
+            except Exception as exc:
+                msg = f"❌ Lỗi đồng bộ Kaizen `{slug}`: {str(exc)[:240]}"
+            self._send_text(token, admin_id, msg)
+            return {"ok": True, "handled": True, "callback_data": data}
         if data.startswith("cb:kaizen_approve:"):
             cid = data[len("cb:kaizen_approve:"):].strip()
             try:

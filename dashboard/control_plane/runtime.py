@@ -33,7 +33,7 @@ from .sandbox import SandboxGate
 from .sse import SSEStreamProducer
 from .storage_guard import StorageGuard
 from .verifier import FixRunner
-from .worktree_manager import WorktreeManager
+from .worktree_manager import WorktreeManager, run_git
 
 
 class ControlPlaneRuntime:
@@ -273,7 +273,15 @@ class ControlPlaneRuntime:
             self.harness.seed_unverified_catalog()
             self.scout.ensure_default_slots()
             self.sandbox_gate.load_boot_attestation()
-            self.deploy_coord.clear_on_boot()
+            boot_sha = ""
+            try:
+                if (self.sf_root / ".git").exists():
+                    head_res = run_git(self.sf_root, ["rev-parse", "HEAD"], timeout=5.0)
+                    if head_res.returncode == 0:
+                        boot_sha = head_res.stdout.strip()
+            except Exception:
+                boot_sha = ""
+            self.deploy_coord.clear_on_boot(current_sha=boot_sha)
             rec = self.reconcile_on_startup() if reconcile else {}
             self._initialized = True
             return {"ok": True, "reconciliation": rec}

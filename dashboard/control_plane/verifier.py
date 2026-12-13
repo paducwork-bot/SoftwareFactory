@@ -26,8 +26,9 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
-for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
+_MODULE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SF_ROOT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
+for _p in (str(_MODULE_REPO_ROOT / "dashboard"), str(_MODULE_REPO_ROOT / "scripts")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 

@@ -31,9 +31,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-SF_ROOT_DEFAULT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
-if str(SF_ROOT_DEFAULT / "dashboard") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT_DEFAULT / "dashboard"))
+_MODULE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SF_ROOT_DEFAULT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
+if str(_MODULE_REPO_ROOT / "dashboard") not in sys.path:
+    sys.path.insert(0, str(_MODULE_REPO_ROOT / "dashboard"))
 
 from .contracts import DiskHeadroomMode, new_id, utc_now_iso
 from .db import ControlPlaneDB, ExecutionLeaseHeartbeat, _add_seconds_iso

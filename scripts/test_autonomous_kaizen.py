@@ -1154,27 +1154,41 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertFalse(res["merged"], "Default auto_branch MUST NOT auto-merge into main!")
         self.assertTrue(res.get("exported"))
         self.assertTrue(res.get("awaiting_merge_approval"))
-        self.assertTrue(res.get("pushed"), f"Expected branch push to origin, got: {res}")
+        # Synchronized push policy: individual optimizations MUST NOT push per-cycle branches/PRs immediately!
+        self.assertFalse(res.get("pushed"), f"Individual optimization must defer push to batch sync, got: {res}")
+        self.assertTrue(res.get("push_deferred_to_deploy"))
         cyc = res["cycle"]
         exp_branch = cyc["exported_branch"]
         self.assertTrue(exp_branch.startswith("kaizen/space-"))
         self.assertEqual(cyc["approval_status"], "awaiting_merge_approval")
-        self.assertEqual(cyc["pushed_remote"], f"origin/{exp_branch}")
-        # Verify main is still UNTOUCHED, while bare remote received the optimization branch!
+        self.assertEqual(cyc["pushed_remote"], "")
+        self.assertEqual(cyc["pr_url"], "")
+        # Verify BOTH main and bare remote remain UNTOUCHED until synchronized batch merge!
         self.assertEqual(run_git(self.sample_dir, ["rev-parse", "main"]).stdout.strip(), main_before)
         remote_heads = run_git(bare_remote, ["branch"]).stdout
-        self.assertIn(exp_branch, remote_heads)
+        self.assertNotIn(exp_branch, remote_heads)
 
-        # 3) Human approves merge into main -> merges, verifies H1, pushes origin/main!
-        appr = self.director.approve_merge_cycle(cyc["id"], approved_by="human_reviewer", push_main=True)
-        self.assertTrue(appr["ok"])
-        self.assertTrue(appr["merged"], f"Expected merge on human approval, got: {appr}")
-        self.assertTrue(appr["main_pushed"])
-        self.assertEqual(appr["cycle"]["approval_status"], "approved_merged")
-        self.assertEqual(appr["cycle"]["approved_by"], "human_reviewer")
+        # 3) Single-button batch sync merges pending branches -> verifies H1 -> pushes origin/kaizen & origin/main together!
+        sync_res = self.director.request_sync_merge_deploy(
+            self.sample_slug,
+            sync_target="main",
+            approved_by="human_reviewer",
+        )
+        self.assertTrue(sync_res["ok"], f"Expected batch sync merge success, got: {sync_res}")
+        self.assertEqual((sync_res.get("batch_merge") or {}).get("merged_count"), 1)
+        self.assertTrue((sync_res.get("git_push") or {}).get("kaizen_pushed"))
+        self.assertTrue((sync_res.get("git_push") or {}).get("main_pushed"))
+        with self.db.connection() as conn:
+            cyc_after = self.director._hydrate_cycle(
+                dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cyc["id"],)).fetchone())
+            )
+        self.assertEqual(cyc_after["approval_status"], "approved_merged")
+        self.assertEqual(cyc_after["approved_by"], "human_reviewer")
+        self.assertEqual(cyc_after["pushed_remote"], "origin/main")
         main_after = run_git(self.sample_dir, ["rev-parse", "main"]).stdout.strip()
         self.assertNotEqual(main_after, main_before)
         self.assertEqual(run_git(bare_remote, ["rev-parse", "main"]).stdout.strip(), main_after)
+        self.assertEqual(run_git(bare_remote, ["rev-parse", "kaizen/live"]).stdout.strip(), main_after)
 
         # 4) 24/7 Multi-Source Knowledge Radar (HackerNews + HuggingFace + arXiv + GitHub)
         scout = GitHubScoutEngine(self.db, self.guard, sf_root=self.tmp_root)
@@ -2505,6 +2519,368 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertEqual(res.get("reason"), "no_eligible_opportunity")
         refreshed = self.director.get_frontier_snapshot(self.sample_slug)
         self.assertEqual(refreshed["git_sha"], new_head)
+
+    def test_24_synchronized_batch_merge_deploy_and_github_push(self) -> None:
+        """Verify synchronized rest-round workflow:
+        1) Auto wave on `factory` defers GitHub push until rest round drains all active workers, then deploys & pushes ONLY single `origin/kaizen` (never `origin/main` or per-cycle PRs).
+        2) Multiple staged `exported` branches do NOT push individually; 1-click POST `/api/kaizen/sync-merge-deploy` enters/upgrades rest round, waits for active workers, batch-merges all valid branches (isolating/rolling back any failing H1 branch), deploys, and pushes BOTH `origin/kaizen` & `origin/main`.
+        3) Dirty live repo rejects batch merge cleanly (HTTP 409) without entering a stuck drain state.
+        """
+        import shutil
+        # Build a realistic `factory` git repo inside tmp_root + local bare `origin` remote
+        (self.tmp_root / "factory.example.yaml").write_text("factory:\n  name: SoftwareFactory\n", encoding="utf-8")
+        (self.tmp_root / ".gitignore").write_text("projects/*\nstate/\nfactory.yaml\nknowledge-base/\n", encoding="utf-8")
+        (self.tmp_root / "dashboard" / "control_plane").mkdir(parents=True, exist_ok=True)
+        (self.tmp_root / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.tmp_root / "dashboard" / "control_plane" / "mod_a.py").write_text("VALUE_A = 1\n", encoding="utf-8")
+        (self.tmp_root / "dashboard" / "control_plane" / "mod_b.py").write_text("VALUE_B = 1\n", encoding="utf-8")
+        (self.tmp_root / "scripts" / "test_smoke_sync.py").write_text(
+            "import unittest\n\nclass SyncSmoke(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        run_git(self.tmp_root, ["init", "-b", "main"])
+        run_git(self.tmp_root, ["config", "user.name", "Factory Test"])
+        run_git(self.tmp_root, ["config", "user.email", "test@softwarefactory.local"])
+        run_git(self.tmp_root, ["add", ".gitignore", "factory.example.yaml", "dashboard/", "scripts/"])
+        run_git(self.tmp_root, ["commit", "-m", "chore: initial sync baseline"])
+
+        bare_origin = self.tmp_root.parent / f"{self.tmp_root.name}-origin.git"
+        if bare_origin.exists():
+            shutil.rmtree(bare_origin)
+        run_git(self.tmp_root, ["init", "--bare", str(bare_origin)])
+        run_git(self.tmp_root, ["remote", "add", "origin", str(bare_origin)])
+        run_git(self.tmp_root, ["push", "-u", "origin", "main"])
+        origin_main_initial = run_git(bare_origin, ["rev-parse", "main"]).stdout.strip()
+        self.addCleanup(lambda: shutil.rmtree(bare_origin, ignore_errors=True))
+
+        self.db.sync_projects_from_manifest(self.tmp_root)
+        self.director.upsert_profile("factory", {
+            "enabled": True,
+            "merge_policy": "auto_merge_main",
+            "verify_command": "python3 -m unittest scripts/test_smoke_sync.py",
+        })
+        self.director.set_director_config(enabled=True)
+
+        # 1) Automatic rest round on `factory`: commits locally -> drains active sibling -> deploys & pushes ONLY `origin/kaizen`!
+        deployed_events: list[dict] = []
+        self.director._deploy_fn = lambda p: (deployed_events.append(dict(p)) or {"ok": True})
+
+        (self.tmp_root / "dashboard" / "control_plane" / "mod_a.py").write_text("VALUE_A = 2\n", encoding="utf-8")
+        run_git(self.tmp_root, ["add", "dashboard/control_plane/mod_a.py"])
+        run_git(self.tmp_root, ["commit", "-m", "kaizen(energy): wave commit 1"])
+        wave_sha = run_git(self.tmp_root, ["rev-parse", "HEAD"]).stdout.strip()
+
+        # Simulate active sibling worker -> rest round drains and MUST NOT push/deploy yet!
+        with self.director._lock:
+            self.director._active_cycle_slots["kcyc_sibling_live"] = "kaizen_director:slot:2"
+        self.director._queue_factory_auto_deploy(
+            merged_sha=wave_sha,
+            cycle_id="kcyc_wave_1",
+            title="Wave optimization 1",
+            sync_target="kaizen",
+        )
+        wait_res = self.director._maybe_trigger_factory_auto_deploy()
+        self.assertIsNotNone(wait_res)
+        assert wait_res is not None
+        self.assertFalse(wait_res["triggered"])
+        self.assertEqual(deployed_events, [])
+        self.assertNotIn("kaizen/live", run_git(bare_origin, ["branch"]).stdout)
+
+        # Sibling finishes -> rest round triggers ONCE: pushes `origin/kaizen/live` + deploys, leaves `origin/main` UNTOUCHED!
+        with self.director._lock:
+            self.director._active_cycle_slots.pop("kcyc_sibling_live", None)
+        go_res = self.director._maybe_trigger_factory_auto_deploy()
+        self.assertIsNotNone(go_res)
+        assert go_res is not None
+        self.assertTrue(go_res["triggered"] and go_res["ok"])
+        self.assertTrue((go_res.get("git_push") or {}).get("kaizen_pushed"))
+        self.assertFalse((go_res.get("git_push") or {}).get("main_pushed"))
+        self.assertEqual(len(deployed_events), 1)
+        self.assertEqual(deployed_events[0]["sync_target"], "kaizen")
+        self.assertEqual(run_git(bare_origin, ["rev-parse", "kaizen/live"]).stdout.strip(), wave_sha)
+        self.assertEqual(run_git(bare_origin, ["rev-parse", "main"]).stdout.strip(), origin_main_initial)
+
+        # Verify git_sync telemetry shows `kaizen` synced (0 ahead) and `main` 1 commit ahead!
+        gs1 = self.director.get_git_sync_status("factory")
+        self.assertEqual(gs1["kaizen_ahead_count"], 0)
+        self.assertEqual(gs1["main_ahead_count"], 1)
+        self.assertTrue(gs1["needs_main_merge"])
+
+        # 2) Stage 2 valid local branches + 1 broken branch (syntax error) to verify batch merge + H1 isolation!
+        def _make_staged_branch(branch_name: str, cyc_id: str, rel_file: str, content: str) -> None:
+            run_git(self.tmp_root, ["checkout", "-b", branch_name, "main"])
+            (self.tmp_root / rel_file).write_text(content, encoding="utf-8")
+            run_git(self.tmp_root, ["add", rel_file])
+            run_git(self.tmp_root, ["commit", "-m", f"kaizen: {branch_name}"])
+            run_git(self.tmp_root, ["checkout", "main"])
+            now_s = "2026-12-12T16:00:00.000000Z"
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO kaizen_cycles (
+                        id, project_slug, axis, playbook_key, merge_policy, status,
+                        exported_branch, approval_status, immutable_guard_json, started_at, created_at
+                    ) VALUES (?, 'factory', 'energy', 'energy-architecture-hardener', 'auto_branch', 'exported', ?, 'awaiting_merge_approval', ?, ?, ?)
+                    """,
+                    (cyc_id, branch_name, json.dumps({"touched_paths": [rel_file]}), now_s, now_s),
+                )
+
+        _make_staged_branch("kaizen/energy-good1", "kcyc_batch_good1", "dashboard/control_plane/mod_b.py", "VALUE_B = 42\n")
+        _make_staged_branch("kaizen/energy-bad2", "kcyc_batch_bad2", "dashboard/control_plane/mod_bad.py", "def broken(:\n    pass\n")
+        # Confirm ZERO per-cycle branches were pushed to bare_origin!
+        remote_branches_before = run_git(bare_origin, ["branch"]).stdout
+        self.assertNotIn("kaizen/energy-good1", remote_branches_before)
+        self.assertNotIn("kaizen/energy-bad2", remote_branches_before)
+
+        # 3) Dirty repo guard: uncommitted file blocks HTTP POST /api/kaizen/sync-merge-deploy with 409 (no stuck drain!)
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        rt.ensure_initialized()
+        rt.kaizen._deploy_fn = lambda p: (deployed_events.append(dict(p)) or {"ok": True})
+        secret = "phase16_sync_secret"
+        token = dash_server._make_session_token(secret)
+        auth_headers = {
+            "Host": "127.0.0.1:3456",
+            "Origin": "http://127.0.0.1:3456",
+            "Cookie": f"{dash_server.SESSION_COOKIE_NAME}={token}",
+            "X-SF-Requested-With": "SoftwareFactory",
+            "Content-Type": "application/json",
+        }
+
+        class _SyncHandler(dash_server.DashboardHandler):
+            _control_plane_override = rt
+
+        dirty_tmp = self.tmp_root / "dashboard" / "control_plane" / "uncommitted_scratch.py"
+        dirty_tmp.write_text("TEMP = 1\n", encoding="utf-8")
+        try:
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)):
+                c_dirty, _, raw_dirty = _dispatch_handler(
+                    _SyncHandler,
+                    "POST",
+                    "/api/kaizen/sync-merge-deploy",
+                    headers=auth_headers,
+                    body=json.dumps({"project_slug": "factory", "sync_target": "main"}).encode("utf-8"),
+                )
+                self.assertEqual(c_dirty, 409)
+                b_dirty = json.loads(raw_dirty)
+                self.assertFalse(b_dirty["ok"])
+                self.assertTrue(b_dirty.get("dirty_paths"))
+                self.assertFalse(rt.deploy_coord.is_draining(), "Dirty rejection MUST NOT leave deploy barrier draining!")
+
+            dirty_tmp.unlink()
+
+            # 4) Click 1-button POST /api/kaizen/sync-merge-deploy while an active worker is running -> enters draining!
+            with rt.kaizen._lock:
+                rt.kaizen._active_cycle_slots["kcyc_in_flight_worker"] = "kaizen_director:slot:1"
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)):
+                c_q, _, raw_q = _dispatch_handler(
+                    _SyncHandler,
+                    "POST",
+                    "/api/kaizen/sync-merge-deploy",
+                    headers=auth_headers,
+                    body=json.dumps({"project_slug": "factory", "sync_target": "main", "approved_by": "dashboard_ui"}).encode("utf-8"),
+                )
+                self.assertEqual(c_q, 200)
+                b_q = json.loads(raw_q)
+                self.assertTrue(b_q["ok"] and b_q["queued"])
+                self.assertEqual(b_q["status"], "draining")
+                self.assertEqual(b_q["sync_target"], "main")
+                self.assertTrue(rt.deploy_coord.is_draining())
+
+            # Active worker finishes -> coordinated rest round executes automatically:
+            # merges `good1`, isolates & rolls back `bad2`, pushes BOTH `origin/kaizen` & `origin/main`, and deploys!
+            with rt.kaizen._lock:
+                rt.kaizen._active_cycle_slots.pop("kcyc_in_flight_worker", None)
+            rt.deploy_coord.notify_party_idle("kaizen_director")
+
+            self.assertFalse(rt.deploy_coord.is_draining())
+            self.assertEqual(len(deployed_events), 2)
+            dep2 = deployed_events[1]
+            self.assertEqual(dep2["sync_target"], "main")
+            self.assertEqual(dep2["batch_merge"]["merged_cycle_ids"], ["kcyc_batch_good1"])
+            self.assertEqual(dep2["batch_merge"]["rolled_back_cycle_ids"], ["kcyc_batch_bad2"])
+            self.assertTrue(dep2["git_push"]["kaizen_pushed"])
+            self.assertTrue(dep2["git_push"]["main_pushed"])
+
+            # Verify live files & bare remote both have `VALUE_B = 42` and NO broken `mod_bad.py`!
+            self.assertIn("VALUE_B = 42", (self.tmp_root / "dashboard" / "control_plane" / "mod_b.py").read_text(encoding="utf-8"))
+            self.assertFalse((self.tmp_root / "dashboard" / "control_plane" / "mod_bad.py").exists())
+            final_head = run_git(self.tmp_root, ["rev-parse", "HEAD"]).stdout.strip()
+            self.assertEqual(run_git(bare_origin, ["rev-parse", "main"]).stdout.strip(), final_head)
+            self.assertEqual(run_git(bare_origin, ["rev-parse", "kaizen/live"]).stdout.strip(), final_head)
+            self.assertEqual(rt.kaizen.get_git_sync_status("factory")["main_ahead_count"], 0)
+            self.assertEqual(rt.kaizen.get_git_sync_status("factory")["pending_exported_count"], 0)
+        finally:
+            if dirty_tmp.exists():
+                dirty_tmp.unlink()
+            rt.shutdown()
+
+    def test_25_verify_output_tail_repeated_failure_short_circuit_and_server_sys_path(self) -> None:
+        """Verify benchmark exposes failure output tails, repeated identical failures short-circuit Round #3, and server.py never lets hostile SF_ROOT hijack sys.path."""
+        import os
+        import subprocess
+
+        # 1) Real server.py sys.path isolation: hostile SF_ROOT env must NEVER prepend foreign dashboard/ onto sys.path
+        probe_env = dict(os.environ)
+        probe_env["SF_ROOT"] = "/tmp/foreign_sf_root_shadow_sentinel"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import json, sys; sys.path.insert(0, 'dashboard'); import server; "
+                "print(json.dumps({'sys_path': sys.path[:6], 'repo_root': str(server._SERVER_REPO_ROOT)}))",
+            ],
+            cwd=str(SF_ROOT),
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"server.py import probe failed: {proc.stderr}")
+        probe_data = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertNotIn("/tmp/foreign_sf_root_shadow_sentinel/dashboard", probe_data["sys_path"])
+        self.assertNotIn("/tmp/foreign_sf_root_shadow_sentinel/scripts", probe_data["sys_path"])
+        self.assertEqual(probe_data["repo_root"], str(SF_ROOT.resolve()))
+
+        # 2) run_3d_benchmark populates verify_output_tail & returncode on failing verify_command
+        fail_rep = run_3d_benchmark(
+            self.sample_dir,
+            project_slug=self.sample_slug,
+            run_checks=True,
+            verify_command=f"{sys.executable} -c \"import sys; sys.stderr.write('BOOM_TRACEBACK_SENTINEL\\n'); sys.exit(1)\"",
+        )
+        self.assertGreaterEqual(int(fail_rep["metrics"]["test_failed"]), 1)
+        self.assertIn("BOOM_TRACEBACK_SENTINEL", fail_rep["details"].get("verify_output_tail", ""))
+        self.assertEqual(fail_rep["details"]["checks"]["verify_command"]["returncode"], 1)
+
+        # 3) Repeated identical verification failure short-circuits Round #3 while delivering test_tail to Round #2
+        self.director.set_director_config(enabled=True)
+        self.director.upsert_profile(self.sample_slug, {"merge_policy": "auto_merge_main"})
+        obs = self.director.observe_project(self.sample_slug, run_checks=True, trigger_kind="baseline")
+        base_m = obs["snapshot"]
+        seeded_opps = self.director._upsert_opportunities(
+            self.sample_slug,
+            [
+                {
+                    "axis": "space",
+                    "playbook_key": "subtractive-code-surgeon",
+                    "category": "dead_exports",
+                    "title": "Test repeated verification short-circuit",
+                    "description": "Verify identical Round #1 & #2 failure skips Round #3",
+                    "target_paths": ["src/app/api/items/route.ts"],
+                    "evidence": {"sample": 1},
+                    "expected_gain_pct": 12.0,
+                    "estimated_tokens": 2000,
+                    "roi_score": 6.0,
+                    "fingerprint": "test25_short_circuit_opp",
+                },
+                {
+                    "axis": "space",
+                    "playbook_key": "subtractive-code-surgeon",
+                    "category": "dead_exports",
+                    "title": "Test progressive 3-round verification repair",
+                    "description": "Verify Round #3 runs when Round #2 makes progress",
+                    "target_paths": ["src/app/api/items/route.ts"],
+                    "evidence": {"sample": 2},
+                    "expected_gain_pct": 12.0,
+                    "estimated_tokens": 2000,
+                    "roi_score": 5.5,
+                    "fingerprint": "test25_progress_opp",
+                },
+            ],
+        )
+        opp1, opp2 = seeded_opps[0], seeded_opps[1]
+
+        seen_feedbacks: list[dict] = []
+
+        def _noop_builder(wt_path: Path, opp_in: dict, agents: list, prof: dict) -> dict:
+            rnum = int(opp_in.get("revision_round") or 1)
+            seen_feedbacks.append({"round": rnum, "feedback": opp_in.get("revision_feedback")})
+            target = wt_path / "src" / "app" / "api" / "items" / "route.ts"
+            target.write_text(target.read_text(encoding="utf-8") + f"\n// revision attempt {rnum}\n", encoding="utf-8")
+            return {"ok": True, "tokens_used": 1000, "summary": f"attempt {rnum}"}
+
+        def _same_fail_bench(wt_path: Path, prof: dict, frontier: dict) -> dict:
+            return {
+                "ok": True,
+                "metrics": {
+                    **base_m,
+                    "test_failed": 2,
+                    "test_passed": 0,
+                    "type_errors": 0,
+                    "lint_errors": 0,
+                },
+                "details": {
+                    "checks": {
+                        "verify_command": {
+                            "ok": False,
+                            "returncode": 1,
+                            "elapsed_ms": 12.0,
+                            "summary": "AssertionError: IDENTICAL_FAIL_SENTINEL",
+                        }
+                    }
+                },
+            }
+
+        res_sc = self.director.run_cycle(
+            self.sample_slug,
+            opportunity_id=opp1["id"],
+            force_resource=True,
+            max_revision_rounds=2,
+            executor_fn=_noop_builder,
+            benchmark_fn=_same_fail_bench,
+            council_fn=lambda **kw: {"approved": True, "passed": True, "score_pct": 100.0, "votes": []},
+            post_merge_verify_fn=lambda p, pr: {"ok": True},
+        )
+        cyc_sc = res_sc.get("cycle") or {}
+        self.assertEqual(cyc_sc.get("status"), "discarded")
+        self.assertEqual(len(seen_feedbacks), 2, "Expected short-circuit after Round #2 identical failure (skip Round #3)")
+        self.assertIn("IDENTICAL_FAIL_SENTINEL", (seen_feedbacks[1]["feedback"] or {}).get("test_tail", ""))
+        cv_sc = cyc_sc.get("council_verdict") or {}
+        self.assertEqual(cv_sc.get("rounds_completed"), 2)
+        vf_entries = [e for e in (cv_sc.get("debate_transcript") or []) if e.get("phase") == "verification_failed"]
+        self.assertEqual(len(vf_entries), 2)
+        self.assertTrue(vf_entries[1].get("short_circuited_repeated_failure"))
+
+        # 4) When Round #2 makes progress (different failure count/output), Round #3 IS still allowed and succeeds
+        prog_rounds = {"n": 0}
+
+        def _progress_bench(wt_path: Path, prof: dict, frontier: dict) -> dict:
+            prog_rounds["n"] += 1
+            n = prog_rounds["n"]
+            if n == 1:
+                return {
+                    "ok": True,
+                    "metrics": {**base_m, "test_failed": 2, "test_passed": 5},
+                    "details": {"verify_output_tail": "FAIL_A and FAIL_B"},
+                }
+            if n == 2:
+                return {
+                    "ok": True,
+                    "metrics": {**base_m, "test_failed": 1, "test_passed": 6},
+                    "details": {"verify_output_tail": "Only FAIL_B left"},
+                }
+            improved = dict(base_m)
+            improved["test_failed"] = 0
+            improved["test_passed"] = 7
+            improved["effective_loc"] = max(1, int(float(base_m.get("effective_loc") or 100) * 0.85))
+            improved["duplicate_lines_est"] = 0
+            improved["dead_export_candidates"] = 0
+            improved["test_ms"] = max(1.0, float(base_m.get("test_ms") or 100.0) * 0.8)
+            improved["context_tokens_est"] = max(1, int(float(base_m.get("context_tokens_est") or 1000) * 0.85))
+            return {"ok": True, "metrics": improved, "details": {"verify_output_tail": "OK"}}
+
+        res_prog = self.director.run_cycle(
+            self.sample_slug,
+            opportunity_id=opp2["id"],
+            force_resource=True,
+            max_revision_rounds=2,
+            executor_fn=_noop_builder,
+            benchmark_fn=_progress_bench,
+            council_fn=lambda **kw: {"approved": True, "passed": True, "score_pct": 100.0, "votes": []},
+            post_merge_verify_fn=lambda p, pr: {"ok": True},
+        )
+        self.assertEqual(prog_rounds["n"], 3, f"Expected Round #3 to run when Round #2 made progress, got: {res_prog}")
+        self.assertTrue(res_prog.get("merged") or res_prog.get("exported"), f"Expected progress cycle to succeed: {res_prog}")
 
 
 if __name__ == "__main__":

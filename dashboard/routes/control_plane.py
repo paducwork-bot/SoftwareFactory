@@ -919,6 +919,29 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
         return True
 
+    if path == "/api/kaizen/sync-merge-deploy":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            project_slug = str(body.get("project_slug") or body.get("project") or "factory").strip() or "factory"
+            sync_target = str(body.get("sync_target") or "main").strip().lower()
+            approved_by = str(body.get("approved_by") or "dashboard_ui").strip() or "dashboard_ui"
+            res = cp.kaizen.request_sync_merge_deploy(
+                project_slug,
+                sync_target=sync_target,
+                approved_by=approved_by,
+            )
+            status_code = 200 if res.get("ok") else (409 if res.get("dirty_paths") else 409)
+            handler._json_response(res, status=status_code)
+        except (ValueError, FileNotFoundError) as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+        return True
+
     if path.startswith("/api/kaizen/cycles/"):
         rest = path[len("/api/kaizen/cycles/"):].strip("/")
         parts = [unquote(p) for p in rest.split("/") if p]

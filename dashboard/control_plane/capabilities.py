@@ -27,9 +27,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
-if str(SF_ROOT / "dashboard") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT / "dashboard"))
+_MODULE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+SF_ROOT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
+if str(_MODULE_REPO_ROOT / "dashboard") not in sys.path:
+    sys.path.insert(0, str(_MODULE_REPO_ROOT / "dashboard"))
 
 import cli_adapters  # noqa: E402
 

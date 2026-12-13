@@ -58,7 +58,7 @@ function axisBadge(axis) {
 function cycleBadge(status) {
   const map = {
     merged: { label: '✓ Success', tone: 'is-ok' },
-    exported: { label: '✓ Success (PR)', tone: 'is-cyan' },
+    exported: { label: '✓ Chờ gộp', tone: 'is-cyan' },
     rolled_back: { label: '✕ Rejected (Rollback)', tone: 'is-err' },
     discarded: { label: '✕ Rejected', tone: 'is-err' },
     running: { label: '● Running', tone: 'is-accent' },
@@ -109,6 +109,7 @@ function openCycleDetailModal(cycle, live) {
     `;
   };
 
+  const awaitingMerge = cycle.status === 'exported' && cycle.exported_branch && cycle.approval_status !== 'approved_merged' && cycle.approval_status !== 'rejected';
   const modal = document.createElement('div');
   modal.id = 'kz-cycle-detail-modal';
   modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.72);display:flex;align-items:center;justify-content:center;padding:18px';
@@ -123,7 +124,10 @@ function openCycleDetailModal(cycle, live) {
           ${cycle.duration_ms ? `<span class="mono" style="font-size:11px;color:var(--muted)">${Math.round(Number(cycle.duration_ms) / 1000)}s</span>` : ''}
           ${cv.rounds_completed ? pill(`💬 ${cv.rounds_completed} vòng phản biện`, 'var(--cyan)') : ''}
         </div>
-        <button class="btn btn-xs" id="kz-modal-close-btn">✕ Đóng</button>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${awaitingMerge ? `<button class="btn btn-xs" id="kz-modal-reject-branch-btn" style="color:var(--red);border-color:rgba(241,91,88,.45)">Bỏ nhánh này</button>` : ''}
+          <button class="btn btn-xs" id="kz-modal-close-btn">✕ Đóng</button>
+        </div>
       </div>
       <div style="padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;font-size:12px">
         <div style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
@@ -218,6 +222,26 @@ function openCycleDetailModal(cycle, live) {
     if (ev.target === modal) close();
   });
   modal.querySelector('#kz-modal-close-btn')?.addEventListener('click', close);
+  modal.querySelector('#kz-modal-reject-branch-btn')?.addEventListener('click', async () => {
+    const cid = String(cycle.id || '');
+    if (!cid) return;
+    close();
+    kzState.busy = true;
+    renderKaizenPanel();
+    try {
+      const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rejected_by: 'dashboard_ui', reason: 'Removed from batch sync via detail modal' }),
+      });
+      if (typeof window.toast === 'function') {
+        window.toast(data?.ok ? '✕ Đã loại bỏ nhánh tối ưu khỏi lượt gộp' : `❌ ${data?.error}`);
+      }
+    } finally {
+      kzState.busy = false;
+      await refreshKaizen();
+    }
+  });
   document.body.appendChild(modal);
 }
 
@@ -360,12 +384,22 @@ function renderKaizenPanel() {
   const deployCoord = kzState.statusData.deploy_coordination || {};
   const pendingDeploy = deployCoord.active ? deployCoord : (autoDeploy.pending || null);
   const deployWaiting = Array.isArray(deployCoord.waiting_on) ? deployCoord.waiting_on : [];
+  const deploySyncTarget = String(deployCoord.sync_target || (pendingDeploy && pendingDeploy.sync_target) || 'kaizen');
+  const isDrainingMain = Boolean(deployCoord.active && deploySyncTarget === 'main');
+  const gitSync = pdata.git_sync || kzState.statusData.git_sync || {};
+  const pendingExportedCnt = Math.max(pendingApprovals.length, Number(gitSync.pending_exported_count || 0));
+  const mainAheadCnt = Number(gitSync.main_ahead_count || 0);
+  const kaizenAheadCnt = Number(gitSync.kaizen_ahead_count || 0);
+  const hasOrigin = Boolean(gitSync.has_origin);
+  const dirtyCnt = Number(gitSync.dirty_count || 0);
+  const kaizenBranchLabel = String(gitSync.kaizen_branch || 'kaizen/live');
+  const canBatchMergeMain = Boolean(pendingExportedCnt > 0 || (hasOrigin && mainAheadCnt > 0));
+  const lastDep = deployCoord.last_deployed || autoDeploy.last_deploy || null;
+  const lastPush = lastDep?.git_push || null;
+  const showSyncBox = Boolean(
+    successfulCycles.length || pendingExportedCnt > 0 || mainAheadCnt > 0 || kaizenAheadCnt > 0 || deployCoord.active
+  );
   const backlogStatus = kzState.statusData.backlog_status || {};
-  const policyLabel = prof.merge_policy === 'auto_branch'
-    ? '⎇ AUTO-BRANCH + GitHub Push (Duyệt người khi Merge main)'
-    : prof.merge_policy === 'auto_merge_main'
-      ? '🚀 AUTO-MERGE → main + AUTO-DEPLOY LIVE (+ H1 Rollback)'
-      : (prof.merge_policy || 'auto_merge_main');
 
   el.innerHTML = `
     <div class="card kz-card ${dir.enabled ? 'is-active-loop' : ''}">
@@ -374,11 +408,11 @@ function renderKaizenPanel() {
           <h3 class="kz-title">Autonomous Kaizen</h3>
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
           ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
-          ${prof.merge_policy === 'auto_merge_main' ? kzPill('🚀 Auto-Merge + Deploy', 'is-ok') : ''}
+          ${prof.merge_policy === 'auto_merge_main' ? kzPill('Auto Deploy + Push kaizen', 'is-ok') : ''}
           ${backlogStatus.backlog_drain_mode ? kzPill(`🔁 Chạy lại lỗi/tạm dừng: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
-          ${pendingDeploy ? kzPill(`🚦 Hẹn Deploy ${String(pendingDeploy.target_sha || pendingDeploy.sha || '').slice(0, 7)}${deployWaiting.length ? ` (chờ ${deployWaiting.join(', ')})` : ''}`, 'is-cyan') : ''}
+          ${pendingDeploy ? kzPill(`🚦 Lượt nghỉ (${deploySyncTarget === 'main' ? 'Merge + Push main' : 'Deploy + Push kaizen'})${deployWaiting.length ? ` · chờ ${deployWaiting.join(', ')}` : ''}`, 'is-cyan') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
-          ${pendingApprovals.length ? kzPill(`${pendingApprovals.length} chờ merge`, 'is-warn') : ''}
+          ${pendingExportedCnt > 0 ? kzPill(`${pendingExportedCnt} chờ gộp`, 'is-warn') : ''}
         </div>
         <div class="cp-inline-controls">
           <select id="kz-parallel-select" class="input-dark" style="min-width:104px" title="Số vòng tối ưu chạy song song đồng thời">
@@ -432,7 +466,7 @@ function renderKaizenPanel() {
         <div class="kz-kpi-tile ${criticFailoverActive ? 'is-warn' : ''}">
           <div class="kz-kpi-k">
             <span>Routing</span>
-            <span class="mono" style="color:var(--muted)">${prof.merge_policy === 'auto_branch' ? 'PR/Branch' : 'Main'}</span>
+            <span class="mono" style="color:var(--muted)">kaizen auto · main 1-click</span>
           </div>
           <div class="kz-kpi-v mono" style="font-size:12.5px">${esc(execGw)}</div>
           <div class="kz-kpi-sub mono" title="${esc(criticFailoverActive ? `${codexQuotaNote} → ${criticFailover.fallback_model || criticFailover.fallback_gateway}` : (hasAstraMajor ? `Major Critic: ${majorCriticModel}` : extCritics.join(', ')))}">
@@ -482,40 +516,89 @@ function renderKaizenPanel() {
         ` : ''}
       </div>
 
-      <!-- Pending Merge Approvals & Successful Cycles (only expanded when items exist) -->
-      ${successfulCycles.length ? `
+      <!-- Synchronized Batch Merge, Rest-Round Deploy & GitHub Push Box -->
+      ${showSyncBox ? `
         <div class="kz-approvals-box">
           <div class="kz-col-head" style="margin-bottom:6px">
-            <span class="kz-col-title" style="color:var(--green)">Tối ưu thành công &amp; chờ merge (${countSuccess})</span>
-            <span class="mono" style="font-size:10.5px;color:var(--muted)">Merged: ${Number(statusCounts.merged || 0)} · Exported: ${Number(statusCounts.exported || 0)}</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="kz-col-title" style="color:var(--green)">Tối ưu thành công &amp; đồng bộ GitHub (${countSuccess})</span>
+              ${hasOrigin ? (
+                kaizenAheadCnt === 0 && gitSync.kaizen_remote_exists
+                  ? kzPill(`${kaizenBranchLabel} ✓`, 'is-ok')
+                  : kzPill(`${kaizenBranchLabel} +${Math.max(1, kaizenAheadCnt)}`, 'is-cyan')
+              ) : ''}
+              ${hasOrigin || pendingExportedCnt > 0 ? (
+                !canBatchMergeMain && gitSync.main_remote_exists
+                  ? kzPill('main ✓', 'is-ok')
+                  : kzPill(
+                      `main: ${[
+                        pendingExportedCnt > 0 ? `${pendingExportedCnt} nhánh` : '',
+                        mainAheadCnt > 0 ? `+${mainAheadCnt} commit` : '',
+                      ].filter(Boolean).join(' · ') || 'chờ sync'}`,
+                      'is-warn'
+                    )
+              ) : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="mono" style="font-size:10.5px;color:var(--muted)">Merged: ${Number(statusCounts.merged || 0)} · Chờ gộp: ${pendingExportedCnt}</span>
+              ${(canBatchMergeMain || isDrainingMain) ? `
+                <button
+                  class="btn btn-xs btn-primary"
+                  id="kz-sync-merge-main-btn"
+                  ${(kzState.busy || isDrainingMain) ? 'disabled' : ''}
+                  title="Mở lượt nghỉ đồng bộ: đợi các luồng đang chạy chốt xong → gộp tổng vào main → Deploy &amp; Push origin/main 1 lượt"
+                >
+                  ${isDrainingMain
+                    ? 'Đang nghỉ đồng bộ main...'
+                    : (pendingExportedCnt > 0
+                      ? `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`
+                      : `Merge tổng &amp; Push → main (${mainAheadCnt})`)}
+                </button>
+              ` : ''}
+            </div>
           </div>
-          <div style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto">
-            ${successfulCycles.map((c) => {
-              const awaitingMerge = c.status === 'exported' && c.exported_branch && c.approval_status !== 'approved_merged' && c.approval_status !== 'rejected';
-              const roundsDone = Number(c.council_verdict?.rounds_completed || 0);
-              return `
-                <div class="kz-item ${awaitingMerge ? 'is-awaiting' : 'is-merged'}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                  <div style="min-width:0;flex:1">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      ${cycleBadge(c.status)} ${axisBadge(c.axis)}
-                      ${roundsDone > 1 ? kzPill(`${roundsDone} vòng`, 'is-cyan') : ''}
-                      <span class="mono" style="font-size:10.5px;color:var(--muted)">${fmtTokens(c.tokens_used)} tok</span>
-                      ${c.exported_branch ? `<span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(c.exported_branch)}</span>` : ''}
-                      ${c.pr_url ? `<a href="${esc(c.pr_url)}" target="_blank" rel="noopener noreferrer" class="mono" style="font-size:10.5px;text-decoration:underline">PR ↗</a>` : ''}
+          ${deployCoord.active ? `
+            <div class="mono" style="font-size:11px;color:var(--cyan);margin-bottom:6px;padding:6px 8px;border:1px solid rgba(56,189,248,0.28);border-radius:6px;background:rgba(56,189,248,0.06)">
+              🚦 Lượt nghỉ đồng bộ (${deploySyncTarget === 'main' ? 'Merge tổng → main · Deploy · Push GitHub' : 'Deploy · Push origin/kaizen'}) — ${deployWaiting.length ? `chờ ${esc(deployWaiting.join(', '))} chốt lượt` : 'tất cả đã nghỉ, đang đồng bộ...'}
+            </div>
+          ` : ''}
+          ${dirtyCnt > 0 && pendingExportedCnt > 0 ? `
+            <div class="mono" style="font-size:10.5px;color:var(--yellow);margin-bottom:6px">
+              ⚠️ Repo đang có ${dirtyCnt} file chưa commit (${esc((gitSync.dirty_paths || []).slice(0, 3).join(', '))}) — cần commit/stash trước khi gộp nhánh vào main.
+            </div>
+          ` : ''}
+          ${lastDep ? `
+            <div class="mono" style="font-size:10.5px;color:var(--muted);margin-bottom:${successfulCycles.length ? '6px' : '0'}">
+              Đồng bộ gần nhất: ${esc(String(lastDep.sha || '').slice(0, 7) || '—')} · ${esc(lastPush?.pushed_remote || (lastDep.sync_target === 'main' ? 'main' : 'kaizen'))} · ${esc(fmtShortTime(lastDep.deployed_at))}
+              ${lastPush && lastPush.error ? ` · <span style="color:var(--red)">Push lỗi: ${esc(lastPush.error)}</span>` : ''}
+            </div>
+          ` : ''}
+          ${successfulCycles.length ? `
+            <div style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto">
+              ${successfulCycles.map((c) => {
+                const awaitingMerge = c.status === 'exported' && c.exported_branch && c.approval_status !== 'approved_merged' && c.approval_status !== 'rejected';
+                const roundsDone = Number(c.council_verdict?.rounds_completed || 0);
+                return `
+                  <div class="kz-item ${awaitingMerge ? 'is-awaiting' : 'is-merged'}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <div style="min-width:0;flex:1">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        ${cycleBadge(c.status)} ${axisBadge(c.axis)}
+                        ${roundsDone > 1 ? kzPill(`${roundsDone} vòng`, 'is-cyan') : ''}
+                        <span class="mono" style="font-size:10.5px;color:var(--muted)">${fmtTokens(c.tokens_used)} tok</span>
+                        ${c.pushed_remote ? kzPill(`↑ ${c.pushed_remote}`, c.pushed_remote === 'origin/main' ? 'is-ok' : 'is-cyan') : ''}
+                        ${c.exported_branch ? `<span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(c.exported_branch)}</span>` : ''}
+                        ${c.pr_url ? `<a href="${esc(c.pr_url)}" target="_blank" rel="noopener noreferrer" class="mono" style="font-size:10.5px;text-decoration:underline">PR ↗</a>` : ''}
+                      </div>
+                      <div style="font-size:11.5px;color:var(--text);margin-top:3px">${esc(c.summary || '—')}</div>
                     </div>
-                    <div style="font-size:11.5px;color:var(--text);margin-top:3px">${esc(c.summary || '—')}</div>
+                    <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
+                      <button class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>
+                    </div>
                   </div>
-                  <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-                    <button class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>
-                    ${awaitingMerge ? `
-                      <button class="btn btn-xs btn-primary kz-approve-merge-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''}>Merge</button>
-                      <button class="btn btn-xs kz-reject-merge-btn" data-cycle-id="${esc(c.id)}" style="color:var(--red);border-color:rgba(241,91,88,.45)" ${kzState.busy ? 'disabled' : ''}>Reject</button>
-                    ` : ''}
-                  </div>
-                </div>
-              `;
-            }).join('')}
-          </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
         </div>
       ` : ''}
 
@@ -603,10 +686,7 @@ function renderKaizenPanel() {
                   ${awaitingMerge ? `
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;flex-wrap:wrap">
                       <span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(c.exported_branch)}</span>
-                      <span style="display:flex;gap:4px">
-                        <button class="btn btn-xs btn-primary kz-approve-merge-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''}>Merge</button>
-                        <button class="btn btn-xs kz-reject-merge-btn" data-cycle-id="${esc(c.id)}" style="color:var(--red);border-color:rgba(241,91,88,.45)" ${kzState.busy ? 'disabled' : ''}>Reject</button>
-                      </span>
+                      <span class="mono" style="font-size:10.5px;color:var(--muted)">Đã gom — chờ Merge tổng</span>
                     </div>
                   ` : ''}
                 </div>
@@ -779,55 +859,42 @@ function renderKaizenPanel() {
     await refreshKaizen();
   });
 
-  el.querySelectorAll('.kz-approve-merge-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const cid = btn.getAttribute('data-cycle-id') || '';
-      if (!cid) return;
-      kzState.busy = true;
-      renderKaizenPanel();
-      try {
-        const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}/approve`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ approved_by: 'dashboard_ui', push_main: true }),
-        });
-        if (typeof window.toast === 'function') {
-          window.toast(
-            data?.merged
-              ? `✅ Đã merge vào main (${String(data?.cycle?.merged_sha || '').slice(0, 8)})${data?.main_pushed ? ' & push GitHub' : ''}`
-              : data?.rolled_back
-                ? '↩️ Post-Merge H1 fail — đã auto-rollback an toàn'
-                : `❌ ${data?.error || 'Merge failed'}`
-          );
+  el.querySelector('#kz-sync-merge-main-btn')?.addEventListener('click', async () => {
+    kzState.busy = true;
+    renderKaizenPanel();
+    try {
+      const { data } = await kzApi('/api/kaizen/sync-merge-deploy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_slug: kzState.selectedSlug || 'factory',
+          sync_target: 'main',
+          approved_by: 'dashboard_ui',
+        }),
+      });
+      if (typeof window.toast === 'function') {
+        if (data?.queued) {
+          const waiting = Array.isArray(data.waiting_on) && data.waiting_on.length
+            ? ` (chờ ${data.waiting_on.join(', ')})`
+            : '';
+          window.toast(`🚦 Đã mở lượt nghỉ đồng bộ → main${waiting} — chốt xong sẽ tự Merge tổng, Deploy & Push!`);
+        } else if (data?.ok) {
+          const bm = data.batch_merge || {};
+          const gp = data.git_push || {};
+          const mergedCnt = Number(bm.merged_count || 0);
+          const pushedLbl = gp.main_pushed
+            ? ' & push origin/main'
+            : (gp.kaizen_pushed ? ` & push ${gp.kaizen_remote || 'origin/kaizen/live'}` : '');
+          window.toast(`✅ Đã đồng bộ tổng → main (${mergedCnt} nhánh gộp${pushedLbl}) — đang Deploy!`);
+        } else {
+          window.toast(`⚠️ ${data?.error || 'Không thể đồng bộ Merge tổng'}`);
         }
-        if (typeof kzState.onMutated === 'function') kzState.onMutated();
-      } finally {
-        kzState.busy = false;
-        await refreshKaizen();
       }
-    });
-  });
-
-  el.querySelectorAll('.kz-reject-merge-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const cid = btn.getAttribute('data-cycle-id') || '';
-      if (!cid) return;
-      kzState.busy = true;
-      renderKaizenPanel();
-      try {
-        const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}/reject`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rejected_by: 'dashboard_ui', reason: 'Rejected from Control Plane UI' }),
-        });
-        if (typeof window.toast === 'function') {
-          window.toast(data?.ok ? '✕ Đã từ chối nhánh tối ưu (giữ nguyên main)' : `❌ ${data?.error}`);
-        }
-      } finally {
-        kzState.busy = false;
-        await refreshKaizen();
-      }
-    });
+      if (typeof kzState.onMutated === 'function') kzState.onMutated();
+    } finally {
+      kzState.busy = false;
+      await refreshKaizen();
+    }
   });
 
   el.querySelector('#kz-knowledge-refresh-btn')?.addEventListener('click', async () => {

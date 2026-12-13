@@ -766,6 +766,10 @@ def run_3d_benchmark(
     test_passed = 0
     test_failed = 0
     checks_detail: dict[str, Any] = {}
+    verify_output_tail = ""
+    test_output_tail = ""
+    typecheck_output_tail = ""
+    lint_output_tail = ""
 
     if run_checks:
         pkg_file = pdir / "package.json"
@@ -782,6 +786,7 @@ def run_3d_benchmark(
             tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
             test_passed, test_failed = tp, tf
             type_errors = len(_TSC_ERR_RE.findall(vres["output"]))
+            verify_output_tail = vres["output"][-2400:] if not vres["ok"] else vres["output"][-600:]
             checks_detail["verify_command"] = {
                 "ok": vres["ok"],
                 "returncode": vres["returncode"],
@@ -795,47 +800,65 @@ def run_3d_benchmark(
                 type_errors = len(_TSC_ERR_RE.findall(r_tc["output"])) if not r_tc["ok"] else 0
                 if not r_tc["ok"] and type_errors == 0:
                     type_errors = 1
+                if not r_tc["ok"]:
+                    typecheck_output_tail = r_tc["output"][-2400:]
                 checks_detail["typecheck"] = {
                     "ok": r_tc["ok"],
+                    "returncode": r_tc["returncode"],
                     "elapsed_ms": r_tc["elapsed_ms"],
                     "errors": type_errors,
+                    **({"summary": r_tc["output"][-600:]} if not r_tc["ok"] and r_tc["output"] else {}),
                 }
             if "test" in pkg_scripts:
                 r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds)
                 test_ms = r_t["elapsed_ms"]
                 test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
+                if not r_t["ok"]:
+                    test_output_tail = r_t["output"][-2400:]
                 checks_detail["test"] = {
                     "ok": r_t["ok"],
+                    "returncode": r_t["returncode"],
                     "elapsed_ms": r_t["elapsed_ms"],
                     "passed": test_passed,
                     "failed": test_failed,
+                    **({"summary": r_t["output"][-600:]} if not r_t["ok"] and r_t["output"] else {}),
                 }
             elif test_files and any(f.suffix == ".py" for f in test_files):
                 r_t = _run_timed_cmd(["python3", "-m", "unittest", "discover", "-s", "tests"], pdir, timeout=timeout_seconds)
                 test_ms = r_t["elapsed_ms"]
                 test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
+                if not r_t["ok"]:
+                    test_output_tail = r_t["output"][-2400:]
                 checks_detail["test"] = {
                     "ok": r_t["ok"],
+                    "returncode": r_t["returncode"],
                     "elapsed_ms": r_t["elapsed_ms"],
                     "passed": test_passed,
                     "failed": test_failed,
+                    **({"summary": r_t["output"][-600:]} if not r_t["ok"] and r_t["output"] else {}),
                 }
             if run_lint and "lint" in pkg_scripts:
                 r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds)
                 lint_ms = r_l["elapsed_ms"]
                 m_le = _ESLINT_ERR_RE.search(r_l["output"])
                 lint_errors = int(m_le.group(1)) if m_le else (0 if r_l["ok"] else 1)
+                if not r_l["ok"]:
+                    lint_output_tail = r_l["output"][-2400:]
                 checks_detail["lint"] = {
                     "ok": r_l["ok"],
+                    "returncode": r_l["returncode"],
                     "elapsed_ms": r_l["elapsed_ms"],
                     "errors": lint_errors,
+                    **({"summary": r_l["output"][-600:]} if not r_l["ok"] and r_l["output"] else {}),
                 }
             if run_build and "build" in pkg_scripts:
                 r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds))
                 build_ms = r_b["elapsed_ms"]
                 checks_detail["build"] = {
                     "ok": r_b["ok"],
+                    "returncode": r_b["returncode"],
                     "elapsed_ms": r_b["elapsed_ms"],
+                    **({"summary": r_b["output"][-600:]} if not r_b["ok"] and r_b["output"] else {}),
                 }
                 if r_b["ok"]:
                     bundle_info = _measure_built_bundles(pdir)
@@ -936,6 +959,10 @@ def run_3d_benchmark(
             "bundle_root": bundle_info["bundle_root"],
             "perf_hotspots": perf_hotspots[:25],
             "checks": checks_detail,
+            "verify_output_tail": verify_output_tail,
+            "test_output_tail": test_output_tail,
+            "typecheck_output_tail": typecheck_output_tail,
+            "lint_output_tail": lint_output_tail,
             "http_probe": http_probe,
             "symbol_index_written": symbol_index_written,
         },

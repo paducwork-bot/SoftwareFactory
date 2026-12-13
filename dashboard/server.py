@@ -38,11 +38,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
-if str(SF_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT / "scripts"))
-if str(SF_ROOT / "dashboard") not in sys.path:
-    sys.path.insert(0, str(SF_ROOT / "dashboard"))
+_SERVER_REPO_ROOT = Path(__file__).resolve().parent.parent
+SF_ROOT = Path(os.environ.get("SF_ROOT") or _SERVER_REPO_ROOT)
+for _code_dir in (_SERVER_REPO_ROOT / "scripts", _SERVER_REPO_ROOT / "dashboard"):
+    _code_str = str(_code_dir)
+    if _code_str not in sys.path:
+        sys.path.insert(0, _code_str)
 import factory_health  # noqa: E402
 import chrome_profiles  # noqa: E402
 import project_scanner  # noqa: E402
