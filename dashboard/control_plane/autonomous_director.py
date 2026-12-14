@@ -3882,6 +3882,160 @@ def _live_repo_dirty_paths(git_root: Path) -> list[str]:
     return dirty
 
 
+def _live_repo_in_progress_git_op(git_root: Path) -> str:
+    """Return active Git operation marker name if live repo is mid-merge/rebase/cherry-pick/revert."""
+    git_entry = git_root / ".git"
+    git_dir: Path | None = None
+    if git_entry.is_dir():
+        git_dir = git_entry
+    elif git_entry.is_file():
+        res = run_git(git_root, ["rev-parse", "--git-dir"], timeout=5.0)
+        if res.returncode == 0 and res.stdout.strip():
+            raw = Path(res.stdout.strip())
+            git_dir = raw if raw.is_absolute() else (git_root / raw)
+    if git_dir is None or not git_dir.is_dir():
+        return ""
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+        if (git_dir / marker).exists():
+            return marker
+    return ""
+
+
+def _live_repo_unmerged_paths(git_root: Path) -> list[str]:
+    """Return paths currently in an unmerged/conflicted index state in the live repo."""
+    res = run_git(git_root, ["diff", "--name-only", "--diff-filter=U", "-z"], timeout=10.0)
+    if res.returncode != 0:
+        return ["<git-status-failed>"]
+    return _norm_rel_paths(res.stdout.split("\0"))
+
+
+def _branch_effective_touched_paths(
+    git_root: Path,
+    export_branch: str,
+    fallback_paths: list[str] | None = None,
+) -> list[str] | None:
+    """Return the exact paths an exported Kaizen branch will modify when applied onto HEAD.
+
+    Returns ``None`` (fail-closed) if Git cannot safely determine the branch diff.
+    """
+    fb = _norm_rel_paths(fallback_paths or [])
+    branch_name = str(export_branch or "").strip()
+    if not branch_name:
+        return fb
+    tip = run_git(git_root, ["rev-parse", "--verify", f"{branch_name}^{{commit}}"], timeout=10.0)
+    if tip.returncode != 0:
+        return fb
+    sha = tip.stdout.strip()
+    anc = run_git(git_root, ["merge-base", "--is-ancestor", sha, "HEAD"], timeout=10.0)
+    if anc.returncode == 0:
+        return []
+    if anc.returncode != 1:
+        return None
+    parent = run_git(git_root, ["log", "-1", "--format=%s", f"{sha}^"], timeout=10.0)
+    if parent.returncode == 0 and parent.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX):
+        diff = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", f"{sha}^", sha], timeout=10.0)
+    else:
+        mb = run_git(git_root, ["merge-base", "HEAD", sha], timeout=10.0)
+        if mb.returncode != 0 or not mb.stdout.strip():
+            return None
+        diff = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", mb.stdout.strip(), sha], timeout=10.0)
+    if diff.returncode != 0:
+        return None
+    return sorted(set(_norm_rel_paths(diff.stdout.split("\0"))) | set(fb))
+
+
+def _live_repo_blocking_dirty_paths(
+    git_root: Path,
+    target_paths: list[str] | None,
+    *,
+    all_dirty: list[str] | None = None,
+) -> tuple[list[str], list[str], str]:
+    """Classify live dirty paths into ``(all_dirty, blocking_dirty, active_git_op)``.
+
+    Only dirty files that overlap ``target_paths`` (or active Git ops / unmerged entries / unknown diffs)
+    block a clean-worktree merge + fast-forward into live ``main``.
+    """
+    dirty_list = list(all_dirty) if all_dirty is not None else _live_repo_dirty_paths(git_root)
+    git_op = _live_repo_in_progress_git_op(git_root)
+    if git_op:
+        return dirty_list, (dirty_list if dirty_list else [f"<{git_op}>"]), git_op
+    if not dirty_list:
+        return [], [], ""
+    if "<git-status-failed>" in dirty_list:
+        return dirty_list, dirty_list, ""
+    if target_paths is None:
+        return dirty_list, dirty_list, ""
+    unmerged = _live_repo_unmerged_paths(git_root)
+    if "<git-status-failed>" in unmerged:
+        return dirty_list, dirty_list, ""
+    overlap = _paths_conflict(dirty_list, target_paths)
+    blocking = sorted(set(overlap) | set(unmerged))
+    return dirty_list, blocking, ""
+
+
+def _check_live_dirty_syntax_for_factory(git_root: Path, dirty_paths: list[str]) -> dict[str, Any]:
+    """Verify live uncommitted dashboard ``.py`` / ``.js`` files parse cleanly before Factory reload."""
+    if not dirty_paths or "<git-status-failed>" in dirty_paths:
+        return {"ok": True, "bad_files": [], "error": ""}
+    py_rels = [
+        p for p in dirty_paths
+        if p.startswith("dashboard/") and p.endswith(".py") and (git_root / p).is_file()
+    ]
+    js_rels = [
+        p for p in dirty_paths
+        if p.startswith("dashboard/") and p.endswith((".js", ".mjs")) and (git_root / p).is_file()
+    ]
+    bad_files: list[str] = []
+    details: list[str] = []
+    if py_rels:
+        syn = subprocess.run(
+            [sys.executable, "-m", "py_compile", *[str(git_root / p) for p in py_rels]],
+            cwd=str(git_root),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if syn.returncode != 0:
+            for p in py_rels:
+                one = subprocess.run(
+                    [sys.executable, "-m", "py_compile", str(git_root / p)],
+                    cwd=str(git_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if one.returncode != 0:
+                    bad_files.append(p)
+                    details.append((one.stderr or one.stdout or "").strip()[:180])
+            if not bad_files:
+                bad_files.extend(py_rels[:4])
+                details.append((syn.stderr or syn.stdout or "").strip()[:180])
+    node_bin = shutil.which("node") if js_rels else None
+    if node_bin and js_rels:
+        for p in js_rels:
+            jsyn = subprocess.run(
+                [node_bin, "--check", str(git_root / p)],
+                cwd=str(git_root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if jsyn.returncode != 0:
+                bad_files.append(p)
+                details.append((jsyn.stderr or jsyn.stdout or "").strip()[:180])
+    if bad_files:
+        detail_hint = f" ({details[0]})" if details and details[0] else ""
+        return {
+            "ok": False,
+            "bad_files": bad_files,
+            "error": (
+                f"File chưa commit trên dashboard đang lỗi cú pháp ({', '.join(bad_files[:4])})"
+                f"{detail_hint}; hãy sửa hoặc stash trước khi Merge tổng & Reload dashboard."
+            ),
+        }
+    return {"ok": True, "bad_files": [], "error": ""}
+
+
 def _sync_live_overlay_to_worktree(
     git_root: Path,
     wt_path: Path,
@@ -12300,6 +12454,8 @@ class FactoryMetaDirector:
             "main_ahead_count": 0,
             "dirty_paths": [],
             "dirty_count": 0,
+            "blocking_dirty_paths": [],
+            "blocking_dirty_count": 0,
             "pending_exported_count": pending_count,
             "conflict_exported_count": conflict_count,
             "needs_kaizen_sync": False,
@@ -12349,6 +12505,11 @@ class FactoryMetaDirector:
                     main_ahead = 1
 
             dirty = _live_repo_dirty_paths(git_root)
+            blocking_dirty: list[str] = []
+            if pending_count > 0 and (dirty or _live_repo_in_progress_git_op(git_root)):
+                pending_rows = self.list_pending_merge_approvals(project_slug)
+                if pending_rows:
+                    _, blocking_dirty, _, _ = self._inspect_pending_merge_dirty_conflicts(git_root, pending_rows)
             base.update({
                 "has_git": True,
                 "current_branch": cur_br,
@@ -12360,6 +12521,8 @@ class FactoryMetaDirector:
                 "main_ahead_count": main_ahead,
                 "dirty_paths": dirty[:8],
                 "dirty_count": len(dirty),
+                "blocking_dirty_paths": blocking_dirty[:8],
+                "blocking_dirty_count": len(blocking_dirty),
                 "needs_kaizen_sync": bool(has_origin and (not kaizen_remote_exists or kaizen_ahead > 0 or pending_count > 0)),
                 "needs_main_merge": bool(pending_count > 0 or (has_origin and main_ahead > 0)),
             })
@@ -12694,6 +12857,168 @@ class FactoryMetaDirector:
         self._record_director_usage(merged_delta=len(finalized))
         return finalized
 
+    def _inspect_pending_merge_dirty_conflicts(
+        self,
+        git_root: Path,
+        cycles: list[dict[str, Any]],
+    ) -> tuple[list[str], list[str], bool, str]:
+        """Inspect live dirty files against the exact paths touched by pending exported branches.
+
+        Returns ``(all_dirty, blocking_dirty, touched_known, git_op)``.
+        """
+        all_dirty = _live_repo_dirty_paths(git_root)
+        git_op = _live_repo_in_progress_git_op(git_root)
+        if git_op:
+            return all_dirty, (all_dirty if all_dirty else [f"<{git_op}>"]), True, git_op
+        if not all_dirty:
+            return [], [], True, ""
+        if "<git-status-failed>" in all_dirty:
+            return all_dirty, all_dirty, False, ""
+
+        touched_union: set[str] = set()
+        touched_known = True
+        for cyc in cycles:
+            exp_branch = str(cyc.get("exported_branch") or "").strip()
+            fallback = list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
+            branch_paths = _branch_effective_touched_paths(git_root, exp_branch, fallback_paths=fallback)
+            if branch_paths is None:
+                touched_known = False
+                break
+            touched_union.update(branch_paths)
+
+        target_paths: list[str] | None = sorted(touched_union) if touched_known else None
+        all_dirty, blocking_dirty, active_op = _live_repo_blocking_dirty_paths(
+            git_root,
+            target_paths,
+            all_dirty=all_dirty,
+        )
+        return all_dirty, blocking_dirty, touched_known, active_op
+
+    @staticmethod
+    def _format_blocking_dirty_error(
+        all_dirty: list[str],
+        blocking_dirty: list[str],
+        *,
+        touched_known: bool,
+        git_op: str,
+        action_label: str = "merge tổng vào main",
+    ) -> str:
+        if git_op:
+            return f"Live repo đang có thao tác git dở dang ({git_op}); hãy hoàn tất trước khi {action_label}."
+        if "<git-status-failed>" in blocking_dirty or "<git-status-failed>" in all_dirty:
+            return f"Không thể kiểm tra git status của live repo trước khi {action_label}."
+        if not touched_known:
+            return (
+                f"Không xác định được danh sách file thay đổi của nhánh chờ gộp trong khi live repo có "
+                f"{len(all_dirty)} file chưa commit ({', '.join(all_dirty[:4])}); hãy commit hoặc stash trước khi {action_label}."
+            )
+        return (
+            f"Live repo đang có {len(blocking_dirty)} file chưa commit trùng với nhánh Kaizen chờ gộp "
+            f"({', '.join(blocking_dirty[:4])}); hãy commit hoặc stash các file trùng này trước khi {action_label}."
+        )
+
+    def _run_h1_in_integration_worktree(
+        self,
+        *,
+        git_root: Path,
+        wt_path: Path,
+        project_slug: str,
+        profile: dict[str, Any],
+        touched_paths: list[str],
+        post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run Post-Merge H1 verification inside a clean integration worktree (read-only deps symlinked)."""
+        temp_links: list[Path] = []
+        for rel_dep in ("node_modules", "app/node_modules", ".venv"):
+            src = git_root / rel_dep
+            dst = wt_path / rel_dep
+            if src.is_dir() and dst.parent.is_dir() and not dst.exists() and not dst.is_symlink():
+                try:
+                    dst.symlink_to(src)
+                    temp_links.append(dst)
+                except OSError:
+                    pass
+        try:
+            if post_merge_verify_fn is not None:
+                return post_merge_verify_fn(wt_path, profile)
+            return self._run_post_merge_h1_checks(wt_path, project_slug, profile, touched_paths)
+        finally:
+            for link in temp_links:
+                if link.is_symlink():
+                    try:
+                        link.unlink()
+                    except OSError:
+                        pass
+
+    def _fast_forward_live_from_verified_sha(
+        self,
+        *,
+        git_root: Path,
+        expected_head: str,
+        verified_sha: str,
+        action_label: str = "merge tổng vào main",
+    ) -> dict[str, Any]:
+        """Atomically fast-forward live ``main`` to a clean-worktree-verified commit without touching unrelated WIP files."""
+        if not verified_sha or verified_sha == expected_head:
+            return {
+                "ok": True,
+                "merged_sha": expected_head,
+                "dirty_paths": [],
+                "blocking_dirty_paths": [],
+                "error": "",
+            }
+        cur_head_res = run_git(git_root, ["rev-parse", "--verify", "HEAD"], timeout=10.0)
+        cur_head = cur_head_res.stdout.strip() if cur_head_res.returncode == 0 else ""
+        if cur_head != expected_head:
+            return {
+                "ok": False,
+                "merged_sha": cur_head or expected_head,
+                "dirty_paths": [],
+                "blocking_dirty_paths": [],
+                "error": "HEAD của live repo đã thay đổi trong lúc chạy kiểm thử H1; hãy thử Merge tổng lại.",
+            }
+        diff_res = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", expected_head, verified_sha], timeout=10.0)
+        if diff_res.returncode != 0:
+            return {
+                "ok": False,
+                "merged_sha": expected_head,
+                "dirty_paths": [],
+                "blocking_dirty_paths": [],
+                "error": f"Không đọc được danh sách file của commit đã kiểm thử: {(diff_res.stderr or diff_res.stdout)[:200]}",
+            }
+        final_touched = _norm_rel_paths(diff_res.stdout.split("\0"))
+        fresh_dirty, fresh_blocking, git_op = _live_repo_blocking_dirty_paths(git_root, final_touched)
+        if fresh_blocking:
+            return {
+                "ok": False,
+                "merged_sha": expected_head,
+                "dirty_paths": fresh_dirty,
+                "blocking_dirty_paths": fresh_blocking,
+                "error": self._format_blocking_dirty_error(
+                    fresh_dirty,
+                    fresh_blocking,
+                    touched_known=True,
+                    git_op=git_op,
+                    action_label=action_label,
+                ),
+            }
+        ff_res = run_git(git_root, ["merge", "--ff-only", verified_sha], timeout=30.0)
+        if ff_res.returncode != 0:
+            return {
+                "ok": False,
+                "merged_sha": expected_head,
+                "dirty_paths": fresh_dirty,
+                "blocking_dirty_paths": fresh_blocking or final_touched,
+                "error": f"git merge --ff-only thất bại (file WIP được giữ nguyên): {(ff_res.stderr or ff_res.stdout).strip()[:260]}",
+            }
+        return {
+            "ok": True,
+            "merged_sha": verified_sha,
+            "dirty_paths": fresh_dirty,
+            "blocking_dirty_paths": [],
+            "error": "",
+        }
+
     def batch_merge_pending_cycles(
         self,
         project_slug: str = "factory",
@@ -12701,10 +13026,11 @@ class FactoryMetaDirector:
         approved_by: str = "operator",
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Batch-merge ALL staged local `kaizen/*` branches into live `main` in one synchronized pass.
+        """Batch-merge ALL staged local `kaizen/*` branches via a clean integration worktree into live `main`.
 
-        Happy path runs Post-Merge H1 verification ONCE across the combined batch; if H1 fails, rolls back
-        to `pre_head` and replays step-by-step to isolate and roll back ONLY the offending branch(es).
+        Applies pending branches and runs Post-Merge H1 verification (+ step-by-step isolation rollback on failure)
+        entirely inside a temporary clean worktree, then atomically fast-forwards live `main` only after H1 passes.
+        Unrelated uncommitted WIP files in the live repo are never committed, rolled back, or modified.
         """
         with self.db.connection() as conn:
             rows = conn.execute(
@@ -12748,8 +13074,8 @@ class FactoryMetaDirector:
 
         lock = _get_repo_merge_lock(git_root)
         with lock:
-            dirty_paths = _live_repo_dirty_paths(git_root)
-            if dirty_paths:
+            all_dirty, blocking_dirty, touched_known, git_op = self._inspect_pending_merge_dirty_conflicts(git_root, pending)
+            if blocking_dirty:
                 return {
                     "ok": False,
                     "project_slug": project_slug,
@@ -12757,153 +13083,222 @@ class FactoryMetaDirector:
                     "merged_cycle_ids": [],
                     "rolled_back_cycle_ids": [],
                     "skipped_conflicts": [],
-                    "dirty_paths": dirty_paths,
-                    "error": f"Live repo đang có {len(dirty_paths)} file chưa commit ({', '.join(dirty_paths[:4])}); hãy commit hoặc stash trước khi merge tổng vào main.",
+                    "dirty_paths": all_dirty,
+                    "blocking_dirty_paths": blocking_dirty,
+                    "error": self._format_blocking_dirty_error(
+                        all_dirty,
+                        blocking_dirty,
+                        touched_known=touched_known,
+                        git_op=git_op,
+                        action_label="merge tổng vào main",
+                    ),
                 }
 
             batch_pre_head = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-            applied: list[dict[str, Any]] = []
-            skipped_conflicts: list[dict[str, Any]] = []
-            combined_touched: list[str] = []
-
-            for cyc in pending:
-                exp_branch = str(cyc["exported_branch"])
-                app_res = self._apply_single_exported_branch(git_root, exp_branch, approved_by=approved_by)
-                if not app_res["ok"]:
-                    c_files = list(app_res.get("conflict_files") or [])
-                    if app_res.get("conflict"):
-                        self._mark_cycle_merge_conflict(
-                            cyc["id"],
-                            branch=exp_branch,
-                            conflict_files=c_files,
-                            error=app_res["error"],
-                        )
-                    skipped_conflicts.append({
-                        "cycle_id": cyc["id"],
-                        "branch": exp_branch,
-                        "conflict": bool(app_res.get("conflict")),
-                        "conflict_files": c_files,
-                        "error": app_res["error"],
-                    })
-                    continue
-                applied.append(cyc)
-                for p in ((cyc.get("immutable_guard") or {}).get("touched_paths") or []):
-                    if str(p) not in combined_touched:
-                        combined_touched.append(str(p))
-
-            if not applied:
-                return {
-                    "ok": False,
-                    "project_slug": project_slug,
-                    "merged_count": 0,
-                    "merged_cycle_ids": [],
-                    "rolled_back_cycle_ids": [],
-                    "skipped_conflicts": skipped_conflicts,
-                    "merged_sha": batch_pre_head,
-                    "error": skipped_conflicts[0]["error"] if skipped_conflicts else "No branches merged",
-                }
-
-            def _verify_paths(paths: list[str]) -> dict[str, Any]:
-                if post_merge_verify_fn is not None:
-                    return post_merge_verify_fn(git_root, profile)
-                return self._run_post_merge_h1_checks(git_root, project_slug, profile, paths)
-
-            h1_res = _verify_paths(combined_touched)
-            merged_cycles: list[dict[str, Any]] = []
-            rolled_back_ids: list[str] = []
-
-            if h1_res.get("ok"):
-                merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-                merged_cycles = self._finalize_merged_batch_cycles(
-                    cycles=applied,
-                    project_slug=project_slug,
-                    git_root=git_root,
-                    merged_sha=merged_sha,
-                    h1_res=h1_res,
-                    approved_by=approved_by,
-                    now=now,
+            wt_path: Path | None = None
+            wt_branch: str | None = None
+            try:
+                wt_run_id = new_id("kmerge")
+                wt_info = self.wt.create_worktree(
+                    project_dir=git_root,
+                    project_id=f"{project_slug}_merge",
+                    feature_id="integrate",
+                    run_id=wt_run_id,
+                    base_ref=batch_pre_head,
+                    bootstrap_pnpm=False,
                 )
-            else:
-                # Roll back combined batch and isolate exact offending branch(es)
-                run_git(git_root, ["reset", "--hard", batch_pre_head])
-                if len(applied) == 1:
-                    bad = applied[0]
-                    rb_reason = f"Batch Post-Merge H1 failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            """
-                            UPDATE kaizen_cycles
-                               SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
-                                   approval_status = 'rolled_back',
-                                   approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
-                                   rollback_reason = ?, summary = ?
-                             WHERE id = ?
-                            """,
-                            (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after batch merge H1 failure", bad["id"]),
-                        )
-                    if bad.get("opportunity_id"):
-                        self._set_opportunity_state(bad["opportunity_id"], status="superseded", cycle_id=bad["id"], cooldown_minutes=None)
-                    self._record_director_usage(rollback_delta=1)
-                    rolled_back_ids.append(bad["id"])
-                    merged_sha = batch_pre_head
+                wt_path = Path(wt_info["worktree_path"])
+                wt_branch = str(wt_info["worktree_branch"])
+
+                applied: list[dict[str, Any]] = []
+                skipped_conflicts: list[dict[str, Any]] = []
+                combined_touched: list[str] = []
+
+                for cyc in pending:
+                    exp_branch = str(cyc["exported_branch"])
+                    cyc_paths = _branch_effective_touched_paths(
+                        wt_path,
+                        exp_branch,
+                        fallback_paths=list((cyc.get("immutable_guard") or {}).get("touched_paths") or []),
+                    ) or list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
+                    app_res = self._apply_single_exported_branch(wt_path, exp_branch, approved_by=approved_by)
+                    if not app_res["ok"]:
+                        c_files = list(app_res.get("conflict_files") or [])
+                        if app_res.get("conflict"):
+                            self._mark_cycle_merge_conflict(
+                                cyc["id"],
+                                branch=exp_branch,
+                                conflict_files=c_files,
+                                error=app_res["error"],
+                            )
+                        skipped_conflicts.append({
+                            "cycle_id": cyc["id"],
+                            "branch": exp_branch,
+                            "conflict": bool(app_res.get("conflict")),
+                            "conflict_files": c_files,
+                            "error": app_res["error"],
+                        })
+                        continue
+                    applied.append(cyc)
+                    for p in cyc_paths:
+                        if str(p) not in combined_touched:
+                            combined_touched.append(str(p))
+
+                if not applied:
+                    return {
+                        "ok": False,
+                        "project_slug": project_slug,
+                        "merged_count": 0,
+                        "merged_cycle_ids": [],
+                        "rolled_back_cycle_ids": [],
+                        "skipped_conflicts": skipped_conflicts,
+                        "merged_sha": batch_pre_head,
+                        "error": skipped_conflicts[0]["error"] if skipped_conflicts else "No branches merged",
+                    }
+
+                def _verify_paths(paths: list[str]) -> dict[str, Any]:
+                    assert wt_path is not None
+                    return self._run_h1_in_integration_worktree(
+                        git_root=git_root,
+                        wt_path=wt_path,
+                        project_slug=project_slug,
+                        profile=profile,
+                        touched_paths=paths,
+                        post_merge_verify_fn=post_merge_verify_fn,
+                    )
+
+                h1_res = _verify_paths(combined_touched)
+                verified_cycles: list[dict[str, Any]] = []
+                verified_h1: dict[str, Any] = h1_res
+                rolled_back_ids: list[str] = []
+
+                if h1_res.get("ok"):
+                    verified_cycles = list(applied)
+                    verified_sha = run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
                 else:
-                    good_cycles: list[dict[str, Any]] = []
-                    last_good_h1: dict[str, Any] = {"ok": True}
-                    for cyc in applied:
-                        step_pre = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-                        step_app = self._apply_single_exported_branch(git_root, str(cyc["exported_branch"]), approved_by=approved_by)
-                        if not step_app["ok"]:
-                            c_files = list(step_app.get("conflict_files") or [])
-                            if step_app.get("conflict"):
-                                self._mark_cycle_merge_conflict(
-                                    cyc["id"],
-                                    branch=str(cyc["exported_branch"]),
-                                    conflict_files=c_files,
-                                    error=step_app["error"],
-                                )
-                            skipped_conflicts.append({
-                                "cycle_id": cyc["id"],
-                                "branch": str(cyc["exported_branch"]),
-                                "conflict": bool(step_app.get("conflict")),
-                                "conflict_files": c_files,
-                                "error": step_app["error"],
-                            })
-                            continue
-                        step_paths = list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
-                        step_h1 = _verify_paths(step_paths)
-                        if step_h1.get("ok"):
-                            good_cycles.append(cyc)
-                            last_good_h1 = step_h1
-                        else:
-                            run_git(git_root, ["reset", "--hard", step_pre])
-                            rb_reason = f"Batch isolation H1 failed (rc={step_h1.get('returncode')}): {str(step_h1.get('output') or '')[-300:]}"
-                            with self.db.transaction() as conn:
-                                conn.execute(
-                                    """
-                                    UPDATE kaizen_cycles
-                                       SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
-                                           approval_status = 'rolled_back',
-                                           approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
-                                           rollback_reason = ?, summary = ?
-                                     WHERE id = ?
-                                    """,
-                                    (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(step_h1, ensure_ascii=False), rb_reason[:600], "Auto-rolled back during batch H1 isolation", cyc["id"]),
-                                )
-                            if cyc.get("opportunity_id"):
-                                self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cyc["id"], cooldown_minutes=None)
-                            self._record_director_usage(rollback_delta=1)
-                            rolled_back_ids.append(cyc["id"])
-                    merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-                    if good_cycles:
-                        merged_cycles = self._finalize_merged_batch_cycles(
-                            cycles=good_cycles,
-                            project_slug=project_slug,
-                            git_root=git_root,
-                            merged_sha=merged_sha,
-                            h1_res=last_good_h1,
-                            approved_by=approved_by,
-                            now=now,
+                    # Roll back ONLY the temporary integration worktree and isolate exact offending branch(es)
+                    run_git(wt_path, ["reset", "--hard", batch_pre_head])
+                    run_git(wt_path, ["clean", "-fd"])
+                    if len(applied) == 1:
+                        bad = applied[0]
+                        rb_reason = f"Batch Post-Merge H1 failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                """
+                                UPDATE kaizen_cycles
+                                   SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
+                                       approval_status = 'rolled_back',
+                                       approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                                       rollback_reason = ?, summary = ?
+                                 WHERE id = ?
+                                """,
+                                (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after batch merge H1 failure", bad["id"]),
+                            )
+                        if bad.get("opportunity_id"):
+                            self._set_opportunity_state(bad["opportunity_id"], status="superseded", cycle_id=bad["id"], cooldown_minutes=None)
+                        self._record_director_usage(rollback_delta=1)
+                        rolled_back_ids.append(bad["id"])
+                        verified_sha = batch_pre_head
+                    else:
+                        good_cycles: list[dict[str, Any]] = []
+                        last_good_h1: dict[str, Any] = {"ok": True}
+                        for cyc in applied:
+                            step_pre = run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
+                            exp_branch = str(cyc["exported_branch"])
+                            step_paths = _branch_effective_touched_paths(
+                                wt_path,
+                                exp_branch,
+                                fallback_paths=list((cyc.get("immutable_guard") or {}).get("touched_paths") or []),
+                            ) or list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
+                            step_app = self._apply_single_exported_branch(wt_path, exp_branch, approved_by=approved_by)
+                            if not step_app["ok"]:
+                                c_files = list(step_app.get("conflict_files") or [])
+                                if step_app.get("conflict"):
+                                    self._mark_cycle_merge_conflict(
+                                        cyc["id"],
+                                        branch=exp_branch,
+                                        conflict_files=c_files,
+                                        error=step_app["error"],
+                                    )
+                                skipped_conflicts.append({
+                                    "cycle_id": cyc["id"],
+                                    "branch": exp_branch,
+                                    "conflict": bool(step_app.get("conflict")),
+                                    "conflict_files": c_files,
+                                    "error": step_app["error"],
+                                })
+                                continue
+                            step_h1 = _verify_paths(step_paths)
+                            if step_h1.get("ok"):
+                                good_cycles.append(cyc)
+                                last_good_h1 = step_h1
+                            else:
+                                run_git(wt_path, ["reset", "--hard", step_pre])
+                                run_git(wt_path, ["clean", "-fd"])
+                                rb_reason = f"Batch isolation H1 failed (rc={step_h1.get('returncode')}): {str(step_h1.get('output') or '')[-300:]}"
+                                with self.db.transaction() as conn:
+                                    conn.execute(
+                                        """
+                                        UPDATE kaizen_cycles
+                                           SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
+                                               approval_status = 'rolled_back',
+                                               approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                                               rollback_reason = ?, summary = ?
+                                         WHERE id = ?
+                                        """,
+                                        (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(step_h1, ensure_ascii=False), rb_reason[:600], "Auto-rolled back during batch H1 isolation", cyc["id"]),
+                                    )
+                                if cyc.get("opportunity_id"):
+                                    self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cyc["id"], cooldown_minutes=None)
+                                self._record_director_usage(rollback_delta=1)
+                                rolled_back_ids.append(cyc["id"])
+                        verified_sha = run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
+                        verified_cycles = good_cycles
+                        verified_h1 = last_good_h1
+
+                merged_cycles: list[dict[str, Any]] = []
+                merged_sha = batch_pre_head
+                if verified_cycles:
+                    ff_res = self._fast_forward_live_from_verified_sha(
+                        git_root=git_root,
+                        expected_head=batch_pre_head,
+                        verified_sha=verified_sha,
+                        action_label="merge tổng vào main",
+                    )
+                    if not ff_res["ok"]:
+                        return {
+                            "ok": False,
+                            "project_slug": project_slug,
+                            "merged_count": 0,
+                            "merged_cycle_ids": [],
+                            "rolled_back_cycle_ids": rolled_back_ids,
+                            "skipped_conflicts": skipped_conflicts,
+                            "dirty_paths": ff_res.get("dirty_paths") or [],
+                            "blocking_dirty_paths": ff_res.get("blocking_dirty_paths") or [],
+                            "merged_sha": ff_res.get("merged_sha") or batch_pre_head,
+                            "error": str(ff_res.get("error") or "Fast-forward merge failed"),
+                        }
+                    merged_sha = str(ff_res["merged_sha"])
+                    merged_cycles = self._finalize_merged_batch_cycles(
+                        cycles=verified_cycles,
+                        project_slug=project_slug,
+                        git_root=git_root,
+                        merged_sha=merged_sha,
+                        h1_res=verified_h1,
+                        approved_by=approved_by,
+                        now=now,
+                    )
+            finally:
+                if wt_path is not None:
+                    try:
+                        self.wt.remove_worktree(
+                            project_dir=git_root,
+                            worktree_path=wt_path,
+                            branch_name=wt_branch,
+                            delete_branch=True,
                         )
+                    except Exception:
+                        pass
 
         return {
             "ok": bool(merged_cycles or not rolled_back_ids),
@@ -13028,6 +13423,23 @@ class FactoryMetaDirector:
         }
         has_factory_git = (self.sf_root / ".git").exists()
         if has_factory_git:
+            if sync_target == "main":
+                live_dirty = _live_repo_dirty_paths(self.sf_root)
+                syn_chk = _check_live_dirty_syntax_for_factory(self.sf_root, live_dirty)
+                if not syn_chk["ok"]:
+                    err_msg = str(syn_chk["error"])
+                    self.deploy_coord.cancel_deploy(error=err_msg)
+                    with self._lock:
+                        self._pending_factory_deploy = None
+                    return {
+                        "triggered": False,
+                        "ok": False,
+                        "error": err_msg,
+                        "dirty_paths": live_dirty,
+                        "blocking_dirty_paths": syn_chk.get("bad_files") or [],
+                        "syntax_error_paths": syn_chk.get("bad_files") or [],
+                        "batch_merge": batch_merge_res,
+                    }
             pending_exported = self.list_pending_merge_approvals("factory")
             if pending_exported:
                 prof = self.get_or_create_profile("factory")
@@ -13052,6 +13464,7 @@ class FactoryMetaDirector:
                             "ok": False,
                             "error": err_msg,
                             "dirty_paths": batch_merge_res.get("dirty_paths") or [],
+                            "blocking_dirty_paths": batch_merge_res.get("blocking_dirty_paths") or [],
                             "batch_merge": batch_merge_res,
                         }
             if batch_merge_res.get("merged_count", 0) > 0 and batch_merge_res.get("merged_sha"):
@@ -13253,16 +13666,38 @@ class FactoryMetaDirector:
         pdir = self._resolve_project_dir(project_slug)
         git_root = resolve_git_root(pdir)
         pending = self.list_pending_merge_approvals(project_slug)
-        if pending and (git_root / ".git").exists():
-            dirty_paths = _live_repo_dirty_paths(git_root)
-            if dirty_paths:
-                return {
-                    "ok": False,
-                    "queued": False,
-                    "error": f"Live repo đang có {len(dirty_paths)} file chưa commit ({', '.join(dirty_paths[:4])}); hãy commit hoặc stash trước khi merge tổng.",
-                    "dirty_paths": dirty_paths,
-                    "pending_exported_count": len(pending),
-                }
+        if (git_root / ".git").exists():
+            if pending:
+                all_dirty, blocking_dirty, touched_known, git_op = self._inspect_pending_merge_dirty_conflicts(git_root, pending)
+                if blocking_dirty:
+                    return {
+                        "ok": False,
+                        "queued": False,
+                        "error": self._format_blocking_dirty_error(
+                            all_dirty,
+                            blocking_dirty,
+                            touched_known=touched_known,
+                            git_op=git_op,
+                            action_label="merge tổng",
+                        ),
+                        "dirty_paths": all_dirty,
+                        "blocking_dirty_paths": blocking_dirty,
+                        "pending_exported_count": len(pending),
+                    }
+            else:
+                all_dirty = _live_repo_dirty_paths(git_root)
+            if project_slug == "factory" and all_dirty:
+                syn_chk = _check_live_dirty_syntax_for_factory(git_root, all_dirty)
+                if not syn_chk["ok"]:
+                    return {
+                        "ok": False,
+                        "queued": False,
+                        "error": syn_chk["error"],
+                        "dirty_paths": all_dirty,
+                        "blocking_dirty_paths": syn_chk.get("bad_files") or [],
+                        "syntax_error_paths": syn_chk.get("bad_files") or [],
+                        "pending_exported_count": len(pending),
+                    }
 
         # Non-factory downstream projects: batch-merge + synchronized single GitHub push immediately (no dashboard reload)
         if project_slug != "factory":
@@ -13280,6 +13715,7 @@ class FactoryMetaDirector:
                     "batch_merge": bm,
                     "error": str(bm.get("error") or "Batch merge failed"),
                     "dirty_paths": bm.get("dirty_paths") or [],
+                    "blocking_dirty_paths": bm.get("blocking_dirty_paths") or [],
                 }
             gp = self._push_synced_branches(
                 git_root=git_root,
@@ -13346,6 +13782,7 @@ class FactoryMetaDirector:
                     "sync_target": norm_target,
                     "error": str(dep_res.get("error") or "Sync failed"),
                     "dirty_paths": dep_res.get("dirty_paths") or [],
+                    "blocking_dirty_paths": dep_res.get("blocking_dirty_paths") or [],
                     "batch_merge": dep_res.get("batch_merge"),
                     "git_sync": self.get_git_sync_status("factory"),
                     "deploy_coordination": dc_status,
@@ -13407,74 +13844,126 @@ class FactoryMetaDirector:
 
         lock = _get_repo_merge_lock(git_root)
         with lock:
-            dirty_paths = _live_repo_dirty_paths(git_root)
-            if dirty_paths:
+            all_dirty, blocking_dirty, touched_known, git_op = self._inspect_pending_merge_dirty_conflicts(git_root, [cyc])
+            if blocking_dirty:
                 return {
                     "ok": False,
                     "merged": False,
-                    "error": f"Live repo has {len(dirty_paths)} uncommitted file(s) ({', '.join(dirty_paths[:4])}); commit or stash before merging into main.",
-                    "dirty_paths": dirty_paths,
+                    "error": self._format_blocking_dirty_error(
+                        all_dirty,
+                        blocking_dirty,
+                        touched_known=touched_known,
+                        git_op=git_op,
+                        action_label="merge vào main",
+                    ),
+                    "dirty_paths": all_dirty,
+                    "blocking_dirty_paths": blocking_dirty,
                 }
             pre_head = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-            app_res = self._apply_single_exported_branch(git_root, export_branch, approved_by=approved_by)
-            if not app_res["ok"]:
-                c_files = list(app_res.get("conflict_files") or [])
-                if app_res.get("conflict"):
-                    self._mark_cycle_merge_conflict(
-                        cycle_id,
-                        branch=export_branch,
-                        conflict_files=c_files,
-                        error=app_res["error"],
-                    )
-                return {
-                    "ok": False,
-                    "merged": False,
-                    "conflict": bool(app_res.get("conflict")),
-                    "conflict_files": c_files,
-                    "error": app_res["error"],
-                }
+            wt_path: Path | None = None
+            wt_branch: str | None = None
+            try:
+                wt_run_id = new_id("kappr")
+                wt_info = self.wt.create_worktree(
+                    project_dir=git_root,
+                    project_id=f"{project_slug}_merge",
+                    feature_id="approve",
+                    run_id=wt_run_id,
+                    base_ref=pre_head,
+                    bootstrap_pnpm=False,
+                )
+                wt_path = Path(wt_info["worktree_path"])
+                wt_branch = str(wt_info["worktree_branch"])
 
-            # Post-Merge H1 verification on live `main`
-            if post_merge_verify_fn is not None:
-                h1_res = post_merge_verify_fn(git_root, profile)
-            else:
-                vcmd = str(profile.get("verify_command") or "").strip() or _detect_default_verify_command(git_root)
-                if vcmd:
-                    h1_res = _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
-                else:
-                    h1_res = {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "output": "No verify_command configured"}
+                cyc_paths = _branch_effective_touched_paths(
+                    wt_path,
+                    export_branch,
+                    fallback_paths=list((cyc.get("immutable_guard") or {}).get("touched_paths") or []),
+                ) or list((cyc.get("immutable_guard") or {}).get("touched_paths") or [])
+                app_res = self._apply_single_exported_branch(wt_path, export_branch, approved_by=approved_by)
+                if not app_res["ok"]:
+                    c_files = list(app_res.get("conflict_files") or [])
+                    if app_res.get("conflict"):
+                        self._mark_cycle_merge_conflict(
+                            cycle_id,
+                            branch=export_branch,
+                            conflict_files=c_files,
+                            error=app_res["error"],
+                        )
+                    return {
+                        "ok": False,
+                        "merged": False,
+                        "conflict": bool(app_res.get("conflict")),
+                        "conflict_files": c_files,
+                        "error": app_res["error"],
+                    }
 
-            if not h1_res.get("ok"):
-                run_git(git_root, ["reset", "--hard", pre_head])
-                rb_reason = f"Post-merge H1 verification failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        """
-                        UPDATE kaizen_cycles
-                           SET status = 'rolled_back', outcome_class = ?, failure_reason = 'approved_merge_h1_rollback',
-                               approval_status = 'rolled_back',
-                               approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
-                               rollback_reason = ?, summary = ?
-                         WHERE id = ?
-                        """,
-                        (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after human-approved merge H1 failure", cycle_id),
-                    )
-                    row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
-                if cyc.get("opportunity_id"):
-                    self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
-                self._record_director_usage(rollback_delta=1)
-                return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
+                # Post-Merge H1 verification inside clean integration worktree (never resets live repo!)
+                h1_res = self._run_h1_in_integration_worktree(
+                    git_root=git_root,
+                    wt_path=wt_path,
+                    project_slug=project_slug,
+                    profile=profile,
+                    touched_paths=cyc_paths,
+                    post_merge_verify_fn=post_merge_verify_fn,
+                )
 
-            merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-            main_pushed = False
-            if push_main:
-                rem = run_git(git_root, ["remote", "get-url", "origin"])
-                if rem.returncode == 0 and rem.stdout.strip():
-                    cur_br = run_git(git_root, ["branch", "--show-current"]).stdout.strip() or "main"
-                    pr = run_git(git_root, ["push", "origin", cur_br], timeout=60.0)
-                    main_pushed = pr.returncode == 0
-            # Clean up merged local branch best-effort
-            run_git(git_root, ["branch", "-d", export_branch])
+                if not h1_res.get("ok"):
+                    rb_reason = f"Post-merge H1 verification failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            """
+                            UPDATE kaizen_cycles
+                               SET status = 'rolled_back', outcome_class = ?, failure_reason = 'approved_merge_h1_rollback',
+                                   approval_status = 'rolled_back',
+                                   approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
+                                   rollback_reason = ?, summary = ?
+                             WHERE id = ?
+                            """,
+                            (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after human-approved merge H1 failure", cycle_id),
+                        )
+                        row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+                    if cyc.get("opportunity_id"):
+                        self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
+                    self._record_director_usage(rollback_delta=1)
+                    return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
+
+                verified_sha = run_git(wt_path, ["rev-parse", "HEAD"]).stdout.strip()
+                ff_res = self._fast_forward_live_from_verified_sha(
+                    git_root=git_root,
+                    expected_head=pre_head,
+                    verified_sha=verified_sha,
+                    action_label="merge vào main",
+                )
+                if not ff_res["ok"]:
+                    return {
+                        "ok": False,
+                        "merged": False,
+                        "dirty_paths": ff_res.get("dirty_paths") or [],
+                        "blocking_dirty_paths": ff_res.get("blocking_dirty_paths") or [],
+                        "error": str(ff_res.get("error") or "Fast-forward merge failed"),
+                    }
+                merged_sha = str(ff_res["merged_sha"])
+                main_pushed = False
+                if push_main:
+                    rem = run_git(git_root, ["remote", "get-url", "origin"])
+                    if rem.returncode == 0 and rem.stdout.strip():
+                        cur_br = run_git(git_root, ["branch", "--show-current"]).stdout.strip() or "main"
+                        pr = run_git(git_root, ["push", "origin", cur_br], timeout=60.0)
+                        main_pushed = pr.returncode == 0
+                # Clean up merged local branch best-effort
+                run_git(git_root, ["branch", "-d", export_branch])
+            finally:
+                if wt_path is not None:
+                    try:
+                        self.wt.remove_worktree(
+                            project_dir=git_root,
+                            worktree_path=wt_path,
+                            branch_name=wt_branch,
+                            delete_branch=True,
+                        )
+                    except Exception:
+                        pass
 
         # Promote candidate snapshot to frontier if present & distill verified win
         with self.db.transaction() as conn:

@@ -438,6 +438,146 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertFalse(any("merge" in c.args[1] for c in calls.call_args_list))
         self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 3\n")
 
+    def test_13_batch_merge_clean_worktree_preserves_unrelated_wip_even_with_h1_rollback(self) -> None:
+        base_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+
+        # Overlay branch A: valid edit on src/clean.py
+        run_git(self.proj, ["checkout", "-b", "kaizen/energy-goodwip", base_sha])
+        (self.proj / "src/wip.py").write_text("WIP = 'ephemeral_overlay'\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", f"{_OVERLAY_COMMIT_PREFIX} goodwip"])
+        (self.proj / "src/clean.py").write_text("CLEAN = 42\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", "kaizen(energy): update clean.py"])
+
+        # Normal branch B: failing H1 edit on src/shared.py
+        run_git(self.proj, ["checkout", "-b", "kaizen/time-badh1", base_sha])
+        (self.proj / "src/shared.py").write_text("LINE = 'FAIL_H1'\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", "kaizen(time): bad h1 edit"])
+        run_git(self.proj, ["checkout", "main"])
+
+        self._seed_opp("opp_goodwip", paths=["src/clean.py"], status="cooldown")
+        self._seed_opp("opp_badh1", paths=["src/shared.py"], status="cooldown")
+        self._seed_exported_cycle("cyc_goodwip", "opp_goodwip", "kaizen/energy-goodwip", ["src/clean.py"])
+        self._seed_exported_cycle("cyc_badh1", "opp_badh1", "kaizen/time-badh1", ["src/shared.py"])
+
+        # Create 3 unrelated WIP states in live repo: unstaged tracked, staged tracked, and untracked
+        (self.proj / "src/wip.py").write_text("WIP = 'human_unstaged'\n", encoding="utf-8")
+        (self.proj / "src/hot.py").write_text("VALUE = 'human_staged'\n", encoding="utf-8")
+        run_git(self.proj, ["add", "src/hot.py"])
+        (self.proj / "notes_wip.txt").write_text("keep me untouched\n", encoding="utf-8")
+
+        sync_before = self.director.get_git_sync_status("sample")
+        self.assertEqual(sync_before["dirty_count"], 3)
+        self.assertEqual(sync_before["blocking_dirty_count"], 0)
+        self.assertEqual(sync_before["blocking_dirty_paths"], [])
+
+        def selective_h1(wt_root: Path, _prof: dict) -> dict:
+            # Verify H1 runs inside a clean worktree (without human's live WIP edits!)
+            self.assertFalse((wt_root / "notes_wip.txt").exists())
+            self.assertEqual((wt_root / "src/wip.py").read_text(encoding="utf-8"), "WIP = 1\n")
+            if "FAIL_H1" in (wt_root / "src/shared.py").read_text(encoding="utf-8"):
+                return {"ok": False, "returncode": 1, "output": "simulated H1 failure on shared.py"}
+            return {"ok": True, "returncode": 0, "output": "OK"}
+
+        res = self.director.batch_merge_pending_cycles(
+            "sample",
+            approved_by="operator",
+            post_merge_verify_fn=selective_h1,
+        )
+        self.assertTrue(res["ok"], f"Expected clean worktree merge to succeed with unrelated WIP: {res}")
+        self.assertEqual(res["merged_cycle_ids"], ["cyc_goodwip"])
+        self.assertEqual(res["rolled_back_cycle_ids"], ["cyc_badh1"])
+
+        # Live repo got good Kaizen edit, never got bad H1 edit, and kept ALL 3 WIP files intact!
+        self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 42\n")
+        self.assertEqual((self.proj / "src/shared.py").read_text(encoding="utf-8"), "LINE = 'base'\n")
+        self.assertEqual((self.proj / "src/wip.py").read_text(encoding="utf-8"), "WIP = 'human_unstaged'\n")
+        self.assertEqual((self.proj / "src/hot.py").read_text(encoding="utf-8"), "VALUE = 'human_staged'\n")
+        self.assertEqual((self.proj / "notes_wip.txt").read_text(encoding="utf-8"), "keep me untouched\n")
+
+        # Staged index state on src/hot.py and unstaged state on src/wip.py are preserved, NOT committed!
+        porcelain = run_git(self.proj, ["status", "--porcelain"]).stdout
+        self.assertIn("M  src/hot.py", porcelain)
+        self.assertIn(" M src/wip.py", porcelain)
+        self.assertIn("?? notes_wip.txt", porcelain)
+        head_files = run_git(self.proj, ["show", "--name-only", "--format=", "HEAD"]).stdout.splitlines()
+        self.assertEqual([f for f in head_files if f.strip()], ["src/clean.py"])
+
+        # No leaked temporary worktrees or sf/integrate-* branches
+        wt_list = run_git(self.proj, ["worktree", "list", "--porcelain"]).stdout
+        self.assertEqual(wt_list.count("worktree "), 1)
+        branches = run_git(self.proj, ["branch", "--list", "sf/*"]).stdout.strip()
+        self.assertEqual(branches, "")
+
+    def test_14_batch_merge_and_approve_block_overlapping_dirty_file(self) -> None:
+        base_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(self.proj, ["checkout", "-b", "kaizen/energy-overlap", base_sha])
+        (self.proj / "src/clean.py").write_text("CLEAN = 77\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", "kaizen(energy): edit clean.py"])
+        run_git(self.proj, ["checkout", "main"])
+
+        self._seed_opp("opp_ov", paths=["src/clean.py"], status="cooldown")
+        self._seed_exported_cycle("cyc_ov", "opp_ov", "kaizen/energy-overlap", ["src/clean.py"])
+
+        # Edit BOTH overlapping src/clean.py and unrelated src/wip.py in live repo
+        (self.proj / "src/clean.py").write_text("CLEAN = 'human_edit'\n", encoding="utf-8")
+        (self.proj / "src/wip.py").write_text("WIP = 'unrelated'\n", encoding="utf-8")
+
+        sync = self.director.get_git_sync_status("sample")
+        self.assertEqual(sync["dirty_count"], 2)
+        self.assertEqual(sync["blocking_dirty_count"], 1)
+        self.assertEqual(sync["blocking_dirty_paths"], ["src/clean.py"])
+
+        bm = self.director.batch_merge_pending_cycles("sample", approved_by="operator")
+        self.assertFalse(bm["ok"])
+        self.assertEqual(bm.get("blocking_dirty_paths"), ["src/clean.py"])
+        self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 'human_edit'\n")
+
+        appr = self.director.approve_merge_cycle("cyc_ov", approved_by="operator", push_main=False)
+        self.assertFalse(appr["ok"])
+        self.assertEqual(appr.get("blocking_dirty_paths"), ["src/clean.py"])
+        self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 'human_edit'\n")
+
+    def test_15_approve_merge_clean_worktree_preserves_unrelated_wip_on_rollback_and_pass(self) -> None:
+        base_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+
+        run_git(self.proj, ["checkout", "-b", "kaizen/energy-apprbad", base_sha])
+        (self.proj / "src/shared.py").write_text("LINE = 'bad_appr'\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", "kaizen(energy): bad approve"])
+
+        run_git(self.proj, ["checkout", "-b", "kaizen/energy-apprgood", base_sha])
+        (self.proj / "src/clean.py").write_text("CLEAN = 88\n", encoding="utf-8")
+        run_git(self.proj, ["commit", "-am", "kaizen(energy): good approve"])
+        run_git(self.proj, ["checkout", "main"])
+
+        self._seed_opp("opp_ab", paths=["src/shared.py"], status="cooldown")
+        self._seed_opp("opp_ag", paths=["src/clean.py"], status="cooldown")
+        self._seed_exported_cycle("cyc_ab", "opp_ab", "kaizen/energy-apprbad", ["src/shared.py"])
+        self._seed_exported_cycle("cyc_ag", "opp_ag", "kaizen/energy-apprgood", ["src/clean.py"])
+
+        (self.proj / "src/wip.py").write_text("WIP = 'do_not_clobber'\n", encoding="utf-8")
+
+        # 1) Failing H1 rolls back ONLY inside worktree; live WIP untouched
+        r_bad = self.director.approve_merge_cycle(
+            "cyc_ab",
+            approved_by="operator",
+            push_main=False,
+            post_merge_verify_fn=lambda _wt, _prof: {"ok": False, "returncode": 1, "output": "boom"},
+        )
+        self.assertTrue(r_bad["ok"] and r_bad.get("rolled_back") and not r_bad.get("merged"))
+        self.assertEqual((self.proj / "src/wip.py").read_text(encoding="utf-8"), "WIP = 'do_not_clobber'\n")
+        self.assertEqual((self.proj / "src/shared.py").read_text(encoding="utf-8"), "LINE = 'base'\n")
+
+        # 2) Passing H1 fast-forwards live main cleanly; live WIP still untouched & uncommitted
+        r_good = self.director.approve_merge_cycle(
+            "cyc_ag",
+            approved_by="operator",
+            push_main=False,
+            post_merge_verify_fn=lambda _wt, _prof: {"ok": True, "returncode": 0, "output": "OK"},
+        )
+        self.assertTrue(r_good["ok"] and r_good.get("merged"))
+        self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 88\n")
+        self.assertEqual((self.proj / "src/wip.py").read_text(encoding="utf-8"), "WIP = 'do_not_clobber'\n")
+
 
 if __name__ == "__main__":
     unittest.main()

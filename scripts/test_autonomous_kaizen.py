@@ -2699,7 +2699,10 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertNotIn("kaizen/energy-good1", remote_branches_before)
         self.assertNotIn("kaizen/energy-bad2", remote_branches_before)
 
-        # 3) Dirty repo guard: uncommitted file blocks HTTP POST /api/kaizen/sync-merge-deploy with 409 (no stuck drain!)
+        # 3) Selective dirty repo guards:
+        #    (a) Overlapping dirty file blocks HTTP POST /api/kaizen/sync-merge-deploy with 409 (no stuck drain!)
+        #    (b) Unrelated syntax-broken dashboard dirty file blocks reload with 409 (no stuck drain!)
+        #    (c) Unrelated valid dirty WIP file is ALLOWED through clean-worktree merge, preserved intact, & never pushed!
         rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
         rt.ensure_initialized()
         rt.kaizen._deploy_fn = lambda p: (deployed_events.append(dict(p)) or {"ok": True})
@@ -2716,9 +2719,12 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         class _SyncHandler(dash_server.DashboardHandler):
             _control_plane_override = rt
 
+        overlap_tmp = self.tmp_root / "dashboard" / "control_plane" / "mod_b.py"
+        orig_overlap_content = overlap_tmp.read_text(encoding="utf-8") if overlap_tmp.exists() else None
         dirty_tmp = self.tmp_root / "dashboard" / "control_plane" / "uncommitted_scratch.py"
-        dirty_tmp.write_text("TEMP = 1\n", encoding="utf-8")
         try:
+            # 3a) Overlapping dirty path -> 409 with blocking_dirty_paths
+            overlap_tmp.write_text("VALUE_B = 999\n", encoding="utf-8")
             with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)):
                 c_dirty, _, raw_dirty = _dispatch_handler(
                     _SyncHandler,
@@ -2730,10 +2736,34 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                 self.assertEqual(c_dirty, 409)
                 b_dirty = json.loads(raw_dirty)
                 self.assertFalse(b_dirty["ok"])
-                self.assertTrue(b_dirty.get("dirty_paths"))
-                self.assertFalse(rt.deploy_coord.is_draining(), "Dirty rejection MUST NOT leave deploy barrier draining!")
+                self.assertIn("dashboard/control_plane/mod_b.py", b_dirty.get("blocking_dirty_paths") or [])
+                self.assertFalse(rt.deploy_coord.is_draining(), "Overlapping dirty rejection MUST NOT leave deploy barrier draining!")
+            if orig_overlap_content is not None:
+                overlap_tmp.write_text(orig_overlap_content, encoding="utf-8")
+            elif overlap_tmp.exists():
+                overlap_tmp.unlink()
 
-            dirty_tmp.unlink()
+            # 3b) Unrelated dashboard dirty file with Python syntax error -> 409 before reload
+            dirty_tmp.write_text("def broken_wip(:\n    pass\n", encoding="utf-8")
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)):
+                c_syn, _, raw_syn = _dispatch_handler(
+                    _SyncHandler,
+                    "POST",
+                    "/api/kaizen/sync-merge-deploy",
+                    headers=auth_headers,
+                    body=json.dumps({"project_slug": "factory", "sync_target": "main"}).encode("utf-8"),
+                )
+                self.assertEqual(c_syn, 409)
+                b_syn = json.loads(raw_syn)
+                self.assertFalse(b_syn["ok"])
+                self.assertIn("dashboard/control_plane/uncommitted_scratch.py", b_syn.get("syntax_error_paths") or [])
+                self.assertFalse(rt.deploy_coord.is_draining(), "Syntax-broken dirty rejection MUST NOT leave deploy barrier draining!")
+
+            # 3c) Unrelated valid WIP file stays uncommitted on live repo throughout merge + H1 isolation rollback!
+            dirty_tmp.write_text("TEMP = 1\n", encoding="utf-8")
+            gs_before = rt.kaizen.get_git_sync_status("factory")
+            self.assertEqual(gs_before["dirty_count"], 1)
+            self.assertEqual(gs_before["blocking_dirty_count"], 0)
 
             # 4) Click 1-button POST /api/kaizen/sync-merge-deploy while an active worker is running -> enters draining!
             with rt.kaizen._lock:
@@ -2754,7 +2784,7 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                 self.assertTrue(rt.deploy_coord.is_draining())
 
             # Active worker finishes -> coordinated rest round executes automatically:
-            # merges `good1`, isolates & rolls back `bad2`, pushes BOTH `origin/kaizen` & `origin/main`, and deploys!
+            # merges `good1`, isolates & rolls back `bad2` in clean worktree, pushes BOTH `origin/kaizen` & `origin/main`, and deploys!
             with rt.kaizen._lock:
                 rt.kaizen._active_cycle_slots.pop("kcyc_in_flight_worker", None)
             rt.deploy_coord.notify_party_idle("kaizen_director")
@@ -2768,15 +2798,22 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             self.assertTrue(dep2["git_push"]["kaizen_pushed"])
             self.assertTrue(dep2["git_push"]["main_pushed"])
 
-            # Verify live files & bare remote both have `VALUE_B = 42` and NO broken `mod_bad.py`!
+            # Verify live files & bare remote both have `VALUE_B = 42` and NO broken `mod_bad.py`,
+            # while unrelated WIP `uncommitted_scratch.py` survived intact & was NEVER committed/pushed!
             self.assertIn("VALUE_B = 42", (self.tmp_root / "dashboard" / "control_plane" / "mod_b.py").read_text(encoding="utf-8"))
             self.assertFalse((self.tmp_root / "dashboard" / "control_plane" / "mod_bad.py").exists())
+            self.assertTrue(dirty_tmp.is_file())
+            self.assertEqual(dirty_tmp.read_text(encoding="utf-8"), "TEMP = 1\n")
             final_head = run_git(self.tmp_root, ["rev-parse", "HEAD"]).stdout.strip()
+            committed_files = run_git(self.tmp_root, ["ls-tree", "-r", "--name-only", final_head]).stdout.splitlines()
+            self.assertNotIn("dashboard/control_plane/uncommitted_scratch.py", committed_files)
             self.assertEqual(run_git(bare_origin, ["rev-parse", "main"]).stdout.strip(), final_head)
             self.assertEqual(run_git(bare_origin, ["rev-parse", "kaizen/live"]).stdout.strip(), final_head)
             self.assertEqual(rt.kaizen.get_git_sync_status("factory")["main_ahead_count"], 0)
             self.assertEqual(rt.kaizen.get_git_sync_status("factory")["pending_exported_count"], 0)
         finally:
+            if orig_overlap_content is None and overlap_tmp.exists():
+                overlap_tmp.unlink()
             if dirty_tmp.exists():
                 dirty_tmp.unlink()
             rt.shutdown()
