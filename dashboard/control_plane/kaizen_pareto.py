@@ -19,6 +19,120 @@ DEFAULT_TOLERANCES: dict[str, float] = {
     "max_energy_regression_pct": 5.0,
 }
 
+_INFRA_EXIT_CODES = frozenset({124, 127})
+_CANONICAL_STATUSES = frozenset({"passed", "failed", "skipped", "unavailable"})
+
+
+def _extract_checks(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if not isinstance(snapshot, dict):
+        return {}
+    for container_key in ("metrics_detail", "details"):
+        container = snapshot.get(container_key)
+        if isinstance(container, dict):
+            checks = container.get("checks")
+            if isinstance(checks, dict):
+                return {str(k): v for k, v in checks.items() if isinstance(v, dict)}
+    return {}
+
+
+def _parse_int_metric(snapshot: dict[str, Any], key: str) -> tuple[bool, int | None]:
+    if not isinstance(snapshot, dict) or key not in snapshot:
+        return False, None
+    val = snapshot.get(key)
+    if val is None or isinstance(val, bool):
+        return False, None
+    try:
+        return True, int(val)
+    except (TypeError, ValueError):
+        return False, None
+
+
+def _parse_returncode(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_check_meta(snapshot: dict[str, Any], check_name: str) -> tuple[str | None, int | None, bool]:
+    status: str | None = None
+    rc: int | None = None
+    infra = False
+
+    if isinstance(snapshot, dict):
+        raw_status = snapshot.get(f"{check_name}_status")
+        if isinstance(raw_status, str) and raw_status.strip():
+            status = raw_status.strip().lower()
+        rc = _parse_returncode(snapshot.get(f"{check_name}_returncode"))
+
+    checks = _extract_checks(snapshot)
+    lookup_keys = ("test", "verify_command") if check_name == "test" else (check_name,)
+    for key in lookup_keys:
+        entry = checks.get(key)
+        if not isinstance(entry, dict):
+            continue
+        if status is None:
+            raw_s = entry.get("status")
+            if isinstance(raw_s, str) and raw_s.strip():
+                status = raw_s.strip().lower()
+        if rc is None:
+            rc = _parse_returncode(entry.get("returncode"))
+        if bool(entry.get("infra_error")):
+            infra = True
+
+    if rc in _INFRA_EXIT_CODES:
+        infra = True
+    return status, rc, infra
+
+
+def _format_infra_reason(check_name: str, rc: int | None) -> str:
+    if rc == 124:
+        return f"Infrastructure error during '{check_name}' check (exit code 124: timeout)"
+    if rc == 127:
+        return f"Infrastructure error during '{check_name}' check (exit code 127: command not found / execution error)"
+    return f"Infrastructure error during '{check_name}' check (exit code {rc})"
+
+
+def _detect_candidate_infra_errors(candidate: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    seen_checks: set[tuple[str, int | None]] = set()
+
+    for cname in ("test", "typecheck", "lint", "build"):
+        _, rc, infra = _extract_check_meta(candidate, cname)
+        if infra or (rc in _INFRA_EXIT_CODES):
+            sig = (cname, rc)
+            if sig not in seen_checks:
+                seen_checks.add(sig)
+                reasons.append(_format_infra_reason(cname, rc))
+
+    checks = _extract_checks(candidate)
+    for cname, cdata in checks.items():
+        if cname in ("test", "typecheck", "lint", "build"):
+            continue
+        rc = _parse_returncode(cdata.get("returncode"))
+        if bool(cdata.get("infra_error")) or (rc in _INFRA_EXIT_CODES):
+            # Avoid duplicating the same exit code already reported via canonical 'test'
+            if cname == "verify_command" and ("test", rc) in seen_checks:
+                continue
+            sig = (cname, rc)
+            if sig not in seen_checks:
+                seen_checks.add(sig)
+                reasons.append(_format_infra_reason(cname, rc))
+
+    top_infra = bool(candidate.get("infra_error")) if isinstance(candidate, dict) else False
+    detail_infra = False
+    if isinstance(candidate, dict):
+        for container_key in ("metrics_detail", "details"):
+            container = candidate.get(container_key)
+            if isinstance(container, dict) and bool(container.get("infra_error")):
+                detail_infra = True
+
+    if (top_infra or detail_infra) and not reasons:
+        reasons.append("Infrastructure error reported by benchmark (exit code 124/127)")
+    return reasons
+
 
 def comparable_duplicate_baseline(baseline: dict[str, Any], candidate: dict[str, Any]) -> int | None:
     """Persisted snapshots carry the counting version in metrics_detail, raw reports at top level."""
@@ -102,6 +216,7 @@ def evaluate_pareto_ratchet(
         return {
             "accepted": False,
             "verdict": "invariant_failed",
+            "infra_error": False,
             "target_axis": axis,
             "target_gain_pct": 0.0,
             "min_improvement_pct": float(min_improvement_pct),
@@ -110,26 +225,220 @@ def evaluate_pareto_ratchet(
             "reasons": [f"Immutable verification harness violation: {summary_v or 'failed'}"],
         }
 
-    # ── Gate 2: Functional & Static Correctness Invariants ────────────────────
-    base_passed = int(baseline.get("test_passed") or 0)
-    cand_passed = int(candidate.get("test_passed") or 0)
-    cand_failed = int(candidate.get("test_failed") or 0)
-    base_type_err = int(baseline.get("type_errors") or 0)
-    cand_type_err = int(candidate.get("type_errors") or 0)
-    base_lint_err = int(baseline.get("lint_errors") or 0)
-    cand_lint_err = int(candidate.get("lint_errors") or 0)
+    # ── Gate 1.5: Infrastructure Error Separation (exit 124 timeout / 127 env) ─
+    infra_reasons = _detect_candidate_infra_errors(candidate)
+    if infra_reasons:
+        return {
+            "accepted": False,
+            "verdict": "infra_error",
+            "infra_error": True,
+            "target_axis": axis,
+            "target_gain_pct": 0.0,
+            "min_improvement_pct": float(min_improvement_pct),
+            "axis_gains_pct": {"space": 0.0, "time": 0.0, "energy": 0.0},
+            "deltas": {},
+            "reasons": infra_reasons,
+        }
 
+    # ── Gate 2: Functional & Static Correctness Invariants (Fail-Closed) ──────
+    base_checks = _extract_checks(baseline)
+    cand_checks = _extract_checks(candidate)
     invariant_failures: list[str] = []
-    if cand_failed > 0:
+
+    _, base_passed_opt = _parse_int_metric(baseline, "test_passed")
+    base_passed = base_passed_opt if base_passed_opt is not None else 0
+    has_cand_passed, cand_passed = _parse_int_metric(candidate, "test_passed")
+    has_cand_failed, cand_failed = _parse_int_metric(candidate, "test_failed")
+    base_test_status, base_test_rc, _ = _extract_check_meta(baseline, "test")
+    cand_test_status, cand_test_rc, _ = _extract_check_meta(candidate, "test")
+
+    has_structured_checks = bool(
+        base_checks
+        or cand_checks
+        or base_test_status is not None
+        or base_test_rc is not None
+        or cand_test_status is not None
+        or cand_test_rc is not None
+        or any(
+            _extract_check_meta(snap, cname)[:2] != (None, None)
+            for snap in (baseline, candidate)
+            for cname in ("typecheck", "lint", "build")
+        )
+    )
+
+    if has_structured_checks or base_passed > 0:
+        if not has_cand_passed or cand_passed is None:
+            invariant_failures.append("Candidate is missing 'test_passed' metric (fail-closed)")
+        elif cand_passed < 0:
+            invariant_failures.append(f"Candidate has invalid negative test_passed={cand_passed}")
+        if not has_cand_failed or cand_failed is None:
+            if has_structured_checks:
+                invariant_failures.append("Candidate is missing 'test_failed' metric (fail-closed)")
+        elif cand_failed < 0:
+            invariant_failures.append(f"Candidate has invalid negative test_failed={cand_failed}")
+    else:
+        if cand_passed is not None and cand_passed < 0:
+            invariant_failures.append(f"Candidate has invalid negative test_passed={cand_passed}")
+        if cand_failed is not None and cand_failed < 0:
+            invariant_failures.append(f"Candidate has invalid negative test_failed={cand_failed}")
+
+    if cand_test_status is not None:
+        if cand_test_status != "passed":
+            rc_note = f" (returncode={cand_test_rc})" if cand_test_rc is not None else ""
+            invariant_failures.append(
+                f"Mandatory test check did not pass: status='{cand_test_status}'{rc_note}"
+            )
+        if cand_test_rc is not None and cand_test_rc != 0:
+            invariant_failures.append(
+                f"Mandatory test check exited with non-zero returncode={cand_test_rc}"
+            )
+    else:
+        if cand_test_rc is not None and cand_test_rc != 0:
+            invariant_failures.append(
+                f"Candidate test check exited with non-zero returncode={cand_test_rc}"
+            )
+
+    if has_structured_checks and cand_passed is not None and cand_passed == 0 and (cand_failed or 0) == 0:
+        invariant_failures.append(
+            "Candidate reported 0 executed tests (test_passed=0, test_failed=0; fail-closed)"
+        )
+
+    for cname in ("test", "verify_command"):
+        cdata = cand_checks.get(cname)
+        if not isinstance(cdata, dict):
+            continue
+        c_status = str(cdata.get("status") or "").strip().lower() or None
+        c_rc = _parse_returncode(cdata.get("returncode"))
+        c_ok = cdata.get("ok")
+        if c_status == "failed" or c_ok is False or (c_rc is not None and c_rc != 0):
+            if not any(
+                f"'{cname}'" in r or "Mandatory test check" in r or "test check exited" in r
+                for r in invariant_failures
+            ):
+                invariant_failures.append(
+                    f"Check '{cname}' failed (status='{c_status or 'failed'}', returncode={c_rc})"
+                )
+
+    if cand_failed is not None and cand_failed > 0:
         invariant_failures.append(f"Candidate has {cand_failed} failing test(s) (must be 0)")
-    if base_passed > 0 and cand_passed < base_passed:
+    if base_passed > 0 and cand_passed is not None and cand_passed < base_passed:
         invariant_failures.append(
             f"Passing test count dropped from {base_passed} to {cand_passed} (possible skipped/deleted tests)"
         )
-    if cand_type_err > base_type_err:
-        invariant_failures.append(f"Type errors regressed from {base_type_err} to {cand_type_err}")
-    if cand_lint_err > base_lint_err:
-        invariant_failures.append(f"Lint errors regressed from {base_lint_err} to {cand_lint_err}")
+
+    # Secondary static checks (`typecheck`, `lint`): enforce when baseline executed them or had errors > 0,
+    # while permitting incremental debt reduction (`base_err > 0` and `cand_err <= base_err`).
+    for check_name, err_key, label in (
+        ("typecheck", "type_errors", "Type"),
+        ("lint", "lint_errors", "Lint"),
+    ):
+        base_status, base_rc, _ = _extract_check_meta(baseline, check_name)
+        _, base_err_opt = _parse_int_metric(baseline, err_key)
+        base_err = base_err_opt if base_err_opt is not None else 0
+        base_executed = (
+            base_status in ("passed", "failed")
+            or base_rc is not None
+            or (has_structured_checks and baseline.get(f"{check_name}_ms") is not None)
+        )
+
+        cand_status, cand_rc, _ = _extract_check_meta(candidate, check_name)
+        has_cand_err, cand_err = _parse_int_metric(candidate, err_key)
+
+        if not has_cand_err or cand_err is None:
+            if base_executed or base_err > 0 or cand_status in ("passed", "failed"):
+                invariant_failures.append(
+                    f"Candidate is missing '{err_key}' metric for active '{check_name}' check (fail-closed)"
+                )
+        elif cand_err < 0:
+            invariant_failures.append(f"Candidate has invalid negative {err_key}={cand_err}")
+        elif cand_err > base_err:
+            invariant_failures.append(f"{label} errors regressed from {base_err} to {cand_err}")
+
+        both_via_verify = (
+            check_name == "typecheck"
+            and base_status in (None, "skipped")
+            and cand_status == "skipped"
+            and "verify_command" in base_checks
+            and (
+                "verify_command" in cand_checks
+                or (isinstance(cand_checks.get("test"), dict) and cand_checks["test"].get("via") == "verify_command")
+                or (not cand_checks and cand_test_status == "passed")
+            )
+        )
+        incremental_ok = base_err > 0 and cand_err is not None and 0 < cand_err <= base_err
+
+        if cand_status in ("unavailable", "skipped"):
+            if base_executed or (base_err > 0 and not both_via_verify):
+                invariant_failures.append(
+                    f"Baseline-active '{check_name}' check is '{cand_status}' in candidate (fail-closed)"
+                )
+            if cand_rc is not None and cand_rc != 0 and not incremental_ok:
+                invariant_failures.append(
+                    f"'{check_name}' check exited with non-zero returncode={cand_rc}"
+                )
+        elif cand_status == "failed" or (cand_rc is not None and cand_rc != 0):
+            if not incremental_ok and not any(f"{label} errors regressed" in r for r in invariant_failures):
+                invariant_failures.append(
+                    f"'{check_name}' check failed (status='{cand_status or 'failed'}', returncode={cand_rc})"
+                )
+        elif cand_status is None:
+            if base_executed and candidate.get(f"{check_name}_ms") is None and cand_rc is None:
+                invariant_failures.append(
+                    f"Baseline-active '{check_name}' check evidence is missing in candidate (fail-closed)"
+                )
+        elif cand_status != "passed":
+            invariant_failures.append(f"Invalid '{check_name}' check status '{cand_status}'")
+
+        cdata = cand_checks.get(check_name)
+        if (
+            isinstance(cdata, dict)
+            and cdata.get("ok") is False
+            and not incremental_ok
+            and not any(
+                f"'{check_name}' check failed" in r or f"{label} errors regressed" in r
+                for r in invariant_failures
+            )
+        ):
+            invariant_failures.append(f"'{check_name}' check failed in candidate details")
+
+    # Secondary `build` check
+    base_b_status, base_b_rc, _ = _extract_check_meta(baseline, "build")
+    base_b_active = (
+        base_b_status in ("passed", "failed")
+        or base_b_rc is not None
+        or (has_structured_checks and baseline.get("build_ms") is not None)
+    )
+    cand_b_status, cand_b_rc, _ = _extract_check_meta(candidate, "build")
+    cand_b_ok = cand_checks["build"].get("ok") if isinstance(cand_checks.get("build"), dict) else None
+    if cand_b_status == "failed" or (cand_b_rc is not None and cand_b_rc != 0) or cand_b_ok is False:
+        invariant_failures.append(
+            f"Build check failed (status='{cand_b_status or 'failed'}', returncode={cand_b_rc})"
+        )
+    elif base_b_active:
+        if cand_b_status in ("unavailable", "skipped"):
+            invariant_failures.append(
+                f"Baseline-active 'build' check is '{cand_b_status}' in candidate (fail-closed)"
+            )
+        elif cand_b_status is not None and cand_b_status != "passed":
+            invariant_failures.append(f"Invalid 'build' check status '{cand_b_status}'")
+        elif cand_b_status is None and candidate.get("build_ms") is None:
+            invariant_failures.append(
+                "Baseline-active 'build' check evidence is missing in candidate (fail-closed)"
+            )
+    elif cand_b_status is not None and cand_b_status not in _CANONICAL_STATUSES:
+        invariant_failures.append(f"Invalid 'build' check status '{cand_b_status}'")
+
+    # Catch any other custom failed check in candidate `details['checks']`
+    for cname, cdata in cand_checks.items():
+        if cname in ("test", "verify_command", "typecheck", "lint", "build"):
+            continue
+        c_status = str(cdata.get("status") or "").strip().lower() or None
+        c_rc = _parse_returncode(cdata.get("returncode"))
+        c_ok = cdata.get("ok")
+        if c_status == "failed" or c_ok is False or (c_rc is not None and c_rc != 0):
+            invariant_failures.append(
+                f"Check '{cname}' failed (status='{c_status or 'failed'}', returncode={c_rc})"
+            )
 
     # Compute exact per-metric % deltas (positive = improvement, negative = regression)
     # In `reliability_upgrade` mode, tiny absolute line/token additions (e.g. a 1–40 line bugfix guard)
@@ -184,6 +493,7 @@ def evaluate_pareto_ratchet(
         return {
             "accepted": False,
             "verdict": "invariant_failed",
+            "infra_error": False,
             "target_axis": axis,
             "target_gain_pct": target_gain,
             "min_improvement_pct": float(min_improvement_pct),
@@ -201,6 +511,7 @@ def evaluate_pareto_ratchet(
         return {
             "accepted": False,
             "verdict": "insufficient_gain",
+            "infra_error": False,
             "target_axis": axis,
             "target_gain_pct": target_gain,
             "min_improvement_pct": min_req,
@@ -252,6 +563,7 @@ def evaluate_pareto_ratchet(
         return {
             "accepted": False,
             "verdict": "cross_axis_regression",
+            "infra_error": False,
             "target_axis": axis,
             "target_gain_pct": target_gain,
             "min_improvement_pct": min_req,
@@ -268,6 +580,7 @@ def evaluate_pareto_ratchet(
         return {
             "accepted": True,
             "verdict": "reliability_verified",
+            "infra_error": False,
             "target_axis": axis,
             "target_gain_pct": target_gain,
             "min_improvement_pct": min_req,
@@ -283,6 +596,7 @@ def evaluate_pareto_ratchet(
     return {
         "accepted": True,
         "verdict": "pareto_improved",
+        "infra_error": False,
         "target_axis": axis,
         "target_gain_pct": target_gain,
         "min_improvement_pct": min_req,

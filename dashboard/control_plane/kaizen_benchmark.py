@@ -121,6 +121,7 @@ _PYTEST_SUMMARY_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _PYTEST_TOKEN_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?)\b", re.IGNORECASE)
+_PYTEST_NO_TESTS_RE = re.compile(r"\b(?:no\s+tests\s+ran|collected\s+0\s+items)\b", re.IGNORECASE)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _VITEST_TOKEN_SRC = r"\d+\s+(?:passed|failed|errors?|skipped|todo|cancelled)"
 _VITEST_SUMMARY_LINE_RE = re.compile(
@@ -130,7 +131,23 @@ _VITEST_SUMMARY_LINE_RE = re.compile(
 _VITEST_TOKEN_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?|cancelled)\b", re.IGNORECASE)
 _VITEST_ERRORS_LINE_RE = re.compile(r"^\s*Errors\s+(\d+)\s+errors?\s*$", re.IGNORECASE)
 _TSC_ERR_RE = re.compile(r"error\s+TS\d+:")
-_ESLINT_ERR_RE = re.compile(r"(\d+)\s+errors?\b")
+_ESLINT_SUMMARY_RE = re.compile(r"\(\s*(\d+)\s+errors?\s*,\s*\d+\s+warnings?\s*\)", re.IGNORECASE)
+_ESLINT_ERR_RE = re.compile(r"(?<![:\w])(\d+)\s+errors?\b(?!\s*:)", re.IGNORECASE)
+_ESLINT_LINE_ERR_RE = re.compile(r"^\s*\d+:\d+\s+error\b", re.IGNORECASE | re.MULTILINE)
+
+_NOOP_SEGMENT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:/(?:usr/)?bin/)?true"
+    r"|:"
+    r"|exit(?:\s+0)?"
+    r"|(?:echo|printf)(?:\s+[^&;|`$<>]*)?"
+    r"|node\s+(?:-e|--eval)\s+['\"]\s*(?:process\.exit\(\s*0?\s*\)\s*;?|return\s*;?)?\s*['\"]"
+    r"|python3?\s+-c\s+['\"]\s*(?:pass|exit\(\s*0?\s*\)|(?:import\s+sys\s*;\s*)?sys\.exit\(\s*0?\s*\))\s*;?\s*['\"]"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+_INFRA_EXIT_CODES = frozenset({124, 127})
 
 
 def _fingerprint(*parts: str) -> str:
@@ -372,6 +389,34 @@ def _scan_dependencies(project_dir: Path, all_code_blob: str) -> dict[str, Any]:
     }
 
 
+def _bounded_stdio(stdout: str | None, stderr: str | None, *, max_chars: int = 4000) -> str:
+    """Combine stdout and stderr tails within `max_chars` without letting verbose stderr evict stdout summaries."""
+    out_s = (stdout or "").strip()
+    err_s = (stderr or "").strip()
+    if out_s and err_s:
+        if len(out_s) + 1 + len(err_s) <= max_chars:
+            return f"{out_s}\n{err_s}"
+        half = max(1, (max_chars - 1) // 2)
+        out_budget = half + max(0, half - len(err_s))
+        err_budget = half + max(0, half - len(out_s))
+        return f"{out_s[-out_budget:]}\n{err_s[-err_budget:]}"
+    return (out_s or err_s)[-max_chars:]
+
+
+def _is_noop_test_command(cmd: str) -> bool:
+    """Return True if a shell command/script is empty or a trivial no-op that cannot execute real tests."""
+    s = str(cmd or "").strip()
+    if not s:
+        return True
+    if _NOOP_SEGMENT_RE.match(s):
+        return True
+    if "||" in s or "|" in s or "`" in s or "$(" in s:
+        return False
+    parts = [p.strip() for p in re.split(r"&&|;", s)]
+    non_empty = [p for p in parts if p]
+    return (not non_empty) or all(bool(_NOOP_SEGMENT_RE.match(p)) for p in non_empty)
+
+
 def _parse_tap_counts(lines: list[str]) -> tuple[int, int, int] | None:
     blocks: list[dict[str, int]] = []
     cur: dict[str, int] = {}
@@ -550,6 +595,9 @@ def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
                 failed = 1
         return passed, failed
 
+    if _PYTEST_NO_TESTS_RE.search(text):
+        return (0, 0) if returncode == 0 else (0, 1)
+
     return (1, 0) if returncode == 0 else (0, 1)
 
 
@@ -566,18 +614,19 @@ def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell
             env=_wd_black_env(cwd=cwd),
         )
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
-        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
         return {
             "ok": proc.returncode == 0,
             "returncode": proc.returncode,
+            "infra_error": proc.returncode in _INFRA_EXIT_CODES,
             "elapsed_ms": elapsed_ms,
-            "output": combined.strip()[-4000:],
+            "output": _bounded_stdio(proc.stdout, proc.stderr, max_chars=4000),
         }
     except subprocess.TimeoutExpired:
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return {
             "ok": False,
             "returncode": 124,
+            "infra_error": True,
             "elapsed_ms": elapsed_ms,
             "output": f"Timed out after {timeout}s",
         }
@@ -586,6 +635,7 @@ def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell
         return {
             "ok": False,
             "returncode": 127,
+            "infra_error": True,
             "elapsed_ms": elapsed_ms,
             "output": f"Command error: {exc}",
         }
@@ -947,7 +997,20 @@ def run_3d_benchmark(
     lint_errors = 0
     test_passed = 0
     test_failed = 0
-    checks_detail: dict[str, Any] = {}
+    test_status = "skipped"
+    test_returncode: int | None = None
+    typecheck_status = "skipped"
+    typecheck_returncode: int | None = None
+    lint_status = "skipped"
+    lint_returncode: int | None = None
+    build_status = "skipped"
+    build_returncode: int | None = None
+    checks_detail: dict[str, Any] = {
+        "test": {"ok": None, "status": "skipped", "returncode": None, "infra_error": False, "passed": 0, "failed": 0},
+        "typecheck": {"ok": None, "status": "skipped", "returncode": None, "infra_error": False, "errors": 0},
+        "lint": {"ok": None, "status": "skipped", "returncode": None, "infra_error": False, "errors": 0},
+        "build": {"ok": None, "status": "skipped", "returncode": None, "infra_error": False},
+    }
     verify_output_tail = ""
     test_output_tail = ""
     typecheck_output_tail = ""
@@ -956,94 +1019,323 @@ def run_3d_benchmark(
     if run_checks:
         pkg_file = pdir / "package.json"
         pkg_scripts: dict[str, str] = {}
+        pkg_parse_error = ""
         if pkg_file.is_file():
             try:
-                pkg_scripts = json.loads(pkg_file.read_text(encoding="utf-8", errors="replace")).get("scripts") or {}
-            except (OSError, json.JSONDecodeError):
-                pkg_scripts = {}
+                pkg_raw = json.loads(pkg_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pkg_raw, dict):
+                    raw_scripts = pkg_raw.get("scripts")
+                    if isinstance(raw_scripts, dict):
+                        for k, v in raw_scripts.items():
+                            if v is None:
+                                continue
+                            if not isinstance(v, str):
+                                pkg_parse_error = f"Invalid package.json: script '{k}' must be a string"
+                                break
+                            stripped_script = v.strip()
+                            if stripped_script:
+                                pkg_scripts[str(k)] = stripped_script
+                    elif raw_scripts is not None:
+                        pkg_parse_error = "Invalid package.json: 'scripts' is not a JSON object"
+                else:
+                    pkg_parse_error = "Invalid package.json: root is not a JSON object"
+            except (OSError, json.JSONDecodeError) as exc:
+                pkg_parse_error = f"Invalid package.json: {exc}"
 
-        if verify_command.strip():
-            vres = _run_timed_cmd(verify_command.strip(), pdir, timeout=timeout_seconds, shell=True)
-            test_ms = vres["elapsed_ms"]
-            tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
-            test_passed, test_failed = tp, tf
-            type_errors = len(_TSC_ERR_RE.findall(vres["output"]))
-            verify_output_tail = vres["output"][-2400:] if not vres["ok"] else vres["output"][-600:]
-            checks_detail["verify_command"] = {
-                "ok": vres["ok"],
-                "returncode": vres["returncode"],
-                "elapsed_ms": vres["elapsed_ms"],
-                "summary": vres["output"][-600:],
+        verify_cmd = str(verify_command or "").strip()
+        if verify_cmd:
+            if _is_noop_test_command(verify_cmd):
+                test_status = "unavailable"
+                noop_msg = f"No-op verify_command rejected (no test evidence): {verify_cmd}"
+                verify_output_tail = noop_msg[:2400]
+                test_output_tail = noop_msg[:2400]
+                checks_detail["verify_command"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "elapsed_ms": 0.0,
+                    "passed": 0,
+                    "failed": 0,
+                    "summary": noop_msg[:600],
+                }
+                checks_detail["test"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "elapsed_ms": 0.0,
+                    "passed": 0,
+                    "failed": 0,
+                    "via": "verify_command",
+                    "summary": noop_msg[:600],
+                }
+            else:
+                vres = _run_timed_cmd(verify_cmd, pdir, timeout=timeout_seconds, shell=True)
+                test_ms = vres["elapsed_ms"]
+                tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
+                test_passed, test_failed = tp, tf
+                type_errors = len(_TSC_ERR_RE.findall(_ANSI_ESCAPE_RE.sub("", vres["output"])))
+                test_returncode = vres["returncode"]
+                test_infra = bool(vres.get("infra_error")) or (test_returncode in _INFRA_EXIT_CODES)
+                test_ok = test_returncode == 0 and test_failed == 0 and test_passed > 0
+                if test_ok:
+                    test_status = "passed"
+                elif test_returncode == 0 and test_failed == 0 and test_passed == 0:
+                    test_status = "unavailable"
+                else:
+                    test_status = "failed"
+                no_tests_note = "No tests executed (0 passed, 0 failed)"
+                verify_output_tail = (vres["output"][-2400:] or no_tests_note) if not test_ok else vres["output"][-600:]
+                v_summary = vres["output"][-600:] or (no_tests_note if not test_ok else "")
+                checks_detail["verify_command"] = {
+                    "ok": test_ok,
+                    "status": test_status,
+                    "returncode": test_returncode,
+                    "infra_error": test_infra,
+                    "elapsed_ms": vres["elapsed_ms"],
+                    "passed": test_passed,
+                    "failed": test_failed,
+                    "summary": v_summary,
+                }
+                checks_detail["test"] = {
+                    "ok": test_ok,
+                    "status": test_status,
+                    "returncode": test_returncode,
+                    "infra_error": test_infra,
+                    "elapsed_ms": vres["elapsed_ms"],
+                    "passed": test_passed,
+                    "failed": test_failed,
+                    "via": "verify_command",
+                    **({"summary": v_summary} if not test_ok and v_summary else {}),
+                }
+        elif pkg_parse_error:
+            test_status = "unavailable"
+            typecheck_status = "unavailable"
+            test_output_tail = pkg_parse_error[:2400]
+            checks_detail["test"] = {
+                "ok": False,
+                "status": "unavailable",
+                "returncode": None,
+                "infra_error": False,
+                "passed": 0,
+                "failed": 0,
+                "summary": pkg_parse_error[:600],
             }
+            checks_detail["typecheck"] = {
+                "ok": False,
+                "status": "unavailable",
+                "returncode": None,
+                "infra_error": False,
+                "errors": 0,
+                "summary": pkg_parse_error[:600],
+            }
+            if run_lint:
+                lint_status = "unavailable"
+                checks_detail["lint"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "errors": 0,
+                    "summary": pkg_parse_error[:600],
+                }
+            if run_build:
+                build_status = "unavailable"
+                checks_detail["build"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "summary": pkg_parse_error[:600],
+                }
         else:
             if "typecheck" in pkg_scripts:
                 r_tc = _run_timed_cmd(["npm", "run", "typecheck"], pdir, timeout=timeout_seconds)
                 typecheck_ms = r_tc["elapsed_ms"]
-                type_errors = len(_TSC_ERR_RE.findall(r_tc["output"])) if not r_tc["ok"] else 0
+                tc_clean = _ANSI_ESCAPE_RE.sub("", r_tc["output"])
+                type_errors = len(_TSC_ERR_RE.findall(tc_clean))
                 if not r_tc["ok"] and type_errors == 0:
                     type_errors = 1
-                if not r_tc["ok"]:
+                typecheck_returncode = r_tc["returncode"]
+                tc_infra = bool(r_tc.get("infra_error")) or (typecheck_returncode in _INFRA_EXIT_CODES)
+                tc_ok = typecheck_returncode == 0 and type_errors == 0
+                typecheck_status = "passed" if tc_ok else "failed"
+                if not tc_ok:
                     typecheck_output_tail = r_tc["output"][-2400:]
                 checks_detail["typecheck"] = {
-                    "ok": r_tc["ok"],
-                    "returncode": r_tc["returncode"],
+                    "ok": tc_ok,
+                    "status": typecheck_status,
+                    "returncode": typecheck_returncode,
+                    "infra_error": tc_infra,
                     "elapsed_ms": r_tc["elapsed_ms"],
                     "errors": type_errors,
-                    **({"summary": r_tc["output"][-600:]} if not r_tc["ok"] and r_tc["output"] else {}),
+                    **({"summary": r_tc["output"][-600:]} if not tc_ok and r_tc["output"] else {}),
                 }
+            else:
+                typecheck_status = "unavailable"
+                checks_detail["typecheck"] = {
+                    "ok": None,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "errors": 0,
+                }
+
             if "test" in pkg_scripts:
-                r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds)
-                test_ms = r_t["elapsed_ms"]
-                test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
-                if not r_t["ok"]:
-                    test_output_tail = r_t["output"][-2400:]
-                checks_detail["test"] = {
-                    "ok": r_t["ok"],
-                    "returncode": r_t["returncode"],
-                    "elapsed_ms": r_t["elapsed_ms"],
-                    "passed": test_passed,
-                    "failed": test_failed,
-                    **({"summary": r_t["output"][-600:]} if not r_t["ok"] and r_t["output"] else {}),
-                }
+                if _is_noop_test_command(pkg_scripts["test"]):
+                    test_status = "unavailable"
+                    noop_msg = f"No-op package.json test script rejected (no test evidence): {pkg_scripts['test']}"
+                    test_output_tail = noop_msg[:2400]
+                    checks_detail["test"] = {
+                        "ok": False,
+                        "status": "unavailable",
+                        "returncode": None,
+                        "infra_error": False,
+                        "passed": 0,
+                        "failed": 0,
+                        "summary": noop_msg[:600],
+                    }
+                else:
+                    r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds)
+                    test_ms = r_t["elapsed_ms"]
+                    test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
+                    test_returncode = r_t["returncode"]
+                    t_infra = bool(r_t.get("infra_error")) or (test_returncode in _INFRA_EXIT_CODES)
+                    t_ok = test_returncode == 0 and test_failed == 0 and test_passed > 0
+                    if t_ok:
+                        test_status = "passed"
+                    elif test_returncode == 0 and test_failed == 0 and test_passed == 0:
+                        test_status = "unavailable"
+                    else:
+                        test_status = "failed"
+                    no_tests_note = "No tests executed (0 passed, 0 failed)"
+                    if not t_ok:
+                        test_output_tail = r_t["output"][-2400:] or no_tests_note
+                    t_summary = r_t["output"][-600:] or no_tests_note
+                    checks_detail["test"] = {
+                        "ok": t_ok,
+                        "status": test_status,
+                        "returncode": test_returncode,
+                        "infra_error": t_infra,
+                        "elapsed_ms": r_t["elapsed_ms"],
+                        "passed": test_passed,
+                        "failed": test_failed,
+                        **({"summary": t_summary} if not t_ok else {}),
+                    }
             elif test_files and any(f.suffix == ".py" for f in test_files):
                 r_t = _run_timed_cmd(["python3", "-m", "unittest", "discover", "-s", "tests"], pdir, timeout=timeout_seconds)
                 test_ms = r_t["elapsed_ms"]
                 test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
-                if not r_t["ok"]:
-                    test_output_tail = r_t["output"][-2400:]
+                test_returncode = r_t["returncode"]
+                t_infra = bool(r_t.get("infra_error")) or (test_returncode in _INFRA_EXIT_CODES)
+                t_ok = test_returncode == 0 and test_failed == 0 and test_passed > 0
+                if t_ok:
+                    test_status = "passed"
+                elif test_returncode == 0 and test_failed == 0 and test_passed == 0:
+                    test_status = "unavailable"
+                else:
+                    test_status = "failed"
+                no_tests_note = "No tests executed (0 passed, 0 failed)"
+                if not t_ok:
+                    test_output_tail = r_t["output"][-2400:] or no_tests_note
+                t_summary = r_t["output"][-600:] or no_tests_note
                 checks_detail["test"] = {
-                    "ok": r_t["ok"],
-                    "returncode": r_t["returncode"],
+                    "ok": t_ok,
+                    "status": test_status,
+                    "returncode": test_returncode,
+                    "infra_error": t_infra,
                     "elapsed_ms": r_t["elapsed_ms"],
                     "passed": test_passed,
                     "failed": test_failed,
-                    **({"summary": r_t["output"][-600:]} if not r_t["ok"] and r_t["output"] else {}),
+                    **({"summary": t_summary} if not t_ok else {}),
                 }
-            if run_lint and "lint" in pkg_scripts:
-                r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds)
-                lint_ms = r_l["elapsed_ms"]
-                m_le = _ESLINT_ERR_RE.search(r_l["output"])
-                lint_errors = int(m_le.group(1)) if m_le else (0 if r_l["ok"] else 1)
-                if not r_l["ok"]:
-                    lint_output_tail = r_l["output"][-2400:]
-                checks_detail["lint"] = {
-                    "ok": r_l["ok"],
-                    "returncode": r_l["returncode"],
-                    "elapsed_ms": r_l["elapsed_ms"],
-                    "errors": lint_errors,
-                    **({"summary": r_l["output"][-600:]} if not r_l["ok"] and r_l["output"] else {}),
+            else:
+                test_status = "unavailable"
+                checks_detail["test"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "returncode": None,
+                    "infra_error": False,
+                    "passed": 0,
+                    "failed": 0,
+                    "summary": "No test runner configured (missing verify_command, package.json test script, or Python tests)",
                 }
-            if run_build and "build" in pkg_scripts:
-                r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds))
-                build_ms = r_b["elapsed_ms"]
-                checks_detail["build"] = {
-                    "ok": r_b["ok"],
-                    "returncode": r_b["returncode"],
-                    "elapsed_ms": r_b["elapsed_ms"],
-                    **({"summary": r_b["output"][-600:]} if not r_b["ok"] and r_b["output"] else {}),
-                }
-                if r_b["ok"]:
-                    bundle_info = _measure_built_bundles(pdir)
+
+            if run_lint:
+                if "lint" in pkg_scripts:
+                    r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds)
+                    lint_ms = r_l["elapsed_ms"]
+                    lint_clean = _ANSI_ESCAPE_RE.sub("", r_l["output"])
+                    le_summary = [int(x) for x in _ESLINT_SUMMARY_RE.findall(lint_clean)]
+                    if le_summary:
+                        lint_errors = sum(le_summary)
+                    else:
+                        le_counts = [int(x) for x in _ESLINT_ERR_RE.findall(lint_clean)]
+                        if le_counts:
+                            lint_errors = sum(le_counts)
+                        else:
+                            line_errs = len(_ESLINT_LINE_ERR_RE.findall(lint_clean))
+                            lint_errors = line_errs if line_errs > 0 else (0 if r_l["ok"] else 1)
+                    if not r_l["ok"] and lint_errors == 0:
+                        lint_errors = 1
+                    lint_returncode = r_l["returncode"]
+                    l_infra = bool(r_l.get("infra_error")) or (lint_returncode in _INFRA_EXIT_CODES)
+                    l_ok = lint_returncode == 0 and lint_errors == 0
+                    lint_status = "passed" if l_ok else "failed"
+                    if not l_ok:
+                        lint_output_tail = r_l["output"][-2400:]
+                    checks_detail["lint"] = {
+                        "ok": l_ok,
+                        "status": lint_status,
+                        "returncode": lint_returncode,
+                        "infra_error": l_infra,
+                        "elapsed_ms": r_l["elapsed_ms"],
+                        "errors": lint_errors,
+                        **({"summary": r_l["output"][-600:]} if not l_ok and r_l["output"] else {}),
+                    }
+                else:
+                    lint_status = "unavailable"
+                    checks_detail["lint"] = {
+                        "ok": None,
+                        "status": "unavailable",
+                        "returncode": None,
+                        "infra_error": False,
+                        "errors": 0,
+                    }
+
+            if run_build:
+                if "build" in pkg_scripts:
+                    r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds))
+                    build_ms = r_b["elapsed_ms"]
+                    build_returncode = r_b["returncode"]
+                    b_infra = bool(r_b.get("infra_error")) or (build_returncode in _INFRA_EXIT_CODES)
+                    b_ok = build_returncode == 0
+                    build_status = "passed" if b_ok else "failed"
+                    checks_detail["build"] = {
+                        "ok": b_ok,
+                        "status": build_status,
+                        "returncode": build_returncode,
+                        "infra_error": b_infra,
+                        "elapsed_ms": r_b["elapsed_ms"],
+                        **({"summary": r_b["output"][-600:]} if not b_ok and r_b["output"] else {}),
+                    }
+                    if b_ok:
+                        bundle_info = _measure_built_bundles(pdir)
+                else:
+                    build_status = "unavailable"
+                    checks_detail["build"] = {
+                        "ok": None,
+                        "status": "unavailable",
+                        "returncode": None,
+                        "infra_error": False,
+                    }
+
+    infra_error = any(
+        bool(c.get("infra_error")) or (c.get("returncode") in _INFRA_EXIT_CODES)
+        for c in checks_detail.values()
+        if isinstance(c, dict)
+    )
 
     http_probe = _probe_http_latency(benchmark_url) if benchmark_url else {
         "probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": None, "error": "",
@@ -1119,6 +1411,15 @@ def run_3d_benchmark(
         "type_errors": type_errors,
         "test_passed": test_passed,
         "test_failed": test_failed,
+        "test_status": test_status,
+        "test_returncode": test_returncode,
+        "typecheck_status": typecheck_status,
+        "typecheck_returncode": typecheck_returncode,
+        "lint_status": lint_status,
+        "lint_returncode": lint_returncode,
+        "build_status": build_status,
+        "build_returncode": build_returncode,
+        "infra_error": infra_error,
         "context_tokens_est": context_tokens_est,
         "tokens_per_improvement": tokens_per_improvement,
         "cache_hit_rate": cache_hit_rate,
@@ -1143,6 +1444,7 @@ def run_3d_benchmark(
             "bundle_root": bundle_info["bundle_root"],
             "perf_hotspots": perf_hotspots[:25],
             "checks": checks_detail,
+            "infra_error": infra_error,
             "verify_output_tail": verify_output_tail,
             "test_output_tail": test_output_tail,
             "typecheck_output_tail": typecheck_output_tail,
