@@ -104,10 +104,31 @@ _AWAIT_IN_LOOP_RE = re.compile(
 _TAP_TESTS_RE = re.compile(r"^(?:#|ℹ)\s+tests\s+(\d+)\s*$", re.MULTILINE)
 _TAP_PASS_RE = re.compile(r"^(?:#|ℹ)\s+pass\s+(\d+)\s*$", re.MULTILINE)
 _TAP_FAIL_RE = re.compile(r"^(?:#|ℹ)\s+fail\s+(\d+)\s*$", re.MULTILINE)
+_TAP_SUMMARY_LINE_RE = re.compile(r"^(?:#|ℹ)\s+(tests|pass|fail|cancelled)\s+(\d+)\s*$")
 _PY_RAN_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+", re.IGNORECASE)
+_PY_RAN_LINE_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+", re.IGNORECASE)
+_PY_STATUS_LINE_RE = re.compile(r"^(OK|FAILED)(?:\s*\(([^)]*)\))?\s*$")
 _PY_FAIL_ERR_RE = re.compile(r"(?:failures|errors)=(\d+)", re.IGNORECASE)
 _PYTEST_PASS_RE = re.compile(r"(\d+)\s+passed", re.IGNORECASE)
 _PYTEST_FAIL_RE = re.compile(r"(\d+)\s+(?:failed|errors?)", re.IGNORECASE)
+_PYTEST_TOKEN_SRC = (
+    r"\d+\s+(?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|reruns?)"
+    r"(?:\s+during\s+collection)?"
+)
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    rf"^[=\-\!\s]*(?:Interrupted:\s*)?(?P<body>{_PYTEST_TOKEN_SRC}(?:\s*,\s*{_PYTEST_TOKEN_SRC})*)"
+    r"(?:\s+in\s+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|secs|seconds?))?(?:\s*\([^)]*\))?)?[\s=\-\!\.]*$",
+    re.IGNORECASE,
+)
+_PYTEST_TOKEN_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?)\b", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_VITEST_TOKEN_SRC = r"\d+\s+(?:passed|failed|errors?|skipped|todo|cancelled)"
+_VITEST_SUMMARY_LINE_RE = re.compile(
+    rf"^\s*Tests\s+(?P<body>{_VITEST_TOKEN_SRC}(?:\s*\|\s*{_VITEST_TOKEN_SRC})*)(?:\s*\(\d+\))?\s*$",
+    re.IGNORECASE,
+)
+_VITEST_TOKEN_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?|cancelled)\b", re.IGNORECASE)
+_VITEST_ERRORS_LINE_RE = re.compile(r"^\s*Errors\s+(\d+)\s+errors?\s*$", re.IGNORECASE)
 _TSC_ERR_RE = re.compile(r"error\s+TS\d+:")
 _ESLINT_ERR_RE = re.compile(r"(\d+)\s+errors?\b")
 
@@ -351,30 +372,183 @@ def _scan_dependencies(project_dir: Path, all_code_blob: str) -> dict[str, Any]:
     }
 
 
+def _parse_tap_counts(lines: list[str]) -> tuple[int, int, int] | None:
+    blocks: list[dict[str, int]] = []
+    cur: dict[str, int] = {}
+    last_idx = -1
+    for idx, line in enumerate(lines):
+        m = _TAP_SUMMARY_LINE_RE.match(line)
+        if not m:
+            continue
+        key = m.group(1)
+        val = int(m.group(2))
+        if cur and (key == "tests" or key in cur):
+            blocks.append(cur)
+            cur = {}
+        cur[key] = val
+        last_idx = idx
+    if cur:
+        blocks.append(cur)
+    blocks = [b for b in blocks if any(k in b for k in ("pass", "fail", "cancelled"))]
+    if not blocks:
+        return None
+    passed = 0
+    for b in reversed(blocks):
+        if "pass" in b:
+            passed = b["pass"]
+            break
+    failed = max(b.get("fail", 0) + b.get("cancelled", 0) for b in blocks)
+    return passed, failed, last_idx
+
+
+def _parse_unittest_counts(lines: list[str]) -> tuple[int, int, int, int] | None:
+    blocks: list[tuple[int, int, int]] = []
+    n_lines = len(lines)
+    for idx, line in enumerate(lines):
+        m_ran = _PY_RAN_LINE_RE.match(line)
+        if not m_ran:
+            continue
+        ran = int(m_ran.group(1))
+        end_idx = idx
+        block_failed = 0
+        for j in range(idx + 1, min(n_lines, idx + 4)):
+            s = lines[j].strip()
+            if not s:
+                continue
+            m_st = _PY_STATUS_LINE_RE.match(s)
+            if m_st:
+                end_idx = j
+                if m_st.group(1) == "FAILED":
+                    parsed_fail = 0
+                    for part in (m_st.group(2) or "").split(","):
+                        if "=" not in part:
+                            continue
+                        k_raw, v_raw = part.split("=", 1)
+                        k_norm = " ".join(k_raw.strip().lower().split())
+                        if k_norm in ("failures", "errors", "unexpected successes"):
+                            v_txt = v_raw.strip()
+                            if v_txt.isdigit():
+                                parsed_fail += int(v_txt)
+                    block_failed = max(1, parsed_fail)
+            break
+        blocks.append((ran, block_failed, end_idx))
+    if not blocks:
+        return None
+    last_ran, _, last_idx = blocks[-1]
+    failed = max(b[1] for b in blocks)
+    passed = max(0, last_ran - failed)
+    return passed, failed, last_idx, last_ran
+
+
+def _parse_vitest_counts(lines: list[str]) -> tuple[int, int, int] | None:
+    blocks: list[tuple[int, int, int]] = []
+    n_lines = len(lines)
+    for idx, line in enumerate(lines):
+        m = _VITEST_SUMMARY_LINE_RE.match(line)
+        if not m:
+            continue
+        passed = 0
+        failed = 0
+        has_count = False
+        for num_s, kind in _VITEST_TOKEN_RE.findall(m.group("body")):
+            has_count = True
+            if kind.lower() == "passed":
+                passed += int(num_s)
+            else:
+                failed += int(num_s)
+        end_idx = idx
+        for j in range(idx + 1, min(n_lines, idx + 3)):
+            s = lines[j].strip()
+            if not s:
+                continue
+            m_err = _VITEST_ERRORS_LINE_RE.match(s)
+            if m_err:
+                failed += int(m_err.group(1))
+                has_count = True
+                end_idx = j
+            break
+        if has_count:
+            blocks.append((passed, failed, end_idx))
+    if not blocks:
+        return None
+    return max(blocks, key=lambda b: (b[1], b[2]))
+
+
+def _parse_pytest_counts(lines: list[str]) -> tuple[int, int, int] | None:
+    blocks: list[dict[str, int]] = []
+    cur: dict[str, int] = {}
+    last_idx = -1
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _PYTEST_SUMMARY_LINE_RE.match(line)
+        if not m:
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        tokens = _PYTEST_TOKEN_RE.findall(m.group("body"))
+        if not tokens:
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        line_counts: dict[str, int] = {}
+        for num_s, kind in tokens:
+            k = "error" if kind.lower().startswith("error") else kind.lower()
+            line_counts[k] = line_counts.get(k, 0) + int(num_s)
+        if cur and any(k in cur for k in line_counts):
+            blocks.append(cur)
+            cur = line_counts
+        else:
+            cur.update(line_counts)
+        last_idx = idx
+    if cur:
+        blocks.append(cur)
+    if not blocks:
+        return None
+    passed = blocks[-1].get("passed", 0)
+    failed = max(b.get("failed", 0) + b.get("error", 0) for b in blocks)
+    return passed, failed, last_idx
+
+
 def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
-    """Extract (passed, failed) test counts from Node TAP, Pytest, or Python unittest output."""
-    m_pass = _TAP_PASS_RE.search(output)
-    m_fail = _TAP_FAIL_RE.search(output)
-    if m_pass or m_fail:
-        passed = int(m_pass.group(1)) if m_pass else 0
-        failed = int(m_fail.group(1)) if m_fail else 0
-        return passed, max(failed, int(returncode != 0))
+    """Extract (passed, failed) test counts from Node TAP, Vitest, Pytest, or Python unittest output."""
+    text = output or ""
+    if "\x1b" in text:
+        text = _ANSI_ESCAPE_RE.sub("", text)
+    lines = text.splitlines()
+    low = text.lower()
+    candidates: list[tuple[int, int, int, int, str]] = []
+    if "#" in text or "ℹ" in text:
+        tap_res = _parse_tap_counts(lines)
+        if tap_res is not None:
+            candidates.append((tap_res[2], tap_res[0], tap_res[1], 0, "tap"))
+    if "ran " in low:
+        ut_res = _parse_unittest_counts(lines)
+        if ut_res is not None:
+            candidates.append((ut_res[2], ut_res[0], ut_res[1], ut_res[3], "unittest"))
+    if "tests" in low and ("passed" in low or "failed" in low or "error" in low or "cancelled" in low):
+        vt_res = _parse_vitest_counts(lines)
+        if vt_res is not None:
+            candidates.append((vt_res[2], vt_res[0], vt_res[1], 0, "vitest"))
+    if "passed" in low or "failed" in low or "error" in low:
+        pt_res = _parse_pytest_counts(lines)
+        if pt_res is not None:
+            candidates.append((pt_res[2], pt_res[0], pt_res[1], 0, "pytest"))
 
-    m_py = _PY_RAN_RE.search(output)
-    if m_py:
-        ran = int(m_py.group(1))
-        failed = sum(int(x) for x in _PY_FAIL_ERR_RE.findall(output))
+    if candidates:
+        _, passed, failed, ran, fmt = max(candidates, key=lambda c: (c[2], c[0]))
+        if returncode in (124, 127):
+            return 0, max(failed, 1)
         if failed == 0 and returncode != 0:
-            failed = max(1, ran)
-        return max(0, ran - failed), failed
-
-    m_pt_pass = _PYTEST_PASS_RE.search(output)
-    m_pt_fail = _PYTEST_FAIL_RE.search(output)
-    if m_pt_pass or m_pt_fail:
-        return (
-            int(m_pt_pass.group(1)) if m_pt_pass else 0,
-            max(int(m_pt_fail.group(1)) if m_pt_fail else 0, int(returncode != 0)),
-        )
+            if fmt == "unittest":
+                failed = max(1, ran)
+                passed = max(0, ran - failed)
+            else:
+                failed = 1
+        return passed, failed
 
     return (1, 0) if returncode == 0 else (0, 1)
 
