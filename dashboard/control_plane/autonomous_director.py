@@ -2425,33 +2425,40 @@ def _format_critic_guardrails(
     fallback_model: str = "",
     max_chars: int = 2400,
 ) -> str:
-    """Render pre-execution guardrails item-by-item without slicing mid-JSON."""
-    if not isinstance(pre_critique, dict) or not pre_critique:
+    """Render intact pre-execution guardrails within max_chars without mid-item truncation."""
+    if not isinstance(pre_critique, dict) or not pre_critique or max_chars <= 0:
         return ""
     raw_items = pre_critique.get("guardrails") or []
-    items = [str(g).strip() for g in raw_items if str(g).strip()]
+    items = [str(g).strip() for g in raw_items if g is not None and str(g).strip()]
     if not items:
         return ""
     header = f"Pre-Execution Guardrails ({pre_critique.get('model') or fallback_model}):\n"
+    bullets = [f"  - {item}\n" for item in items]
+    if len(header) + sum(len(b) for b in bullets) <= max_chars:
+        return header + "".join(bullets)
+
+    total_items = len(bullets)
     lines: list[str] = []
     used = len(header)
-    omitted = 0
-    for idx, item in enumerate(items):
-        bullet = f"  - {item}\n"
-        if used + len(bullet) <= max_chars:
+    for bullet in bullets:
+        remaining_if_kept = total_items - (len(lines) + 1)
+        notice_len = len(f"  - (+{remaining_if_kept} more guardrails)\n") if remaining_if_kept > 0 else 0
+        if used + len(bullet) + notice_len <= max_chars:
             lines.append(bullet)
             used += len(bullet)
-        elif not lines:
-            avail = max(40, max_chars - used - 10)
-            lines.append(f"  - {item[:avail]}…\n")
-            omitted = len(items) - idx - 1
-            break
-        else:
-            omitted = len(items) - idx
-            break
-    if omitted > 0:
-        lines.append(f"  - (+{omitted} more guardrails)\n")
-    return header + "".join(lines)
+
+    omitted = total_items - len(lines)
+    notice = f"  - (+{omitted} more guardrails)\n"
+    if lines:
+        return header + "".join(lines) + notice
+    if len(header) + len(notice) <= max_chars:
+        return header + notice
+    if len(notice) <= max_chars:
+        return notice
+    compact_notice = f"(+{omitted} more guardrails)"
+    if len(compact_notice) <= max_chars:
+        return compact_notice
+    return ""
 
 
 def _format_verification_receipt(
