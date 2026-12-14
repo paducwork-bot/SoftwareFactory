@@ -78,7 +78,12 @@ from .mission_playbooks import (
     design_kaizen_org_chart,
     resolve_asymmetric_gateway_roles,
 )
-from .path_policy import is_sensitive_path, match_glob_or_prefix, validate_kaizen_immutable_harness
+from .path_policy import (
+    is_sensitive_path,
+    is_test_or_verification_path,
+    match_glob_or_prefix,
+    validate_kaizen_immutable_harness,
+)
 from .resource_governor import ResourceGovernor
 from .routines import TelegramExceptionNotifier
 from .storage_guard import StorageGuard
@@ -200,6 +205,33 @@ DEFAULT_CRITIC_HTTP_DIFF_CHARS = max(8000, min(120000, int(os.environ.get("SF_KA
 DEFAULT_BUILDER_MAX_WALL_SECONDS = max(180, min(3600, int(os.environ.get("SF_KAIZEN_BUILDER_MAX_WALL_SECONDS", "720"))))
 DEFAULT_BASELINE_PREFLIGHT_TTL_SECONDS = max(30, min(3600, int(os.environ.get("SF_KAIZEN_BASELINE_PREFLIGHT_TTL_SECONDS", "300"))))
 _UNIFIED_HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_EXTRA_TEST_SUFFIX_RE = re.compile(r"(^|/)[^/]+_test\.[a-z0-9]+$", re.IGNORECASE)
+_FINDING_PATH_LOC_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"((?:[^\s`\"'()\[\]{}<>,;:!?]+/)?[^\s`\"'()\[\]{}<>,;:!?]+\.[A-Za-z0-9_+-]{1,12})"
+    r"(?:"
+    r"(?::|#L?)(\d+)(?:\s*[-–]\s*L?(\d+))?(?::\d+)?"
+    r"|\s*\(?\s*(?:lines?|L)\s*(\d+)(?:\s*[-–]\s*L?(\d+))?\s*\)?"
+    r")?",
+    re.IGNORECASE,
+)
+_STATE_TRANSITION_LINE_RE = re.compile(
+    r"^[+-](?![+-]{2})\s*(?:"
+    r"(?:if|elif|else|return|raise|throw|try|except|catch|while|for|match|case|switch)\b|"
+    r".*\b(?:status|state|phase|verdict|outcome|vote|fixed|unfixed|approve|approved|reject|rejected|"
+    r"revise|retry|rollback|merge|lock|lease|transition|commit|execute|update|delete|insert)\b|"
+    r".*(?:self\.[A-Za-z_]\w*|\[['\"][^'\"]+['\"]\])\s*="
+    r")",
+    re.IGNORECASE,
+)
+_TEST_EVIDENCE_LINE_RE = re.compile(
+    r"^[+-]\s*(?:"
+    r"(?:async\s+)?def\s+test_\w+|class\s+Test\w+|"
+    r"(?:describe|it|test)\s*\(|func\s+Test\w+|#\[test\]|fn\s+test_\w+|"
+    r"assert\b|self\.assert\w*|pytest\.raises|expect\s*\(|assert(?:_eq|_ne)?!|"
+    r"t\.(?:Error|Fatal)\w*"
+    r")",
+)
 _AGY_CRITIC_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-4-carbon-high",
     "gemini-4-hydrogen-high",
@@ -1053,31 +1085,1232 @@ def _compact_section_with_priority_hunks(
     return chunk, len(matched_indices)
 
 
+def _norm_rev_diff_path(raw_path: str) -> str:
+    """Normalize a diff/finding file path without fuzzy suffix guessing."""
+    s = str(raw_path or "").split("\t", 1)[0].strip().strip("`\"'")
+    if not s or s in ("/dev/null", "dev/null"):
+        return ""
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if s.startswith(("a/", "b/")):
+        s = s[2:]
+    s = s.lstrip("/")
+    return "" if s in ("", "dev/null") else s
+
+
+def _is_critic_test_path(path: str) -> bool:
+    """Reuse path_policy test detection plus `*_test.<ext>` convention."""
+    norm = _norm_rev_diff_path(path)
+    return bool(norm and (is_test_or_verification_path(norm) or _EXTRA_TEST_SUFFIX_RE.search(norm)))
+
+
+def _parse_diff_section_structure(label: str, sec: str, index: int) -> dict[str, Any]:
+    """Parse one unified diff section into header metadata and complete hunks in a single pass."""
+    lines = sec.splitlines(keepends=True)
+    header_lines: list[str] = []
+    hunks: list[dict[str, Any]] = []
+    old_path = ""
+    new_path = ""
+    has_diff_header = False
+    is_synthetic_untracked = False
+    cur_hunk: dict[str, Any] | None = None
+    in_header = True
+
+    def _finish_hunk() -> None:
+        nonlocal cur_hunk
+        if cur_hunk is None:
+            return
+        cur_hunk["text"] = "".join(cur_hunk.pop("_lines"))
+        cur_hunk["is_state_transition"] = cur_hunk["state_lines"] > 0
+        cur_hunk["upstream_truncated"] = (
+            cur_hunk["actual_old_lines"] < cur_hunk["old_count"]
+            or cur_hunk["actual_new_lines"] < cur_hunk["new_count"]
+        )
+        hunks.append(cur_hunk)
+        cur_hunk = None
+
+    for i, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        # In unified diffs, hunk body lines start with ' ', '+', '-', or '\\'; column-0 `@@ ... @@` always starts a hunk.
+        hm = _UNIFIED_HUNK_HDR_RE.match(stripped)
+        if hm:
+            in_header = False
+            _finish_hunk()
+            cur_hunk = {
+                "index": len(hunks),
+                "header_line": line,
+                "_lines": [line],
+                "old_start": int(hm.group(1)),
+                "old_count": int(hm.group(2)) if hm.group(2) is not None else 1,
+                "new_start": int(hm.group(3)),
+                "new_count": int(hm.group(4)) if hm.group(4) is not None else 1,
+                "actual_old_lines": 0,
+                "actual_new_lines": 0,
+                "state_lines": 0,
+                "is_synthetic_untracked": False,
+                "upstream_truncated": False,
+            }
+            continue
+        if in_header:
+            header_lines.append(line)
+            if stripped.startswith("diff --git "):
+                has_diff_header = True
+                rest = stripped[11:].strip()
+                mid = rest.rfind(" b/")
+                if mid != -1:
+                    old_path = old_path or _norm_rev_diff_path(rest[:mid])
+                    new_path = new_path or _norm_rev_diff_path(rest[mid + 1 :])
+            elif stripped.startswith("rename from "):
+                old_path = _norm_rev_diff_path(stripped[12:])
+            elif stripped.startswith("rename to "):
+                new_path = _norm_rev_diff_path(stripped[10:])
+            elif stripped.startswith("--- "):
+                if stripped == "--- /dev/null" and i == 0:
+                    has_diff_header = True
+                    is_synthetic_untracked = True
+                old_path = "" if stripped == "--- /dev/null" else _norm_rev_diff_path(stripped[4:])
+            elif stripped.startswith("+++ "):
+                new_path = "" if stripped == "+++ /dev/null" else _norm_rev_diff_path(stripped[4:])
+                if is_synthetic_untracked:
+                    next_s = lines[i + 1].rstrip("\r\n") if (i + 1) < len(lines) else ""
+                    if not _UNIFIED_HUNK_HDR_RE.match(next_s):
+                        body_lines = lines[i + 1 :]
+                        if body_lines:
+                            st_lines = sum(1 for bl in body_lines if _STATE_TRANSITION_LINE_RE.match(bl))
+                            hunks.append({
+                                "index": 0,
+                                "header_line": "",
+                                "text": "".join(body_lines),
+                                "old_start": 0,
+                                "old_count": 0,
+                                "new_start": 1,
+                                "new_count": len(body_lines),
+                                "actual_old_lines": 0,
+                                "actual_new_lines": len(body_lines),
+                                "state_lines": st_lines,
+                                "is_state_transition": st_lines > 0,
+                                "is_synthetic_untracked": True,
+                                "upstream_truncated": False,
+                            })
+                        break
+            continue
+        if cur_hunk is not None:
+            cur_hunk["_lines"].append(line)
+            if line.startswith("-"):
+                cur_hunk["actual_old_lines"] += 1
+            elif line.startswith("+"):
+                cur_hunk["actual_new_lines"] += 1
+            elif line.startswith("\\"):
+                pass
+            elif line.startswith(" ") or (
+                stripped == ""
+                and cur_hunk["actual_old_lines"] < cur_hunk["old_count"]
+                and cur_hunk["actual_new_lines"] < cur_hunk["new_count"]
+            ):
+                cur_hunk["actual_old_lines"] += 1
+                cur_hunk["actual_new_lines"] += 1
+            if _STATE_TRANSITION_LINE_RE.match(stripped):
+                cur_hunk["state_lines"] += 1
+
+    _finish_hunk()
+    norm_lbl = _norm_rev_diff_path(label)
+    if not old_path and not new_path and norm_lbl:
+        new_path = norm_lbl
+    display_path = new_path or old_path or norm_lbl or label
+    return {
+        "index": index,
+        "label": label,
+        "display_path": display_path,
+        "old_path": old_path,
+        "new_path": new_path,
+        "raw_text": sec,
+        "header_text": "".join(header_lines),
+        "has_diff_header": has_diff_header,
+        "is_test": _is_critic_test_path(display_path),
+        "is_untracked_no_hunk": is_synthetic_untracked and bool(hunks and hunks[0].get("is_synthetic_untracked")),
+        "has_upstream_truncated_hunk": any(h.get("upstream_truncated") for h in hunks),
+        "hunks": hunks,
+    }
+
+
+def _extract_open_finding_targets(
+    prior_findings: list[Any] | None,
+    known_paths: set[str],
+) -> tuple[dict[str, list[tuple[int, int]]], set[str], set[str]]:
+    """Extract exact-path & grounded line-range targets from open prior findings in O(F)."""
+    if not prior_findings or not known_paths:
+        return {}, set(), set()
+    exact_ranges: dict[str, list[tuple[int, int]]] = {}
+    file_level_paths: set[str] = set()
+    all_paths: set[str] = set()
+    extless_paths = {p for p in known_paths if "." not in p.rsplit("/", 1)[-1]}
+
+    for item in prior_findings:
+        blobs: list[str] = []
+        if isinstance(item, dict):
+            if str(item.get("status") or "open").strip().lower() == "fixed":
+                continue
+            for key in ("text", "evidence", "fix"):
+                val = str(item.get(key) or "").strip()
+                if val:
+                    blobs.append(val[:2000])
+        else:
+            val = str(item or "").strip()
+            if val:
+                blobs.append(val[:2000])
+        for blob in blobs:
+            for m in _FINDING_PATH_LOC_RE.finditer(blob):
+                cand = _norm_rev_diff_path(m.group(1))
+                if not cand or cand not in known_paths:
+                    continue
+                all_paths.add(cand)
+                s_ln = m.group(2) or m.group(4)
+                e_ln = m.group(3) or m.group(5)
+                if s_ln:
+                    lo = int(s_ln)
+                    hi = int(e_ln) if e_ln else lo
+                    if hi < lo:
+                        lo, hi = hi, lo
+                    exact_ranges.setdefault(cand, []).append((lo, hi))
+                else:
+                    file_level_paths.add(cand)
+            if extless_paths:
+                for ep in extless_paths:
+                    em = re.search(
+                        rf"(?<![A-Za-z0-9_./\\-]){re.escape(ep)}(?:(?::|#L?)(\d+)(?:\s*[-–]\s*L?(\d+))?)?(?![A-Za-z0-9_./\\-])",
+                        blob,
+                    )
+                    if em:
+                        all_paths.add(ep)
+                        if em.group(1):
+                            lo = int(em.group(1))
+                            hi = int(em.group(2)) if em.group(2) else lo
+                            exact_ranges.setdefault(ep, []).append((min(lo, hi), max(lo, hi)))
+                        else:
+                            file_level_paths.add(ep)
+    return exact_ranges, file_level_paths, all_paths
+
+
+def _hunk_span_anchors(start: int, count: int, ranges: list[tuple[int, int]]) -> list[int]:
+    """Return anchor lines inside `[start, start+count-1]` that overlap `ranges`."""
+    if not ranges:
+        return []
+    if count > 0:
+        h_lo, h_hi = start, start + count - 1
+    elif start > 0:
+        h_lo, h_hi = start, start
+    else:
+        return []
+    anchors: list[int] = []
+    for lo, hi in ranges:
+        if not (hi < h_lo or lo > h_hi):
+            anchors.append(max(lo, h_lo))
+    return anchors
+
+
+def _format_upstream_partial_hunk(hunk: dict[str, Any], label: str) -> str:
+    """Append an explicit PARTIAL marker to a hunk already truncated by upstream diff limits."""
+    txt = hunk["text"]
+    if txt and not txt.endswith("\n"):
+        txt += "\n"
+    if hunk.get("is_synthetic_untracked"):
+        marker = f"... [PARTIAL HUNK in {label}: upstream truncated] ...\n"
+    else:
+        exp_old = int(hunk.get("old_count") or 0)
+        exp_new = int(hunk.get("new_count") or 0)
+        act_old = int(hunk.get("actual_old_lines") or 0)
+        act_new = int(hunk.get("actual_new_lines") or 0)
+        marker = (
+            f"... [PARTIAL HUNK in {label}: upstream truncated "
+            f"(got -{act_old}/+{act_new}, expected -{exp_old}/+{exp_new} lines)] ...\n"
+        )
+    return txt + marker
+
+
+def _slice_oversized_hunk(
+    hunk: dict[str, Any],
+    budget: int,
+    *,
+    label: str,
+    anchor_lines: list[int] | None = None,
+    use_old_coords: bool = False,
+) -> str:
+    """Slice an oversized hunk cleanly on line boundaries with explicit PARTIAL markers."""
+    is_up_trunc = bool(hunk.get("upstream_truncated"))
+    text = hunk["text"]
+    base_text = _format_upstream_partial_hunk(hunk, label) if is_up_trunc else text
+    if len(base_text) <= budget:
+        return base_text
+    if budget <= 0:
+        return ""
+    if budget < 48:
+        return "[PARTIAL HUNK]"[:budget]
+
+    hdr = hunk.get("header_line") or ""
+    body_text = text[len(hdr) :] if hdr and text.startswith(hdr) else text
+    body_lines = body_text.splitlines(keepends=True)
+    if len(hdr) + 44 > budget:
+        tag = " ... [PARTIAL HUNK]\n"
+        keep_h = max(0, budget - len(tag))
+        return (hdr[:keep_h] + tag)[:budget]
+
+    rem = budget - len(hdr)
+    up_tail_m = f"... [PARTIAL HUNK in {label}: upstream truncated] ...\n" if is_up_trunc else ""
+    if anchor_lines and body_lines:
+        target = anchor_lines[0]
+        anchor_idx = -1
+        best_dist = 10**9
+        old_ln = int(hunk.get("old_start") or 1)
+        new_ln = int(hunk.get("new_start") or 1)
+        for idx, bl in enumerate(body_lines):
+            if bl.startswith("\\"):
+                continue
+            if bl.startswith("-"):
+                consumes_old, consumes_new = True, False
+            elif bl.startswith("+"):
+                consumes_old, consumes_new = False, True
+            else:
+                consumes_old, consumes_new = True, True
+            if (use_old_coords and consumes_old) or ((not use_old_coords) and consumes_new):
+                cur_ln = old_ln if use_old_coords else new_ln
+                dist = abs(cur_ln - target)
+                if dist < best_dist:
+                    best_dist = dist
+                    anchor_idx = idx
+            if consumes_old:
+                old_ln += 1
+            if consumes_new:
+                new_ln += 1
+
+        if anchor_idx >= 0:
+            top_probe = f"... [PARTIAL HUNK in {label}: {len(text)} chars omitted before finding] ...\n"
+            bot_probe = f"... [PARTIAL HUNK in {label}: {len(text)} chars omitted after finding] ...\n"
+            lo_idx = anchor_idx
+            hi_idx = anchor_idx + 1
+            win_chars = len(body_lines[anchor_idx])
+            init_top = len(top_probe) if lo_idx > 0 else 0
+            init_bot = (len(bot_probe) + 1) if hi_idx < len(body_lines) else ((len(up_tail_m) + 1) if up_tail_m else 0)
+            if win_chars + init_top + init_bot <= rem:
+                while lo_idx > 0 or hi_idx < len(body_lines):
+                    progressed = False
+                    if lo_idx > 0:
+                        need_top = len(top_probe) if (lo_idx - 1) > 0 else 0
+                        need_bot = (
+                            (len(bot_probe) + 1)
+                            if hi_idx < len(body_lines)
+                            else ((len(up_tail_m) + 1) if up_tail_m else 0)
+                        )
+                        cand = win_chars + len(body_lines[lo_idx - 1])
+                        if cand + need_top + need_bot <= rem:
+                            lo_idx -= 1
+                            win_chars = cand
+                            progressed = True
+                    if hi_idx < len(body_lines):
+                        need_top = len(top_probe) if lo_idx > 0 else 0
+                        need_bot = (
+                            (len(bot_probe) + 1)
+                            if (hi_idx + 1) < len(body_lines)
+                            else ((len(up_tail_m) + 1) if up_tail_m else 0)
+                        )
+                        cand = win_chars + len(body_lines[hi_idx])
+                        if cand + need_top + need_bot <= rem:
+                            win_chars = cand
+                            hi_idx += 1
+                            progressed = True
+                    if not progressed:
+                        break
+                om_before = sum(len(x) for x in body_lines[:lo_idx])
+                om_after = sum(len(x) for x in body_lines[hi_idx:])
+                top_m = f"... [PARTIAL HUNK in {label}: {om_before} chars omitted before finding] ...\n" if om_before > 0 else ""
+                if om_after > 0:
+                    bot_m = f"... [PARTIAL HUNK in {label}: {om_after} chars omitted after finding] ...\n"
+                elif up_tail_m:
+                    bot_m = up_tail_m
+                else:
+                    bot_m = ""
+                mid = "".join(body_lines[lo_idx:hi_idx])
+                if bot_m and mid and not mid.endswith("\n"):
+                    bot_m = "\n" + bot_m
+                out = hdr + top_m + mid + bot_m
+                if len(out) <= budget:
+                    return out
+
+    probe = f"... [PARTIAL HUNK in {label}: {len(text)} chars omitted] ...\n"
+    up_extra = (len(up_tail_m) + 1) if up_tail_m else 0
+    if rem <= len(probe) + up_extra + 24:
+        suffix = " (upstream truncated)" if is_up_trunc else ""
+        return (hdr + f"... [PARTIAL HUNK in {label}: {len(body_text)} chars omitted{suffix}] ...\n")[:budget]
+
+    avail = rem - len(probe) - up_extra - 1
+    head_cap = max(20, int(avail * 0.62))
+    tail_cap = max(0, avail - head_cap)
+    head_parts: list[str] = []
+    head_used = 0
+    head_end = 0
+    for idx, bl in enumerate(body_lines):
+        if head_used + len(bl) > head_cap:
+            break
+        head_parts.append(bl)
+        head_used += len(bl)
+        head_end = idx + 1
+
+    tail_parts: list[str] = []
+    tail_used = 0
+    tail_start = len(body_lines)
+    for idx in range(len(body_lines) - 1, head_end - 1, -1):
+        bl = body_lines[idx]
+        if tail_used + len(bl) > tail_cap:
+            break
+        tail_parts.append(bl)
+        tail_used += len(bl)
+        tail_start = idx
+    tail_parts.reverse()
+
+    if not head_parts and not tail_parts:
+        h_s = body_text[:head_cap]
+        t_s = body_text[-tail_cap:] if tail_cap > 0 else ""
+        om = max(1, len(body_text) - len(h_s) - len(t_s))
+        mid_m = f"\n... [PARTIAL HUNK in {label}: {om} chars omitted] ...\n"
+        end_m = (("\n" + up_tail_m) if (up_tail_m and t_s and not t_s.endswith("\n")) else up_tail_m)
+        out = hdr + h_s + mid_m + t_s + end_m
+        if len(out) > budget:
+            trim = len(out) - budget
+            if len(t_s) >= trim:
+                t_s = t_s[trim:]
+            else:
+                h_s = h_s[: max(0, len(h_s) - (trim - len(t_s)))]
+                t_s = ""
+            om = max(1, len(body_text) - len(h_s) - len(t_s))
+            end_m = (("\n" + up_tail_m) if (up_tail_m and t_s and not t_s.endswith("\n")) else up_tail_m)
+            out = (hdr + h_s + f"\n... [PARTIAL HUNK in {label}: {om} chars omitted] ...\n" + t_s + end_m)[:budget]
+        return out
+
+    om = max(1, len(body_text) - head_used - tail_used)
+    h_str = "".join(head_parts)
+    t_str = "".join(tail_parts)
+    mid_m = f"... [PARTIAL HUNK in {label}: {om} chars omitted] ...\n"
+    if h_str and not h_str.endswith("\n"):
+        mid_m = "\n" + mid_m
+    end_m = (("\n" + up_tail_m) if (up_tail_m and t_str and not t_str.endswith("\n")) else up_tail_m)
+    out = hdr + h_str + mid_m + t_str + end_m
+    return out if len(out) <= budget else (hdr + h_str + f"\n... [PARTIAL HUNK in {label}: {om} chars omitted] ...\n" + up_tail_m)[:budget]
+
+
+def _compact_test_section(
+    sec: dict[str, Any],
+    budget: int,
+    *,
+    exact_finding_hunks: set[int] | None = None,
+    anchor_by_hunk: dict[int, list[int]] | None = None,
+    use_old_by_hunk: dict[int, bool] | None = None,
+    use_old_coords: bool = False,
+    include_context: bool = False,
+    force_compact: bool = False,
+) -> str:
+    """Compact a test diff while preserving test names, assertions, and explicit PARTIAL markers."""
+    raw = sec["raw_text"]
+    has_up_trunc = bool(sec.get("has_upstream_truncated_hunk"))
+    if not force_compact and not has_up_trunc and len(raw) <= budget:
+        return raw
+    hdr = sec["header_text"]
+    label = sec["label"]
+    if budget <= len(hdr) + 32:
+        tag = f"... [PARTIAL test diff in {label}] ...\n"
+        if len(hdr) + len(tag) <= budget:
+            return hdr + tag
+        return (hdr[: max(0, budget - 16)] + "[PARTIAL test]")[:budget]
+
+    exact_set = exact_finding_hunks or set()
+    anchors_map = anchor_by_hunk or {}
+    old_map = use_old_by_hunk or {}
+    rem = budget - len(hdr)
+    out_parts: list[str] = [hdr]
+    used = len(hdr)
+    trailing_probe = f"... [PARTIAL test diff in {label}: 999999 more line(s) omitted] ...\n"
+
+    # First reserve any exact-finding hunks inside this test file (shortest-first so small findings fit complete)
+    hunks = sec["hunks"]
+    hunk_outputs: dict[int, str] = {}
+    if exact_set:
+        exact_hunks_list = [h for h in hunks if h["index"] in exact_set]
+        has_other_hunks = len(exact_hunks_list) < len(hunks)
+        other_reserve = min(320, int(rem * 0.20)) if has_other_hunks else 0
+        exact_rem = max(200, rem - other_reserve)
+        for pos_e, eh in enumerate(sorted(exact_hunks_list, key=lambda x: len(x["text"]))):
+            hi = eh["index"]
+            h_use_old = old_map.get(hi, use_old_coords)
+            share_e = max(160, exact_rem // (len(exact_hunks_list) - pos_e))
+            alloc_e = min(share_e, exact_rem)
+            base_txt = _format_upstream_partial_hunk(eh, label) if eh.get("upstream_truncated") else eh["text"]
+            if len(base_txt) <= alloc_e:
+                piece = base_txt
+            else:
+                piece = _slice_oversized_hunk(
+                    eh, alloc_e, label=label, anchor_lines=anchors_map.get(hi), use_old_coords=h_use_old
+                )
+            hunk_outputs[hi] = piece
+            exact_rem = max(0, exact_rem - len(piece))
+
+    exact_reserved = sum(len(v) for v in hunk_outputs.values())
+    rem_for_digest = max(0, budget - len(hdr) - exact_reserved)
+
+    # Walk hunks in order and keep test names + assertions (plus multi-line assertion continuations)
+    total_lines_remaining = sum(len(h["text"].splitlines()) for h in hunks if h["index"] not in hunk_outputs)
+    digest_used = 0
+    budget_exhausted = False
+    any_omitted = False
+
+    for h in hunks:
+        hi = h["index"]
+        if hi in hunk_outputs:
+            piece = hunk_outputs[hi]
+            if used + len(piece) <= budget:
+                out_parts.append(piece)
+                used += len(piece)
+            if piece != h["text"]:
+                any_omitted = True
+            continue
+
+        h_lines = h["text"].splitlines(keepends=True)
+        if budget_exhausted:
+            any_omitted = True
+            continue
+
+        # Identify essential test lines in a single linear pass
+        keep_flags = [False] * len(h_lines)
+        cont_left = 0
+        open_delims = 0
+        for li, ln in enumerate(h_lines):
+            st = ln.rstrip("\r\n")
+            if li == 0 and h.get("header_line"):
+                keep_flags[li] = True
+                cont_left = 0
+                open_delims = 0
+                continue
+            if _TEST_EVIDENCE_LINE_RE.match(st):
+                keep_flags[li] = True
+                delta = (st.count("(") + st.count("[")) - (st.count(")") + st.count("]"))
+                open_delims = max(0, delta)
+                cont_left = 3 if open_delims > 0 else 0
+            elif cont_left > 0 and st.startswith(("+", "-")) and len(ln) <= 180:
+                keep_flags[li] = True
+                open_delims = max(0, open_delims + (st.count("(") + st.count("[")) - (st.count(")") + st.count("]")))
+                cont_left = (cont_left - 1) if open_delims > 0 else 0
+            else:
+                cont_left = 0
+                open_delims = 0
+
+        if include_context:
+            # Allow 1 short line around kept assertions when extra budget is available
+            extra_idx: list[int] = []
+            for li, kf in enumerate(keep_flags):
+                if kf and not (li == 0 and h.get("header_line")):
+                    for nb in (li - 1, li + 1):
+                        if 0 <= nb < len(h_lines) and not keep_flags[nb] and len(h_lines[nb]) <= 120:
+                            extra_idx.append(nb)
+            for nb in extra_idx:
+                keep_flags[nb] = True
+
+        has_any_evidence = any(keep_flags[li] for li in range(1 if h.get("header_line") else 0, len(h_lines)))
+        if not has_any_evidence:
+            # Pure fixture hunk: keep only header + 1-2 brief lines + PARTIAL fixture marker
+            preview_count = 3 if h.get("header_line") else 2
+            preview_lines = h_lines[:preview_count]
+            om_lines = max(0, len(h_lines) - len(preview_lines))
+            chunk = "".join(
+                (pl if len(pl) <= 160 else pl[:140] + " ... [PARTIAL]\n") for pl in preview_lines
+            )
+            if om_lines > 0 or h.get("upstream_truncated"):
+                any_omitted = True
+                if chunk and not chunk.endswith("\n"):
+                    chunk += "\n"
+                if om_lines > 0:
+                    chunk += f"... [PARTIAL test diff in {label}: {om_lines} fixture/body line(s) omitted] ...\n"
+                if h.get("upstream_truncated"):
+                    chunk += f"... [PARTIAL test diff in {label}: upstream truncated] ...\n"
+            if digest_used + len(chunk) + len(trailing_probe) <= rem_for_digest and used + len(chunk) <= budget:
+                out_parts.append(chunk)
+                used += len(chunk)
+                digest_used += len(chunk)
+                total_lines_remaining = max(0, total_lines_remaining - len(h_lines))
+            else:
+                budget_exhausted = True
+                any_omitted = True
+            continue
+
+        omitted_run = 0
+        for li, ln in enumerate(h_lines):
+            total_lines_remaining = max(0, total_lines_remaining - 1)
+            if not keep_flags[li]:
+                omitted_run += 1
+                any_omitted = True
+                continue
+            cand = ln if len(ln) <= 240 else (ln[:200] + " ... [PARTIAL line]\n")
+            if len(ln) > 240:
+                any_omitted = True
+            if not cand.endswith("\n"):
+                cand += "\n"
+            om_marker = (
+                f"... [PARTIAL test diff in {label}: {omitted_run} fixture/body line(s) omitted] ...\n"
+                if omitted_run > 0
+                else ""
+            )
+            need = len(om_marker) + len(cand)
+            reserve_tail = len(trailing_probe) if total_lines_remaining > 0 else 0
+            if digest_used + need + reserve_tail > rem_for_digest or used + need + reserve_tail > budget:
+                total_lines_remaining += omitted_run + 1
+                budget_exhausted = True
+                any_omitted = True
+                break
+            if om_marker:
+                out_parts.append(om_marker)
+                used += len(om_marker)
+                digest_used += len(om_marker)
+                omitted_run = 0
+            out_parts.append(cand)
+            used += len(cand)
+            digest_used += len(cand)
+
+        if not budget_exhausted and omitted_run > 0:
+            om_marker = f"... [PARTIAL test diff in {label}: {omitted_run} fixture/body line(s) omitted] ...\n"
+            if used + len(om_marker) <= budget:
+                out_parts.append(om_marker)
+                used += len(om_marker)
+                digest_used += len(om_marker)
+
+        if not budget_exhausted and h.get("upstream_truncated"):
+            any_omitted = True
+            up_m = f"... [PARTIAL test diff in {label}: upstream truncated] ...\n"
+            if used + len(up_m) <= budget:
+                out_parts.append(up_m)
+                used += len(up_m)
+                digest_used += len(up_m)
+
+    if budget_exhausted and total_lines_remaining > 0:
+        end_m = f"... [PARTIAL test diff in {label}: {total_lines_remaining} more line(s) omitted] ...\n"
+        if used + len(end_m) <= budget:
+            out_parts.append(end_m)
+
+    if not any_omitted and not budget_exhausted and not has_up_trunc and len(raw) <= budget:
+        return raw
+
+    out = "".join(out_parts)
+    if len(out) > budget:
+        out = out[:budget]
+    return out
+
+
+def _render_prod_section(
+    sec: dict[str, Any],
+    selected_indices: set[int],
+    partial_overrides: dict[int, str],
+) -> str:
+    """Render a diff section preserving monotonic hunk order and explicit omission/PARTIAL markers."""
+    hunks = sec["hunks"]
+    if not hunks:
+        return sec["raw_text"]
+    has_upstream_partial = any(h.get("upstream_truncated") for h in hunks)
+    if len(selected_indices) == len(hunks) and not partial_overrides and not has_upstream_partial:
+        return sec["raw_text"]
+    parts: list[str] = [sec["header_text"]]
+    label = sec["label"]
+    om_hunks = 0
+    om_chars = 0
+
+    def _flush_omitted() -> None:
+        nonlocal om_hunks, om_chars
+        if om_hunks > 0:
+            if parts and parts[-1] and not parts[-1].endswith("\n"):
+                parts.append("\n")
+            parts.append(f"... [{om_hunks} hunk(s), {om_chars} chars omitted in {label}] ...\n")
+            om_hunks = 0
+            om_chars = 0
+
+    for h in hunks:
+        hi = h["index"]
+        if hi in selected_indices:
+            _flush_omitted()
+            if hi in partial_overrides:
+                parts.append(partial_overrides[hi])
+            elif h.get("upstream_truncated"):
+                parts.append(_format_upstream_partial_hunk(h, label))
+            else:
+                parts.append(h["text"])
+        else:
+            om_hunks += 1
+            om_chars += len(h["text"])
+    _flush_omitted()
+    return "".join(parts)
+
+
+def _format_revision_diff_pack(
+    sections: list[tuple[str, str]],
+    *,
+    limit: int,
+    total_chars: int,
+    prior_findings: list[Any] | None = None,
+    coordinate_space: str = "cumulative",
+    upstream_truncated: bool = False,
+    upstream_truncated_files: list[str] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Prioritize open prior-finding locations & complete production state-transition hunks before test fixtures.
+
+    Returns `None` if no recognizable unified diff structure exists so the caller falls back cleanly.
+    """
+    parsed = [_parse_diff_section_structure(lbl, sec, idx) for idx, (lbl, sec) in enumerate(sections)]
+    if not any(s["hunks"] or s["has_diff_header"] for s in parsed):
+        return None
+
+    upstream_tf_norm = {_norm_rev_diff_path(tf) for tf in (upstream_truncated_files or []) if _norm_rev_diff_path(tf)}
+    if upstream_truncated and parsed:
+        last_sec = parsed[-1]
+        if last_sec["hunks"] and not last_sec["hunks"][-1]["text"].endswith("\n"):
+            last_sec["hunks"][-1]["upstream_truncated"] = True
+    for s in parsed:
+        if upstream_tf_norm and (
+            _norm_rev_diff_path(s["label"]) in upstream_tf_norm
+            or s["new_path"] in upstream_tf_norm
+            or s["old_path"] in upstream_tf_norm
+        ):
+            if s["hunks"]:
+                s["hunks"][-1]["upstream_truncated"] = True
+        s["has_upstream_truncated_hunk"] = any(h.get("upstream_truncated") for h in s["hunks"])
+    effective_upstream_truncated = upstream_truncated or any(s["has_upstream_truncated_hunk"] for s in parsed)
+
+    known_paths: set[str] = set()
+    for s in parsed:
+        if s["new_path"]:
+            known_paths.add(s["new_path"])
+        if s["old_path"]:
+            known_paths.add(s["old_path"])
+
+    exact_ranges, file_level_paths, all_finding_paths = _extract_open_finding_targets(prior_findings, known_paths)
+    is_incremental = coordinate_space == "incremental"
+    matched_ranges_by_path: dict[str, set[tuple[int, int]]] = {}
+    exact_hunks_by_sec: dict[int, set[int]] = {}
+    anchors_by_sec: dict[int, dict[int, list[int]]] = {}
+    use_old_by_sec: dict[int, bool] = {}
+    use_old_by_hunk_by_sec: dict[int, dict[int, bool]] = {}
+
+    for s in parsed:
+        si = s["index"]
+        np_ = s["new_path"]
+        op_ = s["old_path"]
+        s["is_finding_file"] = bool((np_ and np_ in all_finding_paths) or (op_ and op_ in all_finding_paths))
+        s["is_file_level_finding"] = bool((np_ and np_ in file_level_paths) or (op_ and op_ in file_level_paths))
+        sec_use_old = is_incremental and bool(op_)
+        if not is_incremental and (not np_ or (op_ and op_ != np_ and op_ in exact_ranges and np_ not in exact_ranges)):
+            sec_use_old = True
+        use_old_by_sec[si] = sec_use_old
+        for h in s["hunks"]:
+            is_up_h = bool(h.get("upstream_truncated"))
+            eff_old_count = int(h.get("actual_old_lines") or 0) if is_up_h else int(h["old_count"])
+            eff_new_count = int(h.get("actual_new_lines") or 0) if is_up_h else int(h["new_count"])
+            anchors: list[int] = []
+            anchor_use_old = sec_use_old
+            if is_incremental:
+                if op_ and op_ in exact_ranges and (eff_old_count > 0 or not is_up_h):
+                    anchors = _hunk_span_anchors(h["old_start"], eff_old_count, exact_ranges[op_])
+                    anchor_use_old = True
+                    for r in exact_ranges[op_]:
+                        if _hunk_span_anchors(h["old_start"], eff_old_count, [r]):
+                            matched_ranges_by_path.setdefault(op_, set()).add(r)
+                elif not op_ and np_ and np_ in exact_ranges and (eff_new_count > 0 or not is_up_h):
+                    anchors = _hunk_span_anchors(h["new_start"], eff_new_count, exact_ranges[np_])
+                    anchor_use_old = False
+                    for r in exact_ranges[np_]:
+                        if _hunk_span_anchors(h["new_start"], eff_new_count, [r]):
+                            matched_ranges_by_path.setdefault(np_, set()).add(r)
+            else:
+                if np_ and np_ in exact_ranges and eff_new_count > 0:
+                    anchors = _hunk_span_anchors(h["new_start"], eff_new_count, exact_ranges[np_])
+                    anchor_use_old = False
+                    for r in exact_ranges[np_]:
+                        if _hunk_span_anchors(h["new_start"], eff_new_count, [r]):
+                            matched_ranges_by_path.setdefault(np_, set()).add(r)
+                if not anchors and op_ and op_ in exact_ranges and eff_old_count > 0 and (
+                    h["new_count"] == 0 or op_ != np_
+                ):
+                    anchors = _hunk_span_anchors(h["old_start"], eff_old_count, exact_ranges[op_])
+                    anchor_use_old = True
+                    for r in exact_ranges[op_]:
+                        if _hunk_span_anchors(h["old_start"], eff_old_count, [r]):
+                            matched_ranges_by_path.setdefault(op_, set()).add(r)
+            h["exact_finding_match"] = bool(anchors)
+            h["anchor_lines"] = anchors
+            h["anchor_use_old"] = anchor_use_old
+            use_old_by_hunk_by_sec.setdefault(si, {})[h["index"]] = anchor_use_old
+            if anchors:
+                exact_hunks_by_sec.setdefault(si, set()).add(h["index"])
+                anchors_by_sec.setdefault(si, {})[h["index"]] = anchors
+
+    unmatched_locations: list[str] = []
+    for p, rlist in exact_ranges.items():
+        matched_set = matched_ranges_by_path.get(p) or set()
+        for lo, hi in rlist:
+            if (lo, hi) not in matched_set:
+                unmatched_locations.append(f"{p}:{lo}" if lo == hi else f"{p}:{lo}-{hi}")
+
+    n = len(parsed)
+    sep = "\n"
+    sep_total = len(sep) * max(0, n - 1)
+    avail = max(0, limit - sep_total)
+
+    selected: dict[int, set[int]] = {i: set() for i in range(n)}
+    partials: dict[int, dict[int, str]] = {i: {} for i in range(n)}
+    current_rendered: list[str] = [_render_prod_section(s, set(), {}) for s in parsed]
+    used = sum(len(r) for r in current_rendered)
+    omitted_extra_files = 0
+    dropped_indices: set[int] = set()
+
+    # If even minimal headers exceed budget (e.g., dozens of files under tiny cap), drop lowest-priority sections cleanly
+    if used > avail:
+        drop_order = sorted(
+            range(n),
+            key=lambda i: (
+                0 if parsed[i]["is_test"] else 1,
+                0 if not parsed[i]["is_finding_file"] else 1,
+                -len(current_rendered[i]),
+            ),
+        )
+        footer_reserve = 64
+        for idx_d in drop_order:
+            if used + (footer_reserve if omitted_extra_files > 0 else 0) <= avail:
+                break
+            used -= len(current_rendered[idx_d])
+            current_rendered[idx_d] = ""
+            dropped_indices.add(idx_d)
+            omitted_extra_files += 1
+            avail = max(0, limit - len(sep) * max(0, (n - omitted_extra_files) - 1))
+        if omitted_extra_files > 0:
+            avail = max(0, avail - footer_reserve)
+
+    remaining = max(0, avail - used)
+    locked_full: set[int] = set(dropped_indices)
+    for i, s in enumerate(parsed):
+        if i not in dropped_indices and not s["hunks"]:
+            locked_full.add(i)
+
+    def _allocate_oversized_prod_hunks(items: list[tuple[int, int]], pool_budget: int) -> None:
+        nonlocal remaining
+        if not items or pool_budget < 180 or remaining < 180:
+            return
+        pool = min(pool_budget, remaining)
+        for pos_o, (si, hi) in enumerate(items):
+            if pool < 180 or remaining < 180:
+                break
+            s = parsed[si]
+            if hi in selected[si]:
+                continue
+            h = s["hunks"][hi]
+            share = max(180, pool // (len(items) - pos_o))
+            alloc_pool = min(share, pool, remaining)
+            trial_sel = selected[si] | {hi}
+            probe_partials = {**partials[si], hi: ""}
+            overhead = len(_render_prod_section(s, trial_sel, probe_partials))
+            hunk_budget = alloc_pool + len(current_rendered[si]) - overhead
+            if hunk_budget < 160:
+                continue
+            sliced = _slice_oversized_hunk(
+                h,
+                hunk_budget,
+                label=s["label"],
+                anchor_lines=h.get("anchor_lines"),
+                use_old_coords=h.get("anchor_use_old", use_old_by_sec.get(si, False)),
+            )
+            trial_partials = {**partials[si], hi: sliced}
+            trial_str = _render_prod_section(s, trial_sel, trial_partials)
+            delta = len(trial_str) - len(current_rendered[si])
+            if delta <= remaining and delta <= pool:
+                selected[si] = trial_sel
+                partials[si] = trial_partials
+                current_rendered[si] = trial_str
+                remaining -= delta
+                pool -= max(0, delta)
+
+    # 1. Estimate compact floor reserves for small production files & stripped test evidence (NO budget spent yet)
+    small_thresh = min(1200, max(350, avail // max(4, n + 1)))
+    small_prod_candidates = sorted(
+        [
+            s
+            for s in parsed
+            if not s["is_test"] and s["index"] not in locked_full and len(s["raw_text"]) <= small_thresh
+        ],
+        key=lambda s: (0 if s["is_finding_file"] else 1, len(s["raw_text"]), s["index"]),
+    )
+    small_prod_reserve = min(
+        int(avail * 0.20),
+        sum(
+            max(0, len(_render_prod_section(s, {h["index"] for h in s["hunks"]}, {})) - len(current_rendered[s["index"]]))
+            for s in small_prod_candidates
+        ),
+    )
+    non_finding_tests = [
+        s
+        for s in parsed
+        if s["is_test"]
+        and s["index"] not in locked_full
+        and s["hunks"]
+        and s["index"] not in exact_hunks_by_sec
+    ]
+    compact_test_reserve = 0
+    if non_finding_tests:
+        est_cap = int(avail * 0.18)
+        per_est = max(240, est_cap // len(non_finding_tests))
+        for ts in non_finding_tests:
+            tsi = ts["index"]
+            preview = _compact_test_section(
+                ts,
+                len(current_rendered[tsi]) + per_est,
+                use_old_by_hunk=use_old_by_hunk_by_sec.get(tsi),
+                use_old_coords=use_old_by_sec.get(tsi, False),
+                force_compact=True,
+            )
+            compact_test_reserve += max(0, len(preview) - len(current_rendered[tsi]))
+        compact_test_reserve = min(est_cap, compact_test_reserve)
+
+    # 2. Tier 0 (EXACT FINDING HUNKS — highest priority, BEFORE test fixtures & lower-tier production hunks)
+    tier0_prod_hunks: list[tuple[int, int, int, int]] = []
+    tier0_test_secs: list[int] = []
+    for s in parsed:
+        si = s["index"]
+        if si in locked_full or not s["hunks"]:
+            continue
+        if s["is_test"]:
+            if si in exact_hunks_by_sec:
+                tier0_test_secs.append(si)
+        else:
+            for h in s["hunks"]:
+                if h["exact_finding_match"]:
+                    tier0_prod_hunks.append((1 if h.get("upstream_truncated") else 0, len(h["text"]), si, h["index"]))
+    tier0_prod_hunks.sort()
+
+    tier0_oversized_prod: list[tuple[int, int]] = []
+    for _up, _hlen, si, hi in tier0_prod_hunks:
+        s = parsed[si]
+        if hi in selected[si]:
+            continue
+        trial_sel = selected[si] | {hi}
+        trial_str = _render_prod_section(s, trial_sel, partials[si])
+        delta = len(trial_str) - len(current_rendered[si])
+        if delta <= remaining:
+            selected[si] = trial_sel
+            current_rendered[si] = trial_str
+            remaining -= delta
+        else:
+            tier0_oversized_prod.append((si, hi))
+
+    tier0_test_handled: set[int] = set()
+    tier0_oversized_test: list[int] = []
+    for si in tier0_test_secs:
+        s = parsed[si]
+        ex_set = exact_hunks_by_sec.get(si) or set()
+        need_exact = sum(
+            len(_format_upstream_partial_hunk(s["hunks"][hi], s["label"]) if s["hunks"][hi].get("upstream_truncated") else s["hunks"][hi]["text"])
+            for hi in ex_set
+        )
+        target_b = len(s["header_text"]) + need_exact + 400
+        compact = _compact_test_section(
+            s,
+            target_b,
+            exact_finding_hunks=ex_set,
+            anchor_by_hunk=anchors_by_sec.get(si),
+            use_old_by_hunk=use_old_by_hunk_by_sec.get(si),
+            use_old_coords=use_old_by_sec.get(si, False),
+            force_compact=True,
+        )
+        delta = len(compact) - len(current_rendered[si])
+        if delta <= remaining:
+            current_rendered[si] = compact
+            remaining -= delta
+            tier0_test_handled.add(si)
+            if compact == s["raw_text"] and not s["has_upstream_truncated_hunk"]:
+                selected[si] = {hk["index"] for hk in s["hunks"]}
+                locked_full.add(si)
+        else:
+            tier0_oversized_test.append(si)
+
+    # Immediately allocate anchor-centered PARTIAL fragments for any oversized Tier 0 findings BEFORE lower tiers
+    total_ov_t0 = len(tier0_oversized_prod) + len(tier0_oversized_test)
+    if total_ov_t0 > 0 and remaining >= 180:
+        floor_reserve = min(small_prod_reserve + compact_test_reserve, int(remaining * 0.25)) if remaining >= 600 else 0
+        tier0_pool = max(180, remaining - floor_reserve)
+        prod_pool = (
+            tier0_pool
+            if not tier0_oversized_test
+            else max(180, (tier0_pool * len(tier0_oversized_prod)) // total_ov_t0)
+        )
+        if tier0_oversized_prod:
+            _allocate_oversized_prod_hunks(tier0_oversized_prod, prod_pool)
+        if tier0_oversized_test and remaining >= 180:
+            test_pool = max(0, remaining - floor_reserve)
+            for pos_t, si in enumerate(tier0_oversized_test):
+                if test_pool < 180 or remaining < 180:
+                    break
+                s = parsed[si]
+                share = max(180, test_pool // (len(tier0_oversized_test) - pos_t))
+                target_b = len(current_rendered[si]) + min(share, test_pool, remaining)
+                compact = _compact_test_section(
+                    s,
+                    target_b,
+                    exact_finding_hunks=exact_hunks_by_sec.get(si),
+                    anchor_by_hunk=anchors_by_sec.get(si),
+                    use_old_by_hunk=use_old_by_hunk_by_sec.get(si),
+                    use_old_coords=use_old_by_sec.get(si, False),
+                    force_compact=True,
+                )
+                delta = len(compact) - len(current_rendered[si])
+                if delta <= remaining and compact != current_rendered[si]:
+                    current_rendered[si] = compact
+                    remaining -= delta
+                    test_pool -= max(0, delta)
+                    tier0_test_handled.add(si)
+
+    # 3A. Preserve small production files completely (never starved by giant files, honoring upstream PARTIAL markers)
+    small_cap = int(avail * 0.25)
+    small_used = 0
+    for s in small_prod_candidates:
+        si = s["index"]
+        if si in locked_full:
+            continue
+        all_h = {h["index"] for h in s["hunks"]}
+        full_rendered = _render_prod_section(s, all_h, {})
+        delta = len(full_rendered) - len(current_rendered[si])
+        if delta <= remaining and (small_used + max(0, delta)) <= small_cap:
+            selected[si] = all_h
+            partials[si] = {}
+            current_rendered[si] = full_rendered
+            remaining -= delta
+            small_used += max(0, delta)
+            locked_full.add(si)
+
+    # 3B. Reserve compact test evidence ONLY (names + assertions + PARTIAL marker, stripping fixtures before prod tiers)
+    test_secs = [
+        s
+        for s in parsed
+        if s["is_test"] and s["index"] not in locked_full and s["index"] not in tier0_test_handled and s["hunks"]
+    ]
+    has_prod_work = any((not s["is_test"]) and s["index"] not in locked_full and s["hunks"] for s in parsed)
+    if test_secs and has_prod_work and remaining > 0:
+        test_reserve_cap = min(remaining, int(avail * 0.20))
+        per_test_cap = max(240, test_reserve_cap // len(test_secs))
+        for s in sorted(test_secs, key=lambda x: (0 if x["is_finding_file"] else 1, len(x["raw_text"]), x["index"])):
+            si = s["index"]
+            target_b = len(current_rendered[si]) + min(per_test_cap, test_reserve_cap)
+            compact = _compact_test_section(
+                s,
+                target_b,
+                exact_finding_hunks=exact_hunks_by_sec.get(si),
+                anchor_by_hunk=anchors_by_sec.get(si),
+                use_old_by_hunk=use_old_by_hunk_by_sec.get(si),
+                use_old_coords=use_old_by_sec.get(si, False),
+                force_compact=True,
+            )
+            delta = len(compact) - len(current_rendered[si])
+            if delta <= remaining and delta <= test_reserve_cap:
+                current_rendered[si] = compact
+                remaining -= delta
+                test_reserve_cap -= max(0, delta)
+                if compact == s["raw_text"] and not s["has_upstream_truncated_hunk"]:
+                    selected[si] = {h["index"] for h in s["hunks"]}
+                    locked_full.add(si)
+
+    # 4. Production priority hunks tier-by-tier:
+    #    Tier 1 (finding-file prod state) -> Tier 2 (prod state) -> Tier 3 (finding-file prod) -> Tier 4 (remaining prod)
+    #    Oversized hunks of a higher tier receive PARTIAL slices BEFORE lower tiers consume the remaining budget.
+    tiered_prod: dict[int, list[tuple[int, int, int, int]]] = {1: [], 2: [], 3: [], 4: []}
+    for s in parsed:
+        si = s["index"]
+        if si in locked_full or s["is_test"] or not s["hunks"]:
+            continue
+        for h in s["hunks"]:
+            hi = h["index"]
+            if hi in selected[si] or h["exact_finding_match"]:
+                continue
+            if s["is_finding_file"] and h["is_state_transition"]:
+                tier = 1
+            elif h["is_state_transition"]:
+                tier = 2
+            elif s["is_finding_file"]:
+                tier = 3
+            else:
+                tier = 4
+            tiered_prod[tier].append((1 if h.get("upstream_truncated") else 0, -int(h["state_lines"]), si, hi))
+
+    for cur_tier in (1, 2, 3, 4):
+        if remaining <= 0:
+            break
+        tier_items = tiered_prod[cur_tier]
+        if not tier_items:
+            continue
+        tier_items.sort()
+        tier_oversized: list[tuple[int, int]] = []
+        for _up, _neg_st, si, hi in tier_items:
+            s = parsed[si]
+            if hi in selected[si]:
+                continue
+            trial_sel = selected[si] | {hi}
+            trial_str = _render_prod_section(s, trial_sel, partials[si])
+            delta = len(trial_str) - len(current_rendered[si])
+            if delta <= remaining:
+                selected[si] = trial_sel
+                current_rendered[si] = trial_str
+                remaining -= delta
+            else:
+                tier_oversized.append((si, hi))
+        if tier_oversized and remaining >= 180:
+            eligible_ov = [
+                (si, hi)
+                for si, hi in tier_oversized
+                if cur_tier <= 2 or (not selected[si] and not partials[si])
+            ]
+            _allocate_oversized_prod_hunks(eligible_ov, remaining)
+
+    # 5. Distribute leftover budget to remaining test sections (full if fits, else richer test evidence + PARTIAL)
+    rem_tests = [s for s in parsed if s["is_test"] and s["index"] not in locked_full and s["hunks"]]
+    if rem_tests and remaining > 80:
+        rem_tests.sort(key=lambda s: (0 if s["is_finding_file"] else 1, len(s["raw_text"]), s["index"]))
+        for pos, s in enumerate(rem_tests):
+            if remaining <= 0:
+                break
+            si = s["index"]
+            share = remaining // (len(rem_tests) - pos)
+            all_h = {h["index"] for h in s["hunks"]}
+            full_rendered = _render_prod_section(s, all_h, {})
+            full_delta = len(full_rendered) - len(current_rendered[si])
+            if full_delta <= remaining:
+                selected[si] = all_h
+                current_rendered[si] = full_rendered
+                remaining -= full_delta
+                locked_full.add(si)
+                continue
+            target_b = min(len(full_rendered), len(current_rendered[si]) + share)
+            compact = _compact_test_section(
+                s,
+                target_b,
+                exact_finding_hunks=exact_hunks_by_sec.get(si),
+                anchor_by_hunk=anchors_by_sec.get(si),
+                use_old_by_hunk=use_old_by_hunk_by_sec.get(si),
+                use_old_coords=use_old_by_sec.get(si, False),
+                include_context=True,
+            )
+            delta = len(compact) - len(current_rendered[si])
+            if 0 < delta <= remaining:
+                current_rendered[si] = compact
+                remaining -= delta
+
+    kept_rendered = [r for i, r in enumerate(current_rendered) if i not in dropped_indices]
+    if omitted_extra_files > 0:
+        kept_rendered.append(f"... [PARTIAL: {omitted_extra_files} additional file(s) omitted due to budget] ...")
+    out = sep.join(kept_rendered)
+    if len(out) > limit:
+        out = out[:limit]
+
+    truncated_files: list[str] = list(upstream_truncated_files or [])
+    seen_tf: set[str] = set(truncated_files)
+    for i, s in enumerate(parsed):
+        if (
+            i in dropped_indices
+            or current_rendered[i] != s["raw_text"]
+            or s["has_upstream_truncated_hunk"]
+        ) and s["label"] not in seen_tf:
+            truncated_files.append(s["label"])
+            seen_tf.add(s["label"])
+    if effective_upstream_truncated and not truncated_files:
+        truncated_files.append("upstream_diff_limit")
+
+    complete_prod_hunks = sum(
+        1
+        for i, s in enumerate(parsed)
+        if not s["is_test"] and i not in dropped_indices
+        for hi in selected[i]
+        if hi not in partials[i] and not s["hunks"][hi].get("upstream_truncated")
+    )
+    partial_hunks = sum(
+        1
+        for i, s in enumerate(parsed)
+        if i not in dropped_indices
+        for hi in selected[i]
+        if hi in partials[i] or s["hunks"][hi].get("upstream_truncated")
+    )
+    finding_matched_hunks = sum(len(v) for v in exact_hunks_by_sec.values())
+    return out, {
+        "truncated": True,
+        "upstream_truncated": effective_upstream_truncated,
+        "shown_chars": len(out),
+        "total_chars": total_chars,
+        "files_in_diff": n,
+        "truncated_files": truncated_files,
+        "revision_prioritized": True,
+        "finding_matched_hunks": finding_matched_hunks,
+        "finding_unmatched_locations": unmatched_locations,
+        "complete_prod_hunks": complete_prod_hunks,
+        "partial_hunks": partial_hunks,
+    }
+
+
+def _detect_upstream_truncation(
+    diff_manifest: dict[str, Any] | None,
+    sections: list[tuple[str, str]],
+) -> tuple[bool, list[str]]:
+    """Detect upstream diff_truncated flag or untracked 24KB cap from manifest metadata without reading worktree."""
+    manifest = diff_manifest or {}
+    upstream = bool(manifest.get("diff_truncated"))
+    trunc_files: list[str] = []
+    changed = manifest.get("changed_files")
+    if isinstance(changed, list) and sections:
+        untracked_expected = {
+            _norm_rev_diff_path(str(f.get("path") or "")): int(f.get("lines_added") or 0)
+            for f in changed
+            if isinstance(f, dict) and str(f.get("status") or "").strip() == "??" and int(f.get("lines_added") or 0) > 0
+        }
+        if untracked_expected:
+            for lbl, sec in sections:
+                norm = _norm_rev_diff_path(lbl)
+                exp_lines = untracked_expected.get(norm)
+                if exp_lines and len(sec) >= 24000:
+                    actual_plus = sum(1 for ln in sec.splitlines() if ln.startswith("+") and not ln.startswith("+++ "))
+                    if actual_plus < exp_lines:
+                        upstream = True
+                        trunc_files.append(lbl)
+    return upstream, trunc_files
+
+
+
 def _format_critic_diff_pack(
     diff_manifest: dict[str, Any],
     *,
     max_chars: int = DEFAULT_CRITIC_CLI_DIFF_CHARS,
     priority_refs: list[dict[str, Any]] | None = None,
+    prioritize_revision: bool = False,
+    prior_findings: list[Any] | None = None,
+    coordinate_space: str = "cumulative",
 ) -> tuple[str, dict[str, Any]]:
     """Build a bounded unified diff pack that preserves every changed file fairly.
 
-    When `priority_refs` contains reliable open `(path, line)` references for a truncated file,
-    preserves matched priority hunk(s) within that file's own fair budget while keeping head & tail
-    context and marking all omitted regions.
+    In round 1 (`prioritize_revision=False`), preserves fair share across files and, when
+    `priority_refs` contains reliable open `(path, line)` references for a truncated file,
+    preserves matched priority hunk(s) within that file's budget. In revision rounds
+    (`prioritize_revision=True`), prioritizes open prior-finding hunks and complete
+    production state-transition hunks before bulky test fixtures.
     """
     raw_diff = str((diff_manifest or {}).get("unified_diff") or "")
-    upstream_truncated = bool((diff_manifest or {}).get("diff_truncated"))
     limit = max(1000, int(max_chars))
     sections = _split_unified_diff_sections(raw_diff)
     total_chars = len(raw_diff)
+    upstream_truncated, upstream_trunc_files = _detect_upstream_truncation(diff_manifest, sections)
     if total_chars <= limit:
+        tf = list(upstream_trunc_files)
+        if upstream_truncated and not tf:
+            tf = ["upstream_diff_limit"]
         return raw_diff, {
             "truncated": upstream_truncated,
             "upstream_truncated": upstream_truncated,
             "shown_chars": total_chars,
             "total_chars": total_chars,
             "files_in_diff": len(sections),
-            "truncated_files": [],
+            "truncated_files": tf,
             "prioritized_files": [],
             "prioritized_hunks_count": 0,
         }
@@ -1100,6 +2333,19 @@ def _format_critic_diff_pack(
             "prioritized_hunks_count": 0,
         }
 
+    if prioritize_revision:
+        rev_res = _format_revision_diff_pack(
+            sections,
+            limit=limit,
+            total_chars=total_chars,
+            prior_findings=prior_findings,
+            coordinate_space=coordinate_space,
+            upstream_truncated=upstream_truncated,
+            upstream_truncated_files=upstream_trunc_files,
+        )
+        if rev_res is not None:
+            return rev_res
+
     n = len(sections)
     sep = "\n"
     sep_total = len(sep) * max(0, n - 1)
@@ -1115,7 +2361,8 @@ def _format_critic_diff_pack(
 
     reliable_refs = _extract_reliable_diff_line_refs(priority_refs, sections) if priority_refs else {}
     rendered: list[str] = []
-    truncated_files: list[str] = []
+    truncated_files: list[str] = list(upstream_trunc_files)
+    seen_tf: set[str] = set(truncated_files)
     prioritized_files: list[str] = []
     prioritized_hunks_count = 0
     for idx, (label, sec) in enumerate(sections):
@@ -1123,7 +2370,9 @@ def _format_critic_diff_pack(
         if len(sec) <= alloc:
             rendered.append(sec)
             continue
-        truncated_files.append(label)
+        if label not in seen_tf:
+            truncated_files.append(label)
+            seen_tf.add(label)
         sec_refs = reliable_refs.get(idx)
         if sec_refs:
             prio_res = _compact_section_with_priority_hunks(label, sec, alloc, sec_refs)
@@ -6436,6 +7685,7 @@ class FactoryMetaDirector:
         headless_agy = gw_id == "agy_local"
         diff_budget = DEFAULT_CRITIC_HTTP_DIFF_CHARS if (stateless_http or headless_agy) else DEFAULT_CRITIC_CLI_DIFF_CHARS
         has_pinned_scope = bool(pinned_required_fixes or (revision_round > 1 and debate_history))
+        is_revision_pack = bool(has_pinned_scope or revision_round > 1)
         prior_reviews = [
             h for h in (debate_history or [])
             if h.get("phase") == "council_review" and int(h.get("round") or 0) < revision_round
@@ -6451,10 +7701,31 @@ class FactoryMetaDirector:
             p for p in effective_pinned
             if isinstance(p, dict) and str(p.get("status") or "open").strip().lower() != "fixed"
         ]
+        open_prior_findings: list[Any] = []
+        if is_revision_pack:
+            if open_priority_refs:
+                open_prior_findings = [
+                    item_p for item_p in open_priority_refs
+                    if str(item_p.get("text") or "").strip() or str(item_p.get("evidence") or "").strip()
+                ]
+            elif last_rev:
+                for v in (last_rev.get("votes") or []):
+                    for fx in (v.get("required_fixes") or []):
+                        s_fx = str(fx).strip()
+                        if s_fx:
+                            open_prior_findings.append(s_fx)
+                    for vr in (v.get("verified_regressions") or []):
+                        if isinstance(vr, dict):
+                            open_prior_findings.append(vr)
+            if contradiction_reasons:
+                open_prior_findings.extend(str(r).strip() for r in contradiction_reasons if str(r).strip())
         compact_diff, diff_meta = _format_critic_diff_pack(
             diff_manifest,
             max_chars=diff_budget,
             priority_refs=open_priority_refs or None,
+            prioritize_revision=is_revision_pack,
+            prior_findings=open_prior_findings if is_revision_pack else None,
+            coordinate_space="cumulative",
         )
         pre_block = _format_critic_guardrails(pre_critique, fallback_model=model_name)
         receipt_block = _format_verification_receipt(verification_receipt, pareto_verdict)
@@ -6522,8 +7793,19 @@ class FactoryMetaDirector:
                 if not v.get("deduped_duplicate_model") and (v.get("external_cli_reviewed") or v.get("vote") != "approve")
             ]
             inc_diff_block = ""
-            if incremental_diff and incremental_diff.strip():
-                inc_trimmed = incremental_diff.strip()[: min(10000, diff_budget // 2)]
+            inc_raw = incremental_diff.strip() if incremental_diff else ""
+            if inc_raw:
+                inc_budget = min(10000, diff_budget // 2)
+                if len(inc_raw) <= inc_budget:
+                    inc_trimmed = inc_raw
+                else:
+                    inc_trimmed, _ = _format_critic_diff_pack(
+                        {"unified_diff": inc_raw},
+                        max_chars=inc_budget,
+                        prioritize_revision=True,
+                        prior_findings=open_prior_findings,
+                        coordinate_space="incremental",
+                    )
                 inc_diff_block = (
                     f"INCREMENTAL DIFF SINCE PRIOR ROUND (#{revision_round - 1} -> #{revision_round}):\n"
                     f"{inc_trimmed}\n"
