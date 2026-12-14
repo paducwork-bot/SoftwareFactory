@@ -39,6 +39,20 @@ Build → build-chrome-store.mjs → Strip localhost origins → Zip → Upload 
 **Pros:** Standard distribution
 **Cons:** Review times, manual upload
 
+### 4. iOS App Store / TestFlight Deploy (Expo + EAS)
+
+```
+Verify live prod web (Apple Sign In, AASA, /privacy, /terms, /support, DELETE /api/account)
+  → Pre-build gate (vitest, typecheck, expo export, introspect entitlements, metadata-audit.py)
+  → `cd app/apps/mobile && eas build --platform ios --profile production --auto-submit`
+  → TestFlight Internal Testing on real iPhone → Manual App Store Connect Submit for Review
+```
+
+**Pros:** Managed Apple signing certs/profiles on EAS cloud, auto-incremented build numbers, zero local CocoaPods drift, safe TestFlight staging before App Review
+**Cons:** First run requires interactive Apple ID + 2FA; web-OAuth Apple Sign In requires explicit `ios.entitlements["com.apple.developer.applesignin"] = ["Default"]` in `app.json`
+
+See `standards/ios-app-store-release.md` for the full 6-phase playbook and `knowledge-base/lessons-learned/2026-12_ios-app-store-eas-and-apple-signin.md` for deployment pitfalls.
+
 ## Deploy Checklist (Factory Standard)
 
 See `standards/deploy-checklist.md` for the full checklist.

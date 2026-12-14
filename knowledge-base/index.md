@@ -24,6 +24,7 @@ sf pattern <name>
 ## Recent Entries
 
 ### Lessons Learned
+- `2026-12_ios-app-store-eas-and-apple-signin.md` — Quy trình chuẩn & 6 bẫy thực tế khi build iOS lên TestFlight/App Store bằng Expo EAS + Sign in with Apple + Next.js behind Cloudflare Tunnel
 - `2026-12_telegram-mtproto-autocreate-and-factory-agent.md` — Luồng tự tạo bot Telegram qua MTProto/`@BotFather` (fix lỗi Pyrogram DC5 `load_session`) & kiến trúc SoftwareFactory Telegram Agent
 - `2026-11_chrome-profile-management.md` — Kinh nghiệm quản lý Chrome profiles across projects
 - `2026-11_project-os-pattern.md` — project-os documentation system

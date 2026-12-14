@@ -2,9 +2,9 @@
 
 Thư viện Python zero-dependency dùng chung cho mọi dự án trong SoftwareFactory để điều khiển Chrome profile tập trung mà **không bao giờ làm hỏng session, không kill ngang Network Service, hỗ trợ chạy song song nhiều dự án/task tách window riêng trên cùng 1 profile (chỉ 1 logo Chrome dưới Dock), và có delay/circuit-breaker chuẩn**.
 
-## 1. Dùng profile chung (`shared`, port `9220`)
+## 1. Dùng profile mặc định hợp nhất (`shared`, port `9222`)
 
-Mặc định nếu dự án không cần cô lập session riêng, chỉ cần truyền `"shared"` (hoặc bỏ trống tham số `profile`):
+Mặc định toàn bộ dự án trong SoftwareFactory dùng chung profile `shared` (port `9222`) — chỉ cần bỏ trống `profile` hoặc truyền `project="<tên-dự-án>"`:
 
 ```python
 import sys
@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, "/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/libs/chrome-manager")
 from chrome_session import ManagedChromeSession, RiskCircuitOpenError
 
-with ManagedChromeSession("shared") as sess:
+with ManagedChromeSession() as sess:  # tự resolve default_profile = shared (:9222)
     urls = ["https://example.com/a", "https://example.com/b"]
     for idx, url in enumerate(urls):
         with sess.temp_tab(url) as target_id:
@@ -46,15 +46,15 @@ Sau đó truyền tên profile mới vào `ManagedChromeSession("my-project")`:
 ## 3. Tích hợp với Playwright (Node.js / TypeScript)
 
 ```bash
-# Mở Chrome chuẩn (chờ CDP sẵn sàng)
-sf chrome open shared --wait-ready
+# Mở Chrome mặc định dùng chung (chờ CDP sẵn sàng, port 9222)
+sf chrome open --wait-ready
 ```
 
 ```ts
 import { chromium } from "@playwright/test";
 
-// Kết nối vào Chrome đang mở qua CDP (port 9220 cho shared, hoặc port riêng của project)
-const browser = await chromium.connectOverCDP("http://127.0.0.1:9220");
+// Kết nối vào Chrome đang mở qua CDP (port 9222 mặc định cho shared, hoặc port route của project)
+const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
 const context = await browser.newContext();
 try {
   const page = await context.newPage();

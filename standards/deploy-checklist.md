@@ -46,3 +46,7 @@
 
 - [ ] Any incidents or surprises → `knowledge-base/lessons-learned/`
 - [ ] Any new patterns discovered → `knowledge-base/patterns/`
+
+## Platform-Specific Standards
+
+- **iOS App Store / TestFlight (Expo + EAS + Sign in with Apple):** Follow `standards/ios-app-store-release.md` before every mobile build or submission.

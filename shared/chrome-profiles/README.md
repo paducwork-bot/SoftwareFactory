@@ -10,13 +10,12 @@ Declared in `factory.yaml` under `shared.chrome_profiles.profiles`:
 
 | Profile | Scope | Project | Debug Port | Keychain Mode | Purpose |
 |---|---|---|---|---|---|
-| `shared/` | `shared` (default) | All other projects (`*`) | `9220` | `mock` | Shared Chrome profile for general QA, testing, and ad-hoc browser tasks |
-| `feedcontrolbot/` | `dedicated` | `projects/automation/feedcontrolbot` | `9222` | `mock` | FeedControlBot persistent social media crawling sessions |
-| `language-extension/` | `dedicated` | `projects/learning/language-extension` | `9224` | `mock` | OnlyDict web + Manifest V3 extension QA & Playwright CDP verification |
+| `shared/` | `shared` (default) | All projects (`*`) | `9222` | `mock` | Unified shared Chrome profile for all SoftwareFactory projects + FeedControlBot (social sessions, Gmail/OAuth, QA) |
+| `web-qa/` | `dedicated` (standby) | Standby | `9226` | `mock` | Optional isolated black-box Web QA profile (pass `--profile web-qa` when full isolation is needed) |
 
 ## Creating a Dedicated Profile for a New Project
 
-When a project needs isolated persistent login sessions, runs scheduled background jobs (`launchd`/cron), or loads custom unpacked extensions:
+All projects default to the unified `shared` profile (`:9222`) via `sf chrome open` or `ManagedChromeSession()`. When a project explicitly needs isolated persistent login sessions or custom extensions:
 
 ```bash
 sf chrome create <project-name> \
@@ -25,7 +24,7 @@ sf chrome create <project-name> \
   --write-launcher projects/<category>/<project-name>/bin/open-chrome-profile.sh
 ```
 
-Otherwise, reuse the shared profile (`shared`, port `9220`) via `sf chrome open shared` or `ManagedChromeSession("shared")`.
+Otherwise, reuse the unified default profile (`shared`, port `9222`) via `sf chrome open` or `ManagedChromeSession()`.
 
 ## Mandatory Session & Delay Rules
 

@@ -133,3 +133,25 @@ SoftwareFactory enforces a strict **Zero-Bloat / Anti-Entropy Principle**:
 - **Clean Factory Scope & Live Overlay Worktrees**:
   - `kaizen_benchmark.py` strictly skips `projects/`, `archive/`, `releases/`, `sandbox/`, `.tmp/`, `.plasmo/`, and `.gitignore`d files so `factory` benchmarks only measure real Factory core code.
   - When a repository has uncommitted live development files, `run_cycle()` mirrors them as an ephemeral base commit inside the isolated worktree (leaving the live tree untouched) and `approve_merge_cycle()` cherry-picks only the verified optimization commit onto `main`.
+
+## 9. Scheduling and dashboard reads
+
+The scheduler and workers share the same selection rules. Each worker checks eligibility again in a SQLite write transaction before claiming a task. Migration 019 adds indexes for retry history and token totals. Migration 020 stores the cutoff for each Factory batch across restarts.
+
+- Each automatic Factory batch first processes Director improvements tagged `factory_kaizen_meta_upgrade` or legacy `[Meta-Kaizen]` critic suggestions. The second phase covers Factory core and related workflows. New suggestions wait for the next batch, so recursive feedback cannot keep extending the first phase. Explicit manual selections remain available.
+- Within each phase Factory retries deferred and failed cycles before starting new proposals. The last retry still counts while it runs. An exported branch waits for approval and leaves the queue free for independent work.
+- Workers may run concurrently on separate paths. A task without a declared path runs alone on its project. Repeated discovery preserves running workers' paths and leaves rejected proposals retired.
+- Migration 021 preserves operator pauses when late Mission results update a checkpoint. Resume and feedback reopen clear the pause timestamp and reset the stall counter. Cancelled missions stay cancelled when workers return.
+- Pending workers reserve capacity until they acquire an active slot or exit. Deferred starts wait for the normal heartbeat. Daily counters reset at the UTC date change.
+- The dashboard reads `GET /api/kaizen/panel` for summaries and `GET /api/kaizen/cycles/<id>` for a selected cycle. The full status, project and Scout endpoints remain available. Monitoring pauses while the tab is hidden and stops when leaving Control Plane.
+
+### Director and Long-Horizon coordination
+
+- SQLite checks project leases and parallel Director slots together. A Mission and a Director cycle can run on different projects. On the same project, either one waits until the other releases its lease. Preflight, manual login and reopening a mission for feedback reserve the project until the operation finishes.
+- In `all_projects`, the Director automatically enrolls completed website missions. It leaves Git initialization to the cycle that holds the slot. Startup recovery skips projects with a live Director lease.
+- One Director tick shares its signal digest with self-audit and baseline observation. A separate SQLite lease limits self-audit to one caller across the dashboard, CLI and scheduler.
+- The Mission scheduler reads retry times from `next_eligible_at`. Explicit resume or feedback reopen clears the retry time and renews an expired deadline for the configured `horizon_hours`. An unexpired deadline stays in force. When the iteration limit has been reached, both actions default to 40 more iterations, up to the existing ceiling of 1,000. Feedback cannot bypass preflight, pending resource requests or a cancellation.
+- Major Director changes require an explicit approval from each mandatory reviewer. A missing or malformed Mission vote defers the decision. On a build iteration, the next attempt reuses valid votes for that iteration. A failed architecture request stays in the design phase.
+- Coordinated deploy waits for synchronous Mission cycles, background workers and active SQLite leases. The Mission panel discards late responses after a selection change or navigation.
+
+Run `python3 -m unittest discover -s scripts -p 'test_*.py'` for backend coverage and `node --test scripts/test_sf_api.mjs scripts/test_mission_control_ui.mjs` for dashboard cache and Mission panel behavior.

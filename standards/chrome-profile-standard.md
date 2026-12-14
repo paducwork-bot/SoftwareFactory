@@ -12,24 +12,19 @@
 
 ---
 
-## 2. Mô hình phân tách: Profile Dùng Chung (`shared`) vs Profile Riêng (`dedicated`)
+## 2. Mô hình dùng chung hợp nhất (`shared`) vs Profile Dự phòng / Riêng (`dedicated`)
+
+> **Trạng thái hiện tại**: Toàn bộ các dự án trong SoftwareFactory dùng chung 1 profile mặc định duy nhất **`shared`** (CDP port `9222`, `scope: shared`, `project: "*"` — chứa sẵn các phiên đăng nhập Gmail/OAuth, social media từ FeedControlBot) để giữ **1 tiến trình Chrome / 1 logo Dock** (tự tái sử dụng window rảnh khi chạy tuần tự và chỉ tách window mới qua `ProfileLeaseRegistry` khi có 2+ task chạy song song). Ngoài ra giữ `web-qa` (`:9226`) làm profile QA cô lập tuỳ chọn.
 
 | Profile | Phạm vi (`scope`) | Dự án sử dụng | CDP Port | Keychain Mode | Mục đích |
 |---|---|---|---|---|---|
-| `shared` | `shared` (mặc định) | Mọi dự án khác (`*`) | `9220` | `mock` | QA nhanh, duyệt web/test thủ công, automation nhẹ không yêu cầu cô lập session |
-| `feedcontrolbot` | `dedicated` | `projects/automation/feedcontrolbot` | `9222` | `mock` | Crawl social media dài hạn (TikTok, Douyin, YouTube, Bilibili) + `launchd` poller |
-| `language-extension` | `dedicated` | `projects/learning/language-extension` | `9224` | `mock` | OnlyDict web + Manifest V3 extension QA & Playwright CDP verification |
+| `shared` | `shared` (mặc định) | Toàn bộ dự án (`*`) | `9222` | `mock` | Profile hợp nhất mặc định cho toàn bộ dự án SoftwareFactory, FeedControlBot, QA, Mission Control, Gmail/OAuth |
+| `web-qa` | `dedicated` (dự phòng) | Dự phòng | `9226` | `mock` | Profile QA cô lập tuỳ chọn khi cần tách khỏi phiên cá nhân (`--profile web-qa`) |
 
-### Khi nào dùng `shared` vs khi nào tạo profile riêng?
+### Khi nào dùng mặc định (`shared`) vs khi nào tách profile riêng?
 
-- **Dùng `shared` (port `9220`)** khi:
-  - Dự án chỉ cần mở trình duyệt QA thủ công, kiểm tra UI/Playwright ad-hoc, hoặc tác vụ ngắn không chạy nền định kỳ.
-  - Không cần cài bộ Chrome extension riêng xung đột với dự án khác.
-- **Tạo profile riêng (`sf chrome create <tên-dự-án>`)** khi thoả **bất kỳ** điều kiện nào sau đây:
-  1. Dự án chạy lịch tự động (`launchd` / cron / Prefect / daemon) có nguy cơ mở Chrome nền định kỳ.
-  2. Dự án giữ phiên đăng nhập dài hạn nhạy cảm (social media, tài khoản nền tảng riêng, OAuth/cookie cần tách biệt để tránh đăng xuất chéo).
-  3. Dự án phát triển/load unpacked Chrome Extension riêng hoặc cần cấu hình trình duyệt riêng biệt.
-  4. Dự án có nguy cơ chạy song song với dự án khác cần trình duyệt cùng lúc.
+- **Dùng mặc định (`shared`, port `9222`)** cho mọi dự án thường nhật để chỉ chạy 1 Chrome duy nhất, tận dụng phiên đăng nhập sẵn có và chia sẻ an toàn qua `ManagedChromeSession` + `ProfileLeaseRegistry` (tự tách window khi chạy song song, không đóng Chrome khi còn lease khác).
+- **Tạo hoặc route sang profile riêng (`sf chrome create <tên-dự-án>` / `sf chrome route-set <project> <profile>`)** chỉ khi thật sự cần cô lập hoàn toàn cookie/extension khỏi phiên dùng chung (ví dụ test tài khoản sạch bằng `--profile web-qa` hoặc `--fresh-context`).
 
 ---
 
