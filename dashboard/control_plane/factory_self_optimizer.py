@@ -472,14 +472,19 @@ def _pack_self_audit_digest_json(
 def is_factory_self_opt_opportunity(opportunity: dict[str, Any] | None) -> bool:
     if not isinstance(opportunity, dict):
         return False
-    cat = str(opportunity.get("category") or "").strip().lower()
+    raw_cat = opportunity.get("category")
+    cat = raw_cat.strip().lower() if isinstance(raw_cat, str) else ""
     if cat in FACTORY_SELF_OPT_CATEGORIES:
         return True
-    if cat == "critic_suggestion" and str(opportunity.get("project_slug") or "").strip().lower() == "factory":
+    raw_slug = opportunity.get("project_slug")
+    slug = raw_slug.strip().lower() if isinstance(raw_slug, str) else ""
+    if cat == "critic_suggestion" and slug == "factory":
         return True
     ev = opportunity.get("evidence")
-    if isinstance(ev, dict) and ev.get("opportunity_mode") == "reliability_upgrade":
-        return True
+    if isinstance(ev, dict):
+        raw_mode = ev.get("opportunity_mode")
+        if isinstance(raw_mode, str) and raw_mode.strip().lower() == "reliability_upgrade":
+            return True
     return False
 
 
