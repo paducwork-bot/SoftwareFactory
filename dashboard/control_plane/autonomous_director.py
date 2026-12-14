@@ -6342,7 +6342,7 @@ class FactoryMetaDirector:
             return self._hydrate_opportunity(dict(row))
 
     def _sibling_locked_paths(self, project_slug: str, *, exclude_cycle_id: str = "") -> list[str]:
-        """Return sorted repo-relative paths currently owned by OTHER running cycles on `project_slug`."""
+        """Return sorted repo-relative paths currently owned by OTHER running cycles or staged exported branches."""
         locked = self._live_owned_paths(project_slug, exclude_cycle_id)
         try:
             with self.db.connection() as conn:
@@ -6350,11 +6350,13 @@ class FactoryMetaDirector:
                     "SELECT last_cycle_id, target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
                     (project_slug,),
                 ).fetchall()
+                exported_locked = self._exported_locked_paths(conn, project_slug, exclude_cycle_id=exclude_cycle_id)
             for r in rows:
                 if exclude_cycle_id and str(r["last_cycle_id"] or "") == exclude_cycle_id:
                     continue
                 for p in _norm_rel_paths(_safe_json_loads(r["target_paths_json"], [])):
                     locked.add(p)
+            locked.update(exported_locked)
         except Exception:
             pass
         return sorted(locked)
@@ -6507,6 +6509,60 @@ class FactoryMetaDirector:
                 if cid != exclude_cycle_id and rec.get("project_slug") == project_slug
                 for path in _norm_rel_paths(rec.get("owned_paths"))
             }
+
+    def _exported_locked_paths(
+        self,
+        conn: sqlite3.Connection,
+        project_slug: str,
+        *,
+        exclude_cycle_id: str = "",
+    ) -> set[str]:
+        """Return normalized paths touched by staged `exported` branches awaiting merge on `project_slug`."""
+        locked: set[str] = set()
+        rows = conn.execute(
+            """
+            SELECT c.id, c.immutable_guard_json, o.target_paths_json
+              FROM kaizen_cycles c
+              LEFT JOIN kaizen_opportunities o ON o.id = c.opportunity_id
+             WHERE c.project_slug = ?
+               AND c.status = 'exported'
+               AND c.exported_branch != ''
+               AND (c.approval_status = 'awaiting_merge_approval' OR c.approval_status = '')
+            """,
+            (project_slug,),
+        ).fetchall()
+        for r in rows:
+            if exclude_cycle_id and str(r["id"] or "") == exclude_cycle_id:
+                continue
+            guard = _safe_json_loads(r["immutable_guard_json"], {})
+            if isinstance(guard, dict):
+                locked.update(_norm_rel_paths(guard.get("touched_paths")))
+            locked.update(_norm_rel_paths(_safe_json_loads(r["target_paths_json"], [])))
+        return locked
+
+    def _live_dirty_locked_paths(self, project_slug: str) -> set[str]:
+        """Return normalized uncommitted paths in live repo so auto-scheduling avoids colliding with WIP edits."""
+        try:
+            pdir = self._resolve_project_dir(project_slug)
+            git_root = resolve_git_root(pdir)
+            if not (git_root / ".git").exists():
+                return set()
+            raw_dirty = [p for p in _live_repo_dirty_paths(git_root) if p and p != "<git-status-failed>"]
+            if not raw_dirty:
+                return set()
+            locked = set(_norm_rel_paths(raw_dirty))
+            try:
+                rel_prefix = pdir.resolve().relative_to(git_root.resolve()).as_posix().strip("/")
+                if rel_prefix and rel_prefix != ".":
+                    pref = rel_prefix + "/"
+                    for p in list(locked):
+                        if p.startswith(pref):
+                            locked.add(p[len(pref):])
+            except ValueError:
+                pass
+            return locked
+        except Exception:
+            return set()
 
     def _plan_opportunities(
         self,
@@ -6667,6 +6723,7 @@ class FactoryMetaDirector:
                 filters.append("o.axis = ?")
                 params.append(axis)
 
+        running_locked = set(locked)
         for row in conn.execute(
             "SELECT target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
             (project_slug,),
@@ -6674,7 +6731,16 @@ class FactoryMetaDirector:
             paths = _norm_rel_paths(_safe_json_loads(row["target_paths_json"], []))
             if not paths:
                 return [], "target_paths_overlap_running"
-            locked.update(paths)
+            running_locked.update(paths)
+
+        # Prevent self-inflicted merge conflicts before burning tokens:
+        # during automatic scheduling, do not dispatch tasks whose target paths overlap
+        # staged `exported` branches awaiting merge OR files currently modified uncommitted on live `main`.
+        exported_locked: set[str] = set()
+        dirty_locked: set[str] = set()
+        if not baseline_fix_only and not opportunity_id:
+            exported_locked = self._exported_locked_paths(conn, project_slug)
+            dirty_locked = self._live_dirty_locked_paths(project_slug)
 
         # Stream narrow records until all free slots are filled. The first
         # disjoint task may rank well below a cluster of overlapping tasks.
@@ -6693,13 +6759,21 @@ class FactoryMetaDirector:
         reason = "no_eligible_opportunity"
         for candidate in candidates:
             paths = _norm_rel_paths(_safe_json_loads(candidate["target_paths_json"], []))
-            if locked and (not paths or _paths_conflict(paths, locked)):
+            if running_locked and (not paths or _paths_conflict(paths, running_locked)):
                 reason = "target_paths_overlap_running"
+                continue
+            if exported_locked and paths and _paths_conflict(paths, exported_locked):
+                if reason == "no_eligible_opportunity":
+                    reason = "target_paths_overlap_exported"
+                continue
+            if dirty_locked and paths and _paths_conflict(paths, dirty_locked):
+                if reason == "no_eligible_opportunity":
+                    reason = "target_paths_dirty_in_live_repo"
                 continue
             selected.append(candidate)
             if len(selected) >= limit or not paths:
                 break
-            locked.update(paths)
+            running_locked.update(paths)
         return selected, "" if selected else reason
 
     def _claim_next_opportunity(
@@ -12207,6 +12281,12 @@ class FactoryMetaDirector:
                       AND approval_status IN ('awaiting_merge_approval', '')""",
                 (project_slug,),
             ).fetchone()[0]
+            conflict_count = conn.execute(
+                """SELECT COUNT(*) FROM kaizen_cycles
+                    WHERE project_slug = ? AND status = 'exported' AND exported_branch != ''
+                      AND approval_status = 'merge_conflict'""",
+                (project_slug,),
+            ).fetchone()[0]
         base: dict[str, Any] = {
             "project_slug": project_slug,
             "has_git": False,
@@ -12222,6 +12302,7 @@ class FactoryMetaDirector:
             "dirty_paths": [],
             "dirty_count": 0,
             "pending_exported_count": pending_count,
+            "conflict_exported_count": conflict_count,
             "needs_kaizen_sync": False,
             "needs_main_merge": pending_count > 0,
         }
@@ -12448,10 +12529,22 @@ class FactoryMetaDirector:
         """Apply one staged local `kaizen/*` branch onto current HEAD (overlay-aware cherry-pick or merge)."""
         chk = run_git(git_root, ["rev-parse", "--verify", export_branch], timeout=10.0)
         if chk.returncode != 0:
-            return {"ok": False, "already_merged": False, "error": f"Branch {export_branch} not found locally"}
+            return {
+                "ok": False,
+                "already_merged": False,
+                "conflict": False,
+                "conflict_files": [],
+                "error": f"Branch {export_branch} not found locally",
+            }
         anc = run_git(git_root, ["merge-base", "--is-ancestor", export_branch, "HEAD"], timeout=10.0)
         if anc.returncode == 0:
-            return {"ok": True, "already_merged": True, "error": ""}
+            return {"ok": True, "already_merged": True, "conflict": False, "conflict_files": [], "error": ""}
+
+        def _collect_unmerged_files() -> list[str]:
+            u_res = run_git(git_root, ["diff", "--name-only", "--diff-filter=U"], timeout=10.0)
+            if u_res.returncode != 0:
+                return []
+            return [ln.strip() for ln in (u_res.stdout or "").splitlines() if ln.strip()][:12]
 
         parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{export_branch}^"])
         is_overlay_branch = (
@@ -12468,13 +12561,16 @@ class FactoryMetaDirector:
                 ],
             )
             if m_res.returncode != 0:
+                conflict_files = _collect_unmerged_files()
                 run_git(git_root, ["cherry-pick", "--abort"])
                 return {
                     "ok": False,
                     "already_merged": False,
+                    "conflict": True,
+                    "conflict_files": conflict_files,
                     "error": f"Cherry-pick conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
                 }
-            return {"ok": True, "already_merged": False, "error": ""}
+            return {"ok": True, "already_merged": False, "conflict": False, "conflict_files": [], "error": ""}
 
         m_res = run_git(git_root, ["merge", "--ff-only", export_branch])
         if m_res.returncode != 0:
@@ -12487,13 +12583,45 @@ class FactoryMetaDirector:
                 ],
             )
         if m_res.returncode != 0:
+            conflict_files = _collect_unmerged_files()
             run_git(git_root, ["merge", "--abort"])
             return {
                 "ok": False,
                 "already_merged": False,
+                "conflict": True,
+                "conflict_files": conflict_files,
                 "error": f"Merge conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
             }
-        return {"ok": True, "already_merged": False, "error": ""}
+        return {"ok": True, "already_merged": False, "conflict": False, "conflict_files": [], "error": ""}
+
+    def _mark_cycle_merge_conflict(
+        self,
+        cycle_id: str,
+        *,
+        branch: str,
+        conflict_files: list[str],
+        error: str,
+    ) -> None:
+        """Quarantine a conflicted exported branch out of `Merge tổng` so it never blocks subsequent syncs."""
+        files_hint = ", ".join(conflict_files[:4]) if conflict_files else branch
+        if len(conflict_files) > 4:
+            files_hint += f" +{len(conflict_files) - 4}"
+        summary = (
+            f"Xung đột merge ({files_hint}) — đã tách khỏi hàng đợi Merge tổng; "
+            "bấm 'Chạy lại' trên HEAD mới hoặc 'Bỏ qua'."
+        )[:600]
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE kaizen_cycles
+                   SET approval_status = 'merge_conflict',
+                       failure_reason = 'merge_conflict',
+                       rollback_reason = ?,
+                       summary = ?
+                 WHERE id = ? AND status = 'exported'
+                """,
+                (str(error or "")[:600], summary, cycle_id),
+            )
 
     def _finalize_merged_batch_cycles(
         self,
@@ -12649,9 +12777,19 @@ class FactoryMetaDirector:
                 exp_branch = str(cyc["exported_branch"])
                 app_res = self._apply_single_exported_branch(git_root, exp_branch, approved_by=approved_by)
                 if not app_res["ok"]:
+                    c_files = list(app_res.get("conflict_files") or [])
+                    if app_res.get("conflict"):
+                        self._mark_cycle_merge_conflict(
+                            cyc["id"],
+                            branch=exp_branch,
+                            conflict_files=c_files,
+                            error=app_res["error"],
+                        )
                     skipped_conflicts.append({
                         "cycle_id": cyc["id"],
                         "branch": exp_branch,
+                        "conflict": bool(app_res.get("conflict")),
+                        "conflict_files": c_files,
                         "error": app_res["error"],
                     })
                     continue
@@ -12722,9 +12860,19 @@ class FactoryMetaDirector:
                         step_pre = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
                         step_app = self._apply_single_exported_branch(git_root, str(cyc["exported_branch"]), approved_by=approved_by)
                         if not step_app["ok"]:
+                            c_files = list(step_app.get("conflict_files") or [])
+                            if step_app.get("conflict"):
+                                self._mark_cycle_merge_conflict(
+                                    cyc["id"],
+                                    branch=str(cyc["exported_branch"]),
+                                    conflict_files=c_files,
+                                    error=step_app["error"],
+                                )
                             skipped_conflicts.append({
                                 "cycle_id": cyc["id"],
                                 "branch": str(cyc["exported_branch"]),
+                                "conflict": bool(step_app.get("conflict")),
+                                "conflict_files": c_files,
                                 "error": step_app["error"],
                             })
                             continue
@@ -13275,46 +13423,23 @@ class FactoryMetaDirector:
                     "dirty_paths": dirty_paths,
                 }
             pre_head = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-            parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{export_branch}^"])
-            is_overlay_branch = (
-                parent_msg_res.returncode == 0
-                and parent_msg_res.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
-            )
-            if is_overlay_branch:
-                # Cherry-pick ONLY the verified surgical Kaizen commit (never the ephemeral live overlay snapshot)
-                m_res = run_git(
-                    git_root,
-                    [
-                        "-c", "user.name=SoftwareFactory Kaizen",
-                        "-c", "user.email=kaizen@softwarefactory.local",
-                        "cherry-pick", export_branch,
-                    ],
-                )
-                if m_res.returncode != 0:
-                    run_git(git_root, ["cherry-pick", "--abort"])
-                    return {
-                        "ok": False,
-                        "merged": False,
-                        "error": f"Cherry-pick conflict on main: {(m_res.stderr or m_res.stdout)[:240]}",
-                    }
-            else:
-                m_res = run_git(git_root, ["merge", "--ff-only", export_branch])
-                if m_res.returncode != 0:
-                    m_res = run_git(
-                        git_root,
-                        [
-                            "-c", "user.name=SoftwareFactory Kaizen",
-                            "-c", "user.email=kaizen@softwarefactory.local",
-                            "merge", "--no-ff", "-m", f"Merge {export_branch} (approved by {approved_by})", export_branch,
-                        ],
+            app_res = self._apply_single_exported_branch(git_root, export_branch, approved_by=approved_by)
+            if not app_res["ok"]:
+                c_files = list(app_res.get("conflict_files") or [])
+                if app_res.get("conflict"):
+                    self._mark_cycle_merge_conflict(
+                        cycle_id,
+                        branch=export_branch,
+                        conflict_files=c_files,
+                        error=app_res["error"],
                     )
-                if m_res.returncode != 0:
-                    run_git(git_root, ["merge", "--abort"])
-                    return {
-                        "ok": False,
-                        "merged": False,
-                        "error": f"Merge conflict on main: {(m_res.stderr or m_res.stdout)[:240]}",
-                    }
+                return {
+                    "ok": False,
+                    "merged": False,
+                    "conflict": bool(app_res.get("conflict")),
+                    "conflict_files": c_files,
+                    "error": app_res["error"],
+                }
 
             # Post-Merge H1 verification on live `main`
             if post_merge_verify_fn is not None:
@@ -13469,6 +13594,74 @@ class FactoryMetaDirector:
             self._clear_opportunity_checkpoint(str(cyc["opportunity_id"]))
         self._record_director_usage(discarded_delta=1)
         return {"ok": True, "rejected": True, "cycle": self._hydrate_cycle(row)}
+
+    def requeue_conflict_cycle(
+        self,
+        cycle_id: str,
+        *,
+        requested_by: str = "operator",
+    ) -> dict[str, Any]:
+        """Retire a conflicted/stale exported branch and reopen its opportunity to re-run cleanly on fresh HEAD."""
+        with self.db.connection() as conn:
+            raw = conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
+        if not raw:
+            raise ValueError(f"Unknown Kaizen cycle: {cycle_id}")
+        cyc = self._hydrate_cycle(dict(raw))
+        if cyc["status"] != "exported":
+            raise ValueError(f"Cycle {cycle_id} is not an exported branch awaiting resolution (status={cyc['status']})")
+        if cyc.get("approval_status") in ("approved_merged", "rejected"):
+            raise ValueError(f"Cycle {cycle_id} already finalized (approval_status={cyc['approval_status']})")
+
+        export_branch = str(cyc.get("exported_branch") or "")
+        if export_branch:
+            try:
+                pdir = self._resolve_project_dir(cyc["project_slug"])
+                git_root = resolve_git_root(pdir)
+                run_git(git_root, ["branch", "-D", export_branch])
+            except Exception:
+                pass
+
+        now = utc_now_iso()
+        summary = f"Đã mở lại hàng đợi trên HEAD mới sau xung đột merge ({requested_by})"[:600]
+        opp_id = str(cyc.get("opportunity_id") or "")
+        reopened_opp = False
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE kaizen_cycles
+                   SET status = 'deferred',
+                       outcome_class = ?,
+                       failure_reason = 'merge_conflict_requeued',
+                       approval_status = 'requeued_after_conflict',
+                       approved_by = ?,
+                       approved_at = ?,
+                       summary = ?
+                 WHERE id = ?
+                """,
+                (OUTCOME_DEFERRED, requested_by, now, summary, cycle_id),
+            )
+            row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+            if opp_id:
+                cur = conn.execute(
+                    """
+                    UPDATE kaizen_opportunities
+                       SET status = 'open',
+                           cooldown_until = NULL,
+                           checkpoint_path = '',
+                           checkpoint_cycle_id = '',
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (now, opp_id),
+                )
+                reopened_opp = cur.rowcount > 0
+        return {
+            "ok": True,
+            "requeued": True,
+            "opportunity_id": opp_id,
+            "opportunity_reopened": reopened_opp,
+            "cycle": self._hydrate_cycle(row),
+        }
 
     # ── Background Infinite Loop Scheduler & Heartbeat Tick ───────────────────
 

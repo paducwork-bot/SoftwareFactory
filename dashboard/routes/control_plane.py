@@ -946,7 +946,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
     if path.startswith("/api/kaizen/cycles/"):
         rest = path[len("/api/kaizen/cycles/"):].strip("/")
         parts = [unquote(p) for p in rest.split("/") if p]
-        if len(parts) == 2 and parts[1] in ("approve", "reject"):
+        if len(parts) == 2 and parts[1] in ("approve", "reject", "requeue"):
             cycle_id, action = parts[0], parts[1]
             try:
                 cp = handler._cp()
@@ -956,6 +956,11 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                         cycle_id,
                         approved_by=str(body.get("approved_by") or "dashboard_ui"),
                         push_main=bool(body.get("push_main", True)),
+                    )
+                elif action == "requeue":
+                    res = cp.kaizen.requeue_conflict_cycle(
+                        cycle_id,
+                        requested_by=str(body.get("requested_by") or "dashboard_ui"),
                     )
                 else:
                     res = cp.kaizen.reject_merge_cycle(
