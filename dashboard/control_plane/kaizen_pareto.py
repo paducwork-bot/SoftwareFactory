@@ -572,11 +572,29 @@ def evaluate_pareto_ratchet(
             "reasons": regressions,
         }
 
+    energy_reason: str | None = None
+    if axis == "energy":
+        def _fmt_energy_delta(val: float | None) -> str:
+            if val is None:
+                return "N/A"
+            num = float(val)
+            return "0.00%" if abs(num) < 0.005 else f"{num:+.2f}%"
+
+        energy_reason = (
+            f"Energy proxy deltas: context_tokens={_fmt_energy_delta(deltas['context_tokens_pct'])}, "
+            f"oversized_files={_fmt_energy_delta(deltas['oversized_files_pct'])}, "
+            f"lint_errors={_fmt_energy_delta(deltas['lint_errors_pct'])}, "
+            f"type_errors={_fmt_energy_delta(deltas['type_errors_pct'])}, "
+            f"cache_hit_rate(historical)={_fmt_energy_delta(deltas['cache_hit_rate_pct'])}"
+        )[:200]
+
     if mode == "reliability_upgrade":
         reasons.append(
             f"Reliability & Workflow Upgrade PASSED invariants (tests={cand_passed} passed, 0 failed), "
             f"zero cross-axis regression breaches (3D delta {axis}={target_gain:+.2f}%); gated by Adversarial Council"
         )
+        if energy_reason is not None:
+            reasons.append(energy_reason)
         return {
             "accepted": True,
             "verdict": "reliability_verified",
@@ -593,6 +611,8 @@ def evaluate_pareto_ratchet(
         f"Pareto Ratchet PASSED on '{axis}' ({target_gain:+.2f}% >= +{min_req:.2f}%), "
         f"invariants intact (tests={cand_passed} passed, 0 failed), zero cross-axis tolerance breaches"
     )
+    if energy_reason is not None:
+        reasons.append(energy_reason)
     return {
         "accepted": True,
         "verdict": "pareto_improved",
