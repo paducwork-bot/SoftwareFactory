@@ -20,8 +20,10 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SF_ROOT = Path(__file__).resolve().parent.parent
 for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
@@ -29,6 +31,7 @@ for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 from control_plane.autonomous_director import (  # noqa: E402
+    _MAX_OPPORTUNITY_ATTEMPTS,
     _OVERLAY_COMMIT_PREFIX,
     FactoryMetaDirector,
 )
@@ -224,6 +227,10 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertEqual(sync["pending_exported_count"], 0)
         self.assertEqual(sync["conflict_exported_count"], 1)
 
+        # Requeue must remain runnable even if the export consumed the final attempt.
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET attempt_count = ?, last_cycle_id = 'cyc_b' WHERE id = 'opp_b'",
+                         (_MAX_OPPORTUNITY_ATTEMPTS,))
         # Requeue retires stale branch and reopens opp_b cleanly on fresh HEAD
         rq = self.director.requeue_conflict_cycle("cyc_b", requested_by="dashboard_ui")
         self.assertTrue(rq["ok"] and rq["requeued"] and rq["opportunity_reopened"])
@@ -277,7 +284,10 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self._seed_opp("opp_appr", paths=["src/shared.py"], status="cooldown")
         self._seed_exported_cycle("cyc_appr", "opp_appr", "kaizen/energy-apprconf", ["src/shared.py"])
 
-        appr = self.director.approve_merge_cycle("cyc_appr", approved_by="operator", push_main=False)
+        with mock.patch("control_plane.autonomous_director.run_git", wraps=run_git) as calls:
+            appr = self.director.approve_merge_cycle("cyc_appr", approved_by="operator", push_main=False)
+        self.assertFalse(any("cherry-pick" in c.args[1] for c in calls.call_args_list),
+                         "A predictable overlay conflict must never touch the live index")
         self.assertFalse(appr["ok"])
         self.assertTrue(appr.get("conflict"))
         self.assertIn("src/shared.py", appr.get("conflict_files") or [])
@@ -316,6 +326,117 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertTrue(captured["payload"]["ok"])
         self.assertTrue(captured["payload"]["requeued"])
         self.assertTrue(captured["payload"]["opportunity_reopened"])
+
+    def test_06_rename_locks_original_and_new_path(self) -> None:
+        run_git(self.proj, ["mv", "src/hot.py", "src/renamed.py"])
+        self._seed_opp("old", paths=["src/hot.py"])
+        self._seed_opp("new", paths=["src/renamed.py"])
+        claimed, reason = self.director._claim_next_opportunity("sample", cycle_id="rename")
+        self.assertIsNone(claimed)
+        self.assertEqual(reason, "target_paths_dirty_in_live_repo")
+
+    def test_07_unknown_status_does_not_dispatch(self) -> None:
+        self._seed_opp("edit", paths=["src/clean.py"])
+        with mock.patch("control_plane.autonomous_director._live_repo_dirty_paths",
+                        return_value=["<git-status-failed>"]):
+            claimed, reason = self.director._claim_next_opportunity("sample", cycle_id="unknown")
+        self.assertIsNone(claimed)
+        self.assertEqual(reason, "git_status_unavailable")
+
+    def _integrate_after_review(self, policy: str) -> dict:
+        base = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+        wt = self.root / "review"
+        self.assertEqual(run_git(self.proj, ["worktree", "add", "-b", "review", str(wt), base]).returncode, 0)
+        (wt / "src/shared.py").write_text("LINE = 'worker'\n")
+        self._seed_opp("review", paths=["src/clean.py"])
+        opp, _ = self.director._claim_next_opportunity("sample", cycle_id="cyc_review")
+        self.assertIsNotNone(opp)
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute("""INSERT INTO kaizen_cycles
+                (id, project_slug, opportunity_id, axis, playbook_key, status, started_at, created_at)
+                VALUES ('cyc_review', 'sample', 'review', 'energy', 'energy-architecture-hardener',
+                        'running', ?, ?)""", (now, now))
+        if policy == "auto_merge_main":
+            (self.proj / "src/shared.py").write_text("LINE = 'new main'\n")
+            run_git(self.proj, ["commit", "-am", "main advanced during review"])
+        else:
+            self._seed_opp("other", paths=["src/hot.py"], status="cooldown")
+            self._seed_exported_cycle("other_cycle", "other", "kaizen/energy-other", ["src/shared.py"])
+        with mock.patch("control_plane.autonomous_director.run_git", wraps=run_git) as calls:
+            result = self.director._integrate_verified_worktree(
+                cycle_id="cyc_review", project_slug="sample", git_root=self.proj,
+                wt_path=wt, base_sha=base, wt_branch="review", opp=opp,
+                profile={"merge_policy": policy}, cand_snap={"id": "candidate"},
+                cand_metrics={}, cand_details={}, imm_guard={"ok": True, "touched_paths": ["src/shared.py"]},
+                pareto_verdict={}, council_verdict={}, tokens_used=0, t0=time.monotonic(),
+            )
+        self.assertFalse(any("merge" in c.args[1] or "cherry-pick" in c.args[1] for c in calls.call_args_list))
+        self.assertEqual(run_git(self.proj, ["status", "--porcelain"]).stdout, "")
+        self.assertTrue(result.get("deferred"), result)
+        return result
+
+    def test_08_sibling_exported_during_review_blocks_second_export(self) -> None:
+        result = self._integrate_after_review("auto_branch")
+        self.assertEqual(result["cycle"]["failure_reason"], "lane_collision_deferred")
+        self.assertEqual(run_git(self.proj, ["branch", "--list", "kaizen/*"]).stdout, "")
+        # The builder also touched a file outside the original target. Don't spin on retries.
+        claimed, reason = self.director._claim_next_opportunity("sample", cycle_id="retry")
+        self.assertIsNone(claimed)
+        self.assertEqual(reason, "target_paths_overlap_exported")
+
+    def test_09_direct_merge_preflights_new_head_and_defers_cleanly(self) -> None:
+        result = self._integrate_after_review("auto_merge_main")
+        self.assertEqual(result["cycle"]["failure_reason"], "merge_conflict_deferred")
+        self.assertEqual((self.proj / "src/shared.py").read_text(), "LINE = 'new main'\n")
+        again, _ = self.director._claim_next_opportunity("sample", cycle_id="retry")
+        self.assertEqual(again["id"], "review")
+
+    def test_10_requeue_rejects_clean_pending_branch(self) -> None:
+        branch = "kaizen/energy-waiting"
+        run_git(self.proj, ["branch", branch, "HEAD"])
+        self._seed_opp("pending", paths=["src/hot.py"], status="cooldown")
+        self._seed_exported_cycle("waiting", "pending", branch, ["src/hot.py"])
+        with self.assertRaises(ValueError):
+            self.director.requeue_conflict_cycle("waiting")
+        self.assertEqual(run_git(self.proj, ["rev-parse", "--verify", branch]).returncode, 0)
+
+    def test_11_applied_overlay_is_idempotent(self) -> None:
+        branch = "kaizen/energy-replay"
+        run_git(self.proj, ["checkout", "-b", branch])
+        (self.proj / "src/wip.py").write_text("WIP = 99\n")
+        run_git(self.proj, ["commit", "-am", f"{_OVERLAY_COMMIT_PREFIX} snapshot"])
+        (self.proj / "src/clean.py").write_text("CLEAN = 2\n")
+        run_git(self.proj, ["commit", "-am", "approved work"])
+        run_git(self.proj, ["checkout", "main"])
+        first = self.director._apply_single_exported_branch(self.proj, branch)
+        self.assertTrue(first["ok"])
+        before = run_git(self.proj, ["rev-parse", "HEAD"]).stdout
+        replay = self.director._apply_single_exported_branch(self.proj, branch)
+        self.assertTrue(replay["ok"] and replay["already_merged"])
+        self.assertEqual(run_git(self.proj, ["rev-parse", "HEAD"]).stdout, before)
+        self.assertEqual((self.proj / "src/wip.py").read_text(), "WIP = 1\n")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 2\n")
+
+    def test_12_main_advances_during_preview(self) -> None:
+        branch = "kaizen/energy-late"
+        run_git(self.proj, ["checkout", "-b", branch])
+        (self.proj / "src/clean.py").write_text("CLEAN = 2\n")
+        run_git(self.proj, ["commit", "-am", "approved work"])
+        run_git(self.proj, ["checkout", "main"])
+
+        def advance_main(repo, args, **kwargs):
+            res = run_git(repo, args, **kwargs)
+            if args[0] == "merge-tree":
+                (repo / "src/clean.py").write_text("CLEAN = 3\n")
+                run_git(repo, ["commit", "-am", "concurrent edit"])
+            return res
+
+        with mock.patch("control_plane.autonomous_director.run_git", side_effect=advance_main) as calls:
+            result = self.director._apply_single_exported_branch(self.proj, branch)
+        self.assertFalse(result["ok"] or result["conflict"])
+        self.assertFalse(any("merge" in c.args[1] for c in calls.call_args_list))
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 3\n")
 
 
 if __name__ == "__main__":

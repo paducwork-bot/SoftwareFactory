@@ -3862,6 +3862,8 @@ def _live_repo_dirty_paths(git_root: Path) -> list[str]:
     for entry in parse_porcelain_z(proc.stdout):
         xy = entry["xy"]
         rel = entry["path"]
+        if "R" in xy and entry.get("orig_path"):
+            dirty.append(entry["orig_path"])
         if xy == "??" and _is_benign_build_path(rel):
             continue
         # Ignore transient runtime sqlite/logs & auto-generated Kaizen/Radar ledgers so auto-updates never block auto-merge
@@ -6540,29 +6542,25 @@ class FactoryMetaDirector:
             locked.update(_norm_rel_paths(_safe_json_loads(r["target_paths_json"], [])))
         return locked
 
-    def _live_dirty_locked_paths(self, project_slug: str) -> set[str]:
-        """Return normalized uncommitted paths in live repo so auto-scheduling avoids colliding with WIP edits."""
+    def _live_dirty_locked_paths(self, project_slug: str) -> set[str] | None:
+        """None means Git could not establish which live files are safe to edit."""
         try:
             pdir = self._resolve_project_dir(project_slug)
             git_root = resolve_git_root(pdir)
-            if not (git_root / ".git").exists():
-                return set()
-            raw_dirty = [p for p in _live_repo_dirty_paths(git_root) if p and p != "<git-status-failed>"]
-            if not raw_dirty:
-                return set()
-            locked = set(_norm_rel_paths(raw_dirty))
-            try:
-                rel_prefix = pdir.resolve().relative_to(git_root.resolve()).as_posix().strip("/")
-                if rel_prefix and rel_prefix != ".":
-                    pref = rel_prefix + "/"
-                    for p in list(locked):
-                        if p.startswith(pref):
-                            locked.add(p[len(pref):])
-            except ValueError:
-                pass
-            return locked
-        except Exception:
+        except (ValueError, FileNotFoundError):
+            # Queue planning also supports projects without a Git checkout.
             return set()
+        try:
+            raw_dirty = _live_repo_dirty_paths(git_root)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if "<git-status-failed>" in raw_dirty:
+            return None
+        locked = set(_norm_rel_paths(raw_dirty))
+        if git_root.is_relative_to(pdir) and git_root != pdir:
+            prefix = git_root.relative_to(pdir).as_posix() + "/"
+            locked.update(prefix + path for path in list(locked))
+        return locked
 
     def _plan_opportunities(
         self,
@@ -6738,15 +6736,20 @@ class FactoryMetaDirector:
         # staged `exported` branches awaiting merge OR files currently modified uncommitted on live `main`.
         exported_locked: set[str] = set()
         dirty_locked: set[str] = set()
-        if not baseline_fix_only and not opportunity_id:
+        if not opportunity_id:
             exported_locked = self._exported_locked_paths(conn, project_slug)
-            dirty_locked = self._live_dirty_locked_paths(project_slug)
+            dirty = self._live_dirty_locked_paths(project_slug)
+            if dirty is None:
+                return [], "git_status_unavailable"
+            dirty_locked = dirty
 
         # Stream narrow records until all free slots are filled. The first
         # disjoint task may rank well below a cluster of overlapping tasks.
         candidates = conn.execute(
             f"""
-            SELECT o.id, o.target_paths_json, o.last_cycle_id
+            SELECT o.id, o.target_paths_json, o.last_cycle_id,
+                   CASE WHEN lc.failure_reason = 'lane_collision_deferred'
+                        THEN lc.immutable_guard_json END AS collision_guard
               FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
              WHERE {' AND '.join(filters)}
              ORDER BY CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
@@ -6759,14 +6762,20 @@ class FactoryMetaDirector:
         reason = "no_eligible_opportunity"
         for candidate in candidates:
             paths = _norm_rel_paths(_safe_json_loads(candidate["target_paths_json"], []))
+            # A collision may involve a test or helper outside the original proposal.
+            # Keep that file in the retry check until the earlier worker releases it.
+            if candidate["collision_guard"]:
+                guard = _safe_json_loads(candidate["collision_guard"], {})
+                if isinstance(guard, dict):
+                    paths.extend(_norm_rel_paths(guard.get("touched_paths")))
             if running_locked and (not paths or _paths_conflict(paths, running_locked)):
                 reason = "target_paths_overlap_running"
                 continue
-            if exported_locked and paths and _paths_conflict(paths, exported_locked):
+            if exported_locked and (not paths or _paths_conflict(paths, exported_locked)):
                 if reason == "no_eligible_opportunity":
                     reason = "target_paths_overlap_exported"
                 continue
-            if dirty_locked and paths and _paths_conflict(paths, dirty_locked):
+            if dirty_locked and (not paths or _paths_conflict(paths, dirty_locked)):
                 if reason == "no_eligible_opportunity":
                     reason = "target_paths_dirty_in_live_repo"
                 continue
@@ -11839,10 +11848,42 @@ class FactoryMetaDirector:
         if c_res.returncode != 0:
             return integration_failure("git_commit_failed", f"git commit failed: {(c_res.stderr or c_res.stdout)[:200]}")
 
+        def defer_integration(code: str, reason: str) -> dict[str, Any]:
+            checkpoint = self._save_cycle_checkpoint_if_useful(
+                wt_path=wt_path, base_sha=base_sha, cycle_id=cycle_id, project_slug=project_slug,
+                opp=opp, outcome_class=OUTCOME_DEFERRED, failure_reason=code,
+                imm_guard=imm_guard, cand_metrics=cand_metrics,
+                pinned_required_fixes=council_verdict.get("pinned_required_fixes"),
+            )
+            return self._finalize_deferred(
+                cycle_id, project_slug, opp, reason=reason, failure_reason=code,
+                outcome_class=OUTCOME_DEFERRED, checkpoint_path=checkpoint,
+                tokens_used=tokens_used, t0=t0, usage_breakdown=ub, rounds_completed=eff_rounds,
+                resumed_from_cycle_id=resumed_from_cycle_id, candidate_snapshot_id=cand_snap["id"],
+                immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+            )
+
+        # Include both sides of renames and any paths added after the initial review.
+        changed = run_git(wt_path, ["diff", "--no-renames", "--name-only", "-z", base_sha, "HEAD"])
+        if changed.returncode:
+            return integration_failure("git_diff_failed", changed.stderr[:200])
+        touched = _norm_rel_paths(changed.stdout.split("\0"))
+        imm_guard = {**imm_guard, "touched_paths": touched}
         merge_policy = profile["merge_policy"]
         lock = _get_repo_merge_lock(git_root)
         with lock:
+            # The earlier ownership check predates benchmarks and review. Serialize this
+            # check with publication so two workers cannot both export the same file.
             dirty_paths = _live_repo_dirty_paths(git_root)
+            if "<git-status-failed>" in dirty_paths:
+                return integration_failure("git_status_unavailable", "Cannot verify live repository status")
+            with self.db.connection() as conn:
+                pending = self._exported_locked_paths(conn, project_slug, exclude_cycle_id=cycle_id)
+            collisions = _paths_conflict(touched, [*pending, *dirty_paths])
+            if collisions:
+                return defer_integration(
+                    "lane_collision_deferred", f"Pending branch or live edits on {', '.join(collisions[:5])}",
+                )
             if merge_policy == "auto_branch" or dirty_paths:
                 # Staged local branch workflow: NEVER push individual `kaizen/*` branches or open
                 # per-optimization GitHub PRs! Stage locally and wait for the synchronized rest-round
@@ -11951,53 +11992,11 @@ class FactoryMetaDirector:
             # Full Zero-Human Auto-Merge straight into current live branch (main)
             pre_head_res = run_git(git_root, ["rev-parse", "HEAD"])
             pre_head = pre_head_res.stdout.strip()
-            parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{wt_branch}^"])
-            is_overlay_branch = (
-                parent_msg_res.returncode == 0
-                and parent_msg_res.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
-            )
-            if is_overlay_branch:
-                m_res = run_git(
-                    git_root,
-                    [
-                        "-c", "user.name=SoftwareFactory Kaizen",
-                        "-c", "user.email=kaizen@softwarefactory.local",
-                        "cherry-pick", wt_branch,
-                    ],
-                )
-                if m_res.returncode != 0:
-                    run_git(git_root, ["cherry-pick", "--abort"])
-                    return self._finalize_discard(
-                        cycle_id, project_slug, opp, profile,
-                        status="failed", outcome_class=OUTCOME_INFRA_ERROR, failure_reason="git_cherry_pick_conflict",
-                        reason=f"Cherry-pick conflict on live branch: {(m_res.stderr or m_res.stdout)[:220]}",
-                        tokens_used=tokens_used, t0=t0,
-                        usage_breakdown=ub, rounds_completed=eff_rounds, resumed_from_cycle_id=resumed_from_cycle_id,
-                        candidate_snapshot_id=cand_snap["id"],
-                        immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
-                    )
-            else:
-                m_res = run_git(git_root, ["merge", "--ff-only", wt_branch])
-                if m_res.returncode != 0:
-                    m_res = run_git(
-                        git_root,
-                        [
-                            "-c", "user.name=SoftwareFactory Kaizen",
-                            "-c", "user.email=kaizen@softwarefactory.local",
-                            "merge", "--no-ff", "-m", f"Merge {wt_branch} (Kaizen {opp['axis']})", wt_branch,
-                        ],
-                    )
-                if m_res.returncode != 0:
-                    run_git(git_root, ["merge", "--abort"])
-                    return self._finalize_discard(
-                        cycle_id, project_slug, opp, profile,
-                        status="failed", outcome_class=OUTCOME_INFRA_ERROR, failure_reason="git_merge_conflict",
-                        reason=f"Merge conflict on live branch: {m_res.stderr[:220]}",
-                        tokens_used=tokens_used, t0=t0,
-                        usage_breakdown=ub, rounds_completed=eff_rounds, resumed_from_cycle_id=resumed_from_cycle_id,
-                        candidate_snapshot_id=cand_snap["id"],
-                        immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
-                    )
+            applied = self._apply_single_exported_branch(git_root, wt_branch, approved_by="auto_kaizen")
+            if not applied["ok"]:
+                if applied["conflict"]:
+                    return defer_integration("merge_conflict_deferred", applied["error"])
+                return integration_failure("git_apply_failed", applied["error"])
 
             # Post-Merge H1 Verification (+ pre-deploy Python/JS syntax verification for `factory`) on LIVE repository!
             if post_merge_verify_fn is not None:
@@ -12526,73 +12525,67 @@ class FactoryMetaDirector:
         *,
         approved_by: str = "operator",
     ) -> dict[str, Any]:
-        """Apply one staged local `kaizen/*` branch onto current HEAD (overlay-aware cherry-pick or merge)."""
-        chk = run_git(git_root, ["rev-parse", "--verify", export_branch], timeout=10.0)
-        if chk.returncode != 0:
+        """Apply a verified branch under the repo lock, testing divergent histories off-index first."""
+        def result(error: str = "", *, files: list[str] | None = None, already: bool = False) -> dict[str, Any]:
             return {
-                "ok": False,
-                "already_merged": False,
-                "conflict": False,
-                "conflict_files": [],
-                "error": f"Branch {export_branch} not found locally",
+                "ok": not error, "already_merged": already, "conflict": bool(files),
+                "conflict_files": files or [], "error": error,
             }
-        anc = run_git(git_root, ["merge-base", "--is-ancestor", export_branch, "HEAD"], timeout=10.0)
+
+        tip = run_git(git_root, ["rev-parse", "--verify", f"{export_branch}^{{commit}}"], timeout=10.0)
+        if tip.returncode:
+            return result(f"Branch {export_branch} not found locally")
+        sha = tip.stdout.strip()
+        current = run_git(git_root, ["rev-parse", "--verify", "HEAD"])
+        if current.returncode:
+            return result(f"Cannot verify HEAD: {current.stderr[:200]}")
+        head = current.stdout.strip()
+        anc = run_git(git_root, ["merge-base", "--is-ancestor", sha, head], timeout=10.0)
         if anc.returncode == 0:
-            return {"ok": True, "already_merged": True, "conflict": False, "conflict_files": [], "error": ""}
+            return result(already=True)
+        if anc.returncode != 1:
+            return result(f"Cannot verify ancestry of {export_branch}: {anc.stderr[:200]}")
+        parent = run_git(git_root, ["log", "-1", "--format=%s", f"{sha}^"])
+        if parent.returncode:
+            return result(f"Cannot verify parent of {export_branch}: {parent.stderr[:200]}")
+        overlay = parent.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
+        # A cherry-pick uses the snapshot parent as its base. A normal merge uses
+        # the common ancestor. Never fold the operator's snapshot into live HEAD.
+        args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"]
+        if overlay:
+            args.append(f"--merge-base={sha}^")
+        preview = run_git(git_root, [*args, head, sha])
+        if run_git(git_root, ["rev-parse", "--verify", "HEAD"]).stdout.strip() != head:
+            return result("HEAD changed during merge preview. Retry on the new HEAD.")
+        tree, *paths = preview.stdout.split("\0")
+        if preview.returncode:
+            files = [p for p in paths if p] if preview.returncode == 1 else []
+            if files:
+                return result(f"Merge conflict ({export_branch}): {', '.join(files[:4])}", files=files)
+            return result(f"Git merge preview failed ({export_branch}): {preview.stderr[:200]}")
+        if overlay and tree == get_worktree_tree_sha(git_root, ref=head):
+            return result(already=True)
 
-        def _collect_unmerged_files() -> list[str]:
-            u_res = run_git(git_root, ["diff", "--name-only", "--diff-filter=U"], timeout=10.0)
-            if u_res.returncode != 0:
-                return []
-            return [ln.strip() for ln in (u_res.stdout or "").splitlines() if ln.strip()][:12]
+        identity = ["-c", "user.name=SoftwareFactory Kaizen", "-c", "user.email=kaizen@softwarefactory.local"]
+        if overlay:
+            cmd = ["cherry-pick", sha]
+        else:
+            cmd = ["merge", "--ff", "-m", f"Merge {export_branch} (batch sync by {approved_by})", sha]
+        applied = run_git(git_root, [*identity, *cmd])
+        if applied.returncode == 0:
+            return result()
 
-        parent_msg_res = run_git(git_root, ["log", "-1", "--format=%s", f"{export_branch}^"])
-        is_overlay_branch = (
-            parent_msg_res.returncode == 0
-            and parent_msg_res.stdout.strip().startswith(_OVERLAY_COMMIT_PREFIX)
-        )
-        if is_overlay_branch:
-            m_res = run_git(
-                git_root,
-                [
-                    "-c", "user.name=SoftwareFactory Kaizen",
-                    "-c", "user.email=kaizen@softwarefactory.local",
-                    "cherry-pick", export_branch,
-                ],
-            )
-            if m_res.returncode != 0:
-                conflict_files = _collect_unmerged_files()
-                run_git(git_root, ["cherry-pick", "--abort"])
-                return {
-                    "ok": False,
-                    "already_merged": False,
-                    "conflict": True,
-                    "conflict_files": conflict_files,
-                    "error": f"Cherry-pick conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
-                }
-            return {"ok": True, "already_merged": False, "conflict": False, "conflict_files": [], "error": ""}
-
-        m_res = run_git(git_root, ["merge", "--ff-only", export_branch])
-        if m_res.returncode != 0:
-            m_res = run_git(
-                git_root,
-                [
-                    "-c", "user.name=SoftwareFactory Kaizen",
-                    "-c", "user.email=kaizen@softwarefactory.local",
-                    "merge", "--no-ff", "-m", f"Merge {export_branch} (batch sync by {approved_by})", export_branch,
-                ],
-            )
-        if m_res.returncode != 0:
-            conflict_files = _collect_unmerged_files()
-            run_git(git_root, ["merge", "--abort"])
-            return {
-                "ok": False,
-                "already_merged": False,
-                "conflict": True,
-                "conflict_files": conflict_files,
-                "error": f"Merge conflict ({export_branch}): {(m_res.stderr or m_res.stdout)[:200]}",
-            }
-        return {"ok": True, "already_merged": False, "conflict": False, "conflict_files": [], "error": ""}
+        # An external edit can still race the preview. Never label unrelated
+        # Git errors (e.g. an index lock) as content conflicts.
+        unmerged = run_git(git_root, ["diff", "--name-only", "--diff-filter=U", "-z"])
+        files = [p for p in unmerged.stdout.split("\0") if p] if not unmerged.returncode else []
+        marker = "CHERRY_PICK_HEAD" if overlay else "MERGE_HEAD"
+        active = run_git(git_root, ["rev-parse", "--verify", marker])
+        if active.returncode == 0 and active.stdout.strip() == sha:
+            aborted = run_git(git_root, [cmd[0], "--abort"])
+            if aborted.returncode:
+                raise RuntimeError(f"Cannot abort {cmd[0]} of {export_branch}: {aborted.stderr[:200]}")
+        return result(f"{cmd[0]} failed ({export_branch}): {(applied.stderr or applied.stdout)[:200]}", files=files)
 
     def _mark_cycle_merge_conflict(
         self,
@@ -13607,10 +13600,8 @@ class FactoryMetaDirector:
         if not raw:
             raise ValueError(f"Unknown Kaizen cycle: {cycle_id}")
         cyc = self._hydrate_cycle(dict(raw))
-        if cyc["status"] != "exported":
-            raise ValueError(f"Cycle {cycle_id} is not an exported branch awaiting resolution (status={cyc['status']})")
-        if cyc.get("approval_status") in ("approved_merged", "rejected"):
-            raise ValueError(f"Cycle {cycle_id} already finalized (approval_status={cyc['approval_status']})")
+        if cyc["status"] != "exported" or cyc.get("approval_status") != "merge_conflict":
+            raise ValueError(f"Cycle {cycle_id} is not a quarantined merge conflict")
 
         export_branch = str(cyc.get("exported_branch") or "")
         if export_branch:
@@ -13647,6 +13638,7 @@ class FactoryMetaDirector:
                     UPDATE kaizen_opportunities
                        SET status = 'open',
                            cooldown_until = NULL,
+                           attempt_count = MAX(0, attempt_count - 1),
                            checkpoint_path = '',
                            checkpoint_cycle_id = '',
                            updated_at = ?
