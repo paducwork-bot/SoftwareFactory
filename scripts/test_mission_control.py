@@ -35,6 +35,7 @@ for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
 import server as dash_server  # noqa: E402
 from test_control_plane_cp1 import _make_test_guard  # noqa: E402
 from test_control_plane_phase4 import _dispatch_handler  # noqa: E402
+from control_plane.contracts import utc_now_iso  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
 from control_plane.mission_engine import MissionEngine, evaluate_consensus_votes  # noqa: E402
 from control_plane.mission_playbooks import (  # noqa: E402
@@ -64,6 +65,39 @@ def _seed_verified_gateways(db: ControlPlaneDB, gateway_ids: list[str]) -> None:
             production_enabled=True,
             verification_report={"ok": True},
         )
+
+
+class TestIterationDecisions(unittest.TestCase):
+    def test_focus_prioritizes_role_then_parity_status_and_key(self) -> None:
+        from control_plane.mission_engine import _iteration_focus
+
+        obligations = [
+            {"obligation_key": key, "category": category, "status": status, "parity_score_pct": parity}
+            for key, category, status, parity in (
+                ("api", "api_contract", "gap", 0), ("z", "route", "gap", 10),
+                ("b", "user_flow", "pending", 10), ("a", "route", "discovered", 10),
+                ("ui", "ux_visual", "pending", 2),
+            )
+        ]
+        gaps = ["small", "P1 issue", " P1   issue ", "P0", "broken", "last"]
+        for role, expected in (("frontend_builder", ["ui", "a", "z"]), ("team_lead", ["api", "ui", "a"])):
+            focus, ranked = _iteration_focus(obligations, gaps, role)
+            self.assertEqual([item["obligation_key"] for item in focus], expected)
+            self.assertEqual(ranked, ["P0", "broken", "P1 issue", "small"])
+
+    def test_gate_labels_and_deferred_build(self) -> None:
+        from control_plane.mission_engine import _apply_acceptance_gates
+
+        gaps = ["existing", "[G2 Check] same"]
+        build = "[G3 Build] status=not_run"
+        reasons = ["[G1 Check] existing", "[G8 Check] same", build, "[G4 Check] new", "[G4 Check] new"]
+        early, defects = _apply_acceptance_gates(gaps, [], reasons, at_target=False, build_status="not_run")
+        self.assertEqual(early, [reasons[3], reasons[0], gaps[1]])
+        self.assertEqual(defects, [])
+        final, defects = _apply_acceptance_gates(gaps, [], reasons, at_target=True, build_status="not_run")
+        self.assertEqual(final, [build, *early])
+        self.assertEqual(defects, reasons[:-1])
+        self.assertEqual(gaps, ["existing", "[G2 Check] same"])
 
 
 class TestPhase8MissionControl(unittest.TestCase):
@@ -107,7 +141,7 @@ class TestPhase8MissionControl(unittest.TestCase):
         self.assertEqual(pf_up["resolved_url"], "https://upstart-astro.pages.dev/")
         self.assertEqual(pf_up["blocking_requests_count"], 0)
 
-        # 2) Auth-gated video platform (TikTok) -> recommends feedcontrolbot & requests login, auto-satisfies media/data
+        # 2) Auth-gated video platform (TikTok) -> recommends unified shared profile & requests login, auto-satisfies media/data
         def probe_tiktok(url: str) -> dict:
             return {
                 "ok": True,
@@ -124,11 +158,11 @@ class TestPhase8MissionControl(unittest.TestCase):
         )
         self.assertEqual(pf_tt["archetype"], "social_video_feed")
         self.assertTrue(pf_tt["login_required"])
-        self.assertEqual(pf_tt["recommended_chrome_profile"], "feedcontrolbot")
+        self.assertEqual(pf_tt["recommended_chrome_profile"], "shared")
         self.assertEqual(pf_tt["blocking_requests_count"], 1)
         blocking = [r for r in pf_tt["resource_requests"] if r["severity"] == "blocking"]
         self.assertEqual(blocking[0]["kind"], "chrome_login")
-        self.assertEqual(blocking[0]["chrome_profile"], "feedcontrolbot")
+        self.assertEqual(blocking[0]["chrome_profile"], "shared")
         auto_sat = [r for r in pf_tt["resource_requests"] if r["status"] == "auto_satisfied"]
         self.assertGreaterEqual(len(auto_sat), 1)
 
@@ -249,7 +283,8 @@ class TestPhase8MissionControl(unittest.TestCase):
                     "reply": '```json\n{"ceo_brief": "Build 99% multi-user short-video platform.", "custom_roles": [{"role_key": "feed_cache_eng", "display_name": "Feed Cache Engineer", "department": "engineering", "system_charter": "Fast cursor pagination"}]}\n```',
                     "usage": {"total_tokens": 500},
                 }
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            # Council evidence also contains the spec and parity fields. Only return them for authoring turns.
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {
                     "ok": True,
                     "reply": '```json\n{"architecture_summary": "Next.js 16 + SQLite multi-user auth + self-hosted video feed API", "stack": ["nextjs", "sqlite"]}\n```',
@@ -281,7 +316,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                         "usage": {"total_tokens": 900},
                     }
             # Independent verifier turn
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 if iteration_number == 1:
                     return {
                         "ok": True,
@@ -357,6 +392,9 @@ class TestPhase8MissionControl(unittest.TestCase):
         r_spec = engine.execute_cycle(mid, force_resource=True)
         self.assertTrue(r_spec["consensus"]["passed"])
         self.assertEqual(r_spec["detail"]["mission"]["current_phase"], "build_loop")
+
+        arch = Path(r_spec["detail"]["mission"]["workspace_path"]) / "project-os" / "architecture.md"
+        self.assertNotRegex(arch.read_text(encoding="utf-8"), r"TradingView|Binance|/api/brokers|Pine Script")
 
         # 6. Iteration 1 -> Clean-room violation detected -> auditor vetoes & parity capped <= 75%
         r_it1 = engine.execute_cycle(mid, force_resource=True)
@@ -772,7 +810,7 @@ class TestPhase8MissionControl(unittest.TestCase):
         assert after_detail is not None
         self.assertEqual(after_detail["mission"]["status"], "running")
         self.assertEqual(after_detail["mission"]["no_progress_streak"], 0)
-        self.assertIn(mid, engine._mission_backoff_until)
+        self.assertGreater(after_detail["mission"]["next_eligible_at"], utc_now_iso())
         self.assertGreaterEqual(len(sent_alerts), 1)
         self.assertTrue(any(e["event_type"] == "quota_backoff" for e in after_detail["events"]))
 
@@ -1027,7 +1065,7 @@ class TestPhase8MissionControl(unittest.TestCase):
             ws = Path(cwd)
             if role_key == "ceo" and "ceo_brief" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "V3 fast clean-room plan", "custom_roles": []}\n```', "usage": {"total_tokens": 80}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "Modular clean-room v3", "stack": ["nextjs"]}\n```', "usage": {"total_tokens": 100}}
             if not readonly and role_key in ("backend_architect", "frontend_builder", "team_lead"):
                 (ws / "src").mkdir(exist_ok=True)
@@ -1049,7 +1087,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                     "reply": '```json\n{"work_summary": "Updated src/app.ts & tests", "implemented_obligations": ["route:/"], "files_changed": ["src/app.ts"]}\n```',
                     "usage": {"total_tokens": 200},
                 }
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 if iteration_number == 2:
                     return {
                         "ok": True,
@@ -1225,11 +1263,11 @@ class TestPhase8MissionControl(unittest.TestCase):
         ) -> dict:
             if role_key == "ceo" and "ceo_brief" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "Zero-defect test", "custom_roles": []}\n```', "usage": {"total_tokens": 50}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "Zero-defect spec"}\n```', "usage": {"total_tokens": 50}}
             if not readonly:
                 return {"ok": True, "reply": '```json\n{"work_summary": "Polished defects", "implemented_obligations": []}\n```', "usage": {"total_tokens": 80}}
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 if iteration_number == 1:
                     return {
                         "ok": True,
@@ -1360,7 +1398,7 @@ class TestPhase8MissionControl(unittest.TestCase):
             ws = Path(cwd)
             if role_key == "ceo" and "ceo_brief" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "v3.5 efficiency test", "custom_roles": []}\n```', "usage": {"total_tokens": 60}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "v3.5 spec"}\n```', "usage": {"total_tokens": 60}}
             if not readonly:
                 (ws / "src" / "app").mkdir(parents=True, exist_ok=True)
@@ -1369,7 +1407,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                     # Iter #2 adds favicon asset so 0-token Web Hygiene gate passes!
                     (ws / "src" / "app" / "icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>', encoding="utf-8")
                 return {"ok": True, "reply": '```json\n{"work_summary": "Built Next.js frontend", "implemented_obligations": []}\n```', "usage": {"total_tokens": 120}}
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 # Simulate a messy Critic creating a heavy verification workspace copy -> Auto-Prune must wipe it!
                 junk_dir = ws / ".mission-artifacts" / f"verification-r{iteration_number}" / "workspace"
                 junk_dir.mkdir(parents=True, exist_ok=True)
@@ -1472,7 +1510,7 @@ class TestPhase8MissionControl(unittest.TestCase):
             ws = Path(cwd)
             if role_key == "ceo" and "ceo_brief" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "v3.6 100/100 governance test", "custom_roles": []}\n```', "usage": {"total_tokens": 50}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "Next.js + SQLite modular clean-room architecture"}\n```', "usage": {"total_tokens": 50}}
             if not readonly:
                 (ws / "package.json").write_text(
@@ -1487,7 +1525,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                 (ws / "tests").mkdir(parents=True, exist_ok=True)
                 (ws / "tests" / "core.test.mjs").write_text('import assert from "node:assert/strict"; assert.equal(1 + 1, 2);\n', encoding="utf-8")
                 return {"ok": True, "reply": '```json\n{"work_summary": "Built complete compliant app with tests", "implemented_obligations": []}\n```', "usage": {"total_tokens": 100}}
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 return {
                     "ok": True,
                     "reply": '```json\n{"functional_parity_pct": 99.6, "ux_parity_pct": 99.4, "rea_coverage_pct": 100.0, "e2e_passed": 6, "e2e_total": 6, "blocking_defects": [], "residual_notes": []}\n```',
@@ -2132,11 +2170,11 @@ class TestPhase8MissionControl(unittest.TestCase):
         ) -> dict:
             if role_key == "ceo" and "ceo_brief" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "Parity regression test", "custom_roles": []}\n```', "usage": {"total_tokens": 30}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "Clean arch"}\n```', "usage": {"total_tokens": 30}}
             if not readonly:
                 return {"ok": True, "reply": '```json\n{"work_summary": "Fixed modal", "implemented_obligations": []}\n```', "usage": {"total_tokens": 50}}
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 if iteration_number == 1:
                     return {
                         "ok": True,
@@ -2206,6 +2244,34 @@ class TestPhase8MissionControl(unittest.TestCase):
         self.assertEqual(r2["acceptance_report"]["acceptance"]["gates"]["G5_interaction"]["status"], "passed")
         self.assertEqual(r2["acceptance_report"]["acceptance"]["gates"]["G6_visual"]["status"], "passed")
 
+    def test_20_late_worker_cannot_resume_paused_or_cancelled_mission(self) -> None:
+        engine = MissionEngine(
+            self.db, self.guard, self.gov, sf_root=self.tmp_root,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url,
+                                    "html": "<html><title>Pause</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mid = engine.create_mission(target_url="https://pause.example/", auto_start=False)["mission"]["id"]
+        paused = engine.pause_mission(mid)["mission"]
+        # Simulate delayed builder failure, consensus and fast-gate writes.
+        for patch in (
+            {"status": "running", "current_phase": "build_loop", "last_error": "late failure"},
+            {"status": "consensus_review", "current_phase": "consensus_gate"},
+            {"status": "running", "current_phase": "build_loop", "paused_at": None, "no_progress_streak": 1},
+        ):
+            engine._update_mission(mid, **patch)
+            current = engine.get_mission_detail(mid)["mission"]
+            self.assertEqual(current["status"], "paused")
+            self.assertEqual(current["paused_at"], paused["paused_at"])
+            self.assertEqual(current["current_phase"], patch["current_phase"])
+            self.assertTrue(engine.execute_cycle(mid, force_resource=True)["skipped"])
+        resumed = engine.resume_mission(mid, auto_step=False)["mission"]
+        self.assertEqual(resumed["status"], "running")
+        self.assertIsNone(resumed["paused_at"])
+        engine.cancel_mission(mid)
+        engine._update_mission(mid, status="running", current_phase="build_loop")
+        self.assertEqual(engine.get_mission_detail(mid)["mission"]["status"], "cancelled")
+
     def test_18_resource_busy_never_burns_iterations_and_resume_extends_max_iterations(self) -> None:
         from control_plane.mission_engine import DEFAULT_RESUME_EXTEND_ITERATIONS, MissionEngine  # noqa: E402
         from control_plane.resource_governor import ConcurrencyLimitError  # noqa: E402
@@ -2228,7 +2294,7 @@ class TestPhase8MissionControl(unittest.TestCase):
             calls.append((role_key, adapter_id, model))
             if role_key == "ceo" and "custom_roles" in prompt:
                 return {"ok": True, "reply": '```json\n{"ceo_brief": "Org OK", "custom_roles": []}\n```', "usage": {"total_tokens": 20}}
-            if role_key == "team_lead" and "architecture_summary" in prompt:
+            if role_key == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
                 return {"ok": True, "reply": '```json\n{"architecture_summary": "Spec OK"}\n```', "usage": {"total_tokens": 20}}
             if mode["behavior"] == "builder_busy" and not readonly:
                 raise ConcurrencyLimitError(
@@ -2248,7 +2314,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                 )
             if not readonly:
                 return {"ok": True, "reply": '```json\n{"work_summary": "Improved UI", "implemented_obligations": []}\n```', "usage": {"total_tokens": 30}}
-            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt:
+            if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 return {
                     "ok": True,
                     "reply": json.dumps({
@@ -2314,7 +2380,6 @@ class TestPhase8MissionControl(unittest.TestCase):
 
         # Clear backoff & verify tick_active_missions / execute_cycle pre-dispatch slot guard
         engine._update_mission(mid, next_eligible_at=None)
-        engine._mission_backoff_until.pop(mid, None)
         orig_avail = self.gov.available_slots
         self.gov.available_slots = lambda kind=None, persist=False: (0, {"ram_pressure_level": "warn", "reasons": ["Swap 5100MB >= 4096MB"]})  # type: ignore[method-assign]
         try:
@@ -2334,7 +2399,6 @@ class TestPhase8MissionControl(unittest.TestCase):
 
         # 2. Council hits ConcurrencyLimitError -> preserves consensus_gate checkpoint & records 0 fake revise votes
         engine._update_mission(mid, next_eligible_at=None)
-        engine._mission_backoff_until.pop(mid, None)
         mode["behavior"] = "council_busy"
         res_cb = engine.execute_cycle(mid, force_resource=True)
         self.assertTrue(res_cb.get("deferred"))
@@ -2350,7 +2414,6 @@ class TestPhase8MissionControl(unittest.TestCase):
 
         # Recover consensus_gate cleanly without creating a new iteration
         engine._update_mission(mid, next_eligible_at=None)
-        engine._mission_backoff_until.pop(mid, None)
         mode["behavior"] = "normal"
         res_rec = engine.execute_cycle(mid, force_resource=True)
         self.assertTrue(res_rec.get("ok"))
@@ -2387,6 +2450,617 @@ class TestPhase8MissionControl(unittest.TestCase):
         engine.pause_mission(mid, reason="manual check")
         resumed_explicit = engine.resume_mission(mid, auto_step=False, max_iterations=200)
         self.assertEqual(resumed_explicit["mission"]["max_iterations"], 200)
+
+    def test_22_codex_quota_failover_to_9router_api_and_builder_guard(self) -> None:
+        """Codex CLI workspace credit exhaustion cools whole codex_local gateway, jumps straight to custom_api_9router/cx/gpt-6.3-astra for readonly turns, and NEVER routes write builders to HTTP APIs."""
+        from control_plane.mission_playbooks import choose_diverse_model_for_role  # noqa: E402
+
+        # 1. Model picker for custom_api_9router must prefer cx/gpt-6.3-astra (never modulo-index cx/codex-auto-review)
+        picked = choose_diverse_model_for_role(
+            "custom_api_9router",
+            "ux_parity_critic",
+            "verification",
+            ["cx/codex-auto-review", "cx/gpt-5.6-luna", "cx/gpt-6.2-astra", "cx/gpt-6.3-astra"],
+        )
+        self.assertEqual(picked, "cx/gpt-6.3-astra")
+
+        # 2. Seed agy_local + codex_local + custom_api_9router as verified gateways
+        for aid, ver, binp, ro in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy", True),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex", True),
+            ("custom_api_9router", "http-openai", "http://127.0.0.1:20128/v1", False),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=ro,
+                supports_readonly=ro,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+
+        calls: list[tuple[str, str]] = []
+
+        def _exec_mock(**kwargs):
+            gw = kwargs["adapter_id"]
+            mdl = kwargs["model"]
+            calls.append((gw, mdl))
+            if gw == "codex_local":
+                return {
+                    "ok": False,
+                    "reply": "",
+                    "error": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                }
+            return {
+                "ok": True,
+                "reply": '```json\n{"functional_parity_pct": 96.0, "ux_parity_pct": 95.0, "gaps": []}\n```',
+                "usage": {"total_tokens": 320},
+            }
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=_exec_mock,
+            run_external_tools=False,
+        )
+        engine._adapter_models_override = {
+            "agy_local": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+            "codex_local": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol"],
+            "custom_api_9router": ["cx/codex-auto-review", "cx/gpt-6.3-astra", "cx/gpt-6.2-astra", "cx/gpt-6.1-sol"],
+        }
+
+        # Write-capable Builder chain (readonly=False) MUST exclude HTTP-only custom_api_9router
+        builder_chain, _ = engine._build_gateway_fallback_chain(
+            "agy_local", "", role_key="frontend_builder", department="engineering", readonly=False
+        )
+        self.assertTrue(all(gw != "custom_api_9router" for gw, _ in builder_chain), builder_chain)
+
+        # Read-only Critic chain (readonly=True) prioritizes custom_api_9router/cx/gpt-6.3-astra right after codex_local
+        critic_chain, _ = engine._build_gateway_fallback_chain(
+            "codex_local", "gpt-6.3-astra", role_key="ux_parity_critic", department="verification", readonly=True
+        )
+        non_codex = [(gw, m) for gw, m in critic_chain if gw != "codex_local"]
+        self.assertEqual(non_codex[0], ("custom_api_9router", "cx/gpt-6.3-astra"))
+
+        detail = engine.create_mission(
+            target_url="https://demo.example.com",
+            title="Failover 9Router Test",
+            auto_start=False,
+        )
+        mission = detail["mission"]
+        critic_agent = {
+            "id": "mag_critic_9r",
+            "role_key": "ux_parity_critic",
+            "display_name": "UX Critic",
+            "department": "verification",
+            "model_gateway": "codex_local",
+            "model_name": "gpt-6.3-astra",
+            "system_charter": "Audit parity read-only",
+        }
+        with self.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO mission_agents(id, mission_id, role_key, display_name, department, model_gateway, model_name, system_charter, voting_weight, can_vote, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.5, 1, 'idle', datetime('now'), datetime('now'))",
+                ("mag_critic_9r", mission["id"], "ux_parity_critic", "UX Critic", "verification", "codex_local", "gpt-6.3-astra", "Audit"),
+            )
+
+        # Turn 1: codex_local hits out-of-credits -> skips ALL other codex_local models -> jumps straight to custom_api_9router/cx/gpt-6.3-astra
+        res1 = engine._invoke_agent_role(
+            mission=mission,
+            agent=critic_agent,
+            prompt="Audit round 1",
+            stage="Verify 1",
+            readonly=True,
+            iteration_number=1,
+        )
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(res1["gateway"], "custom_api_9router")
+        self.assertEqual(res1["model"], "cx/gpt-6.3-astra")
+        self.assertEqual(calls, [("codex_local", "gpt-6.3-astra"), ("custom_api_9router", "cx/gpt-6.3-astra")])
+        qstat = engine.gateway_quota_status()
+        self.assertTrue(any(g["adapter_id"] == "codex_local" for g in qstat["cooled_gateways"]), qstat)
+
+        # Turn 2: codex_local is already gateway-cooled -> 0 wasted calls to codex_local, goes straight to custom_api_9router!
+        calls.clear()
+        res2 = engine._invoke_agent_role(
+            mission=mission,
+            agent=critic_agent,
+            prompt="Audit round 2",
+            stage="Verify 2",
+            readonly=True,
+            iteration_number=2,
+        )
+        self.assertTrue(res2["ok"], res2)
+        self.assertEqual(calls, [("custom_api_9router", "cx/gpt-6.3-astra")])
+
+    def test_23_local_tools_critic_excludes_http_api_and_g3_build_guard(self) -> None:
+        """Live Playwright/visual Critic (`requires_local_tools=True`) MUST exclude stateless HTTP APIs
+        (failing over codex_local -> agy_local distinct model family instead of 9Router deadlock),
+        and intermediate <90% rounds must not pollute top_gaps with deferred G3 `status=not_run`."""
+        for aid, ver, binp, ro in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy", True),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex", True),
+            ("custom_api_9router", "http-openai", "http://127.0.0.1:20128/v1", False),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=ro,
+                supports_readonly=ro,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+
+        calls: list[tuple[str, str]] = []
+
+        def _exec_mock(**kwargs):
+            gw = kwargs["adapter_id"]
+            mdl = kwargs["model"]
+            calls.append((gw, mdl))
+            if gw == "codex_local":
+                return {
+                    "ok": False,
+                    "reply": "",
+                    "error": "Your workspace is out of credits.",
+                }
+            return {
+                "ok": True,
+                "reply": '```json\n{"functional_parity_pct": 96.5, "ux_parity_pct": 95.5, "visual_parity_desktop": 96.0, "visual_parity_mobile": 95.2, "e2e_passed": 12, "e2e_total": 12, "blocking_defects": [], "gaps": []}\n```',
+                "usage": {"total_tokens": 250},
+            }
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=_exec_mock,
+            run_external_tools=False,
+        )
+        engine._adapter_models_override = {
+            "agy_local": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+            "codex_local": ["gpt-6.3-astra", "gpt-6.2-astra"],
+            "custom_api_9router": ["cx/gpt-6.3-astra", "cx/gpt-6.2-astra"],
+        }
+
+        # 1. Local-tools Critic chain MUST exclude stateless HTTP API custom_api_9router
+        local_critic_chain, _ = engine._build_gateway_fallback_chain(
+            "codex_local",
+            "gpt-6.3-astra",
+            role_key="ux_parity_critic",
+            department="verification",
+            avoid_model="gemini-4-neon-high",
+            readonly=True,
+            requires_local_tools=True,
+        )
+        self.assertTrue(
+            all(gw != "custom_api_9router" for gw, _ in local_critic_chain),
+            local_critic_chain,
+        )
+        non_codex = [(gw, m) for gw, m in local_critic_chain if gw != "codex_local"]
+        self.assertTrue(non_codex and non_codex[0][0] == "agy_local", local_critic_chain)
+        self.assertNotEqual(non_codex[0][1], "gemini-4-neon-high", local_critic_chain)
+
+        detail = engine.create_mission(
+            target_url="https://demo.example.com",
+            title="Local Tools Critic Failover Test",
+            auto_start=False,
+        )
+        mission = detail["mission"]
+        critic_agent = {
+            "id": "mag_critic_local",
+            "role_key": "ux_parity_critic",
+            "display_name": "UX Critic",
+            "department": "verification",
+            "model_gateway": "codex_local",
+            "model_name": "gpt-6.3-astra",
+            "system_charter": "Run Playwright E2E and screenshot diff",
+        }
+        with self.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO mission_agents(id, mission_id, role_key, display_name, department, model_gateway, model_name, system_charter, voting_weight, can_vote, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.5, 1, 'idle', datetime('now'), datetime('now'))",
+                ("mag_critic_local", mission["id"], "ux_parity_critic", "UX Critic", "verification", "codex_local", "gpt-6.3-astra", "Audit"),
+            )
+
+        # 2. When codex_local hits out-of-credits during requires_local_tools=True,
+        # it MUST jump to agy_local (distinct from Builder's avoid_model), NEVER custom_api_9router!
+        res = engine._invoke_agent_role(
+            mission=mission,
+            agent=critic_agent,
+            prompt="Run Playwright visual diff",
+            stage="Verify live",
+            readonly=True,
+            requires_local_tools=True,
+            iteration_number=1,
+            avoid_model="gemini-4-neon-high",
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["gateway"], "agy_local")
+        self.assertNotEqual(res["model"], "gemini-4-neon-high")
+        self.assertTrue(all(gw != "custom_api_9router" for gw, _ in calls), calls)
+
+        # 3. Intermediate round (<90%) where prod build is intentionally deferred (`not_run`):
+        # G3_build stays `failed` in acceptance_report, but `gaps` must NOT be polluted by `status=not_run`!
+        ws = Path(mission["workspace_path"])
+        (ws / "package.json").write_text('{"name":"demo","scripts":{"build":"echo ok"}}', encoding="utf-8")
+        (ws / "node_modules").mkdir(exist_ok=True)
+        (ws / "src" / "app").mkdir(parents=True, exist_ok=True)
+        (ws / "src" / "app" / "page.tsx").write_text("export default function Page(){return <main>ok</main>}\n", encoding="utf-8")
+        (ws / "src" / "app" / "icon.svg").write_text("<svg/>", encoding="utf-8")
+
+        def _mid_round_gw(**kwargs):
+            role = kwargs.get("role_key") or ""
+            ro = kwargs.get("readonly", False)
+            prompt = kwargs.get("prompt") or ""
+            if role == "ceo" and "custom_roles" in prompt:
+                return {"ok": True, "reply": '```json\n{"ceo_brief": "OK", "custom_roles": []}\n```', "usage": {"total_tokens": 10}}
+            if role == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
+                return {"ok": True, "reply": '```json\n{"architecture_summary": "OK"}\n```', "usage": {"total_tokens": 10}}
+            if not ro:
+                return {"ok": True, "reply": '```json\n{"work_summary": "Built dashboard", "implemented_obligations": []}\n```', "usage": {"total_tokens": 10}}
+            if "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
+                return {
+                    "ok": True,
+                    "reply": json.dumps({
+                        "functional_parity_pct": 85.0,
+                        "ux_parity_pct": 82.0,
+                        "rea_coverage_pct": 80.0,
+                        "visual_parity_desktop": 86.0,
+                        "visual_parity_mobile": 84.0,
+                        "e2e_passed": 5,
+                        "e2e_total": 5,
+                        "blocking_defects": [],
+                        "gaps": ["Refine spacing on hero section"],
+                    }),
+                    "usage": {"total_tokens": 10},
+                }
+            return {"ok": True, "reply": '```json\n{"vote": "approve", "confidence_pct": 90, "rationale": "Good progress"}\n```', "usage": {"total_tokens": 10}}
+
+        eng2 = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=_mid_round_gw,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>Demo</title><body>hi</body></html>", "error": ""},
+            run_external_tools=False,
+        )
+        m2 = eng2.create_mission(target_url="https://mid-round.example/", title="G3 Guard Test", auto_start=False)
+        mid2 = m2["mission"]["id"]
+        ws2 = Path(m2["mission"]["workspace_path"])
+        (ws2 / "package.json").write_text('{"name":"demo","scripts":{"build":"echo ok"}}', encoding="utf-8")
+        (ws2 / "node_modules").mkdir(exist_ok=True)
+        (ws2 / "src" / "app").mkdir(parents=True, exist_ok=True)
+        (ws2 / "src" / "app" / "page.tsx").write_text("export default function Page(){return <main>ok</main>}\n", encoding="utf-8")
+        (ws2 / "src" / "app" / "icon.svg").write_text("<svg/>", encoding="utf-8")
+        eng2.execute_cycle(mid2, force_resource=True)  # P2 discovery
+        eng2.execute_cycle(mid2, force_resource=True)  # P3 org
+        eng2.execute_cycle(mid2, force_resource=True)  # P4 spec
+        eng2.execute_cycle(mid2, force_resource=True)  # P5 build_loop iter #1
+        det2 = eng2.get_mission_detail(mid2)
+        assert det2 is not None
+        summary2 = det2["mission"]["summary"]
+        top_gaps2 = summary2.get("top_gaps") or []
+        self.assertFalse(
+            any("[G3 Build]" in g and "status=not_run" in g for g in top_gaps2),
+            f"Deferred G3 not_run polluted top_gaps: {top_gaps2}",
+        )
+        acc2 = (summary2.get("acceptance_report") or {}).get("acceptance") or {}
+        self.assertEqual((acc2.get("gates") or {}).get("G3_build", {}).get("status"), "failed")
+        self.assertFalse(acc2.get("completed_100"))
+
+
+class TestZombieLiveTurnAndEpermRecovery(unittest.TestCase):
+    """Regression suite for 3h+ zombie Active Runs entries caused by WD_BLACK EPERM & live-turn leaks."""
+
+    def setUp(self) -> None:
+        sandbox_root = SF_ROOT / "sandbox"
+        sandbox_root.mkdir(parents=True, exist_ok=True)
+        self._tmp = tempfile.TemporaryDirectory(prefix="sf_zombie_turn_", dir=str(sandbox_root))
+        self.tmp_root = Path(self._tmp.name)
+        (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)
+        (self.tmp_root / "shared" / "templates" / "web-app").mkdir(parents=True, exist_ok=True)
+        self.guard = _make_test_guard(self.tmp_root / "state")
+        self.db = ControlPlaneDB(self.guard)
+        self.db.initialize()
+        _seed_verified_gateways(self.db, ["codex_local", "agy_local"])
+        self.gov = ResourceGovernor(
+            self.db,
+            self.guard,
+            host_probe=lambda: {
+                "ram_available_mb": 12288,
+                "swap_used_mb": 0,
+                "cpu_load_1m": 1.0,
+                "wd_black_free_gb": 1200.0,
+                "internal_ssd_free_gb": 80.0,
+                "heavy_workloads": [],
+            },
+        )
+
+    def tearDown(self) -> None:
+        try:
+            self.db.close_all_connections()
+        finally:
+            self._tmp.cleanup()
+
+    def _create_bootstrapped_mission(self, engine: MissionEngine) -> tuple[dict, list[dict]]:
+        created = engine.create_mission(
+            target_url="https://zombie-guard.example/",
+            title="Zombie Guard Demo",
+            auto_start=False,
+        )
+        mid = created["mission"]["id"]
+        engine.execute_cycle(mid, force_resource=True)  # discovery
+        engine.execute_cycle(mid, force_resource=True)  # org_bootstrap
+        det = engine.get_mission_detail(mid)
+        assert det is not None
+        return det["mission"], det["agents"]
+
+    def test_01_set_agent_status_eperm_does_not_leak_live_turn_or_poison_cooldowns(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def _gw(**kwargs):
+            role = kwargs.get("role_key") or ""
+            prompt = kwargs.get("prompt") or ""
+            if role == "ceo" and "custom_roles" in prompt:
+                return {"ok": True, "reply": '```json\n{"ceo_brief": "OK", "custom_roles": []}\n```', "usage": {"total_tokens": 10}}
+            calls.append((str(kwargs.get("adapter_id") or ""), str(kwargs.get("model") or "")))
+            return {"ok": True, "reply": "{}", "usage": {"total_tokens": 1}}
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=_gw,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>Demo</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mission, agents = self._create_bootstrapped_mission(engine)
+        critic = next(a for a in agents if a["role_key"] == "ux_parity_critic")
+
+        # Reproduce exact macOS EPERM failure inside `_set_agent_status` right after `_register_live_turn`
+        with mock.patch.object(
+            engine,
+            "_set_agent_status",
+            side_effect=PermissionError(1, "Operation not permitted", "/Volumes/WD_BLACK/System/SoftwareFactory/factory.db"),
+        ):
+            res = engine._invoke_agent_role(
+                mission=mission,
+                agent=critic,
+                prompt="Kiểm chứng ĐỘC LẬP Vòng #170",
+                stage="Vòng #170 · Critic đang đối chiếu 99%",
+                readonly=True,
+                requires_local_tools=True,
+                iteration_number=170,
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("resource_busy"), res)
+        self.assertTrue(res.get("host_storage_error"), res)
+        self.assertEqual(calls, [], "Host EPERM must abort immediately without burning failover calls")
+        self.assertEqual(engine.list_live_runs(), [], "Live turn leaked after _set_agent_status raised EPERM!")
+        self.assertEqual(engine.active_live_turn_count(), 0)
+        self.assertEqual(engine.active_in_flight_count(), 0)
+        qstatus = engine.gateway_quota_status()
+        self.assertEqual(qstatus["cooled_models"], [], f"Host EPERM poisoned model cooldowns: {qstatus}")
+        self.assertEqual(qstatus["cooled_gateways"], [], f"Host EPERM poisoned gateway cooldowns: {qstatus}")
+
+    def test_02_dead_thread_zombie_turns_auto_reaped_and_stale_cancel_keeps_mission_running(self) -> None:
+        import threading
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=lambda **kw: {"ok": True, "reply": '```json\n{"ceo_brief":"OK","custom_roles":[]}\n```', "usage": {"total_tokens": 5}},
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>Demo</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mission, _ = self._create_bootstrapped_mission(engine)
+        mid = mission["id"]
+
+        # Simulate a leaked live turn whose owning thread has already terminated
+        leaked_ids: list[str] = []
+
+        def _spawn_and_leak() -> None:
+            tid = engine._register_live_turn(
+                mission=mission,
+                agent_role="ux_parity_critic",
+                agent_display_name="Visual & 99% UX Parity Critic",
+                adapter_id="agy_local",
+                model="gemini-4-neon-high",
+                stage="Vòng #170 · stale zombie turn",
+                prompt_preview="Kiểm chứng ĐỘC LẬP Vòng #170",
+                iteration_number=170,
+            )
+            leaked_ids.append(tid)
+
+        t1 = threading.Thread(target=_spawn_and_leak)
+        t1.start()
+        t1.join()
+        self.assertEqual(len(leaked_ids), 1)
+
+        # Clicking Stop ("Dừng") on a dead-thread zombie clears it WITHOUT pausing the active mission
+        cancel_res = engine.cancel_live_run(leaked_ids[0])
+        self.assertIsNotNone(cancel_res)
+        assert cancel_res is not None
+        self.assertEqual(cancel_res["status"], "cleared_stale")
+        det_after_cancel = engine.get_mission_detail(mid)
+        assert det_after_cancel is not None
+        self.assertEqual(det_after_cancel["mission"]["status"], "running")
+
+        # Second leaked dead-thread turn is automatically reaped by list_live_runs() and active_in_flight_count()
+        t2 = threading.Thread(target=_spawn_and_leak)
+        t2.start()
+        t2.join()
+        self.assertEqual(len(engine._live_turns), 1)
+        self.assertEqual(engine.list_live_runs(), [])
+        self.assertEqual(engine.active_live_turn_count(), 0)
+        self.assertEqual(engine.active_in_flight_count(), 0)
+        self.assertEqual(len(engine._live_turns), 0)
+
+    def test_03_append_run_eperm_does_not_crash_execute_prompt(self) -> None:
+        import cli_adapters
+
+        sample = {
+            "id": "run-eperm-test",
+            "timestamp": "2026-12-13 20:28:24",
+            "adapter_id": "agy_local",
+            "ok": True,
+            "reply": "ok",
+        }
+        with mock.patch.object(
+            cli_adapters,
+            "_atomic_write_secret_text",
+            side_effect=PermissionError(1, "Operation not permitted", "ai-cli-runs.json"),
+        ):
+            # Must not raise PermissionError and discard a completed CLI result
+            cli_adapters._append_run(sample)
+
+    def test_04_stale_verifying_iteration_auto_closed_and_prev_gaps_preserved(self) -> None:
+        captured_build_prompts: list[str] = []
+
+        def _gw(**kwargs):
+            role = kwargs.get("role_key") or ""
+            ro = kwargs.get("readonly", False)
+            prompt = kwargs.get("prompt") or ""
+            if role == "ceo" and "custom_roles" in prompt:
+                return {"ok": True, "reply": '```json\n{"ceo_brief": "OK", "custom_roles": []}\n```', "usage": {"total_tokens": 10}}
+            if role == "team_lead" and "architecture_summary" in prompt and "biểu quyết" not in prompt:
+                return {"ok": True, "reply": '```json\n{"architecture_summary": "OK"}\n```', "usage": {"total_tokens": 10}}
+            if not ro:
+                captured_build_prompts.append(prompt)
+                return {"ok": True, "reply": '```json\n{"work_summary": "Fixed real gap", "implemented_obligations": []}\n```', "usage": {"total_tokens": 10}}
+            if "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
+                return {
+                    "ok": True,
+                    "reply": json.dumps({
+                        "functional_parity_pct": 92.0,
+                        "ux_parity_pct": 91.0,
+                        "rea_coverage_pct": 95.0,
+                        "visual_parity_desktop": 92.0,
+                        "visual_parity_mobile": 91.0,
+                        "e2e_passed": 10,
+                        "e2e_total": 10,
+                        "blocking_defects": [],
+                        "gaps": ["Keep polishing header shadow"],
+                    }),
+                    "usage": {"total_tokens": 10},
+                }
+            return {"ok": True, "reply": '```json\n{"vote": "approve", "confidence_pct": 95, "rationale": "LGTM"}\n```', "usage": {"total_tokens": 10}}
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=_gw,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>Demo</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mission, _ = self._create_bootstrapped_mission(engine)
+        mid = mission["id"]
+        engine.execute_cycle(mid, force_resource=True)  # architecture_spec -> build_loop
+
+        # Seed iteration #1 (approved with real gap) + orphaned crashed iteration #2 (verifying, empty gaps)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_iterations(
+                    id, mission_id, iteration_number, phase, objective, status,
+                    work_summary, gaps_json, started_at, completed_at
+                ) VALUES (?, ?, 1, 'build_loop', 'Iter 1', 'approved', 'Done', ?, '2026-12-13T10:00:00Z', '2026-12-13T10:10:00Z')
+                """,
+                ("mit_prev_ok", mid, json.dumps(["CRITICAL_REAL_GAP_FROM_ITER_1"])),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_iterations(
+                    id, mission_id, iteration_number, phase, objective, status,
+                    work_summary, gaps_json, started_at, completed_at
+                ) VALUES (?, ?, 2, 'build_loop', 'Iter 2', 'verifying', 'Crashed mid critic', '[]', '2026-12-13T11:00:00Z', NULL)
+                """,
+                ("mit_crashed_verifying", mid),
+            )
+            conn.execute("UPDATE missions SET iteration_count = 2 WHERE id = ?", (mid,))
+
+        # Run iteration #3
+        res = engine.execute_cycle(mid, force_resource=True)
+        self.assertTrue(res.get("ok"), res)
+
+        # Orphaned iteration #2 must now be finalized as 'failed' with completed_at populated
+        with self.db.connection() as conn:
+            row2 = conn.execute(
+                "SELECT status, completed_at, work_summary FROM mission_iterations WHERE id = ?",
+                ("mit_crashed_verifying",),
+            ).fetchone()
+        self.assertIsNotNone(row2)
+        self.assertEqual(row2["status"], "failed")
+        self.assertIsNotNone(row2["completed_at"])
+        self.assertIn("Interrupted before completion", row2["work_summary"])
+
+        # Iteration #3's Builder prompt must have preserved CRITICAL_REAL_GAP_FROM_ITER_1
+        self.assertTrue(captured_build_prompts)
+        self.assertIn("CRITICAL_REAL_GAP_FROM_ITER_1", captured_build_prompts[-1])
+
+    def test_05_deploy_parties_count_reaps_dead_mission_turns(self) -> None:
+        import threading
+        from control_plane.autonomous_director import FactoryMetaDirector
+        from control_plane.worktree_manager import WorktreeManager
+
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            gateway_executor=lambda **kw: {"ok": True, "reply": '```json\n{"ceo_brief":"OK","custom_roles":[]}\n```', "usage": {"total_tokens": 5}},
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>Demo</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mission, _ = self._create_bootstrapped_mission(engine)
+
+        def _leak() -> None:
+            engine._register_live_turn(
+                mission=mission,
+                agent_role="ux_parity_critic",
+                agent_display_name="Critic",
+                adapter_id="agy_local",
+                model="gemini-4-hydrogen-high",
+                stage="stale",
+                prompt_preview="stale",
+                iteration_number=173,
+            )
+
+        t = threading.Thread(target=_leak)
+        t.start()
+        t.join()
+
+        director = FactoryMetaDirector(
+            self.db,
+            self.guard,
+            self.gov,
+            WorktreeManager(self.guard),
+            mission_engine=engine,
+            sf_root=self.tmp_root,
+        )
+        director._deploy_fn = lambda: {"ok": True}
+        parties = director._collect_active_deploy_parties()
+        self.assertEqual(parties["mission_engine"], 0, parties)
 
 
 if __name__ == "__main__":

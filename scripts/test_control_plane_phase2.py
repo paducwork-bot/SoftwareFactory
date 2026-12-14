@@ -212,6 +212,7 @@ class TestPhase2IsolationGovernance(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.rm.shutdown()
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_path_policy_catches_all_mutation_classes(self) -> None:

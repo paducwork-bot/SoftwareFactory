@@ -288,6 +288,24 @@ class RetentionManager:
                     skip_project_ids=skip_project_ids,
                     min_age_seconds=eff_min_wt_age,
                 )
+                # Layer 4b: Sweep stale WD_BLACK worktree checkpoints no longer referenced by active opportunities
+                try:
+                    active_ckpts: set[str] = set()
+                    with self.db.connection() as conn:
+                        for cr in conn.execute(
+                            """
+                            SELECT checkpoint_path
+                              FROM kaizen_opportunities
+                             WHERE status IN ('open', 'running', 'cooldown')
+                               AND checkpoint_path IS NOT NULL
+                               AND checkpoint_path != ''
+                            """
+                        ).fetchall():
+                            if cr["checkpoint_path"]:
+                                active_ckpts.add(str(cr["checkpoint_path"]))
+                    self.wt.sweep_old_checkpoints(active_checkpoint_paths=active_ckpts)
+                except Exception:
+                    pass
 
         # Collect immutable audit preservation counts for verification reporting
         with self.db.connection() as conn:

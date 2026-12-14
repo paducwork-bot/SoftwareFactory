@@ -12,6 +12,7 @@ Orchestrates multi-day autonomous engineering missions stored in SQLite WAL on W
 
 from __future__ import annotations
 
+import errno
 import inspect
 import json
 import os
@@ -20,6 +21,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -27,17 +29,23 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 _MODULE_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SF_ROOT_DEFAULT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
 if str(_MODULE_REPO_ROOT / "dashboard") not in sys.path:
     sys.path.insert(0, str(_MODULE_REPO_ROOT / "dashboard"))
 
-from .contracts import DiskHeadroomMode, new_id, utc_now_iso
+from .contracts import DiskHeadroomMode, DiskSpaceError, VolumeIdentityError, new_id, utc_now_iso
 from .db import ControlPlaneDB, ExecutionLeaseHeartbeat, _add_seconds_iso
+from .gateway_cooldowns import (
+    CooldownKey, GatewayCooldown, clear_observed, is_quota_error,
+    iso_seconds_remaining as _iso_seconds_remaining, read_cooldowns, write_cooldown,
+)
+from . import mission_pacing
 from .mission_blackbox_auth import (
     build_mission_auth_instructions,
     check_cdp_target_open,
@@ -122,23 +130,6 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
         return default
 
 
-_QUOTA_ERROR_TOKENS = (
-    "quota",
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "insufficient_quota",
-    "resource_exhausted",
-    "usage limit",
-    "limit reached",
-    "exhausted",
-    "credit",
-    "billing",
-    "overloaded",
-    "capacity",
-    "service unavailable",
-)
-_QUOTA_STATUS_RE = re.compile(r"(?:http|status|error|code|failed)[^\n]{0,20}\b(?:429|503|529)\b|\b429\s+too\s+many", re.I)
 _AUTH_ERROR_TOKENS = (
     "unauthorized",
     "invalid_api_key",
@@ -174,7 +165,16 @@ _MODEL_UNSUPPORTED_TOKENS = (
     "unsupported model",
     "not supported when using codex",
 )
+_BINARY_UNAVAILABLE_TOKENS = (
+    "cli binary không tìm thấy",
+    "binary not found",
+    "failed to spawn cli process",
+)
 _MCP_AUTH_NOISE_RE = re.compile(r"(?:codex_mcp_startup|rmcp::transport::worker)", re.I)
+
+_CODEX_API_ASTRA_MODEL = (
+    CODEX_DEFAULT_MODEL if CODEX_DEFAULT_MODEL.lower().startswith("cx/") else f"cx/{CODEX_DEFAULT_MODEL}"
+)
 
 _DEFAULT_FAMILY_FALLBACKS: dict[str, list[str]] = {
     "agy_local": [
@@ -187,13 +187,49 @@ _DEFAULT_FAMILY_FALLBACKS: dict[str, list[str]] = {
     ],
     "codex_local": [
         CODEX_DEFAULT_MODEL,
-        "gpt-6.2-astra",
-        "gpt-6.2-sol",
-        "gpt-6-astra",
-        "gpt-6.1-sol",
-        "gpt-6-sol",
+    ],
+    "custom_api_9router": [
+        _CODEX_API_ASTRA_MODEL,
     ],
 }
+_GATEWAY_WIDE_CREDIT_TOKENS = (
+    "out of credits",
+    "workspace is out of credits",
+    "insufficient_quota",
+    "billing",
+    "credit balance",
+    "credits exhausted",
+)
+
+
+def _is_http_api_gateway(adapter_id: str) -> bool:
+    """Return True if `adapter_id` is a stateless HTTP API provider (no local disk/shell tools)."""
+    aid = str(adapter_id or "").strip().lower()
+    if not aid:
+        return False
+    if aid.startswith("custom_api_") or aid.endswith("_api"):
+        return True
+    try:
+        import cli_adapters  # noqa: E402
+
+        spec = cli_adapters.get_adapter_spec(adapter_id)
+        if isinstance(spec, dict):
+            return str(spec.get("kind") or "").strip().lower() == "api"
+    except Exception:
+        pass
+    return False
+
+
+def _is_codex_proxy_api_gateway(adapter_id: str) -> bool:
+    aid = str(adapter_id or "").strip().lower()
+    if aid == "custom_api_9router" or ("9router" in aid and _is_http_api_gateway(aid)):
+        return True
+    try:
+        import cli_adapters  # noqa: E402
+
+        return bool(cli_adapters.is_codex_proxy_api_adapter(adapter_id))
+    except Exception:
+        return False
 
 
 def _strip_mcp_auth_noise(text: str) -> str:
@@ -204,13 +240,52 @@ def _strip_mcp_auth_noise(text: str) -> str:
     )
 
 
+_HOST_STORAGE_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EROFS", None),
+        getattr(errno, "EIO", None),
+        getattr(errno, "ENOSPC", None),
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+    )
+    if e is not None
+)
+_HOST_STORAGE_ERROR_TOKENS = (
+    "operation not permitted",
+    "volumeidentityerror",
+    "diskspaceerror",
+    "database is locked",
+    "disk i/o error",
+    "readonly database",
+    "too many open files",
+    "unable to open database file",
+    "no space left on device",
+)
+
+
+def _is_host_storage_error(exc: BaseException | None = None, error_text: str = "") -> bool:
+    """Return True when an exception/message indicates a host storage/DB/permission outage (not a model fault)."""
+    if exc is not None:
+        if isinstance(exc, (PermissionError, VolumeIdentityError, DiskSpaceError, sqlite3.Error)):
+            return True
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) in _HOST_STORAGE_ERRNOS:
+            return True
+    low = str(error_text or (str(exc) if exc is not None else "")).lower()
+    return any(tok in low for tok in _HOST_STORAGE_ERROR_TOKENS)
+
+
 def _classify_gateway_failure(error_text: str, stderr_text: str = "") -> str:
     """Classify a CLI/HTTP gateway failure to pick the right cooldown & fallback policy."""
     err_low = (error_text or "").lower()
     combined = f"{error_text or ''}\n{stderr_text or ''}".lower()
     if any(t in combined for t in _RESOURCE_BUSY_TOKENS):
         return "resource_busy"
-    if any(t in combined for t in _QUOTA_ERROR_TOKENS) or _QUOTA_STATUS_RE.search(combined):
+    if any(t in combined for t in _BINARY_UNAVAILABLE_TOKENS):
+        return "binary_unavailable"
+    if is_quota_error(combined):
         return "quota_exhausted"
     # Unsupported/deprecated model ID (e.g. cx/* proxy profile on ChatGPT Codex) is model-specific, never gateway-wide auth failure
     if any(t in combined for t in _MODEL_UNSUPPORTED_TOKENS):
@@ -290,6 +365,17 @@ def _select_fallback_models_for_adapter(
             _add(cand)
         for cand in legacy:
             _add(cand)
+    elif (_is_codex_proxy_api_gateway(adapter_id) or adapter_id.startswith("custom_api_")) and pool:
+        for target in ("cx/gpt-6.3-astra", "gpt-6.3-astra", "cx/gpt-6.2-astra", "cx/gpt-6.2-sol", "cx/gpt-6.1-sol", "cx/gpt-6-luna"):
+            if target in pool:
+                _add(target)
+        for cand in pool:
+            low = cand.lower()
+            if "auto-review" in low or low.endswith("-review"):
+                continue
+            _add(cand)
+            if len(ordered) >= 6:
+                break
     else:
         for cand in pool[:6]:
             _add(cand)
@@ -447,43 +533,100 @@ def _classify_release_defects(
     return blocking, residual
 
 
-def _prioritize_gaps(gaps: list[str], *, limit: int = 4) -> list[str]:
+def _prioritize_gaps(gaps: list[str], *, limit: int = 4, recurring_mobile: bool = False) -> list[str]:
     """Deduplicate and rank gaps so Anti-Stub, Fast-Gate, Clean-Room, and P0/Regression bugs come first."""
-    high_tokens = (
-        "[anti-stub",
-        "fast gate",
-        "release gate",
-        "critical",
-        "clean-room",
-        "p0",
-        "regression",
-        "lỗi nghiêm trọng",
-        "vỡ",
-        "broken",
-        "tsc",
-        "npm test",
-    )
-    med_tokens = ("p1", "modal", "popover", "menu", "persist", "reload", "esc", "alert", "telegram", "email")
+    high_tokens = ("[anti-stub", "fast gate", "critical", "clean-room violation", "p0",
+                   "lỗi nghiêm trọng", "vỡ", "broken", "tsc", "npm test")
+    med_tokens = ("modal", "popover", "menu", "persist", "reload", "esc", "alert", "telegram", "email")
     scored: list[tuple[int, int, str]] = []
     seen: set[str] = set()
     for idx, raw in enumerate(gaps or []):
         txt = str(raw or "").strip()
         if not txt:
             continue
-        norm = re.sub(r"\s+", " ", txt.lower())[:120]
+        norm = re.sub(r"\s+", " ", txt.lower())
         if norm in seen:
             continue
         seen.add(norm)
         low = txt.lower()
         if any(tok in low for tok in high_tokens):
             pri = 0
-        elif any(tok in low for tok in med_tokens):
+        elif re.search(r"\bp1\b", low):
             pri = 1
-        else:
+        elif re.search(r"\bp2\b", low) or any(tok in low for tok in med_tokens):
             pri = 2
+        else:
+            pri = 3
         scored.append((pri, idx, txt))
     scored.sort(key=lambda x: (x[0], x[1]))
-    return [item[2] for item in scored[: max(1, int(limit))]]
+    selected = scored[: max(1, int(limit))]
+    # Keep a concrete mobile defect visible alongside unrelated API fixes.
+    # Never displace a critical item, or a higher-priority item for a generic summary.
+    if recurring_mobile and len(selected) >= 4 and selected[-1][0] > 0:
+        def mobile(entry: tuple[int, int, str]) -> bool:
+            return bool(re.search(r"\b(?:mobile|390px|320px|responsive)\b", entry[2], re.I))
+        if not any(map(mobile, selected)):
+            options = [item for item in scored[len(selected):] if item[0] <= 2 and mobile(item)]
+            if options:
+                selected[-1] = min(options, key=lambda item: (item[0], "pixel" not in item[2].lower(), item[1]))
+    return [item[2] for item in selected]
+
+
+def _iteration_focus(
+    obligations: list[dict[str, Any]], gaps: list[str], builder_role: str, *, recurring_mobile: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Prioritize the builder's domain, then low parity, open gaps and stable key order."""
+    categories = (
+        {"ux_visual", "route", "user_flow"} if builder_role == "frontend_builder"
+        else {"api_contract", "multi_user", "commercial", "clean_room"}
+    )
+
+    def priority(ob: dict[str, Any]) -> tuple[bool, float, bool, str]:
+        return (
+            str(ob.get("category") or "") not in categories,
+            float(ob.get("parity_score_pct") or 0.0),
+            ob.get("status") not in ("gap", "discovered"),
+            str(ob.get("obligation_key") or ""),
+        )
+
+    ranked = _prioritize_gaps(mission_pacing.repair_targets(gaps), limit=4, recurring_mobile=recurring_mobile)
+    return sorted(obligations, key=priority)[:3], ranked
+
+
+_GATE_PREFIX_RE = re.compile(r"^\[G\d+\s+[^\]]+\]\s*")
+
+
+def _merge_gate_reasons(items: list[str], reasons: list[str]) -> list[str]:
+    """Label matching gaps and prepend new reasons in gate order without mutating the input."""
+    items = list(items)
+    to_prepend: list[str] = []
+    for reason_msg in reasons:
+        if reason_msg in items:
+            continue
+        plain = _GATE_PREFIX_RE.sub("", reason_msg).strip()
+        if plain:
+            matched_idx = next((i for i, existing in enumerate(items) if existing == plain), None)
+            if matched_idx is not None:
+                items[matched_idx] = reason_msg
+                continue
+            if any(_GATE_PREFIX_RE.sub("", existing).strip() == plain for existing in items):
+                continue
+        if reason_msg not in to_prepend:
+            to_prepend.append(reason_msg)
+    if to_prepend:
+        items[:0] = to_prepend
+    return items
+
+
+def _apply_acceptance_gates(
+    gaps: list[str], defects: list[str], reasons: list[str], *, at_target: bool, build_status: str | None,
+) -> tuple[list[str], list[str]]:
+    if at_target:
+        return _merge_gate_reasons(gaps, reasons), _merge_gate_reasons(defects, reasons)
+    # A deferred build stays in the acceptance report, but is not an actionable gap yet.
+    if str(build_status or "not_run").strip().lower() == "not_run":
+        reasons = [r for r in reasons if not (r.startswith("[G3 Build]") and "status=not_run" in r)]
+    return _merge_gate_reasons(gaps, reasons), defects
 
 
 def _update_regression_checklist(workspace_path: Path, new_gaps: list[str], *, max_items: int = 10) -> list[str]:
@@ -561,6 +704,7 @@ def _collect_workspace_evidence(
     *,
     run_prod_build: bool = False,
     run_unit_tests: bool = False,
+    run_typecheck: bool = True,
 ) -> dict[str, Any]:
     """Collect fast, bounded ground-truth file, git-diff, typecheck, unit-test & build evidence."""
     skip_dirs = {
@@ -622,7 +766,7 @@ def _collect_workspace_evidence(
     unit_test_tail = ""
     build_status = "not_run"
     build_tail = ""
-    if has_pkg and has_node_modules and (workspace_path / "tsconfig.json").is_file():
+    if run_typecheck and has_pkg and has_node_modules and (workspace_path / "tsconfig.json").is_file():
         try:
             env = dict(os.environ)
             env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
@@ -1372,24 +1516,73 @@ def _compute_deadline_iso(horizon_hours: int) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _normalize_vote_model_key(model_name: str) -> str:
+    raw = str(model_name or "").strip().lower()
+    if not raw or raw in ("0-token deterministic", "deterministic_local", "local"):
+        return ""
+    prefixes = (
+        "9router/", "cx/", "openai/", "anthropic/", "google/", "openrouter/",
+        "deepseek/", "xai/", "groq/", "litellm/", "vertex/", "bedrock/", "azure/",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for p in prefixes:
+            if raw.startswith(p):
+                raw = raw[len(p):].strip()
+                changed = True
+                break
+    if ":" in raw:
+        raw = raw.split(":", 1)[0].strip()
+    return raw
+
+
 def evaluate_consensus_votes(
     votes: list[dict[str, Any]],
     *,
     threshold_pct: float = 80.0,
 ) -> dict[str, Any]:
-    """Compute weighted quorum approval. Strictly `score_pct > threshold_pct` auto-approves."""
+    """Compute weighted quorum approval. Strictly `score_pct > threshold_pct` auto-approves.
+
+    Defense-in-depth: each distinct external model only casts ONE weighted vote per round,
+    and explicit critical/external `reject` vetoes are surfaced for caller enforcement.
+    """
     approve_w = 0.0
     revise_w = 0.0
     reject_w = 0.0
     abstain_count = 0
+    deduped_duplicate_models = 0
     total_w = 0.0
+    seen_external_models: set[str] = set()
+    critical_veto = False
 
     for v in votes:
+        if v.get("deduped_duplicate_model"):
+            abstain_count += 1
+            deduped_duplicate_models += 1
+            continue
+        if v.get("external_cli_reviewed"):
+            m_key = str(v.get("canonical_model") or "").strip().lower() or _normalize_vote_model_key(
+                str(v.get("model_name") or "")
+            )
+            if m_key:
+                if m_key in seen_external_models:
+                    abstain_count += 1
+                    deduped_duplicate_models += 1
+                    continue
+                seen_external_models.add(m_key)
         choice = str(v.get("vote") or "revise").lower()
         w = max(0.1, float(v.get("weight") or 1.0))
         if choice == "abstain":
             abstain_count += 1
             continue
+        if (
+            v.get("critical_veto")
+            or v.get("has_p0_p1_blocker")
+            or v.get("contradictory_approval_blocked")
+            or (v.get("external_cli_reviewed") and choice == "reject")
+        ):
+            critical_veto = True
         total_w += w
         if choice == "approve":
             approve_w += w
@@ -1399,18 +1592,24 @@ def evaluate_consensus_votes(
             revise_w += w
 
     score_pct = round((approve_w / total_w) * 100.0, 2) if total_w > 0 else 0.0
-    passed = score_pct > float(threshold_pct)
+    passed = (score_pct > float(threshold_pct)) and not critical_veto
     return {
         "score_pct": score_pct,
         "threshold_pct": float(threshold_pct),
         "passed": passed,
+        "critical_veto": critical_veto,
         "approve_weight": round(approve_w, 2),
         "revise_weight": round(revise_w, 2),
         "reject_weight": round(reject_w, 2),
         "total_weight": round(total_w, 2),
         "abstain_count": abstain_count,
+        "deduped_duplicate_models": deduped_duplicate_models,
         "votes_count": len(votes),
     }
+
+
+# Each attempt observes the persisted revision and any local-only penalty.
+_AttemptCooldowns = dict[CooldownKey, tuple[GatewayCooldown | None, tuple]]
 
 
 class MissionEngine:
@@ -1429,6 +1628,7 @@ class MissionEngine:
         blackbox_login_runner: Callable[..., dict[str, Any]] | None = None,
         run_external_tools: bool = True,
         deploy_coordinator: Any = None,
+        defer_cooldown_load: bool = False,
     ) -> None:
         self.db = db
         self.guard = storage_guard
@@ -1448,21 +1648,172 @@ class MissionEngine:
         self._sched_stop = threading.Event()
         self._sched_thread: threading.Thread | None = None
         # Per-(adapter_id, model_id) and per-adapter quota/timeout circuit breakers
+        self._cooldown_lock = threading.RLock()
+        self._persisted: dict[CooldownKey, GatewayCooldown] = {}
         self._gw_fail_streak: dict[str, int] = {}
         self._gw_trip_count: dict[str, int] = {}
         self._gw_cooldown_until: dict[str, float] = {}
         self._model_cooldown_until: dict[tuple[str, str], tuple[float, str]] = {}
         self._wall_cap_streak: dict[tuple[str, str], int] = {}
-        self._mission_backoff_until: dict[str, float] = {}
         self._adapter_models_override: dict[str, list[str]] | None = None
+        if not defer_cooldown_load:
+            self.load_persisted_cooldowns()
+
+    def load_persisted_cooldowns(self) -> None:
+        """Hydrate after migrations. Only startup cleans up expired rows."""
+        try:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute("DELETE FROM gateway_cooldowns WHERE julianday(expires_at) <= julianday('now')")
+        except Exception:
+            pass
+        self._refresh_cooldowns()
+
+    def _refresh_cooldowns(self) -> bool:
+        """Apply DB changes as a batch without dropping memory-only model penalties."""
+        with self._cooldown_lock:
+            try:
+                current = read_cooldowns(self.db)
+            except Exception:
+                return False
+            now = time.monotonic()
+            for key in self._persisted.keys() | current.keys():
+                scope, aid, mid = key
+                row = current.get(key)
+                old = self._persisted.get(key)
+                if row == old or not aid:
+                    continue
+                remaining = row.remaining if row else 0.0
+                if scope == "gateway" and not mid:
+                    if row and remaining > 1.0:
+                        self._gw_cooldown_until[aid] = now + remaining
+                        self._gw_trip_count[aid] = max(1, row.trip_count)
+                    else:
+                        self._gw_cooldown_until.pop(aid, None)
+                        if old and old.remaining > 1.0:
+                            self._gw_trip_count.pop(aid, None)
+                elif scope == "model":
+                    if row and remaining > 1.0:
+                        self._model_cooldown_until[aid, mid] = (now + remaining, row.reason or "persisted")
+                    elif old:
+                        local = self._model_cooldown_until.get((aid, mid))
+                        if local and local[1] == (old.reason or "persisted"):
+                            self._model_cooldown_until.pop((aid, mid), None)
+            self._persisted = current
+            return True
+
+    def _local_penalty(self, key: CooldownKey) -> tuple:
+        scope, aid, mid = key
+        if scope == "gateway":
+            return self._gw_cooldown_until.get(aid), self._gw_fail_streak.get(aid), self._gw_trip_count.get(aid)
+        return self._model_cooldown_until.get((aid, mid)), self._wall_cap_streak.get((aid, mid))
+
+    def _observe_attempt(self, aid: str, mid: str) -> _AttemptCooldowns:
+        """Snapshot the exact two keys before the provider call. No observation means no clear."""
+        with self._cooldown_lock:
+            if not self._refresh_cooldowns():
+                return {}
+            keys = (("gateway", aid, ""), ("model", aid, mid))
+            return {key: (self._persisted.get(key), self._local_penalty(key)) for key in keys}
+
+    def _clear_attempt(self, observed: _AttemptCooldowns) -> None:
+        """Preserve concurrent failures, including a failure of another model on this gateway."""
+        unchanged = {
+            key: row for key, (row, local) in observed.items()
+            if self._persisted.get(key) == row and self._local_penalty(key) == local
+        }
+        cleared = {key for key, row in unchanged.items() if row is None}
+        if any(unchanged.values()):
+            try:
+                with self.db.transaction() as conn:
+                    for key, row in unchanged.items():
+                        if row and clear_observed(conn, key, row):
+                            cleared.add(key)
+            except Exception:
+                return
+        for key in cleared:
+            scope, aid, mid = key
+            self._persisted.pop(key, None)
+            if scope == "gateway":
+                self._gw_fail_streak[aid] = 0
+                self._gw_trip_count.pop(aid, None)
+                self._gw_cooldown_until.pop(aid, None)
+            else:
+                self._model_cooldown_until.pop((aid, mid), None)
+                self._wall_cap_streak.pop((aid, mid), None)
+        if len(cleared) < len(unchanged):
+            self._refresh_cooldowns()
+
+    def _persist_cooldown_ops(self, upserts: list[tuple[str, str, str, str, int, float]]) -> None:
+        if not upserts:
+            return
+        try:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                for scope, aid, mid, reason, trips, seconds in upserts:
+                    write_cooldown(
+                        conn, (scope, aid, mid), reason=reason, failure_kind=reason,
+                        expires_at=_add_seconds_iso(seconds), trips=trips,
+                    )
+        except Exception:
+            return  # Retain the local protection on a storage outage.
+        self._refresh_cooldowns()
 
     # ── Live Active Runs Visibility (Mixed into /api/runs/active) ─────────────
+
+    def _reap_dead_live_turns_locked(self) -> int:
+        """Drop any `_live_turns` entries whose owning thread has already exited (must hold `self._lock`)."""
+        dead_ids = [
+            tid
+            for tid, item in self._live_turns.items()
+            if isinstance(item.get("_owner_thread"), threading.Thread)
+            and not item["_owner_thread"].is_alive()
+        ]
+        for tid in dead_ids:
+            self._live_turns.pop(tid, None)
+        return len(dead_ids)
+
+    def _clear_live_turns_for_mission(
+        self,
+        mission_id: str,
+        *,
+        owner_thread: threading.Thread | None = None,
+    ) -> int:
+        """Clear leaked/owned live turn entries for `mission_id` when a cycle or worker thread exits."""
+        removed = 0
+        with self._lock:
+            self._reap_dead_live_turns_locked()
+            for tid, item in list(self._live_turns.items()):
+                if item.get("mission_id") != mission_id:
+                    continue
+                if owner_thread is None or item.get("_owner_thread") is owner_thread:
+                    self._live_turns.pop(tid, None)
+                    removed += 1
+        return removed
+
+    def active_live_turn_count(self) -> int:
+        """Count genuinely live mission agent turns after auto-reaping dead-thread zombies."""
+        with self._lock:
+            self._reap_dead_live_turns_locked()
+            return len(self._live_turns)
+
+    def active_in_flight_count(self) -> int:
+        """Count live mission turns and alive mission workers (used by deploy coordinator drain checks)."""
+        with self._lock:
+            self._reap_dead_live_turns_locked()
+            dead_workers = [mid for mid, t in self._active_workers.items() if not t.is_alive()]
+            for mid in dead_workers:
+                self._active_workers.pop(mid, None)
+            # A synchronous cycle has no worker thread. Count each mission
+            # once even when the same cycle is also showing a live agent turn.
+            active = set(self._active_workers) | set(self._cancel_events)
+            active.update(turn.get("mission_id") or tid for tid, turn in self._live_turns.items())
+            return len(active)
 
     def list_live_runs(self, *, project_slug: str = "") -> list[dict[str, Any]]:
         """Expose active mission agent turns to the unified Active Runs dashboard."""
         now_ms = time.time() * 1000.0
         slug_filter = str(project_slug or "").strip()
         with self._lock:
+            self._reap_dead_live_turns_locked()
             items = list(self._live_turns.values())
         out: list[dict[str, Any]] = []
         for item in items:
@@ -1497,6 +1848,10 @@ class MissionEngine:
             if not item:
                 return None
             mission_id = item["mission_id"]
+            owner = item.get("_owner_thread")
+            if isinstance(owner, threading.Thread) and not owner.is_alive():
+                self._live_turns.pop(run_id, None)
+                return {"mission_id": mission_id, "run_id": run_id, "status": "cleared_stale"}
             item["execution_status"] = "cancelling"
             ev = self._cancel_events.get(mission_id)
             if ev:
@@ -1533,6 +1888,7 @@ class MissionEngine:
                 "execution_status": "running",
                 "started_at": utc_now_iso(),
                 "_started_epoch_ms": time.time() * 1000.0,
+                "_owner_thread": threading.current_thread(),
             }
         return tid
 
@@ -1716,16 +2072,17 @@ class MissionEngine:
             "completed_missions": int(row["completed_missions"] or 0) if row else 0,
             "best_parity_pct": round(float(row["best_parity_pct"] or 0.0), 2) if row else 0.0,
             "total_iterations": int(row["total_iterations"] or 0) if row else 0,
-            "live_agent_turns": len(self._live_turns),
+            "live_agent_turns": self.active_live_turn_count(),
             "gateway_quota_status": self.gateway_quota_status(),
         }
 
     def gateway_quota_status(self) -> dict[str, Any]:
         """Report currently active model/gateway quota or timeout cooldowns."""
+        self._refresh_cooldowns()
         now_m = time.monotonic()
         active_models: list[dict[str, Any]] = []
         active_gateways: list[dict[str, Any]] = []
-        with self._lock:
+        with self._cooldown_lock:
             for (aid, mid), (until, reason) in list(self._model_cooldown_until.items()):
                 rem = int(until - now_m)
                 if rem > 0:
@@ -1795,26 +2152,52 @@ class MissionEngine:
         role_key: str = "",
         department: str = "",
         avoid_model: str = "",
+        readonly: bool = True,
+        requires_local_tools: bool = False,
     ) -> tuple[list[tuple[str, str]], float]:
         """Build ordered (adapter_id, model_id) candidates skipping quota/timeout-cooled entries.
 
         Diversifies across model families per role (neon / carbon / hydrogen / codex models)
         on BOTH primary and fallback gateways so no single model family absorbs 100% of turns.
+        Turns needing local shell/browser/file tools (`readonly=False` OR `requires_local_tools=True`,
+        such as Builder edits and live Playwright/visual-diff Critic audits) exclude stateless HTTP
+        API gateways (e.g. `custom_api_9router`), while pure-reasoning read-only turns (CEO org-plan,
+        Consensus Council voting) prioritize `custom_api_9router` (`cx/gpt-6.3-astra`) immediately
+        after `codex_local` whenever Codex CLI hits quota/credit exhaustion.
         Returns `(candidates, earliest_cooldown_retry_seconds)`.
         """
         verified_ids = [str(g["adapter_id"]) for g in self._list_verified_gateways()]
+        need_tools = (not readonly) or requires_local_tools
+        if need_tools:
+            verified_ids = [g for g in verified_ids if not _is_http_api_gateway(g)]
         if preferred_gw and preferred_gw not in verified_ids:
-            verified_ids.insert(0, preferred_gw)
+            if not need_tools or not _is_http_api_gateway(preferred_gw):
+                verified_ids.insert(0, preferred_gw)
         elif preferred_gw:
             verified_ids = [preferred_gw] + [g for g in verified_ids if g != preferred_gw]
+        if not need_tools and preferred_gw == "codex_local" and len(verified_ids) > 1:
+            # Prefer verified 9Router / Codex-compatible custom API immediately after `codex_local`
+            tail = verified_ids[1:]
+            tail.sort(
+                key=lambda g: (
+                    0 if _is_codex_proxy_api_gateway(g) else (1 if g.startswith("custom_api_") else 2),
+                )
+            )
+            verified_ids = [verified_ids[0], *tail]
         if not verified_ids:
-            verified_ids = [preferred_gw or "codex_local"]
+            fallback_gw = (
+                preferred_gw
+                if (preferred_gw and (not need_tools or not _is_http_api_gateway(preferred_gw)))
+                else "codex_local"
+            )
+            verified_ids = [fallback_gw]
 
+        self._refresh_cooldowns()
         now_m = time.monotonic()
         per_gw_ready: list[tuple[str, list[str]]] = []
         earliest_retry = 0.0
 
-        with self._lock:
+        with self._cooldown_lock:
             gw_cooldowns = dict(self._gw_cooldown_until)
             model_cooldowns = dict(self._model_cooldown_until)
 
@@ -1835,6 +2218,21 @@ class MissionEngine:
                 avail,
                 preferred_model=role_pref,
             )
+            # Lock Codex CLI and Codex-proxy API gateways (e.g. 9Router) strictly to Astra 6.3 whenever
+            # Astra 6.3 is available so failover jumps straight from codex_local/gpt-6.3-astra to
+            # custom_api_9router/cx/gpt-6.3-astra without silently downgrading to 6.2/6.1/sol/luna.
+            if aid == "codex_local" or _is_codex_proxy_api_gateway(aid):
+                astra63_models = [
+                    m for m in models
+                    if "6.3-astra" in m.lower() and "[1m]" not in m.lower()
+                ]
+                if astra63_models:
+                    keep: list[str] = []
+                    for m in models:
+                        if m == role_pref or m in astra63_models:
+                            if m not in keep:
+                                keep.append(m)
+                    models = keep
             # If requested to diversify away from a specific model (e.g. Critic avoiding Builder's exact model), rotate it behind siblings
             if avoid_model and len(models) > 1 and models[0] == avoid_model:
                 models = [m for m in models if m != avoid_model] + [avoid_model]
@@ -1883,41 +2281,76 @@ class MissionEngine:
         *,
         ok: bool,
         failure_kind: str = "",
+        error_text: str = "",
+        readonly: bool = False,
+        observed: _AttemptCooldowns | None = None,
     ) -> None:
-        now_m = time.monotonic()
         key = (adapter_id, model_id)
-        with self._lock:
+        err_low = str(error_text or "").lower()
+        upserts: list[tuple[str, str, str, str, int, float]] = []
+        with self._cooldown_lock:
             if ok:
-                self._gw_fail_streak[adapter_id] = 0
-                self._gw_trip_count.pop(adapter_id, None)
-                self._gw_cooldown_until.pop(adapter_id, None)
-                self._model_cooldown_until.pop(key, None)
-                self._wall_cap_streak.pop(key, None)
+                if observed is None:
+                    observed = self._observe_attempt(adapter_id, model_id)
+                self._clear_attempt(observed)
                 return
+            self._refresh_cooldowns()
+            now_m = time.monotonic()
             if failure_kind == "quota_exhausted":
                 # Cool down this specific model for 30 minutes so sibling model families / CLIs take over immediately
                 self._model_cooldown_until[key] = (now_m + 1800.0, "quota_exhausted")
+                upserts.append(("model", adapter_id, model_id, "quota_exhausted", 1, 1800.0))
+                # Codex CLI shares one OpenAI workspace credit/quota pool across ALL models, and explicit
+                # out-of-credits/billing errors apply to the whole gateway: apply exponential gateway backoff
+                # (30m -> 1h -> 2h -> 4h) and persist to SQLite so reloads never re-hammer a zero-credit workspace.
+                if adapter_id == "codex_local" or any(tok in err_low for tok in _GATEWAY_WIDE_CREDIT_TOKENS):
+                    trips = self._gw_trip_count.get(adapter_id, 0) + 1
+                    self._gw_trip_count[adapter_id] = trips
+                    gw_cool = min(14400.0, 1800.0 * (2 ** min(trips - 1, 3)))
+                    self._gw_cooldown_until[adapter_id] = max(
+                        self._gw_cooldown_until.get(adapter_id, 0.0),
+                        now_m + gw_cool,
+                    )
+                    upserts.append(("gateway", adapter_id, "", "quota_exhausted", trips, gw_cool))
             elif failure_kind == "model_unsupported":
                 # Unsupported/proxy model ID only invalidates that specific model — keep gateway healthy for gpt-6.3-astra
                 self._model_cooldown_until[key] = (now_m + 1800.0, "model_unsupported")
+                upserts.append(("model", adapter_id, model_id, "model_unsupported", 1, 1800.0))
+            elif failure_kind == "binary_unavailable":
+                # Missing/unspawnable CLI binary affects the entire adapter -> immediately route to fallback (e.g. 9Router API)
+                trips = self._gw_trip_count.get(adapter_id, 0) + 1
+                self._gw_trip_count[adapter_id] = trips
+                gw_cool = min(7200.0, 1800.0 * (2 ** min(trips - 1, 2)))
+                self._gw_cooldown_until[adapter_id] = now_m + gw_cool
+                upserts.append(("gateway", adapter_id, "", "binary_unavailable", trips, gw_cool))
             elif failure_kind == "auth_error":
-                # Auth failure affects the entire CLI adapter
-                self._gw_cooldown_until[adapter_id] = now_m + 1800.0
+                # Auth failure affects the entire CLI adapter (exponential 30m -> 1h -> 2h)
+                trips = self._gw_trip_count.get(adapter_id, 0) + 1
+                self._gw_trip_count[adapter_id] = trips
+                gw_cool = min(7200.0, 1800.0 * (2 ** min(trips - 1, 2)))
+                self._gw_cooldown_until[adapter_id] = now_m + gw_cool
+                upserts.append(("gateway", adapter_id, "", "auth_error", trips, gw_cool))
             elif failure_kind == "permission_denied":
                 # Do NOT trip a gateway-wide 10m breaker on a single headless tool permission prompt
                 self._model_cooldown_until[key] = (now_m + 30.0, "permission_denied")
             elif failure_kind == "wall_cap":
                 # Intentional max_wall_seconds limit reached while actively working — do NOT trip gateway breaker.
-                # However, if the SAME model hits wall_cap 2 times consecutively, rotate to a faster sibling for 30m!
+                # For read-only Critic turns, cool down immediately for 15m so slow models stop thrashing every round;
+                # for Builders, 1st hit cools 60s and 2nd consecutive hit cools 30m!
                 wc_streak = self._wall_cap_streak.get(key, 0) + 1
                 self._wall_cap_streak[key] = wc_streak
                 if wc_streak >= 2:
                     self._model_cooldown_until[key] = (now_m + 1800.0, "slow_wall_cap")
                     self._wall_cap_streak[key] = 0
+                    upserts.append(("model", adapter_id, model_id, "slow_wall_cap", wc_streak, 1800.0))
+                elif readonly:
+                    self._model_cooldown_until[key] = (now_m + 900.0, "wall_cap")
+                    upserts.append(("model", adapter_id, model_id, "wall_cap", wc_streak, 900.0))
                 else:
                     self._model_cooldown_until[key] = (now_m + 60.0, "wall_cap")
             elif failure_kind == "timeout":
                 self._model_cooldown_until[key] = (now_m + 600.0, "timeout")
+                upserts.append(("model", adapter_id, model_id, "timeout", 1, 600.0))
                 streak = self._gw_fail_streak.get(adapter_id, 0) + 1
                 self._gw_fail_streak[adapter_id] = streak
                 if streak >= 2:
@@ -1927,6 +2360,8 @@ class MissionEngine:
                     cool_sec = min(3600.0, 1200.0 * trips)
                     self._gw_cooldown_until[adapter_id] = now_m + cool_sec
                     self._gw_fail_streak[adapter_id] = 0
+                    upserts.append(("gateway", adapter_id, "", "timeout", trips, cool_sec))
+            self._persist_cooldown_ops(upserts)
 
     def _log_event(
         self,
@@ -2005,14 +2440,7 @@ class MissionEngine:
 
         normalized_url = validate_target_url(target_url)
         slug = slugify_mission_project(normalized_url, title)
-        # Ensure unique slug if user launches multiple missions against same domain
         base_dir = self.sf_root / "projects" / "products"
-        workspace_path = base_dir / slug
-        if workspace_path.exists():
-            suffix = new_id("m")[-4:]
-            slug = f"{slug[:24]}-{suffix}"
-            workspace_path = base_dir / slug
-
         mid = new_id("mis")
         now = utc_now_iso()
         horizon = max(1, min(720, int(horizon_hours or 168)))
@@ -2028,10 +2456,18 @@ class MissionEngine:
 
         # Strictly verify destination resides on WD_BLACK before creating workspace on disk
         self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
-        created_workspace = not workspace_path.exists()
-        self._scaffold_cleanroom_workspace(workspace_path, slug, normalized_url, mission_title)
+        # mkdir is the reservation. Concurrent requests must never scaffold
+        # (or clean up on failure) the same workspace.
+        workspace_path = base_dir / slug
+        try:
+            workspace_path.mkdir(parents=True)
+        except FileExistsError:
+            slug = f"{slug[:24]}-{mid[-8:]}"
+            workspace_path = base_dir / slug
+            workspace_path.mkdir(parents=True)
 
         try:
+            self._scaffold_cleanroom_workspace(workspace_path, slug, normalized_url, mission_title)
             with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
                 conn.execute(
                     """
@@ -2063,31 +2499,37 @@ class MissionEngine:
                         now,
                     ),
                 )
+                # Publish the mission and its initial preflight reservation
+                # together. A scheduler tick must not start a second preflight.
+                keys, holder = self._reserve_project(slug, mid, "mission_preflight")
         except Exception:
-            if created_workspace and workspace_path.exists():
-                shutil.rmtree(workspace_path, ignore_errors=True)
+            shutil.rmtree(workspace_path, ignore_errors=True)
             raise
 
-        self._log_event(
-            mid,
-            "mission_created",
-            f"Khởi tạo mission dài hạn '{mission_title}' ({horizon}h, mục tiêu {parity_target:.0f}% parity, đồng thuận >{consensus_thresh:.0f}%).",
-            severity="success",
-            payload={"target_url": normalized_url, "workspace_path": str(workspace_path)},
-        )
+        try:
+            self._log_event(
+                mid,
+                "mission_created",
+                f"Khởi tạo mission dài hạn '{mission_title}' ({horizon}h, mục tiêu {parity_target:.0f}% parity, đồng thuận >{consensus_thresh:.0f}%).",
+                severity="success",
+                payload={"target_url": normalized_url, "workspace_path": str(workspace_path)},
+            )
 
-        # Run Preflight Recon immediately; when auto_start=True & Blackbox Login is enabled,
-        # defer live Chrome Blackbox Login into the async worker so HTTP creation stays instant!
-        defer_bb = bool(
-            auto_start
-            and cfg.get("auto_blackbox_login", True)
-            and self._effective_blackbox_runner() is not None
-        )
-        self._run_preflight_phase(
-            mid,
-            attempt_blackbox_login=not defer_bb,
-            defer_blackbox_login=defer_bb,
-        )
+            # Run Preflight Recon immediately; when auto_start=True & Blackbox Login is enabled,
+            # defer live Chrome Blackbox Login into the async worker so HTTP creation stays instant!
+            defer_bb = bool(
+                auto_start
+                and cfg.get("auto_blackbox_login", True)
+                and self._effective_blackbox_runner() is not None
+            )
+            self._run_preflight_phase(
+                mid,
+                attempt_blackbox_login=not defer_bb,
+                defer_blackbox_login=defer_bb,
+            )
+        finally:
+            self.db.release_execution_leases(keys, holder)
+            self._notify_mission_idle()
 
         detail = self.get_mission_detail(mid)
         assert detail is not None
@@ -2103,7 +2545,6 @@ class MissionEngine:
         title: str,
     ) -> None:
         """Create an isolated WD_BLACK clean-room project workspace with full SoftwareFactory project-os, manifest & git."""
-        workspace_path.mkdir(parents=True, exist_ok=True)
         (workspace_path / ".mission-artifacts").mkdir(parents=True, exist_ok=True)
         (workspace_path / "project-os" / "verification").mkdir(parents=True, exist_ok=True)
         gitignore = workspace_path / ".gitignore"
@@ -2160,6 +2601,39 @@ class MissionEngine:
             except Exception:
                 pass
 
+    def _reserve_project(self, slug: str, mission_id: str, kind: str) -> tuple[list[str], str]:
+        keys = [f"project:{slug}" if slug else f"mission:{mission_id}"]
+        holder = new_id(f"lease_{kind}")
+        result = self.db.acquire_execution_leases(
+            keys, holder_id=holder, workload_kind=kind, project_slug=slug, ttl_seconds=900,
+        )
+        if not result["acquired"]:
+            raise ValueError("Mission project is busy")
+        return keys, holder
+
+    @contextmanager
+    def _project_operation(self, mission_id: str, kind: str = "mission_operator") -> Iterator[None]:
+        """Serialize manual operations with the scheduler and Director across processes."""
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT project_slug FROM missions WHERE id = ?", (mission_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Mission not found: {mission_id}")
+        keys, holder = self._reserve_project(row["project_slug"], mission_id, kind)
+        try:
+            if self.deploy_coord is not None and self.deploy_coord.is_draining():
+                raise ValueError("Deployment in progress")
+            yield
+        finally:
+            self.db.release_execution_leases(keys, holder)
+            self._notify_mission_idle()
+
+    def rescan_preflight(self, mission_id: str, *, attempt_login: bool, defer_login: bool) -> dict[str, Any]:
+        """Reserve just this project for an operator-requested preflight."""
+        with self._project_operation(mission_id, "mission_preflight"):
+            return self._run_preflight_phase(
+                mission_id, attempt_blackbox_login=attempt_login, defer_blackbox_login=defer_login,
+            )
+
     def _run_preflight_phase(
         self,
         mission_id: str,
@@ -2171,6 +2645,12 @@ class MissionEngine:
         if not detail:
             raise ValueError(f"Mission not found: {mission_id}")
         m = detail["mission"]
+        if m["status"] in TERMINAL_MISSION_STATUSES or m["status"] == "paused":
+            raise ValueError(f"Cannot run preflight while mission is {m['status']}")
+        with self._lock:
+            worker = self._active_workers.get(mission_id)
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                raise ValueError("Mission worker already active")
         cfg = dict(m.get("config") or {})
         auto_bb_cfg = bool(cfg.get("auto_blackbox_login", True))
         runner = self._effective_blackbox_runner()
@@ -2325,7 +2805,15 @@ class MissionEngine:
             )
         return pf
 
-    def run_blackbox_login(
+    def run_blackbox_login(self, mission_id: str, *, auto_resume: bool = True, **kwargs: Any) -> dict[str, Any]:
+        with self._project_operation(mission_id):
+            result = self._run_blackbox_login(mission_id, **kwargs)
+        # The background cycle needs the same project lease.
+        if auto_resume and result.get("ok") and (result.get("mission") or {}).get("status") in ACTIVE_MISSION_STATUSES:
+            self.trigger_async_cycle(mission_id)
+        return result
+
+    def _run_blackbox_login(
         self,
         mission_id: str,
         *,
@@ -2338,9 +2826,8 @@ class MissionEngine:
         signup_new: bool = False,
         force_login: bool = False,
         keep_open: bool = True,
-        auto_resume: bool = True,
     ) -> dict[str, Any]:
-        """Run Black-Box Auto-Login on Chrome CDP for a mission, auto-satisfy auth blockers, and resume."""
+        """Run Black-Box Auto-Login on Chrome CDP and auto-satisfy auth blockers."""
         detail = self.get_mission_detail(mission_id)
         if not detail:
             raise ValueError(f"Mission not found: {mission_id}")
@@ -2372,8 +2859,8 @@ class MissionEngine:
         chosen_profile = (chrome_profile or m.get("chrome_profile") or "auto").strip()
         pf = dict(m.get("preflight") or {})
         if chosen_profile == "auto":
-            chosen_profile = str(pf.get("recommended_chrome_profile") or "web-qa")
-        cdp_port = int(pf.get("chrome_debug_port") or 9226)
+            chosen_profile = str(pf.get("recommended_chrome_profile") or "shared")
+        cdp_port = int(pf.get("chrome_debug_port") or 9222)
 
         live_tid = self._register_live_turn(
             mission=m,
@@ -2522,8 +3009,6 @@ class MissionEngine:
                 agent_role="blackbox_auth",
                 payload=bb_res,
             )
-            if auto_resume and next_status in ACTIVE_MISSION_STATUSES:
-                self.trigger_async_cycle(mission_id)
         else:
             req_kind = str(bb_res.get("blocker_kind") or "chrome_login")
             instr = build_mission_auth_instructions(
@@ -2625,6 +3110,10 @@ class MissionEngine:
                         self.execute_cycle(mission_id)
                 except Exception as exc:
                     try:
+                        print(f"[mission_engine] blackbox auth error ({mission_id}): {exc}", file=sys.stderr)
+                    except Exception:
+                        pass
+                    try:
                         self._update_mission(mission_id, last_error=str(exc)[:400])
                         self._log_event(
                             mission_id,
@@ -2636,13 +3125,13 @@ class MissionEngine:
                     except Exception:
                         pass
                 finally:
+                    self._clear_live_turns_for_mission(mission_id, owner_thread=threading.current_thread())
                     with self._lock:
                         self._active_workers.pop(mission_id, None)
+                    self._notify_mission_idle()
 
             t = threading.Thread(target=_runner, daemon=True, name=f"MissionAuth-{mission_id[-8:]}")
-            self._active_workers[mission_id] = t
-            t.start()
-            return True
+            return self._start_mission_worker(mission_id, t)
 
     # ── Human Resource Request Fulfillment & Controls ─────────────────────────
 
@@ -2733,6 +3222,42 @@ class MissionEngine:
         assert out is not None
         return out
 
+    @staticmethod
+    def _resume_schedule(mission: dict[str, Any]) -> dict[str, Any]:
+        """Explicit continuation clears scheduler backoff and renews only an expired horizon."""
+        fields: dict[str, Any] = {"next_eligible_at": None}
+        deadline = mission.get("deadline_at")
+        if deadline and deadline <= utc_now_iso():
+            fields["deadline_at"] = _compute_deadline_iso(int(mission.get("horizon_hours") or 168))
+        return fields
+
+    def _resume_limits(
+        self, m: dict[str, Any], max_iterations: int | None = None, extra_iterations: int | None = None,
+    ) -> tuple[int, int, int]:
+        with self.db.connection() as conn:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(iteration_number), 0) AS mx FROM mission_iterations WHERE mission_id = ?",
+                (m["id"],),
+            ).fetchone()
+        max_db_iter = int(max_row["mx"] or 0) if max_row else 0
+        cur_iter = max(int(m.get("iteration_count") or 0), max_db_iter)
+        cur_max = max(1, int(m.get("max_iterations") or 120))
+        new_max = cur_max
+
+        if cur_iter >= 1000:
+            raise ValueError("Mission already reached absolute max_iterations ceiling (1000)")
+        if max_iterations is not None:
+            requested_max = max(1, min(1000, int(max_iterations)))
+            new_max = max(cur_max, requested_max)
+        elif extra_iterations is not None and int(extra_iterations) > 0:
+            new_max = min(1000, max(cur_max, cur_iter) + int(extra_iterations))
+        elif cur_iter >= cur_max:
+            new_max = min(1000, cur_iter + DEFAULT_RESUME_EXTEND_ITERATIONS)
+        if new_max <= cur_iter:
+            raise ValueError("max_iterations must exceed the current iteration count")
+
+        return cur_max, new_max, cur_iter
+
     def resume_mission(
         self,
         mission_id: str,
@@ -2757,31 +3282,12 @@ class MissionEngine:
             self._update_mission(mission_id, status="awaiting_resources")
             raise ValueError("Mission still has pending blocking resource requests")
 
-        with self.db.connection() as conn:
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(iteration_number), 0) AS mx FROM mission_iterations WHERE mission_id = ?",
-                (mission_id,),
-            ).fetchone()
-        max_db_iter = int(max_row["mx"] or 0) if max_row else 0
-        cur_iter = max(int(m.get("iteration_count") or 0), max_db_iter)
-        cur_max = max(1, int(m.get("max_iterations") or 120))
-        new_max = cur_max
-
-        if max_iterations is not None:
-            requested_max = max(1, min(1000, int(max_iterations)))
-            new_max = max(cur_max, requested_max)
-        elif extra_iterations is not None and int(extra_iterations) > 0:
-            new_max = min(1000, max(cur_max, cur_iter) + int(extra_iterations))
-        elif cur_iter >= cur_max:
-            if cur_max >= 1000:
-                raise ValueError("Mission already reached absolute max_iterations ceiling (1000)")
-            new_max = min(1000, cur_iter + DEFAULT_RESUME_EXTEND_ITERATIONS)
-
+        cur_max, new_max, cur_iter = self._resume_limits(m, max_iterations, extra_iterations)
         update_kwargs: dict[str, Any] = {
             "status": "running",
             "paused_at": None,
             "no_progress_streak": 0,
-            "next_eligible_at": None,
+            **self._resume_schedule(m),
         }
         if new_max != cur_max:
             update_kwargs["max_iterations"] = new_max
@@ -2789,8 +3295,6 @@ class MissionEngine:
                 update_kwargs["last_error"] = ""
         self._update_mission(mission_id, **update_kwargs)
         self.normalize_legacy_codex_agents(mission_id=mission_id)
-        with self._lock:
-            self._mission_backoff_until.pop(mission_id, None)
         if new_max > cur_max:
             self._log_event(
                 mission_id,
@@ -2852,15 +3356,31 @@ class MissionEngine:
         auto_step: bool = True,
     ) -> dict[str, Any]:
         """Reopen a completed/paused/failed mission with Deep Reality Audit + optional operator feedback."""
+        with self._project_operation(mission_id):
+            self._apply_feedback(mission_id, feedback)
+        if auto_step:
+            self.trigger_async_cycle(mission_id)
+        out = self.get_mission_detail(mission_id)
+        assert out is not None
+        return out
+
+    def _apply_feedback(self, mission_id: str, feedback: str) -> None:
         detail = self.get_mission_detail(mission_id)
         if not detail:
             raise ValueError(f"Mission not found: {mission_id}")
         m = detail["mission"]
+        if m["status"] != "completed" and not (
+            m["status"] in ("paused", "failed") and m["current_phase"] in ("build_loop", "verify_compare", "release_ready")
+        ):
+            raise ValueError(f"Cannot reopen mission in {m['status']} / {m['current_phase']}")
+        if any(r["severity"] == "blocking" and r["status"] == "pending" for r in detail["resource_requests"]):
+            raise ValueError("Mission still has pending blocking resource requests")
+        _, new_max, _ = self._resume_limits(m)
         ws_path = Path(m["workspace_path"])
         reality = audit_parity_reality(ws_path)
         text = str(feedback or "").strip() or (
-            "Kiểm toán sâu Anti-Stub & Interactive Parity (Modals, Menus, Telegram/Email/Browser Push/Sound, "
-            "Cài đặt biểu đồ, Đi tới ngày, Menu chuột phải hình vẽ) và nâng cấp đạt >= 99% thực chất."
+            "Kiểm tra các tính năng chưa hoạt động và các tương tác còn thiếu theo dữ liệu khảo sát, "
+            "danh sách nghĩa vụ và tiêu chí nghiệm thu của dự án."
         )
         cfg = dict(m.get("config") or {})
         directives = list(cfg.get("directives") or [])
@@ -2913,6 +3433,8 @@ class MissionEngine:
             mission_id,
             status="running",
             current_phase="build_loop",
+            **self._resume_schedule(m),
+            max_iterations=new_max,
             completed_at=None,
             paused_at=None,
             no_progress_streak=0,
@@ -2936,11 +3458,6 @@ class MissionEngine:
             agent_role="operator",
             payload={"reality_audit": reality},
         )
-        if auto_step:
-            self.trigger_async_cycle(mission_id)
-        out = self.get_mission_detail(mission_id)
-        assert out is not None
-        return out
 
     @staticmethod
     def _pick_free_preview_port(preferred_port: int = 0, cloudflared_cfg_path: Path | None = None) -> int:
@@ -3285,8 +3802,10 @@ class MissionEngine:
         prompt: str,
         stage: str,
         readonly: bool = False,
+        requires_local_tools: bool = False,
         timeout_seconds: int = 240,
         max_wall_seconds: int | None = None,
+        max_total_wall_seconds: int | None = None,
         iteration_number: int = 0,
         cancel_event: threading.Event | None = None,
         max_failover_attempts: int = 6,
@@ -3325,6 +3844,8 @@ class MissionEngine:
                 role_key=role_key,
                 department=str(agent.get("department") or ""),
                 avoid_model=avoid_model,
+                readonly=readonly,
+                requires_local_tools=requires_local_tools,
             )
 
         if not candidates:
@@ -3348,12 +3869,24 @@ class MissionEngine:
 
         attempts_done = 0
         max_tries = max(1, int(max_failover_attempts))
+        turn_start_mono = time.monotonic()
+        wall_cap_hits = 0
+        total_wall_budget: float | None = None
+        if max_total_wall_seconds is not None and int(max_total_wall_seconds) > 0:
+            total_wall_budget = float(int(max_total_wall_seconds))
+        elif max_wall_seconds is not None and int(max_wall_seconds) > 0:
+            mw = int(max_wall_seconds)
+            if readonly:
+                total_wall_budget = float(min(max(mw * 2, 180), 900))
+            else:
+                total_wall_budget = float(min(max(mw + 300, int(mw * 1.5)), 1800))
         last_result: dict[str, Any] = {
             "ok": False,
             "reply": "",
             "parsed": None,
             "error": "No gateway attempt executed",
             "failure_kind": "other",
+            "cancelled": False,
             "quota_exhausted_all": False,
             "next_retry_in_seconds": 0,
             "tokens": 0,
@@ -3368,17 +3901,34 @@ class MissionEngine:
 
         for idx, (gw, model_id) in enumerate(candidates):
             if cancel_event and cancel_event.is_set():
+                if attempts_done == 0:
+                    last_result["cancelled"] = True
+                    last_result["failure_kind"] = "cancelled"
+                    last_result["error"] = "Cancelled by operator"
                 break
             if attempts_done >= max_tries:
                 break
+            # Enforce unified total wall-clock budget across failover retries so a single turn
+            # never cascades into 54-90 minutes of back-to-back timeouts.
+            attempt_timeout = int(timeout_seconds)
+            attempt_max_wall = int(max_wall_seconds) if (max_wall_seconds is not None and int(max_wall_seconds) > 0) else None
+            if total_wall_budget is not None and attempts_done > 0:
+                rem_budget = total_wall_budget - (time.monotonic() - turn_start_mono)
+                if rem_budget < 30.0:
+                    break
+                attempt_timeout = max(15, min(attempt_timeout, int(rem_budget)))
+                if attempt_max_wall is not None:
+                    attempt_max_wall = max(30, min(attempt_max_wall, int(rem_budget)))
             # Re-check dynamic cooldowns mid-loop (e.g. if a previous attempt tripped a gateway-wide timeout/auth breaker)
-            now_m = time.monotonic()
-            with self._lock:
-                gw_cooled = now_m < self._gw_cooldown_until.get(gw, 0.0)
-                mc = self._model_cooldown_until.get((gw, model_id))
-                model_cooled = bool(mc and now_m < mc[0])
-            if gw_cooled or model_cooled:
-                continue
+            observed = self._observe_attempt(gw, model_id)
+            if attempts_done > 0 or self._gateway_executor is None or self._adapter_models_override is not None:
+                now_m = time.monotonic()
+                with self._cooldown_lock:
+                    gw_cooled = now_m < self._gw_cooldown_until.get(gw, 0.0)
+                    mc = self._model_cooldown_until.get((gw, model_id))
+                    model_cooled = bool(mc and now_m < mc[0])
+                if gw_cooled or model_cooled:
+                    continue
 
             attempts_done += 1
             label_model = f"{gw}/{model_id}" if model_id else gw
@@ -3393,8 +3943,8 @@ class MissionEngine:
                 prompt_preview=prompt.splitlines()[0] if prompt else eff_stage,
                 iteration_number=iteration_number,
             )
-            self._set_agent_status(agent["id"], "working", eff_stage)
             try:
+                self._set_agent_status(agent["id"], "working", eff_stage)
                 if self._gateway_executor is not None:
                     gw_kwargs: dict[str, Any] = {
                         "adapter_id": gw,
@@ -3402,7 +3952,7 @@ class MissionEngine:
                         "prompt": full_prompt,
                         "cwd": mission["workspace_path"],
                         "readonly": readonly,
-                        "timeout_seconds": timeout_seconds,
+                        "timeout_seconds": attempt_timeout,
                         "role_key": role_key,
                         "mission": mission,
                         "iteration_number": iteration_number,
@@ -3412,7 +3962,7 @@ class MissionEngine:
                         if "max_wall_seconds" in sig_params or any(
                             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
                         ):
-                            gw_kwargs["max_wall_seconds"] = max_wall_seconds
+                            gw_kwargs["max_wall_seconds"] = attempt_max_wall if attempt_max_wall is not None else max_wall_seconds
                     except (TypeError, ValueError):
                         pass
                     res = self._gateway_executor(**gw_kwargs)
@@ -3424,27 +3974,40 @@ class MissionEngine:
                         if st_msg:
                             self._update_live_turn(tid, stage=f"{display_name} [{label_model}]: {st_msg[:110]}")
 
-                    # Headless `agy_local` in `review` mode auto-denies even `read_file` without interactive prompt;
-                    # enforce read-only strictly via prompt charter while allowing non-interactive file reads.
-                    agy_headless_ro = readonly and gw == "agy_local"
-                    eff_prompt = (
-                        "STRICT READ-ONLY VERIFICATION TURN: DO NOT edit, create, or delete any file in the workspace. "
-                        "Only read/inspect files or run read-only verification commands and return the requested JSON.\n\n"
-                        + full_prompt
-                        if agy_headless_ro
-                        else full_prompt
-                    )
+                    # Only use turbo+charter for `agy_local` read-only turns that genuinely require local shell/Playwright
+                    # commands (`requires_local_tools=True`). Pure evidence-only turns (Council votes, CEO org plan) use
+                    # real `execution_mode="review"` (read-only `--settings` allow-list, zero shell/write tools).
+                    agy_needs_shell_ro = readonly and requires_local_tools and gw == "agy_local"
+                    api_ro_gateway = readonly and (not requires_local_tools) and _is_http_api_gateway(gw)
+                    if agy_needs_shell_ro:
+                        eff_prompt = (
+                            "STRICT READ-ONLY VERIFICATION TURN: DO NOT edit, create, or delete any file in the workspace. "
+                            "Only read/inspect files or run read-only verification commands and return the requested JSON.\n\n"
+                            + full_prompt
+                        )
+                    elif api_ro_gateway:
+                        eff_prompt = (
+                            "HTTP API EVALUATION MODE (READ-ONLY · NO LOCAL SHELL/PLAYWRIGHT TOOLS): "
+                            "All deterministic workspace evidence (typecheck, unit tests, clean-room scan, reality audit, "
+                            "git_changed_files, interactive surface map, and prior scores/gaps) is already embedded below. "
+                            "Evaluate strictly from the provided evidence without attempting to run shell/browser commands, "
+                            "and return ONLY the requested JSON block.\n\n"
+                            + full_prompt
+                        )
+                    else:
+                        eff_prompt = full_prompt
+                    eff_timeout = min(attempt_timeout, 180) if api_ro_gateway else attempt_timeout
                     exec_payload: dict[str, Any] = {
                         "adapter_id": gw,
                         "model": model_id,
                         "prompt": eff_prompt,
                         "cwd": mission["workspace_path"],
-                        "readonly": False if agy_headless_ro else readonly,
-                        "execution_mode": "turbo" if (not readonly or agy_headless_ro) else "review",
-                        "timeout_seconds": timeout_seconds,
+                        "readonly": False if agy_needs_shell_ro else readonly,
+                        "execution_mode": "turbo" if (not readonly or agy_needs_shell_ro) else "review",
+                        "timeout_seconds": eff_timeout,
                     }
-                    if max_wall_seconds is not None and int(max_wall_seconds) > 0:
-                        exec_payload["max_wall_seconds"] = int(max_wall_seconds)
+                    if attempt_max_wall is not None and attempt_max_wall > 0:
+                        exec_payload["max_wall_seconds"] = attempt_max_wall
                     res = cli_adapters.execute_prompt(
                         exec_payload,
                         cancel_event=cancel_event,
@@ -3463,21 +4026,28 @@ class MissionEngine:
                 total_toks += toks
                 total_cost += cost
                 if toks or cost:
-                    with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-                        conn.execute(
-                            "UPDATE missions SET total_tokens = total_tokens + ?, estimated_cost_usd = estimated_cost_usd + ? WHERE id = ?",
-                            (toks, cost, mission["id"]),
-                        )
+                    try:
+                        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                            conn.execute(
+                                "UPDATE missions SET total_tokens = total_tokens + ?, estimated_cost_usd = estimated_cost_usd + ? WHERE id = ?",
+                                (toks, cost, mission["id"]),
+                            )
+                    except Exception:
+                        pass
 
                 if ok and reply:
-                    self._record_gateway_outcome(gw, model_id, ok=True)
-                    self._set_agent_status(agent["id"], "idle", "", inc_completed=1, last_run_id=tid)
+                    self._record_gateway_outcome(gw, model_id, ok=True, readonly=readonly, observed=observed)
+                    try:
+                        self._set_agent_status(agent["id"], "idle", "", inc_completed=1, last_run_id=tid)
+                    except Exception:
+                        pass
                     return {
                         "ok": True,
                         "reply": reply,
                         "parsed": _extract_json_object(reply),
                         "error": "",
                         "failure_kind": "",
+                        "cancelled": False,
                         "quota_exhausted_all": False,
                         "next_retry_in_seconds": 0,
                         "tokens": total_toks,
@@ -3487,7 +4057,48 @@ class MissionEngine:
                         "turn_id": tid,
                     }
 
+                # Operator pause/cancellation MUST short-circuit immediately: NEVER poison cooldowns or log fake model_failover!
+                if bool(res.get("cancelled")) or bool(cancel_event and cancel_event.is_set()):
+                    last_result = {
+                        "ok": False,
+                        "reply": reply,
+                        "parsed": None,
+                        "error": err_text or "Cancelled by operator",
+                        "failure_kind": "cancelled",
+                        "cancelled": True,
+                        "resource_busy": False,
+                        "wall_cap_salvaged_edits": False,
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 0,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+                    break
+
                 # Failure or empty reply -> classify & decide whether to fail over immediately
+                if err_text.startswith("Failed to spawn CLI process:") and _is_host_storage_error(None, err_text):
+                    last_result = {
+                        "ok": False,
+                        "reply": "",
+                        "parsed": None,
+                        "error": err_text,
+                        "failure_kind": "resource_busy",
+                        "cancelled": False,
+                        "resource_busy": True,
+                        "host_storage_error": True,
+                        "wall_cap_salvaged_edits": False,
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 60,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+                    break
                 fkind = _classify_gateway_failure(err_text, stderr_text)
                 if fkind == "resource_busy":
                     last_result = {
@@ -3496,6 +4107,7 @@ class MissionEngine:
                         "parsed": None,
                         "error": err_text or "ResourceGovernor slot busy",
                         "failure_kind": "resource_busy",
+                        "cancelled": False,
                         "resource_busy": True,
                         "wall_cap_salvaged_edits": False,
                         "quota_exhausted_all": False,
@@ -3509,8 +4121,17 @@ class MissionEngine:
                     break
                 if fkind == "quota_exhausted":
                     saw_quota = True
+                if fkind == "wall_cap":
+                    wall_cap_hits += 1
                 if not ok or not reply:
-                    self._record_gateway_outcome(gw, model_id, ok=False, failure_kind=fkind)
+                    self._record_gateway_outcome(
+                        gw,
+                        model_id,
+                        ok=False,
+                        failure_kind=fkind,
+                        error_text=err_text or stderr_text,
+                        readonly=readonly,
+                    )
 
                 last_result = {
                     "ok": ok,
@@ -3518,6 +4139,7 @@ class MissionEngine:
                     "parsed": _extract_json_object(reply),
                     "error": err_text or ("Empty reply from CLI" if not reply else ""),
                     "failure_kind": fkind,
+                    "cancelled": False,
                     "resource_busy": False,
                     "wall_cap_salvaged_edits": False,
                     "quota_exhausted_all": False,
@@ -3573,9 +4195,15 @@ class MissionEngine:
 
                 # Find the next non-cooled candidate for failover logging & continuation
                 now_after = time.monotonic()
+                budget_allows_retry = (
+                    total_wall_budget is None
+                    or (total_wall_budget - (now_after - turn_start_mono)) >= 30.0
+                )
+                allow_wall_cap_retry = (fkind != "wall_cap") or (wall_cap_hits < 2)
                 next_pair: tuple[str, str] | None = None
-                if attempts_done < max_tries:
-                    with self._lock:
+                if attempts_done < max_tries and budget_allows_retry and allow_wall_cap_retry:
+                    self._refresh_cooldowns()
+                    with self._cooldown_lock:
                         gw_c = dict(self._gw_cooldown_until)
                         m_c = dict(self._model_cooldown_until)
                     for cand_gw, cand_m in candidates[idx + 1 :]:
@@ -3588,7 +4216,7 @@ class MissionEngine:
                         break
 
                 should_retry_alt = next_pair is not None and (
-                    fkind in ("quota_exhausted", "auth_error", "permission_denied", "timeout", "wall_cap")
+                    fkind in ("quota_exhausted", "model_unsupported", "auth_error", "permission_denied", "binary_unavailable", "timeout", "wall_cap")
                     or not reply
                 )
                 if should_retry_alt and next_pair is not None:
@@ -3596,8 +4224,10 @@ class MissionEngine:
                     next_label = f"{next_gw}/{next_m}" if next_m else next_gw
                     reason_vn = {
                         "quota_exhausted": "hết quota / rate-limit",
+                        "model_unsupported": "model không được hỗ trợ",
                         "auth_error": "lỗi xác thực",
                         "permission_denied": "bị chặn quyền headless",
+                        "binary_unavailable": "không tìm thấy CLI binary",
                         "wall_cap": "chạm trần thời gian vòng",
                         "timeout": "timeout",
                     }.get(fkind, "trả rỗng/lỗi")
@@ -3636,6 +4266,27 @@ class MissionEngine:
                 break
             except Exception as exc:
                 err_s = str(exc)[:300]
+                if _is_host_storage_error(exc, err_s):
+                    # Host-level volume/DB/permission error (e.g. macOS EPERM on WD_BLACK) is NOT a model fault:
+                    # NEVER poison model cooldowns or burn failover retries across backup models.
+                    last_result = {
+                        "ok": False,
+                        "reply": "",
+                        "parsed": None,
+                        "error": err_s,
+                        "failure_kind": "resource_busy",
+                        "cancelled": False,
+                        "resource_busy": True,
+                        "host_storage_error": True,
+                        "quota_exhausted_all": False,
+                        "next_retry_in_seconds": 60,
+                        "tokens": total_toks,
+                        "cost_usd": total_cost,
+                        "gateway": gw,
+                        "model": model_id,
+                        "turn_id": tid,
+                    }
+                    break
                 fkind = _classify_gateway_failure(err_s)
                 if fkind == "resource_busy":
                     last_result = {
@@ -3644,6 +4295,7 @@ class MissionEngine:
                         "parsed": None,
                         "error": err_s,
                         "failure_kind": "resource_busy",
+                        "cancelled": False,
                         "resource_busy": True,
                         "quota_exhausted_all": False,
                         "next_retry_in_seconds": 30,
@@ -3656,13 +4308,20 @@ class MissionEngine:
                     break
                 if fkind == "quota_exhausted":
                     saw_quota = True
-                self._record_gateway_outcome(gw, model_id, ok=False, failure_kind=fkind)
+                self._record_gateway_outcome(
+                    gw,
+                    model_id,
+                    ok=False,
+                    failure_kind=fkind,
+                    error_text=err_s,
+                )
                 last_result = {
                     "ok": False,
                     "reply": "",
                     "parsed": None,
                     "error": err_s,
                     "failure_kind": fkind,
+                    "cancelled": False,
                     "resource_busy": False,
                     "quota_exhausted_all": False,
                     "next_retry_in_seconds": 0,
@@ -3672,33 +4331,49 @@ class MissionEngine:
                     "model": model_id,
                     "turn_id": tid,
                 }
-                if attempts_done < max_tries and idx + 1 < len(candidates):
+                budget_ok = (
+                    total_wall_budget is None
+                    or (total_wall_budget - (time.monotonic() - turn_start_mono)) >= 30.0
+                )
+                if (
+                    not (cancel_event and cancel_event.is_set())
+                    and budget_ok
+                    and attempts_done < max_tries
+                    and idx + 1 < len(candidates)
+                ):
                     continue
                 break
             finally:
                 self._clear_live_turn(tid)
 
         # Check if all configured models across all gateways are now cooled down
-        if not last_result.get("resource_busy"):
+        if not last_result.get("resource_busy") and not last_result.get("cancelled"):
             rem_candidates, next_retry = self._build_gateway_fallback_chain(
                 preferred_gw,
                 preferred_model,
                 role_key=role_key,
                 department=str(agent.get("department") or ""),
                 avoid_model=avoid_model,
+                readonly=readonly,
+                requires_local_tools=requires_local_tools,
             )
             if not rem_candidates and (saw_quota or next_retry > 0):
+                if not attempts_done:
+                    last_result.update(failure_kind="quota_exhausted", error="All gateways entered cooldown before dispatch")
                 last_result["quota_exhausted_all"] = True
                 last_result["next_retry_in_seconds"] = max(60, int(next_retry or 300))
 
         salvaged = bool(last_result.get("wall_cap_salvaged_edits"))
-        self._set_agent_status(
-            agent["id"],
-            "idle" if (last_result.get("quota_exhausted_all") or last_result.get("resource_busy") or salvaged) else "failed",
-            "" if (salvaged or last_result.get("resource_busy")) else str(last_result.get("error") or "turn failed")[:160],
-            inc_completed=1 if salvaged else 0,
-            last_run_id=str(last_result.get("turn_id") or ""),
-        )
+        try:
+            self._set_agent_status(
+                agent["id"],
+                "idle" if (last_result.get("quota_exhausted_all") or last_result.get("resource_busy") or last_result.get("cancelled") or salvaged) else "failed",
+                "" if (salvaged or last_result.get("resource_busy") or last_result.get("cancelled")) else str(last_result.get("error") or "turn failed")[:160],
+                inc_completed=1 if salvaged else 0,
+                last_run_id=str(last_result.get("turn_id") or ""),
+            )
+        except Exception:
+            pass
         return last_result
 
     def _set_agent_status(
@@ -3748,71 +4423,63 @@ class MissionEngine:
         Recovers `consensus_gate` / `consensus_review` and `release_ready` at their exact step
         without allocating a new iteration or re-running builds when persisted evidence is valid.
         """
-        detail = self.get_mission_detail(mission_id)
-        if not detail:
-            raise ValueError(f"Mission not found: {mission_id}")
-        m = detail["mission"]
-        if m["status"] in TERMINAL_MISSION_STATUSES:
-            return {"ok": True, "skipped": True, "reason": f"Mission is {m['status']}", "mission": m}
-        if m["status"] == "paused":
-            return {"ok": True, "skipped": True, "reason": "Mission is paused", "mission": m}
-        if m["status"] == "awaiting_resources":
-            return {"ok": True, "skipped": True, "reason": "Awaiting Preflight resource confirmation", "mission": m}
-
-        lease_keys = self._mission_lease_keys(m)
         active_holder = str(lease_holder_id or "").strip()
-        must_release_lease = False
+        must_release_lease = bool(active_holder and release_lease)
         lease_hb: ExecutionLeaseHeartbeat | None = None
-
+        cancel_ev = threading.Event()
+        lease_keys: list[str] = []
         try:
-            if active_holder:
-                if not self.db.verify_execution_leases(lease_keys, active_holder):
-                    return {
-                        "ok": True,
-                        "deferred": True,
-                        "reason": "lease_busy",
-                        "conflicts": [],
-                    }
-                must_release_lease = bool(release_lease)
+            # The scheduler may have handed us a lease just before a pause.
+            # All exits, including skips and heartbeat failures, must release it.
+            with self.db.connection() as conn:
+                row = conn.execute("SELECT id, project_slug FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Mission not found: {mission_id}")
+            lease_keys = self._mission_lease_keys(dict(row))
+            try:
+                if active_holder:
+                    if not self.db.verify_execution_leases(lease_keys, active_holder):
+                        return {"ok": True, "deferred": True, "reason": "lease_busy", "conflicts": []}
+                else:
+                    active_holder = new_id("lease_mis")
+                    lease_res = self.db.acquire_execution_leases(
+                        lease_keys,
+                        holder_id=active_holder,
+                        workload_kind="mission_cycle",
+                        project_slug=str(row["project_slug"] or ""),
+                        ttl_seconds=lease_ttl_seconds,
+                    )
+                    if not lease_res.get("acquired"):
+                        return {
+                            "ok": True,
+                            "deferred": True,
+                            "reason": str(lease_res.get("reason") or "lease_busy"),
+                            "conflicts": lease_res.get("conflicts") or [],
+                        }
+                    must_release_lease = True
                 if must_release_lease:
                     lease_hb = ExecutionLeaseHeartbeat(
-                        self.db,
-                        keys=lease_keys,
-                        holder_id=active_holder,
-                        ttl_seconds=lease_ttl_seconds,
+                        self.db, keys=lease_keys, holder_id=active_holder, ttl_seconds=lease_ttl_seconds,
                     ).start()
-            else:
-                active_holder = new_id("lease_mis")
-                lease_res = self.db.acquire_execution_leases(
-                    lease_keys,
-                    holder_id=active_holder,
-                    workload_kind="mission_cycle",
-                    project_slug=str(m.get("project_slug") or ""),
-                    ttl_seconds=lease_ttl_seconds,
-                )
-                if not lease_res.get("acquired"):
-                    return {
-                        "ok": True,
-                        "deferred": True,
-                        "reason": str(lease_res.get("reason") or "lease_busy"),
-                        "conflicts": lease_res.get("conflicts") or [],
-                    }
-                must_release_lease = True
-                lease_hb = ExecutionLeaseHeartbeat(
-                    self.db,
-                    keys=lease_keys,
-                    holder_id=active_holder,
-                    ttl_seconds=lease_ttl_seconds,
-                ).start()
-        except Exception as exc:
-            return {
-                "ok": True,
-                "deferred": True,
-                "reason": "lease_error",
-                "error": str(exc)[:240],
-            }
+            except Exception as exc:
+                return {"ok": True, "deferred": True, "reason": "lease_error", "error": str(exc)[:240]}
 
-        try:
+            # Register cancellation before reading the current phase. A worker
+            # finishing between selection and admission may have advanced it.
+            with self._lock:
+                self._cancel_events[mission_id] = cancel_ev
+            if self.deploy_coord is not None and self.deploy_coord.is_draining():
+                return {"ok": True, "deferred": True, "reason": "draining_for_coordinated_deploy"}
+            with self.db.connection() as conn:
+                row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Mission not found: {mission_id}")
+            m = self._hydrate_mission_row(dict(row))
+            if m["status"] not in ACTIVE_MISSION_STATUSES:
+                reason = ("Awaiting Preflight resource confirmation" if m["status"] == "awaiting_resources"
+                          else f"Mission is {m['status']}")
+                return {"ok": True, "skipped": True, "reason": reason, "mission": m}
+
             # Resource Governor protection (Mac mini M4 24GB RAM)
             phase = m["current_phase"]
             status = m["status"]
@@ -3846,56 +4513,51 @@ class MissionEngine:
                     res_def["governor"] = gov
                     return res_def
 
-            cancel_ev = threading.Event()
-            with self._lock:
-                self._cancel_events[mission_id] = cancel_ev
+            if cancel_ev.is_set():
+                return {"ok": True, "skipped": True, "reason": "cancelled_before_phase"}
+            if phase == "preflight":
+                pf = self._run_preflight_phase(mission_id)
+                return {"ok": True, "phase": "preflight", "preflight": pf, "detail": self.get_mission_detail(mission_id)}
 
-            try:
-                if phase == "preflight":
-                    pf = self._run_preflight_phase(mission_id)
-                    return {"ok": True, "phase": "preflight", "preflight": pf, "detail": self.get_mission_detail(mission_id)}
+            if phase == "discovery_rea":
+                return self._step_discovery_rea(mission_id, cancel_ev)
 
-                if phase == "discovery_rea":
-                    return self._step_discovery_rea(mission_id, cancel_ev)
+            if phase == "org_bootstrap":
+                return self._step_org_bootstrap(mission_id, cancel_ev)
 
-                if phase == "org_bootstrap":
-                    return self._step_org_bootstrap(mission_id, cancel_ev)
+            if phase == "architecture_spec":
+                return self._step_architecture_spec(mission_id, cancel_ev)
 
-                if phase == "architecture_spec":
-                    return self._step_architecture_spec(mission_id, cancel_ev)
+            if phase == "consensus_gate" or status == "consensus_review":
+                return self._resume_consensus_gate(
+                    mission_id,
+                    cancel_ev,
+                    lease_hb=lease_hb,
+                    lease_keys=lease_keys,
+                    lease_holder_id=active_holder,
+                )
 
-                if phase == "consensus_gate" or status == "consensus_review":
-                    return self._resume_consensus_gate(
-                        mission_id,
-                        cancel_ev,
-                        lease_hb=lease_hb,
-                        lease_keys=lease_keys,
-                        lease_holder_id=active_holder,
-                    )
+            if phase in ("build_loop", "verify_compare"):
+                return self._step_improvement_iteration(
+                    mission_id,
+                    cancel_ev,
+                    lease_hb=lease_hb,
+                    lease_keys=lease_keys,
+                    lease_holder_id=active_holder,
+                )
 
-                if phase in ("build_loop", "verify_compare"):
-                    return self._step_improvement_iteration(
-                        mission_id,
-                        cancel_ev,
-                        lease_hb=lease_hb,
-                        lease_keys=lease_keys,
-                        lease_holder_id=active_holder,
-                    )
+            if phase == "release_ready":
+                return self._finalize_release_ready(
+                    mission_id,
+                    cancel_ev,
+                    lease_hb=lease_hb,
+                    lease_keys=lease_keys,
+                    lease_holder_id=active_holder,
+                )
 
-                if phase == "release_ready":
-                    return self._finalize_release_ready(
-                        mission_id,
-                        cancel_ev,
-                        lease_hb=lease_hb,
-                        lease_keys=lease_keys,
-                        lease_holder_id=active_holder,
-                    )
-
-                raise ValueError(f"Unknown mission phase: {phase}")
-            finally:
-                with self._lock:
-                    self._cancel_events.pop(mission_id, None)
+            raise ValueError(f"Unknown mission phase: {phase}")
         finally:
+            self._clear_live_turns_for_mission(mission_id, owner_thread=threading.current_thread())
             if lease_hb is not None:
                 lease_hb.stop()
             if must_release_lease and active_holder:
@@ -3903,6 +4565,14 @@ class MissionEngine:
                     self.db.release_execution_leases(lease_keys, active_holder)
                 except Exception:
                     pass
+
+            with self._lock:
+                registered = self._cancel_events.get(mission_id) is cancel_ev
+                if registered:
+                    self._cancel_events.pop(mission_id)
+                worker_active = mission_id in self._active_workers
+            if registered and not worker_active:
+                self._notify_mission_idle()
 
     def _step_discovery_rea(self, mission_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
         detail = self.get_mission_detail(mission_id)
@@ -3912,8 +4582,8 @@ class MissionEngine:
         cfg = dict(m.get("config") or {})
         artifacts_dir = Path(m["workspace_path"]) / ".mission-artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
-        cdp_port = int(pf.get("chrome_debug_port") or 9220)
-        chosen_profile = str(m.get("chrome_profile") or pf.get("recommended_chrome_profile") or "web-qa")
+        cdp_port = int(pf.get("chrome_debug_port") or 9222)
+        chosen_profile = str(m.get("chrome_profile") or pf.get("recommended_chrome_profile") or "shared")
 
         # Stage 0 of Discovery REA: Ensure an authenticated (or live public) Chrome tab is open via Blackbox Login!
         # Catches client-side SPA login walls missed by passive HTTP preflight and recovers expired/closed Chrome tabs.
@@ -4271,6 +4941,30 @@ class MissionEngine:
         )
         return {"ok": True, "phase": "discovery_rea", "obligations_total": total_ob, "detail": self.get_mission_detail(mission_id)}
 
+    def _planning_deferral(
+        self, mission: dict[str, Any], role: str, result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Keep failed planning turns at the same checkpoint without consuming an iteration."""
+        phase = mission["current_phase"]
+        if result.get("cancelled"):
+            return {"ok": True, "phase": phase, "deferred": True, "reason": "mission_cancelled"}
+        if result.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                mission_id=mission["id"], mission=mission, agent_role=role,
+                err_msg=str(result.get("error") or "All CLI models in quota cooldown"),
+                retry_in_seconds=int(result.get("next_retry_in_seconds") or 300),
+                phase_to_keep=phase,
+            )
+        busy = bool(result.get("resource_busy"))
+        if busy or not result.get("ok"):
+            return self._defer_for_resource_busy(
+                mission_id=mission["id"], mission=mission, agent_role=role,
+                err_msg=str(result.get("error") or ("ResourceGovernor slot busy" if busy else "Planning turn failed")),
+                retry_in_seconds=int(result.get("next_retry_in_seconds") or (30 if busy else 60)),
+                phase_to_keep=phase, transient_failure=not busy,
+            )
+        return None
+
     def _step_org_bootstrap(self, mission_id: str, cancel_ev: threading.Event) -> dict[str, Any]:
         detail = self.get_mission_detail(mission_id)
         assert detail is not None
@@ -4319,23 +5013,9 @@ class MissionEngine:
             max_wall_seconds=150,
             cancel_event=cancel_ev,
         )
-        if ceo_res.get("resource_busy"):
-            return self._defer_for_resource_busy(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg=str(ceo_res.get("error") or "ResourceGovernor slot busy"),
-                retry_in_seconds=int(ceo_res.get("next_retry_in_seconds") or 30),
-                phase_to_keep="org_bootstrap",
-            )
-        if ceo_res.get("quota_exhausted_all"):
-            return self._defer_for_quota_backoff(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg=str(ceo_res.get("error") or "All CLI models in quota cooldown"),
-                retry_in_seconds=int(ceo_res.get("next_retry_in_seconds") or 300),
-            )
+        deferred = self._planning_deferral(m, "ceo", ceo_res)
+        if deferred:
+            return deferred
         parsed = ceo_res.get("parsed") or {}
         custom_roles = parsed.get("custom_roles") if isinstance(parsed.get("custom_roles"), list) else []
         ceo_brief = str(parsed.get("ceo_brief") or "").strip() or (
@@ -4358,6 +5038,8 @@ class MissionEngine:
             mission_id,
             status="running",
             current_phase="architecture_spec",
+            last_error="",
+            next_eligible_at=None,
             summary_json=summary,
         )
         self._log_event(
@@ -4461,14 +5143,14 @@ class MissionEngine:
             )
             + "Yêu cầu bắt buộc phải ghi rõ và đầy đủ vào `project-os/architecture.md`:\n"
             "1. Kiến trúc hệ thống & giao diện đúng sát bản chất web thật (theo `.mission-artifacts/site-recon-summary.md` & `reference-live.png`).\n"
-            "2. Chiến lược tích hợp API dữ liệu thị trường/bên thứ 3 công khai qua backend proxy + SQLite cache + fallback nội bộ, TUYỆT ĐỐI 0 request/hotlink tới domain web gốc.\n"
+            "2. Chỉ tích hợp API công khai phù hợp với yêu cầu đã khảo sát qua backend proxy + SQLite cache, TUYỆT ĐỐI 0 request/hotlink tới domain web gốc.\n"
             "3. Cơ chế kiểm soát Clean-Room & Bảo mật (static clean-room scanner sau mỗi vòng, CSP/allowlist outbound, Auth scrypt/HttpOnly cookie, cô lập dữ liệu từng user theo `user_id`).\n"
             "4. Tiêu chí nghiệm thu QA/E2E đo kiểm được (`tsc --noEmit`, `npm test` nhanh cho unit/API/regression, production `npm run build`, 1 bộ Playwright E2E tái sử dụng tại `tests/verify-parity.mjs` trên Desktop 1440px & Mobile 390px luôn chạy ở cổng tạm độc lập `PORT=3315` — KHÔNG dùng cổng production cũ).\n"
             "5. Kế hoạch kiểm chứng Visual/UX Parity 99% (chụp Playwright 1440px/390px so sánh trực tiếp với `.mission-artifacts/reference-live.png`, chấm từng panel/modal/popover và cập nhật `.mission-artifacts/regression-checklist.md` để không tái phát lỗi).\n"
-            "6. Lộ trình Sprint nhỏ, tập trung tối đa 3-4 mục/sprint, phân tách sở hữu file rõ ràng giữa Backend, Frontend, Data/Indicators và Verification.\n\n"
+            "6. Lộ trình Sprint nhỏ, tập trung tối đa 3-4 mục/sprint, phân tách sở hữu file rõ ràng giữa Backend, Frontend, Data và Verification.\n\n"
             "Hãy ghi/cập nhật trực tiếp file `project-os/architecture.md` trong workspace rồi trả về JSON:\n"
             "```json\n"
-            '{"architecture_summary": "Tóm tắt kiến trúc 3-5 câu", "stack": ["nextjs", "typescript", "sqlite", "lightweight-charts"], '
+            '{"architecture_summary": "Tóm tắt kiến trúc 3-5 câu", "stack": ["nextjs", "typescript", "sqlite"], '
             '"acceptance_gates": ["clean_room_scanner_zero_origin", "tsc_and_unit_tests_fast_gate", "reusable_playwright_e2e_ephemeral_port", "visual_diff_vs_reference"], '
             '"sprint_plan": ["Sprint 1: ...", "Sprint 2: ..."]}\n'
             "```"
@@ -4483,23 +5165,9 @@ class MissionEngine:
             max_wall_seconds=360,
             cancel_event=cancel_ev,
         )
-        if res.get("resource_busy"):
-            return self._defer_for_resource_busy(
-                mission_id=mission_id,
-                mission=m,
-                agent_role=lead["role_key"],
-                err_msg=str(res.get("error") or "ResourceGovernor slot busy"),
-                retry_in_seconds=int(res.get("next_retry_in_seconds") or 30),
-                phase_to_keep="architecture_spec",
-            )
-        if res.get("quota_exhausted_all"):
-            return self._defer_for_quota_backoff(
-                mission_id=mission_id,
-                mission=m,
-                agent_role=lead["role_key"],
-                err_msg=str(res.get("error") or "All CLI models in quota cooldown"),
-                retry_in_seconds=int(res.get("next_retry_in_seconds") or 300),
-            )
+        deferred = self._planning_deferral(m, lead["role_key"], res)
+        if deferred:
+            return deferred
         parsed = res.get("parsed") or {}
         arch_summary = str(parsed.get("architecture_summary") or "").strip() or (
             "Full-stack Next.js + TypeScript + self-hosted API & SQLite multi-user schema + verified third-party public API proxy/cache + clean-room & E2E verification gates."
@@ -4521,7 +5189,7 @@ class MissionEngine:
                 + (f"## 3. Operator Directives\n{directives_txt}\n\n" if directives_txt else "")
                 + "## 4. Clean-Room & Security Controls (Auditable Gate)\n"
                 "- **Zero Origin Policy**: `scan_clean_room_compliance()` runs automatically after every build iteration and MUST return `0` references to the target origin domain.\n"
-                "- **Third-Party Public Feeds Only**: External market-data feeds (e.g. Binance/OKX/Bybit/BingX/MEXC, Swissquote BBO, Yahoo Finance Chart, Faireconomy Calendar) are fetched strictly server-side with SQLite caching, rate-limit protection, and deterministic synthetic fallback.\n"
+                "- **Data sources**: Use local data by default. Only integrate public APIs required by verified product workflows, via server-side caching and rate limiting.\n"
                 "- **Multi-User Isolation & Auth**: Per-user accounts (`users`, `sessions`, `user_store`, `alerts`, `ideas`, `chat_messages`), scrypt/argon2 password hashing, `HttpOnly; SameSite=Lax` signed session cookies, RBAC checks on every mutating endpoint, and strict `WHERE user_id = ?` ownership scoping.\n"
                 "- **WD_BLACK Storage Compliance**: All npm/pnpm/build/SQLite/Playwright caches strictly reside under `/Volumes/WD_BLACK`.\n\n"
                 "## 5. QA, Regression & E2E Acceptance Criteria\n"
@@ -4531,16 +5199,16 @@ class MissionEngine:
                 "- **Release Gate**: Production `npm run build` + Clean-Room PASS + Anti-Stub Reality PASS + 100% verified obligations.\n\n"
                 "## 6. Visual & UX 99% Parity Verification Plan\n"
                 "- Capture Desktop 1440px and Mobile 390px screenshots each verification cycle under `project-os/verification/`.\n"
-                "- Compare layout proportions, color tokens, toolbar controls, chart overlay, and right-sidebar panels directly against `.mission-artifacts/reference-live.png`.\n"
+                "- Compare layout proportions, color tokens, controls, and key interaction states directly against `.mission-artifacts/reference-live.png`.\n"
                 "- Track every obligation in the REA Obligation Ledger until functional + UX parity >= 99% and Clean-Room audit passes.\n\n"
                 + (
                     "## 7. Sprint Plan\n" + "\n".join(f"- {s}" for s in sprint_plan) + "\n\n"
                     if sprint_plan
                     else "## 7. Sprint Plan\n"
-                    "- Sprint 1 (Backend & Data): Next.js + TypeScript + SQLite schema, Multi-User Auth, Live 3rd-Party Market API Proxy/Cache (`/api/brokers`, `/api/bars`, `/api/history`, `/api/stream`, `/api/quotes`, `/api/hot`, `/api/calendar`), Health endpoint.\n"
-                    "- Sprint 2 (Core Chart Terminal UI): TradingView Lightweight Charts dark/light workspace matching `reference-live.png` (top tabs, broker/symbol search, timeframes, chart styles, BUY/SELL spread, live SSE countdown).\n"
-                    "- Sprint 3 (Indicators, Drawings, Pine & Replay): Technical indicators library, canvas drawing tools + favorites + undo/redo, Pine Script editor + Strategy Tester, Bar Replay.\n"
-                    "- Sprint 4 (Right Sidebar, Community & 99% Parity Polish): Watchlist, Alerts, Object Tree, Economic Calendar, Hotlists, Sessions, Ideas, Chat, VI/EN i18n, Desktop 1440 & Mobile 390 Playwright E2E + visual diff polish.\n\n"
+                    "- Sprint 1: Implement the user data model, authentication and API boundaries for the core workflow.\n"
+                    "- Sprint 2: Build primary routes and interactions from the discovery map and reference screenshots.\n"
+                    "- Sprint 3: Cover outstanding obligations, error paths and per-user data isolation.\n"
+                    "- Sprint 4: Verify desktop and mobile flows against the acceptance gates and fix regressions.\n\n"
                 )
                 + f"## 8. Reconstruction Obligations ({len(detail['obligations'])})\n{ob_lines}\n"
             )
@@ -4575,25 +5243,12 @@ class MissionEngine:
             cancel_event=cancel_ev,
         )
 
-        if votes_res.get("resource_busy"):
-            return self._defer_for_resource_busy(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg=str(votes_res.get("error") or "ResourceGovernor slot busy during spec consensus council"),
-                retry_in_seconds=int(votes_res.get("next_retry_in_seconds") or 30),
-                phase_to_keep="architecture_spec",
-            )
-        if votes_res.get("quota_exhausted_all"):
-            return self._defer_for_quota_backoff(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg="All CLI models in quota cooldown during spec consensus council",
-                retry_in_seconds=int(votes_res.get("next_retry_in_seconds") or 300),
-                phase_to_keep="architecture_spec",
-            )
-
+        deferred = self._council_deferral(
+            mission_id, m, votes_res, phase="architecture_spec",
+            stage="spec consensus council",
+        )
+        if deferred is not None:
+            return deferred
         summary = dict(m.get("summary") or {})
         summary["architecture_summary"] = arch_summary
         summary["spec_consensus"] = votes_res["tally"]
@@ -4604,6 +5259,8 @@ class MissionEngine:
                 mission_id,
                 status="running",
                 current_phase="build_loop",
+                last_error="",
+                next_eligible_at=None,
                 summary_json=summary,
             )
             self._log_event(
@@ -4627,6 +5284,33 @@ class MissionEngine:
 
         return {"ok": True, "phase": "architecture_spec", "consensus": votes_res["tally"], "detail": self.get_mission_detail(mission_id)}
 
+    def _council_deferral(
+        self, mission_id: str, mission: dict[str, Any], result: dict[str, Any], *,
+        phase: str, stage: str, iteration_id: str = "", iteration_number: int = 0,
+    ) -> dict[str, Any] | None:
+        """Keep existing votes and the current phase, including on resumed ballots."""
+        fields = dict(
+            mission_id=mission_id, mission=mission, agent_role="ceo", phase_to_keep=phase,
+            iteration_id=iteration_id, iteration_number=iteration_number,
+        )
+        if result.get("resource_busy") or result.get("transient_failure"):
+            return self._defer_for_resource_busy(
+                **fields, transient_failure=bool(result.get("transient_failure")),
+                err_msg=str(result.get("error") or f"Transient/slot deferral during {stage}"),
+                retry_in_seconds=int(result.get("next_retry_in_seconds") or 60),
+            )
+        if result.get("quota_exhausted_all"):
+            return self._defer_for_quota_backoff(
+                **fields, err_msg=f"All CLI models in quota cooldown during {stage}",
+                retry_in_seconds=int(result.get("next_retry_in_seconds") or 300),
+            )
+        if result.get("cancelled"):
+            return {
+                "ok": True, "phase": phase, "deferred": True, "reason": "cancelled_during_consensus",
+                "detail": self.get_mission_detail(mission_id),
+            }
+        return None
+
     def _defer_for_quota_backoff(
         self,
         *,
@@ -4640,15 +5324,18 @@ class MissionEngine:
         phase_to_keep: str = "",
     ) -> dict[str, Any]:
         """Gracefully defer mission execution when every configured CLI model/gateway is cooled down."""
-        wait_sec = min(300, max(60, int(retry_in_seconds or 300)))
+        wait_sec = min(1800, max(60, int(retry_in_seconds or 300)))
         next_eligible_iso = _add_seconds_iso(wait_sec)
-        with self._lock:
-            self._mission_backoff_until[mission_id] = time.monotonic() + wait_sec
-        if iteration_id:
+        if iteration_id and phase_to_keep != "consensus_gate":
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 conn.execute(
-                    "UPDATE mission_iterations SET status = 'blocked', work_summary = ?, completed_at = ? WHERE id = ?",
-                    (f"Quota backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id),
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'blocked', work_summary = ?, completed_at = ?
+                     WHERE id = ? AND mission_id = ?
+                       AND status NOT IN ('approved', 'rejected', 'failed', 'cancelled')
+                    """,
+                    (f"Quota backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id, mission_id),
                 )
         update_fields: dict[str, Any] = {
             "status": "consensus_review" if phase_to_keep == "consensus_gate" else "running",
@@ -4687,12 +5374,11 @@ class MissionEngine:
         phase_to_keep: str = "",
         rollback_iteration: bool = False,
         prev_iteration_count: int | None = None,
+        transient_failure: bool = False,
     ) -> dict[str, Any]:
         """Gracefully defer when ResourceGovernor rejects admission (busy slot / RAM pressure) without burning iterations."""
         wait_sec = min(120, max(15, int(retry_in_seconds or 45)))
         next_eligible_iso = _add_seconds_iso(wait_sec)
-        with self._lock:
-            self._mission_backoff_until[mission_id] = time.monotonic() + wait_sec
 
         rolled_back = False
         restored_iter_count: int | None = None
@@ -4722,8 +5408,13 @@ class MissionEngine:
         elif iteration_id and phase_to_keep != "consensus_gate":
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 conn.execute(
-                    "UPDATE mission_iterations SET status = 'blocked', work_summary = ?, completed_at = ? WHERE id = ?",
-                    (f"Resource backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id),
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'blocked', work_summary = ?, completed_at = ?
+                     WHERE id = ? AND mission_id = ?
+                       AND status NOT IN ('approved', 'rejected', 'failed', 'cancelled')
+                    """,
+                    (f"Resource backoff ({wait_sec}s): {err_msg[:220]}", utc_now_iso(), iteration_id, mission_id),
                 )
 
         update_fields: dict[str, Any] = {
@@ -4740,7 +5431,7 @@ class MissionEngine:
             mission_id,
             "resource_backoff",
             (
-                f"Slot/RAM đang bận ({err_msg[:180]}) — tự động tạm nghỉ {wait_sec}s rồi thử lại "
+                f"{'Lỗi phản hồi AI' if transient_failure else 'Slot/RAM đang bận'} ({err_msg[:180]}) — tự động tạm nghỉ {wait_sec}s rồi thử lại "
                 f"(không tính vòng lặp, không tăng no_progress_streak)."
             ),
             severity="warn",
@@ -4750,7 +5441,7 @@ class MissionEngine:
         return {
             "ok": True,
             "deferred": True,
-            "reason": "resource_slot_busy",
+            "reason": "transient_failure" if transient_failure else "resource_slot_busy",
             "retry_in_seconds": wait_sec,
             "iteration_rolled_back": rolled_back,
         }
@@ -4775,7 +5466,8 @@ class MissionEngine:
 
         verified_ids = {str(g["adapter_id"]) for g in self._list_verified_gateways()}
         now_m = time.monotonic()
-        with self._lock:
+        self._refresh_cooldowns()
+        with self._cooldown_lock:
             agy_cooled = now_m < self._gw_cooldown_until.get("agy_local", 0.0)
         if "agy_local" in verified_ids and not agy_cooled:
             eff = dict(critic)
@@ -4831,7 +5523,8 @@ class MissionEngine:
 
         verified_ids = {str(g["adapter_id"]) for g in self._list_verified_gateways()}
         now_m = time.monotonic()
-        with self._lock:
+        self._refresh_cooldowns()
+        with self._cooldown_lock:
             agy_cooled = now_m < self._gw_cooldown_until.get("agy_local", 0.0)
         if "agy_local" in verified_ids and not agy_cooled:
             avail = self._get_cached_models_for_adapter("agy_local")
@@ -4862,6 +5555,22 @@ class MissionEngine:
         detail = self.get_mission_detail(mission_id)
         assert detail is not None
         m = detail["mission"]
+        # Every CLI fallback shares this directory. Reject it before
+        # reserving an iteration or recording any model failures.
+        if self._gateway_executor is None:
+            import cli_adapters
+
+            try:
+                workspace = m.get("workspace_path")
+                if not workspace or not Path(workspace).is_absolute():
+                    raise ValueError("Mission workspace must be an absolute path")
+                cli_adapters._validate_cwd(workspace)
+            except (ValueError, OSError, RuntimeError) as exc:
+                error = f"Invalid mission workspace: {exc}"[:300]
+                self._update_mission(mission_id, status="paused", paused_at=utc_now_iso(), last_error=error)
+                self._log_event(mission_id, "blocker", error, severity="error")
+                return {"ok": False, "paused": True, "reason": "invalid_workspace", "error": error}
+
         agents = detail["agents"]
         if not agents:
             return self._step_org_bootstrap(mission_id, cancel_ev)
@@ -4873,7 +5582,8 @@ class MissionEngine:
             ).fetchone()
         max_db_iter = int(max_row["mx"] or 0) if max_row else 0
         prev_iter_count = max(int(m.get("iteration_count") or 0), max_db_iter)
-        next_iter = prev_iter_count + 1
+        resume = mission_pacing.pending_verification(m, detail["iterations"], prev_iter_count)
+        next_iter = prev_iter_count if resume else prev_iter_count + 1
         if next_iter > int(m.get("max_iterations") or 120):
             self._update_mission(
                 mission_id,
@@ -4912,179 +5622,242 @@ class MissionEngine:
 
         agents_by_role = {a["role_key"]: a for a in agents}
         unverified_obs = [o for o in detail["obligations"] if o["status"] != "verified"]
-        prev_gaps = (detail["iterations"][0].get("gaps") or []) if detail["iterations"] else []
+        prev_gaps: list[str] = []
+        for prev_it in detail["iterations"]:
+            if prev_it.get("gaps"):
+                prev_gaps = list(prev_it["gaps"])
+                break
+            if prev_it.get("status") in ("approved", "rejected"):
+                break
         directives = (m.get("config") or {}).get("directives") or []
-        latest_directive = directives[-1]["text"] if directives else ""
-
-        builder = agents_by_role.get("frontend_builder") if next_iter % 2 == 0 else agents_by_role.get("backend_architect")
-        builder = builder or agents_by_role.get("team_lead") or agents[0]
-        is_fe_turn = builder["role_key"] == "frontend_builder"
-        fe_cats = {"ux_visual", "route", "user_flow"}
-        be_cats = {"api_contract", "multi_user", "commercial", "clean_room"}
-
-        def _ob_priority(ob: dict[str, Any]) -> tuple[int, float, int, str]:
-            cat = str(ob.get("category") or "")
-            role_match = 0 if ((is_fe_turn and cat in fe_cats) or (not is_fe_turn and cat in be_cats)) else 1
-            st_rank = 0 if ob.get("status") in ("gap", "discovered") else 1
-            return (role_match, float(ob.get("parity_score_pct") or 0.0), st_rank, str(ob.get("obligation_key") or ""))
-
-        # Mission Engine v3: Surgical Sprint Scoping (top 3 obligations + top 4 prioritized gaps) to cut regressions & wall time
-        focus_obs = sorted(unverified_obs, key=_ob_priority)[:3]
-        prioritized_gaps = _prioritize_gaps(prev_gaps, limit=4)
+        residual = (m.get("summary") or {}).get("residual_notes") or []
+        prev_gaps = [g for g in prev_gaps if g not in residual]
+        default_role = "frontend_builder" if next_iter % 2 == 0 else "backend_architect"
+        focus_obs, prioritized_gaps = _iteration_focus(
+            unverified_obs, prev_gaps, default_role,
+            recurring_mobile=mission_pacing.mobile_stalled(detail["iterations"]),
+        )
+        role = default_role
+        if not focus_obs and prioritized_gaps:
+            role = mission_pacing.repair_role(prioritized_gaps[0]) or default_role
+        builder = (agents_by_role.get(role) or agents_by_role.get(default_role)
+                   or agents_by_role.get("team_lead") or agents[0])
         objective = (
             f"Vòng #{next_iter}: Triển khai & nâng độ giống cho "
-            + (", ".join(o["obligation_key"] for o in focus_obs) if focus_obs else "tối ưu UX/pixel chạm 99%")
+            + (", ".join(o["obligation_key"] for o in focus_obs) if focus_obs else
+               prioritized_gaps[0][:240] if prioritized_gaps else "kiểm chứng lại các tiêu chí nghiệm thu")
         )
-        iter_id = new_id("mit")
-        now = utc_now_iso()
-        assigned_roles = [
-            rk for rk in ("ceo", "team_lead", "backend_architect", "frontend_builder", "qa_e2e_engineer", "ux_parity_critic", "cleanroom_security_auditor")
-            if rk in agents_by_role
-        ]
-        with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
-            conn.execute(
-                """
-                INSERT INTO mission_iterations(
-                    id, mission_id, iteration_number, phase, objective, status,
-                    assigned_agents_json, started_at
-                ) VALUES (?, ?, ?, 'build_loop', ?, 'running', ?, ?)
-                """,
-                (iter_id, mission_id, next_iter, objective, json.dumps(assigned_roles), now),
+        if resume:
+            prior = detail["iterations"][0]
+            iter_id, now = prior["id"], prior["started_at"]
+            iter_tokens_before = resume["tokens_before"]
+            iter_start_mono -= resume["elapsed"]
+            self._log_event(mission_id, "verification_resumed",
+                            f"Vòng #{next_iter} tiếp tục kiểm chứng trên cùng mã nguồn, không chạy lại Builder.",
+                            iteration_number=next_iter)
+        else:
+            iter_id = new_id("mit")
+            now = utc_now_iso()
+            assigned_roles = [
+                rk for rk in ("ceo", "team_lead", "backend_architect", "frontend_builder", "qa_e2e_engineer", "ux_parity_critic", "cleanroom_security_auditor")
+                if rk in agents_by_role
+            ]
+            with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+                # Auto-close any orphaned prior 'running'/'verifying' iteration left behind by a crash/storage outage
+                conn.execute(
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'failed',
+                           completed_at = COALESCE(completed_at, ?),
+                           work_summary = CASE
+                               WHEN TRIM(COALESCE(work_summary, '')) = '' THEN 'Interrupted before completion (recovered on next round)'
+                               ELSE work_summary || ' [Interrupted before completion]'
+                           END
+                     WHERE mission_id = ?
+                       AND iteration_number < ?
+                       AND status IN ('running', 'verifying')
+                       AND completed_at IS NULL
+                    """,
+                    (now, mission_id, next_iter),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO mission_iterations(
+                        id, mission_id, iteration_number, phase, objective, status,
+                        assigned_agents_json, started_at
+                    ) VALUES (?, ?, ?, 'build_loop', ?, 'running', ?, ?)
+                    """,
+                    (iter_id, mission_id, next_iter, objective, json.dumps(assigned_roles), now),
+                )
+            self._update_mission(mission_id, current_phase="build_loop", iteration_count=next_iter)
+            self._log_event(
+                mission_id,
+                "agent_dispatch",
+                f"Bắt đầu Vòng #{next_iter}: {objective}",
+                agent_role="ceo",
+                iteration_number=next_iter,
             )
-        self._update_mission(mission_id, current_phase="build_loop", iteration_count=next_iter)
-        self._log_event(
-            mission_id,
-            "agent_dispatch",
-            f"Bắt đầu Vòng #{next_iter}: {objective}",
-            agent_role="ceo",
-            iteration_number=next_iter,
-        )
+
+        def _cancel_iteration(phase: str, stage: str) -> dict[str, Any]:
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE mission_iterations SET status = 'cancelled', work_summary = ?, completed_at = ? WHERE id = ?",
+                    (f"Cancelled by operator during {stage}", utc_now_iso(), iter_id),
+                )
+            return {"ok": True, "phase": phase, "deferred": True, "reason": "mission_cancelled"}
+
+        def _turn_deferral(
+            result: dict[str, Any], role: str, stage: str, error: str = "", *, verifying: bool = False,
+        ) -> dict[str, Any] | None:
+            fields = dict(
+                mission_id=mission_id, mission=m, agent_role=role, iteration_id="" if verifying else iter_id,
+                iteration_number=next_iter, phase_to_keep="verify_compare" if verifying else "build_loop",
+            )
+            if verifying and (result.get("resource_busy") or result.get("quota_exhausted_all")):
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        """UPDATE mission_iterations
+                              SET artifacts_json=json_set(artifacts_json, '$.pending_verification.elapsed', ?)
+                            WHERE id=? AND status='verifying'""",
+                        (time.monotonic() - iter_start_mono, iter_id),
+                    )
+            if result.get("resource_busy"):
+                return self._defer_for_resource_busy(
+                    **fields, rollback_iteration=not verifying, prev_iteration_count=prev_iter_count,
+                    err_msg=error or str(result.get("error") or f"ResourceGovernor slot busy during {stage}"),
+                    retry_in_seconds=int(result.get("next_retry_in_seconds") or 45),
+                )
+            if result.get("quota_exhausted_all"):
+                return self._defer_for_quota_backoff(
+                    **fields, err_msg=error or str(result.get("error") or f"All CLI models in quota cooldown during {stage}"),
+                    retry_in_seconds=int(result.get("next_retry_in_seconds") or 300),
+                )
+            return None
 
         # ── 1. Engineering Build Turn (Backend/Frontend/Lead) ──────────────────
         ws_path = Path(m["workspace_path"])
-        pre_reality = audit_parity_reality(ws_path)
-        recon_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "site-recon-summary.md", max_chars=2400)
-        arch_excerpt = _read_truncated_text(ws_path / "project-os" / "architecture.md", max_chars=1800)
-        regression_checklist = _read_regression_checklist(ws_path, max_chars=1200)
-        all_directives_txt = "\n".join(f"- {d['text']}" for d in directives[-4:])
-        reality_gaps_txt = (
-            "\n\n=== LỖ HỔNG TÍNH NĂNG THẬT / ANTI-STUB CẦN TRIỂN KHAI TRIỆT ĐỂ (BẮT BUỘC ĐỂ MỞ KHÓA 99%) ===\n"
-            + "\n".join(f"- {g}" for g in pre_reality["findings"][:6])
-            if pre_reality.get("findings")
-            else ""
-        )
-        regression_txt = (
-            f"\n\n=== DANH SÁCH CHỐNG REGRESSION (TUYỆT ĐỐI KHÔNG LÀM HỎNG LẠI) ===\n{regression_checklist}"
-            if regression_checklist
-            else ""
-        )
-        is_bootstrap = not (ws_path / "package.json").is_file()
-        bootstrap_guidance = (
-            "\n\n=== ƯU TIÊN SỐ 1 (KHỞI TẠO DỰ ÁN CHẠY ĐƯỢC NGAY TRONG VÒNG NÀY) ===\n"
-            "Workspace hiện CHƯA có `package.json` / mã nguồn ứng dụng! Trong vòng này BẮT BUỘC phải viết code thật vào workspace:\n"
-            "1. Khởi tạo `package.json` (Next.js App Router + React + TypeScript + thư viện cốt lõi đúng bản chất web đích + SQLite, kèm script `test` nhanh), `tsconfig.json`, `next.config.*`, cùng `src/app/icon.svg` & `public/favicon.ico` ngay từ đầu (0 lỗi console 404).\n"
-            "2. Chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && (pnpm install || npm install)` để dùng chung `/Volumes/WD_BLACK/.pnpm-store` (tiết kiệm ~80% dung lượng `node_modules`, 100% cache trên WD_BLACK).\n"
-            "3. Tạo tầng DB & Auth (`src/lib/db.ts`, `src/lib/auth.ts`), tầng API dữ liệu bên thứ 3 công khai (nếu có trong `.mission-artifacts/third-party-apis.json` + SQLite cache + fallback nội bộ, TUYỆT ĐỐI 0 gọi domain web gốc), và các route `/api/health`, `/api/auth/*` + API nghiệp vụ lõi.\n"
-            "4. Tạo giao diện nền tảng sạch, mô-đun hóa tốt (tách component gọn, không gom 1 file khổng lồ), khớp theme `.mission-artifacts/reference-live.png` trên cả Desktop 1440px & Mobile 390px.\n"
-            "5. Chạy `npx tsc --noEmit` để kiểm tra 0 lỗi TypeScript trước khi kết thúc vòng!\n"
-            if is_bootstrap
-            else ""
-        )
-        build_prompt = (
-            f"Vòng cải thiện #{next_iter} cho mission `{m['title']}` (Target parity: {m['target_parity_pct']}%).\n"
-            f"Mục tiêu vòng này (SPRINT PHẪU THUẬT — CHỈ TẬP TRUNG 3-4 MỤC ĐỂ KHÔNG GÂY REGRESSION & XONG TRONG <=12 PHÚT): {objective}\n"
-            f"Nghĩa vụ ưu tiên (tối đa 3):\n"
-            + "\n".join(f"- {o['obligation_key']}: {o['title']} (hiện {o['parity_score_pct']}%)" for o in focus_obs)
-            + (f"\nLỗ hổng ưu tiên cao nhất cần vá triệt để (tối đa 4):\n" + "\n".join(f"- {g}" for g in prioritized_gaps) if prioritized_gaps else "")
-            + (f"\nChỉ thị từ người vận hành:\n{all_directives_txt}" if all_directives_txt else "")
-            + reality_gaps_txt
-            + regression_txt
-            + bootstrap_guidance
-            + (f"\n\n=== TÀI LIỆU KHẢO SÁT WEB THẬT & API BÊN THỨ 3 (`.mission-artifacts/site-recon-summary.md`) ===\n{recon_excerpt}" if recon_excerpt else "")
-            + (f"\n\n=== KIẾN TRÚC HIỆN TẠI (`project-os/architecture.md`) ===\n{arch_excerpt}" if arch_excerpt else "")
-            + "\n\nQUY TẮC THI CÔNG CHUẨN (CHẤT LƯỢNG CODE & WEB CAO NHẤT + NHANH 5-8 PHÚT + TIẾT KIỆM TOKEN/DISK):\n"
-            "1. Sửa tập trung đúng các file liên quan tới 3-4 mục trên — code sạch, tách component/helper gọn, 0 import thừa, 0 lỗi console/404, mượt cả Desktop 1440px & Mobile 390px cảm ứng.\n"
-            "2. Với mỗi lỗi vừa vá, thêm/cập nhật test hồi quy nhanh theo HÀNH VI / LOGIC / API trong `tests/` (KHÔNG assert chuỗi CSS/pixel cứng nhắc trong JSX dễ vỡ khi vòng sau chỉnh layout; nếu chỉnh UI làm đổi assertion cũ thì cập nhật test đồng bộ ngay).\n"
-            "3. BẮT BUỘC chạy `npx tsc --noEmit` (và `npm test` nếu có) đạt 0 lỗi rồi trả JSON NGAY LẬP TỨC — KHÔNG chạy `npm run build` hay mở trình duyệt Playwright/Next dev server trong lượt Builder (Engine & Critic sẽ tự kiểm thử E2E/build ở bước sau để tiết kiệm 50% thời gian & token).\n"
-            "4. Clean-room 100% (0 gọi web gốc), `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` trước mọi lệnh pnpm/npm/pip (ưu tiên `pnpm` dùng chung store WD_BLACK).\n"
-            "Trả về JSON ngắn gọn:\n"
-            "```json\n"
-            '{"work_summary": "...", "implemented_obligations": ["..."], "files_changed": ["..."]}\n'
-            "```"
-        )
-        build_res = self._invoke_agent_role(
-            mission=m,
-            agent=builder,
-            prompt=build_prompt,
-            stage=f"Vòng #{next_iter} · {builder['display_name']} đang xây dựng & cải thiện",
-            readonly=False,
-            timeout_seconds=240,
-            max_wall_seconds=1200 if is_bootstrap else 900,
-            iteration_number=next_iter,
-            cancel_event=cancel_ev,
-        )
+        if resume:
+            work_summary = prior["work_summary"]
+            impl_keys = resume["implemented"]
+            builder_model = resume["builder_model"]
+        else:
+            pre_reality = audit_parity_reality(ws_path)
+            recon_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "site-recon-summary.md", max_chars=2400)
+            arch_excerpt = _read_truncated_text(ws_path / "project-os" / "architecture.md", max_chars=1800)
+            regression_checklist = _read_regression_checklist(ws_path, max_chars=1200)
+            all_directives_txt = "\n".join(f"- {d['text']}" for d in directives[-4:])
+            reality_gaps_txt = (
+                "\n\n=== LỖ HỔNG TÍNH NĂNG THẬT / ANTI-STUB CẦN TRIỂN KHAI TRIỆT ĐỂ (BẮT BUỘC ĐỂ MỞ KHÓA 99%) ===\n"
+                + "\n".join(f"- {g}" for g in pre_reality["findings"][:6])
+                if pre_reality.get("findings")
+                else ""
+            )
+            regression_txt = (
+                f"\n\n=== DANH SÁCH CHỐNG REGRESSION (TUYỆT ĐỐI KHÔNG LÀM HỎNG LẠI) ===\n{regression_checklist}"
+                if regression_checklist
+                else ""
+            )
+            is_bootstrap = not (ws_path / "package.json").is_file()
+            bootstrap_guidance = (
+                "\n\n=== ƯU TIÊN SỐ 1 (KHỞI TẠO DỰ ÁN CHẠY ĐƯỢC NGAY TRONG VÒNG NÀY) ===\n"
+                "Workspace hiện CHƯA có `package.json` / mã nguồn ứng dụng! Trong vòng này BẮT BUỘC phải viết code thật vào workspace:\n"
+                "1. Khởi tạo `package.json` (Next.js App Router + React + TypeScript + thư viện cốt lõi đúng bản chất web đích + SQLite, kèm script `test` nhanh), `tsconfig.json`, `next.config.*`, cùng `src/app/icon.svg` & `public/favicon.ico` ngay từ đầu (0 lỗi console 404).\n"
+                "2. Chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && (pnpm install || npm install)` để dùng chung `/Volumes/WD_BLACK/.pnpm-store` (tiết kiệm ~80% dung lượng `node_modules`, 100% cache trên WD_BLACK).\n"
+                "3. Tạo tầng DB & Auth (`src/lib/db.ts`, `src/lib/auth.ts`), tầng API dữ liệu bên thứ 3 công khai (nếu có trong `.mission-artifacts/third-party-apis.json` + SQLite cache + fallback nội bộ, TUYỆT ĐỐI 0 gọi domain web gốc), và các route `/api/health`, `/api/auth/*` + API nghiệp vụ lõi.\n"
+                "4. Tạo giao diện nền tảng sạch, mô-đun hóa tốt (tách component gọn, không gom 1 file khổng lồ), khớp theme `.mission-artifacts/reference-live.png` trên cả Desktop 1440px & Mobile 390px.\n"
+                "5. Chạy `npx tsc --noEmit` để kiểm tra 0 lỗi TypeScript trước khi kết thúc vòng!\n"
+                if is_bootstrap
+                else ""
+            )
+            build_prompt = (
+                f"Vòng cải thiện #{next_iter} cho mission `{m['title']}` (Target parity: {m['target_parity_pct']}%).\n"
+                f"Mục tiêu vòng này (SPRINT PHẪU THUẬT — CHỈ TẬP TRUNG 3-4 MỤC ĐỂ KHÔNG GÂY REGRESSION & XONG TRONG <=12 PHÚT): {objective}\n"
+                f"Nghĩa vụ ưu tiên (tối đa 3):\n"
+                + "\n".join(f"- {o['obligation_key']}: {o['title']} (hiện {o['parity_score_pct']}%)" for o in focus_obs)
+                + (f"\nLỗ hổng ưu tiên cao nhất cần vá triệt để (tối đa 4):\n" + "\n".join(f"- {g}" for g in prioritized_gaps) if prioritized_gaps else "")
+                + ("\nKiểm tra lại từng lỗi trên mã hiện tại trước khi sửa. Nếu đã hết lỗi, nêu bằng chứng "
+                   "và giữ nguyên phần đã đúng. Ưu tiên lỗi đang chặn nghiệm thu." if prioritized_gaps else "")
+                + (f"\nChỉ thị từ người vận hành:\n{all_directives_txt}" if all_directives_txt else "")
+                + reality_gaps_txt
+                + regression_txt
+                + bootstrap_guidance
+                + (f"\n\n=== TÀI LIỆU KHẢO SÁT WEB THẬT & API BÊN THỨ 3 (`.mission-artifacts/site-recon-summary.md`) ===\n{recon_excerpt}" if recon_excerpt else "")
+                + (f"\n\n=== KIẾN TRÚC HIỆN TẠI (`project-os/architecture.md`) ===\n{arch_excerpt}" if arch_excerpt else "")
+                + "\n\nQUY TẮC THI CÔNG CHUẨN (CHẤT LƯỢNG CODE & WEB CAO NHẤT + NHANH 5-8 PHÚT + TIẾT KIỆM TOKEN/DISK):\n"
+                "1. Sửa tập trung đúng các file liên quan tới 3-4 mục trên — code sạch, tách component/helper gọn, 0 import thừa, 0 lỗi console/404, mượt cả Desktop 1440px & Mobile 390px cảm ứng.\n"
+                "2. Với mỗi lỗi vừa vá, thêm/cập nhật test hồi quy nhanh theo HÀNH VI / LOGIC / API trong `tests/` (KHÔNG assert chuỗi CSS/pixel cứng nhắc trong JSX dễ vỡ khi vòng sau chỉnh layout; nếu chỉnh UI làm đổi assertion cũ thì cập nhật test đồng bộ ngay).\n"
+                "3. BẮT BUỘC chạy `npx tsc --noEmit` (và `npm test` nếu có) đạt 0 lỗi rồi trả JSON NGAY LẬP TỨC — KHÔNG chạy `npm run build` hay mở trình duyệt Playwright/Next dev server trong lượt Builder (Engine & Critic sẽ tự kiểm thử E2E/build ở bước sau để tiết kiệm 50% thời gian & token).\n"
+                "4. Clean-room 100% (0 gọi web gốc), `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` trước mọi lệnh pnpm/npm/pip (ưu tiên `pnpm` dùng chung store WD_BLACK).\n"
+                "Trả về JSON ngắn gọn:\n"
+                "```json\n"
+                '{"work_summary": "...", "implemented_obligations": ["..."], "files_changed": ["..."]}\n'
+                "```"
+            )
+            build_res = self._invoke_agent_role(
+                mission=m,
+                agent=builder,
+                prompt=build_prompt,
+                stage=f"Vòng #{next_iter} · {builder['display_name']} đang xây dựng & cải thiện",
+                readonly=False,
+                timeout_seconds=240,
+                max_wall_seconds=1200 if is_bootstrap else 900,
+                iteration_number=next_iter,
+                cancel_event=cancel_ev,
+            )
 
-        salvaged_build = bool(build_res.get("wall_cap_salvaged_edits"))
-        if not salvaged_build and (not build_res.get("ok") or not (build_res.get("reply") or "").strip()):
-            err_msg = str(build_res.get("error") or "Builder returned empty output without changes")[:300]
-            if build_res.get("resource_busy"):
-                return self._defer_for_resource_busy(
-                    mission_id=mission_id,
-                    mission=m,
-                    agent_role=builder["role_key"],
-                    err_msg=err_msg,
-                    retry_in_seconds=int(build_res.get("next_retry_in_seconds") or 45),
-                    iteration_id=iter_id,
-                    iteration_number=next_iter,
-                    phase_to_keep="build_loop",
-                    rollback_iteration=True,
-                    prev_iteration_count=prev_iter_count,
-                )
-            if build_res.get("quota_exhausted_all"):
-                return self._defer_for_quota_backoff(
-                    mission_id=mission_id,
-                    mission=m,
-                    agent_role=builder["role_key"],
-                    err_msg=err_msg,
-                    retry_in_seconds=int(build_res.get("next_retry_in_seconds") or 300),
-                    iteration_id=iter_id,
-                    iteration_number=next_iter,
-                    phase_to_keep="build_loop",
-                )
+            salvaged_build = bool(build_res.get("wall_cap_salvaged_edits"))
+            if build_res.get("cancelled"):
+                return _cancel_iteration("build_loop", "build turn")
+            if not salvaged_build and (not build_res.get("ok") or not (build_res.get("reply") or "").strip()):
+                err_msg = str(build_res.get("error") or "Builder returned empty output without changes")[:300]
+                deferred = _turn_deferral(build_res, builder["role_key"], "build turn", err_msg)
+                if deferred is not None:
+                    return deferred
 
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE mission_iterations SET status = 'failed', work_summary = ?, completed_at = ? WHERE id = ?",
+                        (f"Builder failed: {err_msg}", utc_now_iso(), iter_id),
+                    )
+                self._update_mission(mission_id, status="running", current_phase="build_loop", last_error=err_msg)
+                self._log_event(
+                    mission_id,
+                    "error",
+                    f"Vòng #{next_iter} dừng sớm (tiết kiệm token, bỏ qua Hội đồng): Builder lỗi — {err_msg}",
+                    severity="error",
+                    agent_role=builder["role_key"],
+                    iteration_number=next_iter,
+                )
+                return {"ok": False, "phase": "build_loop", "iteration_number": next_iter, "error": err_msg}
+
+            build_parsed = build_res.get("parsed") or {}
+            if salvaged_build and not build_parsed:
+                salv_list = build_res.get("salvaged_files") or []
+                work_summary = (
+                    f"Salvaged {len(salv_list)} edited workspace files after Builder hit wall-clock cap "
+                    f"({', '.join(salv_list[:8])})."
+                )[:1000]
+                impl_keys = []
+            else:
+                work_summary = str(build_parsed.get("work_summary") or build_res.get("reply") or "Completed engineering pass.")[:1000]
+                impl_keys = [str(k) for k in (build_parsed.get("implemented_obligations") or [])]
+
+            builder_model = str(build_res.get("model") or "")
+            checkpoint = {
+                "context": mission_pacing.verification_context(m),
+                "fingerprint": compute_delivery_fingerprint(ws_path),
+                "implemented": impl_keys, "builder_model": builder_model,
+                "tokens_before": iter_tokens_before, "elapsed": time.monotonic() - iter_start_mono,
+            }
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 conn.execute(
-                    "UPDATE mission_iterations SET status = 'failed', work_summary = ?, completed_at = ? WHERE id = ?",
-                    (f"Builder failed: {err_msg}", utc_now_iso(), iter_id),
+                    "UPDATE mission_iterations SET status='verifying', work_summary=?, artifacts_json=? WHERE id=?",
+                    (work_summary, json.dumps({"pending_verification": checkpoint}), iter_id),
                 )
-            self._update_mission(mission_id, status="running", current_phase="build_loop", last_error=err_msg)
-            self._log_event(
-                mission_id,
-                "error",
-                f"Vòng #{next_iter} dừng sớm (tiết kiệm token, bỏ qua Hội đồng): Builder lỗi — {err_msg}",
-                severity="error",
-                agent_role=builder["role_key"],
-                iteration_number=next_iter,
-            )
-            return {"ok": False, "phase": "build_loop", "iteration_number": next_iter, "error": err_msg}
+                conn.execute("UPDATE missions SET current_phase='verify_compare', updated_at=? WHERE id=?",
+                             (utc_now_iso(), mission_id))
 
-        build_parsed = build_res.get("parsed") or {}
-        if salvaged_build and not build_parsed:
-            salv_list = build_res.get("salvaged_files") or []
-            work_summary = (
-                f"Salvaged {len(salv_list)} edited workspace files after Builder hit wall-clock cap "
-                f"({', '.join(salv_list[:8])})."
-            )[:1000]
-            impl_keys = []
-        else:
-            work_summary = str(build_parsed.get("work_summary") or build_res.get("reply") or "Completed engineering pass.")[:1000]
-            impl_keys = [str(k) for k in (build_parsed.get("implemented_obligations") or [])]
-
-        # ── 2. Independent Verification: Clean-Room Scanner + QA/UX Parity ─────
-        self._update_mission(mission_id, current_phase="verify_compare")
-        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            conn.execute("UPDATE mission_iterations SET status = 'verifying', work_summary = ? WHERE id = ?", (work_summary, iter_id))
-
+        # Re-run independent verification even when engineering work was checkpointed.
         clean_room = scan_clean_room_compliance(m["workspace_path"], m["resolved_url"])
         clean_ok = bool(clean_room["passed"])
         reality_audit = audit_parity_reality(ws_path)
@@ -5232,7 +6005,7 @@ class MissionEngine:
             base_critic,
             iteration_number=next_iter,
             prev_overall=prev_overall_for_critic,
-            builder_model=str(build_res.get("model") or ""),
+            builder_model=builder_model,
         )
         surface_excerpt = _read_truncated_text(ws_path / ".mission-artifacts" / "interactive-surface-map.json", max_chars=1500)
         changed_files_list = ws_evidence.get("git_changed_files") or []
@@ -5252,6 +6025,9 @@ class MissionEngine:
         verify_prompt = (
             f"Kiểm chứng ĐỘC LẬP Vòng #{next_iter} ({critic_tier}) cho `{m['title']}` so với web thật `{m['resolved_url']}`.\n"
             f"Tóm tắt kỹ thuật vừa làm: {work_summary[:550]}\n"
+            f"Kiểm tra lại từng lỗi đã giao, nêu ca tái hiện và kết quả thực đo: {json.dumps(prioritized_gaps, ensure_ascii=False)[:2200]}\n"
+            "Với lỗi mobile, ghi rõ route, viewport, tỷ lệ giống và phần tử sai. "
+            "Với E2E thất bại, nêu tên ca, kết quả mong đợi và thực tế trong blocking_defects.\n"
             f"Tệp vừa thay đổi vòng này (`git_changed_files`): {json.dumps(changed_files_list, ensure_ascii=False)}\n"
             f"Nghĩa vụ chưa verified ({len(unverified_obs)}): {open_obs_preview}\n"
             f"Kết quả Clean-Room Scanner: passed={clean_ok}, files_scanned={clean_room['files_scanned']}, violations={len(clean_room['violations'])}\n"
@@ -5259,9 +6035,9 @@ class MissionEngine:
             + (f"Bản đồ tương tác (Modals/Menus/Shortcuts từ web thật): {surface_excerpt}\n" if surface_excerpt else "")
             + f"Điểm vòng trước: functional={m['current_functional_parity']}%, ux={m['current_ux_parity']}%, overall={m['current_overall_parity']}%.\n"
             + verify_url_guidance
-            + "YÊU CẦU CHẤM ĐIỂM NGHIÊM NGẶT & TỐI ƯU THỜI GIAN (XONG TRONG <=7 PHÚT):\n"
-            "1. Ưu tiên kiểm tra sâu các tệp vừa thay đổi (`git_changed_files`) + các nghĩa vụ chưa verified + smoke regression nhanh cho các luồng cũ.\n"
-            "2. TÁI SỬ DỤNG bộ test sẵn có trong `tests/` hoặc `project-os/verification/` thay vì viết lại script Playwright từ đầu mỗi vòng.\n"
+            + "YÊU CẦU CHẤM ĐIỂM NGHIÊM NGẶT & KỶ LUẬT THỜI GIAN (XONG TRONG <=5 PHÚT, TRẦN CỨNG 540s):\n"
+            "1. Ưu tiên kiểm tra sâu các tệp vừa thay đổi (`git_changed_files`) + các nghĩa vụ chưa verified + 1 kịch bản smoke regression gộp cho các luồng cũ.\n"
+            "2. TÁI SỬ DỤNG bộ test sẵn có trong `tests/` hoặc `project-os/verification/` thay vì viết lại script Playwright từ đầu mỗi vòng. TUYỆT ĐỐI KHÔNG chạy nối tiếp >4 lô/script Playwright lẻ trong 1 lượt; nếu đã dùng ~300 giây hãy DỪNG mở thêm test mới và xuất NGAY JSON tổng hợp kết quả thực tế (tránh chạm trần 540s mất trắng báo cáo).\n"
             "3. BẮT BUỘC kiểm tra các luồng tương tác thứ cấp (menu popover, modal, bộ lọc, phím tắt, dữ liệu thật) — TUYỆT ĐỐI KHÔNG chấm >= 99% nếu còn tính năng rút gọn/stub, lỗi console 404/runtime, đè giao diện (overlap/clip), hoặc vỡ regression.\n"
             "4. Tách rõ `blocking_defects` (MỌI lỗi thật: console 404/500, crash, overlap, bị cắt, khó bấm trên mobile, tính năng thiếu/hỏng — PHẢI = [] mới được qua cổng phát hành 99%) khỏi `residual_notes` (ghi chú khách quan phần <1%: khác brand clean-room, chưa có token SMTP/Telegram thật ở local).\n"
             "5. Quy ước thang đo 0..100 (% ĐỘ GIỐNG): `visual_parity_desktop` và `visual_parity_mobile` là **% ĐỘ GIỐNG giao diện** (0..100, ví dụ lệch 4.8% pixel thì ghi `95.2`, lệch 3.2% thì ghi `96.8` — TUYỆT ĐỐI KHÔNG ghi % sai khác nhỏ như `4.8` hay `0.048`).\n"
@@ -5272,6 +6048,9 @@ class MissionEngine:
             '"verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
             "```"
         )
+        critic_needs_local_tools = bool(self._run_external_tools)
+        # JSON rescue and alternate gateways share the initial verification budget.
+        verification_deadline = time.monotonic() + 900
         try:
             ver_res = self._invoke_agent_role(
                 mission=m,
@@ -5279,41 +6058,95 @@ class MissionEngine:
                 prompt=verify_prompt,
                 stage=f"Vòng #{next_iter} · {critic['display_name']} ({critic_tier}) đang đối chiếu 99% & kiểm thử E2E",
                 readonly=True,
+                requires_local_tools=critic_needs_local_tools,
                 timeout_seconds=180,
                 max_wall_seconds=540,
                 iteration_number=next_iter,
                 cancel_event=cancel_ev,
-                avoid_model=str(build_res.get("model") or ""),
+                avoid_model=builder_model,
             )
-            if ver_res.get("resource_busy"):
-                return self._defer_for_resource_busy(
-                    mission_id=mission_id,
-                    mission=m,
-                    agent_role=critic["role_key"],
-                    err_msg=str(ver_res.get("error") or "ResourceGovernor slot busy during Critic verification"),
-                    retry_in_seconds=int(ver_res.get("next_retry_in_seconds") or 45),
-                    iteration_id=iter_id,
-                    iteration_number=next_iter,
-                    phase_to_keep="build_loop",
-                    rollback_iteration=True,
-                    prev_iteration_count=prev_iter_count,
-                )
-            if ver_res.get("quota_exhausted_all"):
-                return self._defer_for_quota_backoff(
-                    mission_id=mission_id,
-                    mission=m,
-                    agent_role=critic["role_key"],
-                    err_msg=str(ver_res.get("error") or "All CLI models in quota cooldown during Critic verification"),
-                    retry_in_seconds=int(ver_res.get("next_retry_in_seconds") or 300),
-                    iteration_id=iter_id,
-                    iteration_number=next_iter,
-                    phase_to_keep="build_loop",
-                )
-            # If Critic succeeded with prose but lacked a JSON block, retry once on an alternate verified gateway
-            if ver_res.get("ok") and ver_res.get("parsed") is None and not (cancel_ev and cancel_ev.is_set()):
-                verified_gws = [g["adapter_id"] for g in self._list_verified_gateways()]
-                alt_gw = next((g for g in verified_gws if g != ver_res.get("gateway")), "")
-                if alt_gw:
+            if ver_res.get("cancelled"):
+                return _cancel_iteration("verify_compare", "Critic verification")
+            deferred = _turn_deferral(ver_res, critic["role_key"], "Critic verification", verifying=True)
+            if deferred is not None:
+                return deferred
+            # If Critic succeeded with prose but lacked a JSON block:
+            # 1) When the prose report already contains substantive findings (>=80 chars), first do a
+            #    fast 60s ZERO-TOOL JSON extraction (preferring 9Router/fast review mode) instead of
+            #    wasting 420s re-running Playwright from scratch!
+            # 2) Only if JSON is still absent, retry full verification once on an alternate healthy gateway.
+            if ver_res.get("ok") and not mission_pacing.valid_scores(ver_res.get("parsed")) and not (cancel_ev and cancel_ev.is_set()):
+                prose_reply = str(ver_res.get("reply") or "").strip()
+                if len(prose_reply) >= 80:
+                    now_ext = time.monotonic()
+                    self._refresh_cooldowns()
+                    with self._cooldown_lock:
+                        ext_cooled = dict(self._gw_cooldown_until)
+                    ext_gws = [
+                        g["adapter_id"]
+                        for g in self._list_verified_gateways()
+                        if now_ext >= ext_cooled.get(g["adapter_id"], 0.0)
+                    ]
+                    ext_gws.sort(
+                        key=lambda g: (
+                            0 if _is_codex_proxy_api_gateway(g) else (1 if g.startswith("custom_api_") else (2 if g == "agy_local" else 3)),
+                        )
+                    )
+                    ext_gw = ext_gws[0] if ext_gws else str(ver_res.get("gateway") or critic.get("model_gateway") or "")
+                    extraction_budget = min(60, int(verification_deadline - time.monotonic()))
+                    if ext_gw and extraction_budget >= 30:
+                        ext_critic = dict(critic)
+                        ext_critic["model_gateway"] = ext_gw
+                        ext_critic["model_name"] = ""
+                        extract_prompt = (
+                            "ZERO-TOOL JSON EXTRACTION (DO NOT run shell/Playwright/file tools).\n"
+                            "Convert the following completed Critic verification report into the exact required JSON block. "
+                            "Preserve all observed scores, e2e counts, blocking_defects, residual_notes, and gaps faithfully; "
+                            "if a score was not observed, return null. Never reuse prior scores.\n\n"
+                            f"=== CRITIC PROSE REPORT ===\n{prose_reply[:4000]}\n\n"
+                            "Return ONLY one JSON block:\n"
+                            "```json\n"
+                            '{"functional_parity_pct": 0.0, "ux_parity_pct": 0.0, "rea_coverage_pct": 0.0, '
+                            '"visual_parity_desktop": 0.0, "visual_parity_mobile": 0.0, "e2e_passed": 0, "e2e_total": 0, '
+                            '"verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
+                            "```"
+                        )
+                        ext_res = self._invoke_agent_role(
+                            mission=m,
+                            agent=ext_critic,
+                            prompt=extract_prompt,
+                            stage=f"Vòng #{next_iter} · Trích xuất JSON nhanh từ báo cáo Critic ({ext_gw})",
+                            readonly=True,
+                            requires_local_tools=False,
+                            timeout_seconds=min(45, extraction_budget),
+                            max_wall_seconds=extraction_budget,
+                            max_total_wall_seconds=extraction_budget,
+                            iteration_number=next_iter,
+                            cancel_event=cancel_ev,
+                        )
+                        if ext_res.get("cancelled"):
+                            return _cancel_iteration("verify_compare", "Critic JSON extraction")
+                        if ext_res.get("ok") and isinstance(ext_res.get("parsed"), dict):
+                            ver_res = ext_res
+            if ver_res.get("ok") and not mission_pacing.valid_scores(ver_res.get("parsed")) and not (cancel_ev and cancel_ev.is_set()):
+                now_alt = time.monotonic()
+                self._refresh_cooldowns()
+                with self._cooldown_lock:
+                    alt_cooled = dict(self._gw_cooldown_until)
+                verified_gws = [
+                    g["adapter_id"]
+                    for g in self._list_verified_gateways()
+                    if g["adapter_id"] != ver_res.get("gateway")
+                    and now_alt >= alt_cooled.get(g["adapter_id"], 0.0)
+                    and (not critic_needs_local_tools or not _is_http_api_gateway(g["adapter_id"]))
+                ]
+                if not critic_needs_local_tools:
+                    verified_gws.sort(
+                        key=lambda g: (0 if _is_codex_proxy_api_gateway(g) else (1 if g.startswith("custom_api_") else 2),)
+                    )
+                alt_gw = verified_gws[0] if verified_gws else ""
+                retry_budget = min(420, int(verification_deadline - time.monotonic()))
+                if alt_gw and retry_budget >= 30:
                     alt_critic = dict(critic)
                     alt_critic["model_gateway"] = alt_gw
                     alt_critic["model_name"] = ""
@@ -5323,14 +6156,40 @@ class MissionEngine:
                         prompt=verify_prompt,
                         stage=f"Vòng #{next_iter} · {critic['display_name']} (cổng dự phòng {alt_gw}) đang đối chiếu 99%",
                         readonly=True,
-                        timeout_seconds=180,
-                        max_wall_seconds=420,
+                        requires_local_tools=critic_needs_local_tools,
+                        timeout_seconds=min(180, retry_budget),
+                        max_wall_seconds=retry_budget,
+                        max_total_wall_seconds=retry_budget,
                         iteration_number=next_iter,
                         cancel_event=cancel_ev,
-                        avoid_model=str(build_res.get("model") or ""),
+                        avoid_model=builder_model,
                     )
+                    if ver_res.get("cancelled"):
+                        return _cancel_iteration("verify_compare", "Critic retry")
+                    deferred = _turn_deferral(ver_res, critic["role_key"], "Critic retry", verifying=True)
+                    if deferred is not None:
+                        return deferred
         finally:
             _stop_ephemeral_verify_server(verify_srv_proc)
+        if ver_res.get("ok") and not mission_pacing.valid_scores(ver_res.get("parsed")):
+            ver_res = {"ok": False, "error": "Critic did not provide valid functional and UX scores"}
+        if not ver_res.get("ok"):
+            critic_err = str(ver_res.get("error") or "Critic verification failed after failover attempts")[:300]
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    "UPDATE mission_iterations SET status = 'failed', work_summary = ?, completed_at = ? WHERE id = ?",
+                    (f"Critic failed: {critic_err}", utc_now_iso(), iter_id),
+                )
+            self._update_mission(mission_id, status="running", current_phase="build_loop", last_error=critic_err)
+            self._log_event(
+                mission_id,
+                "error",
+                f"Vòng #{next_iter} dừng trước Hội đồng (tránh biểu quyết trên điểm cũ/rỗng): Critic lỗi — {critic_err}",
+                severity="error",
+                agent_role=critic["role_key"],
+                iteration_number=next_iter,
+            )
+            return {"ok": False, "phase": "verify_compare", "iteration_number": next_iter, "error": critic_err}
         vp = ver_res.get("parsed") or {}
 
         func_pct = max(0.0, min(100.0, _safe_float(vp.get("functional_parity_pct"), float(m["current_functional_parity"]))))
@@ -5460,25 +6319,47 @@ class MissionEngine:
         prev_overall = float(m.get("current_overall_parity") or 0.0)
         delta_overall = round(overall_pct - prev_overall, 2)
 
-        # Hard release readiness check: verify ALL obligations + real production build when touching target parity
+        # Hard release readiness check: verify ALL obligations + real production build
+        # Run real `npm run build` whenever touching target parity OR on high-parity rounds (>= 90%)
+        # where typecheck & unit tests are already clean, so G3 Build validates actual production builds
+        # early instead of sitting at `status=not_run` until 99%.
         build_gate_ok = True
-        if (
+        should_run_prod_build = (
             self._run_external_tools
             and clean_ok
-            and overall_pct >= target_parity
             and ws_evidence.get("has_package_json")
             and ws_evidence.get("has_node_modules")
-        ):
+            and (
+                overall_pct >= target_parity
+                or (
+                    overall_pct >= 90.0
+                    and ws_evidence.get("typecheck_status") in ("pass", "not_run")
+                    and ws_evidence.get("unit_test_status") in ("pass", "not_run")
+                )
+            )
+        )
+        if should_run_prod_build:
             if ws_evidence.get("typecheck_status") not in ("pass", "not_run"):
                 build_gate_ok = False
                 gaps.insert(0, f"RELEASE GATE BLOCKED: tsc --noEmit status={ws_evidence.get('typecheck_status')}")
             else:
-                prod_ev = _collect_workspace_evidence(ws_path, run_prod_build=True)
+                prod_ev = _collect_workspace_evidence(
+                    ws_path,
+                    run_prod_build=True,
+                    run_typecheck=False,
+                )
                 ws_evidence["build_status"] = prod_ev["build_status"]
                 ws_evidence["build_tail"] = prod_ev["build_tail"]
                 if prod_ev["build_status"] != "pass":
                     build_gate_ok = False
-                    gaps.insert(0, f"RELEASE GATE BLOCKED: production `npm run build` failed ({prod_ev['build_status']})")
+                    tail_b = str(prod_ev.get("build_tail") or "").strip()[-240:]
+                    build_err_msg = (
+                        f"RELEASE GATE BLOCKED: production `npm run build` failed ({prod_ev['build_status']})"
+                        + (f": {tail_b}" if tail_b else "")
+                    )
+                    gaps.insert(0, build_err_msg)
+                    if build_err_msg not in blocking_defects:
+                        blocking_defects.insert(0, build_err_msg)
 
         all_obs_verified = (ob_stats["total"] == 0) or (ob_stats["verified"] >= ob_stats["total"])
         if self._run_external_tools and overall_pct >= target_parity and not all_obs_verified:
@@ -5537,30 +6418,10 @@ class MissionEngine:
             verified_fingerprint=pre_fp_check,
             run_external_tools=self._run_external_tools,
         )
-        gate_prefix_re = re.compile(r"^\[G\d+\s+[^\]]+\]\s*")
-
-        def _merge_gate_reasons(items: list[str], reasons: list[str]) -> None:
-            to_prepend: list[str] = []
-            for reason_msg in reasons:
-                if reason_msg in items:
-                    continue
-                plain = gate_prefix_re.sub("", reason_msg).strip()
-                if plain:
-                    matched_idx = next((i for i, existing in enumerate(items) if existing == plain), None)
-                    if matched_idx is not None:
-                        items[matched_idx] = reason_msg
-                        continue
-                    if any(gate_prefix_re.sub("", existing).strip() == plain for existing in items):
-                        continue
-                if reason_msg not in to_prepend:
-                    to_prepend.append(reason_msg)
-            if to_prepend:
-                items[:0] = to_prepend
-
-        pre_blocking_reasons = list(pre_acceptance["acceptance"].get("blocking_reasons") or [])
-        if overall_pct >= target_parity:
-            _merge_gate_reasons(blocking_defects, pre_blocking_reasons)
-        _merge_gate_reasons(gaps, pre_blocking_reasons)
+        gaps, blocking_defects = _apply_acceptance_gates(
+            gaps, blocking_defects, list(pre_acceptance["acceptance"].get("blocking_reasons") or []),
+            at_target=overall_pct >= target_parity, build_status=ws_evidence.get("build_status"),
+        )
 
         # Mission Engine v3.4 Zero-Defect Release Gate: block release_99_gate if ANY real defect or pre-consensus gate fails
         zero_defects_ok = len(blocking_defects) == 0
@@ -5715,29 +6576,12 @@ class MissionEngine:
             cancel_event=cancel_ev,
             resume_existing=True,
         )
-        if council.get("resource_busy"):
-            return self._defer_for_resource_busy(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg=str(council.get("error") or "ResourceGovernor slot busy during consensus council"),
-                retry_in_seconds=int(council.get("next_retry_in_seconds") or 45),
-                iteration_id=iter_id,
-                iteration_number=next_iter,
-                phase_to_keep="consensus_gate",
-                rollback_iteration=False,
-            )
-        if council.get("quota_exhausted_all"):
-            return self._defer_for_quota_backoff(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg="All CLI models in quota cooldown during consensus council",
-                retry_in_seconds=int(council.get("next_retry_in_seconds") or 300),
-                iteration_id=iter_id,
-                iteration_number=next_iter,
-                phase_to_keep="consensus_gate",
-            )
+        deferred = self._council_deferral(
+            mission_id, m, council, phase="consensus_gate",
+            stage="consensus council", iteration_id=iter_id, iteration_number=next_iter,
+        )
+        if deferred is not None:
+            return deferred
         round_duration_sec = round(max(0.1, time.monotonic() - iter_start_mono), 1)
         return self._finalize_consensus_outcome(
             mission_id=mission_id,
@@ -5802,6 +6646,15 @@ class MissionEngine:
         # Check delivery version integrity before resuming voting
         current_fp = compute_delivery_fingerprint(ws_path)
         if not fingerprints_match(locked_fp, current_fp):
+            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                conn.execute(
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'blocked', completed_at = COALESCE(completed_at, ?)
+                     WHERE id = ? AND mission_id = ? AND status = 'voting'
+                    """,
+                    (utc_now_iso(), iter_id, mission_id),
+                )
             self._update_mission(
                 mission_id,
                 status="running",
@@ -5830,6 +6683,42 @@ class MissionEngine:
         proposal_summary = str(pending.get("proposal_summary") or f"Vòng #{iter_num} (khôi phục biểu quyết)")
         evidence_snapshot = dict(pending.get("evidence_snapshot") or {})
 
+        # Self-heal legacy quota/resource-backoff rows that previously marked a consensus iteration 'blocked'
+        # while strictly refusing to reopen or re-vote finalized terminal rows ('approved'/'rejected'/'failed'/'cancelled').
+        terminal_iter_st = ""
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            iter_row = conn.execute(
+                "SELECT status FROM mission_iterations WHERE id = ? AND mission_id = ?",
+                (iter_id, mission_id),
+            ).fetchone()
+            iter_st = str(iter_row["status"] or "") if iter_row else ""
+            if iter_st in ("approved", "rejected", "failed", "cancelled"):
+                terminal_iter_st = iter_st
+            else:
+                conn.execute(
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'voting', completed_at = NULL
+                     WHERE id = ? AND mission_id = ? AND status = 'blocked'
+                       AND (work_summary LIKE 'Quota backoff%' OR work_summary LIKE 'Resource backoff%')
+                    """,
+                    (iter_id, mission_id),
+                )
+        if terminal_iter_st:
+            self._update_mission(
+                mission_id,
+                status="running",
+                current_phase="build_loop",
+                pending_consensus_json={},
+            )
+            return {
+                "ok": True,
+                "phase": "consensus_gate",
+                "recovered": False,
+                "reason": f"iteration_already_terminal:{terminal_iter_st}",
+                "detail": self.get_mission_detail(mission_id),
+            }
+
         self._log_event(
             mission_id,
             "consensus_recovery",
@@ -5849,29 +6738,12 @@ class MissionEngine:
             cancel_event=cancel_ev,
             resume_existing=True,
         )
-        if council.get("resource_busy"):
-            return self._defer_for_resource_busy(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg=str(council.get("error") or "ResourceGovernor slot busy during resumed consensus council"),
-                retry_in_seconds=int(council.get("next_retry_in_seconds") or 45),
-                iteration_id=iter_id,
-                iteration_number=iter_num,
-                phase_to_keep="consensus_gate",
-                rollback_iteration=False,
-            )
-        if council.get("quota_exhausted_all"):
-            return self._defer_for_quota_backoff(
-                mission_id=mission_id,
-                mission=m,
-                agent_role="ceo",
-                err_msg="All CLI models in quota cooldown during resumed consensus council",
-                retry_in_seconds=int(council.get("next_retry_in_seconds") or 300),
-                iteration_id=iter_id,
-                iteration_number=iter_num,
-                phase_to_keep="consensus_gate",
-            )
+        deferred = self._council_deferral(
+            mission_id, m, council, phase="consensus_gate",
+            stage="resumed consensus council", iteration_id=iter_id, iteration_number=iter_num,
+        )
+        if deferred is not None:
+            return deferred
         round_duration_sec = round(max(0.1, time.monotonic() - t0), 1)
         res = self._finalize_consensus_outcome(
             mission_id=mission_id,
@@ -6091,7 +6963,14 @@ class MissionEngine:
             )
 
         improved = overall_pct > prev_overall + 0.05 or ob_stats["verified"] > int(m.get("obligations_verified") or 0)
-        new_streak = 0 if (clean_ok and (improved or consensus_passed)) else int(m.get("no_progress_streak") or 0) + 1
+        # An accepted intermediate increment can still leave every release gate blocked.
+        previous_acceptance = (m.get("summary") or {}).get("acceptance_report") or {}
+        old_failures = (previous_acceptance.get("acceptance") or {}).get("pre_consensus_failed_gates")
+        new_failures = acceptance_report["acceptance"].get("pre_consensus_failed_gates")
+        fewer_gates = (isinstance(old_failures, list) and isinstance(new_failures, list)
+                       and set(new_failures) < set(old_failures))
+        progressed = clean_ok and (improved or fewer_gates)
+        new_streak = 0 if progressed else int(m.get("no_progress_streak") or 0) + 1
 
         # Intermediate non-release milestone auto-commit (release candidates were already committed BEFORE voting!)
         if not mission_done_now and not version_mismatch_blocked and not commit_sha and clean_ok and (consensus_passed or improved):
@@ -6289,12 +7168,12 @@ class MissionEngine:
                 summary_json=summary,
                 pending_consensus_json={},
                 paused_at=utc_now_iso(),
-                last_error=f"No parity improvement across {new_streak} consecutive iterations",
+                last_error=f"No measurable progress across {new_streak} consecutive iterations",
             )
             self._log_event(
                 mission_id,
                 "blocker",
-                f"Tạm dừng chống lãng phí token: {new_streak} vòng liên tiếp không tăng điểm parity. Đã gửi cảnh báo Telegram.",
+                f"Tạm dừng chống lãng phí token: {new_streak} vòng liên tiếp không tăng điểm, số nghĩa vụ đã xác minh hoặc số cổng đạt.",
                 severity="error",
                 agent_role="ceo",
                 iteration_number=next_iter,
@@ -6302,7 +7181,7 @@ class MissionEngine:
             self.notifier.notify_exception(
                 category="work_item_blocked",
                 project_slug=m.get("project_slug") or "factory",
-                title=f"Mission kẹt {new_streak} vòng không tăng điểm: {m['title']}",
+                title=f"Mission không tiến triển sau {new_streak} vòng — {m['title']}",
                 details=f"Parity hiện tại: {overall_pct:.1f}% / {target_parity:.0f}%. Top gaps: {'; '.join(gaps[:3])}",
             )
         else:
@@ -6439,6 +7318,7 @@ class MissionEngine:
             actual_model = ""
             quota_exhausted = False
             resource_busy = False
+            transient_error = False
             resource_err = ""
             next_retry_sec = 0
             # Hard policy enforcement: Clean-Room Auditor MUST reject if target-origin API call detected
@@ -6472,22 +7352,25 @@ class MissionEngine:
                     iteration_number=iteration_number,
                     cancel_event=cancel_event,
                 )
+                if vres.get("cancelled") or (cancel_event and cancel_event.is_set() and not vres.get("ok")):
+                    return None
                 actual_gw = str(vres.get("gateway") or actual_gw)
                 actual_model = str(vres.get("model") or "")
                 quota_exhausted = bool(vres.get("quota_exhausted_all"))
                 resource_busy = bool(vres.get("resource_busy"))
+                transient_error = (not vres.get("ok")) and (not quota_exhausted) and (not resource_busy)
                 resource_err = str(vres.get("error") or "")
                 next_retry_sec = int(vres.get("next_retry_in_seconds") or 0)
-                vp = vres.get("parsed") or {}
-                raw_vote = str(vp.get("vote") or "").strip().lower()
-                if raw_vote in ("approve", "revise", "reject", "abstain"):
-                    v_choice = raw_vote
-                else:
-                    # Conservative deterministic fallback when a CLI reply lacks JSON
-                    v_choice = "approve" if (vres.get("ok") and clean_ok) else "revise"
+                vp = vres["parsed"] if isinstance(vres.get("parsed"), dict) else {}
+                v_choice = str(vp.get("vote") or "").strip().lower()
+                if v_choice not in ("approve", "revise", "reject", "abstain"):
+                    # Missing evidence is retryable. Never persist a synthetic vote.
+                    transient_error = not quota_exhausted and not resource_busy
+                    resource_err = resource_err or "Missing or invalid council vote"
                 conf = max(0.0, min(100.0, _safe_float(vp.get("confidence_pct"), 82.0)))
                 rationale = str(vp.get("rationale") or vres.get("reply") or f"Evaluated as {v_choice}.")[:500]
-                findings = [str(f) for f in (vp.get("findings") or [])][:10]
+                raw_findings = vp.get("findings")
+                findings = [str(f) for f in raw_findings[:10]] if isinstance(raw_findings, list) else []
 
             return {
                 "id": new_id("mvote"),
@@ -6506,6 +7389,7 @@ class MissionEngine:
                 "created_at": now,
                 "_quota_exhausted_all": quota_exhausted,
                 "_resource_busy": resource_busy,
+                "_transient_error": transient_error,
                 "_resource_error": resource_err,
                 "_next_retry_in_seconds": next_retry_sec,
             }
@@ -6533,22 +7417,16 @@ class MissionEngine:
 
         quota_votes = [v for v in new_votes if v.get("_quota_exhausted_all")]
         busy_votes = [v for v in new_votes if v.get("_resource_busy")]
-        if new_votes and len(quota_votes) == len(new_votes) and not existing_votes:
-            retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
-            return {
-                "votes": [],
-                "tally": evaluate_consensus_votes([], threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0)),
-                "quota_exhausted_all": True,
-                "next_retry_in_seconds": retry_s,
-            }
-
-        non_quota_new_votes = [
+        transient_votes = [v for v in new_votes if v.get("_transient_error")]
+        valid_new_votes = [
             v for v in new_votes
-            if not v.get("_quota_exhausted_all") and not v.get("_resource_busy")
+            if not v.get("_quota_exhausted_all")
+            and not v.get("_resource_busy")
+            and not v.get("_transient_error")
         ]
-        if non_quota_new_votes:
+        if valid_new_votes:
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-                for rec in non_quota_new_votes:
+                for rec in valid_new_votes:
                     conn.execute(
                         """
                         INSERT INTO mission_consensus_votes(
@@ -6575,43 +7453,44 @@ class MissionEngine:
                         ),
                     )
 
-        if busy_votes and pending_voters and len(non_quota_new_votes) < len(pending_voters):
-            retry_s = min((int(v.get("_next_retry_in_seconds") or 30) for v in busy_votes), default=30)
-            err_sample = next((str(v.get("_resource_error") or "") for v in busy_votes if v.get("_resource_error")), "")
-            return {
-                "votes": existing_votes + non_quota_new_votes,
-                "tally": evaluate_consensus_votes(
-                    existing_votes + non_quota_new_votes,
-                    threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
-                ),
-                "resource_busy": True,
-                "error": err_sample or "ResourceGovernor slot busy during consensus council",
-                "next_retry_in_seconds": retry_s,
-            }
-
-        if quota_votes and pending_voters and len(non_quota_new_votes) < len(pending_voters):
-            retry_s = min((int(v.get("_next_retry_in_seconds") or 300) for v in quota_votes), default=300)
-            return {
-                "votes": existing_votes + non_quota_new_votes,
-                "tally": evaluate_consensus_votes(
-                    existing_votes + non_quota_new_votes,
-                    threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
-                ),
-                "quota_exhausted_all": True,
-                "next_retry_in_seconds": retry_s,
-            }
-
-        all_votes = existing_votes + non_quota_new_votes
+        all_votes = existing_votes + valid_new_votes
         tally = evaluate_consensus_votes(
             all_votes,
             threshold_pct=float(mission.get("consensus_threshold_pct") or 80.0),
         )
-        return {
+        result = {
             "votes": all_votes,
-            "new_votes_count": len(non_quota_new_votes),
+            "new_votes_count": len(valid_new_votes),
             "reused_votes_count": len(existing_votes),
             "tally": tally,
         }
+        # A CLI can report cancellation independently of the operator event.
+        # Preserve good votes for resume, but never approve a partial council.
+        if len(new_votes) < len(pending_voters) or (cancel_event and cancel_event.is_set()):
+            result["cancelled"] = True
+        elif busy_votes:
+            result.update(
+                resource_busy=True,
+                next_retry_in_seconds=min(int(v["_next_retry_in_seconds"] or 30) for v in busy_votes),
+                error=next((v["_resource_error"] for v in busy_votes if v["_resource_error"]),
+                           "ResourceGovernor slot busy during consensus council"),
+            )
+        elif quota_votes:
+            result.update(
+                quota_exhausted_all=True,
+                next_retry_in_seconds=min(int(v["_next_retry_in_seconds"] or 300) for v in quota_votes),
+            )
+        elif transient_votes:
+            result.update(
+                transient_failure=True,
+                next_retry_in_seconds=60,
+                error=next((v["_resource_error"] for v in transient_votes if v["_resource_error"]),
+                           "Transient voter CLI failure during consensus council"),
+            )
+        else:
+            return result
+        tally["passed"] = False
+        return result
 
     def _update_obligations_after_iteration(
         self,
@@ -6726,6 +7605,25 @@ class MissionEngine:
 
     # ── Background Long-Horizon Mission Scheduler ─────────────────────────────
 
+    def _notify_mission_idle(self) -> None:
+        if self.deploy_coord is not None:
+            try:
+                self.deploy_coord.notify_party_idle("mission_engine")
+            except Exception:
+                pass
+
+    def _start_mission_worker(self, mission_id: str, worker: threading.Thread) -> bool:
+        """Publish and start under the caller's lock, undoing a failed launch."""
+        if mission_id in self._cancel_events or (self.deploy_coord is not None and self.deploy_coord.is_draining()):
+            return False
+        self._active_workers[mission_id] = worker
+        try:
+            worker.start()
+        except Exception:
+            self._active_workers.pop(mission_id, None)
+            raise
+        return True
+
     def trigger_async_cycle(
         self,
         mission_id: str,
@@ -6733,8 +7631,14 @@ class MissionEngine:
         lease_holder_id: str | None = None,
         release_lease: bool = False,
         force_resource: bool = False,
+        lease_ttl_seconds: int = 900,
     ) -> bool:
         """Spawn a non-overlapping background worker thread for a single mission."""
+        if not lease_holder_id:
+            with self.db.connection() as conn:
+                row = conn.execute("SELECT status FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            if not row or row["status"] not in ACTIVE_MISSION_STATUSES:
+                return False
         with self._lock:
             existing = self._active_workers.get(mission_id)
             if existing is not None and existing.is_alive():
@@ -6747,6 +7651,7 @@ class MissionEngine:
                         force_resource=force_resource,
                         lease_holder_id=lease_holder_id,
                         release_lease=release_lease,
+                        lease_ttl_seconds=lease_ttl_seconds,
                     )
                     # If async Preflight + Blackbox Auto-Login just unlocked discovery_rea,
                     # chain immediately into discovery_rea so REA attaches to the open Chrome tab!
@@ -6759,6 +7664,10 @@ class MissionEngine:
                         self.execute_cycle(mission_id, force_resource=force_resource)
                 except Exception as exc:
                     try:
+                        print(f"[mission_engine] unhandled cycle error ({mission_id}): {type(exc).__name__}: {exc}", file=sys.stderr)
+                    except Exception:
+                        pass
+                    try:
                         self._update_mission(mission_id, last_error=str(exc)[:400])
                         self._log_event(
                             mission_id,
@@ -6769,18 +7678,13 @@ class MissionEngine:
                     except Exception:
                         pass
                 finally:
+                    self._clear_live_turns_for_mission(mission_id, owner_thread=threading.current_thread())
                     with self._lock:
                         self._active_workers.pop(mission_id, None)
-                    if self.deploy_coord is not None:
-                        try:
-                            self.deploy_coord.notify_party_idle("mission_engine")
-                        except Exception:
-                            pass
+                    self._notify_mission_idle()
 
             t = threading.Thread(target=_runner, daemon=True, name=f"MissionWorker-{mission_id[-8:]}")
-            self._active_workers[mission_id] = t
-            t.start()
-            return True
+            return self._start_mission_worker(mission_id, t)
 
     def scheduler_tick(
         self,
@@ -6813,7 +7717,7 @@ class MissionEngine:
                  WHERE status IN ({placeholders})
                    AND deadline_at IS NOT NULL
                    AND deadline_at != ''
-                   AND deadline_at < ?
+                   AND deadline_at <= ?
                 """,
                 [*active_statuses, cur_iso],
             ).fetchall()
@@ -6832,7 +7736,7 @@ class MissionEngine:
             return {"ok": True, "dispatched": False, "reason": "worker_busy", "expired_ids": expired_ids}
 
         # Coordinated Deploy Barrier: stop starting NEW mission turns when a factory-wide deploy is draining
-        if now_iso is None and self.deploy_coord is not None and self.deploy_coord.is_draining():
+        if self.deploy_coord is not None and self.deploy_coord.is_draining():
             return {
                 "ok": True,
                 "dispatched": False,
@@ -6875,19 +7779,11 @@ class MissionEngine:
                     "expired_ids": expired_ids,
                 }
 
-        now_m = time.monotonic()
         skipped_for_slot_busy = False
         for cand in candidates:
             if self._sched_stop.is_set():
                 break
             mid = str(cand["id"])
-            # Only apply in-memory backoff mirror during live ticks (now_iso is None); SQLite next_eligible_at is authoritative
-            if now_iso is None:
-                with self._lock:
-                    mem_backoff = self._mission_backoff_until.get(mid, 0.0)
-                if now_m < mem_backoff:
-                    continue
-
             needs_cli_slot = (
                 str(cand.get("current_phase") or "") in _LLM_MISSION_PHASES
                 or str(cand.get("status") or "") == "consensus_review"
@@ -6930,58 +7826,52 @@ class MissionEngine:
                 # Only this specific project's lease is busy; try next fair mission
                 continue
 
-            # 4) Lease acquired -> record last_dispatched_at ONLY NOW!
-            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-                conn.execute(
-                    """
-                    UPDATE missions
-                       SET last_dispatched_at = ?, next_eligible_at = NULL, updated_at = ?
-                     WHERE id = ?
-                    """,
-                    (cur_iso, cur_iso, mid),
-                )
-
-            if async_dispatch:
-                started = self.trigger_async_cycle(
-                    mid,
-                    lease_holder_id=holder_id,
-                    release_lease=True,
-                    force_resource=force_resource,
-                )
-                if not started:
+            # 4) The candidate snapshot predates lease acquisition. Do not
+            # overwrite another worker's dispatch, backoff or operator change.
+            handed_off = False
+            recorded = False
+            try:
+                with self.db.transaction() as conn:
+                    updated = conn.execute(
+                        """
+                        UPDATE missions
+                           SET last_dispatched_at = ?, next_eligible_at = NULL, updated_at = ?
+                         WHERE id = ? AND status = ? AND current_phase = ?
+                           AND last_dispatched_at IS ? AND next_eligible_at IS ?
+                           AND (deadline_at IS NULL OR deadline_at = '' OR deadline_at > ?)
+                        """,
+                        (cur_iso, cur_iso, mid, cand["status"], cand["current_phase"],
+                         cand["last_dispatched_at"], cand["next_eligible_at"], cur_iso),
+                    )
+                    if not updated.rowcount:
+                        continue
+                recorded = True
+                kwargs = dict(force_resource=force_resource, lease_holder_id=holder_id,
+                              release_lease=True, lease_ttl_seconds=lease_ttl_seconds)
+                result = {"ok": True, "dispatched": True, "mission_id": mid,
+                          "holder_id": holder_id, "expired_ids": expired_ids}
+                if async_dispatch:
+                    handed_off = self.trigger_async_cycle(mid, **kwargs)
+                    if not handed_off:
+                        return {"ok": True, "dispatched": False, "reason": "worker_busy", "expired_ids": expired_ids}
+                else:
+                    handed_off = True
+                    result["cycle_result"] = self.execute_cycle(mid, **kwargs)
+                return result
+            finally:
+                if not recorded:
+                    self.db.release_execution_leases(lease_keys, holder_id)
+                elif not handed_off:
                     try:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                """UPDATE missions SET last_dispatched_at = ?, next_eligible_at = ?
+                                     WHERE id = ? AND last_dispatched_at = ? AND updated_at = ?
+                                       AND next_eligible_at IS NULL""",
+                                (cand["last_dispatched_at"], cand["next_eligible_at"], mid, cur_iso, cur_iso),
+                            )
+                    finally:
                         self.db.release_execution_leases(lease_keys, holder_id)
-                    except Exception:
-                        pass
-                    return {
-                        "ok": True,
-                        "dispatched": False,
-                        "reason": "worker_busy",
-                        "expired_ids": expired_ids,
-                    }
-                return {
-                    "ok": True,
-                    "dispatched": True,
-                    "mission_id": mid,
-                    "holder_id": holder_id,
-                    "expired_ids": expired_ids,
-                }
-
-            cycle_res = self.execute_cycle(
-                mid,
-                force_resource=force_resource,
-                lease_holder_id=holder_id,
-                release_lease=True,
-                lease_ttl_seconds=lease_ttl_seconds,
-            )
-            return {
-                "ok": True,
-                "dispatched": True,
-                "mission_id": mid,
-                "holder_id": holder_id,
-                "cycle_result": cycle_res,
-                "expired_ids": expired_ids,
-            }
 
         return {
             "ok": True,
@@ -6991,43 +7881,74 @@ class MissionEngine:
         }
 
     def normalize_legacy_codex_agents(self, mission_id: str | None = None) -> int:
-        """Upgrade unsupported `cx/*` or empty Codex models on active missions to the native default (`gpt-6.3-astra`)."""
+        """Upgrade legacy/empty/non-Astra-6.3 Codex CLI and 9Router API agent models on active missions to Astra 6.3."""
         if self._adapter_models_override is not None:
             return 0
         avail = self._get_cached_models_for_adapter("codex_local")
         target = choose_diverse_model_for_role("codex_local", "ux_parity_critic", "verification", avail)
-        if not target or target.lower().startswith("cx/"):
-            return 0
+        api_avail = self._get_cached_models_for_adapter("custom_api_9router")
+        api_target = choose_diverse_model_for_role("custom_api_9router", "ux_parity_critic", "verification", api_avail) or _CODEX_API_ASTRA_MODEL
         now = utc_now_iso()
+        updated = 0
         try:
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-                if mission_id:
-                    cur = conn.execute(
-                        """
-                        UPDATE mission_agents
-                        SET model_name = ?, updated_at = ?
-                        WHERE mission_id = ?
-                          AND model_gateway = 'codex_local'
-                          AND status != 'retired'
-                          AND (model_name = '' OR LOWER(model_name) LIKE 'cx/%')
-                        """,
-                        (target, now, mission_id),
-                    )
-                else:
-                    cur = conn.execute(
-                        """
-                        UPDATE mission_agents
-                        SET model_name = ?, updated_at = ?
-                        WHERE model_gateway = 'codex_local'
-                          AND status != 'retired'
-                          AND (model_name = '' OR LOWER(model_name) LIKE 'cx/%')
-                          AND mission_id IN (
-                              SELECT id FROM missions WHERE status NOT IN ('completed', 'cancelled', 'failed')
-                          )
-                        """,
-                        (target, now),
-                    )
-                return int(cur.rowcount or 0)
+                if target and not target.lower().startswith("cx/"):
+                    if mission_id:
+                        cur = conn.execute(
+                            """
+                            UPDATE mission_agents
+                            SET model_name = ?, updated_at = ?
+                            WHERE mission_id = ?
+                              AND model_gateway = 'codex_local'
+                              AND status != 'retired'
+                              AND model_name != ?
+                            """,
+                            (target, now, mission_id, target),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE mission_agents
+                            SET model_name = ?, updated_at = ?
+                            WHERE model_gateway = 'codex_local'
+                              AND status != 'retired'
+                              AND model_name != ?
+                              AND mission_id IN (
+                                  SELECT id FROM missions WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                              )
+                            """,
+                            (target, now, target),
+                        )
+                    updated += int(cur.rowcount or 0)
+                if api_target:
+                    if mission_id:
+                        cur_api = conn.execute(
+                            """
+                            UPDATE mission_agents
+                            SET model_name = ?, updated_at = ?
+                            WHERE mission_id = ?
+                              AND (model_gateway = 'custom_api_9router' OR LOWER(model_gateway) LIKE '%9router%')
+                              AND status != 'retired'
+                              AND model_name != ?
+                            """,
+                            (api_target, now, mission_id, api_target),
+                        )
+                    else:
+                        cur_api = conn.execute(
+                            """
+                            UPDATE mission_agents
+                            SET model_name = ?, updated_at = ?
+                            WHERE (model_gateway = 'custom_api_9router' OR LOWER(model_gateway) LIKE '%9router%')
+                              AND status != 'retired'
+                              AND model_name != ?
+                              AND mission_id IN (
+                                  SELECT id FROM missions WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                              )
+                            """,
+                            (api_target, now, api_target),
+                        )
+                    updated += int(cur_api.rowcount or 0)
+                return updated
         except Exception:
             return 0
 

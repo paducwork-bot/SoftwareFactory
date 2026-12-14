@@ -479,6 +479,27 @@ class BlackBoxFlowOrchestrationTests(unittest.TestCase):
             self.assertNotIn(saved["password"], report_md)
             self.assertNotIn(saved["password"], report_json)
 
+    def test_resolve_default_qa_profile_honors_factory_default_profile(self):
+        from web_qa.cdp_driver import resolve_default_qa_profile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "factory.yaml").write_text(
+                "shared:\n"
+                "  chrome_profiles:\n"
+                "    default_profile: feedcontrolbot\n"
+                "    profiles:\n"
+                "      feedcontrolbot:\n"
+                "        scope: shared\n"
+                "        debug_port: 9222\n"
+                "      web-qa:\n"
+                "        scope: dedicated\n"
+                "        debug_port: 9226\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_default_qa_profile(root), "feedcontrolbot")
+            self.assertEqual(resolve_default_qa_profile(root, "web-qa"), "web-qa")
+
     def test_captcha_gate_stops_cleanly_as_blocked_never_bypasses(self):
         with tempfile.TemporaryDirectory() as td:
             root = self._make_temp_sf_root(td)

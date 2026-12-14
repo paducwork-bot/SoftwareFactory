@@ -6,10 +6,9 @@
 //   - Feature-Level Execution History + Execution Replay Modal + Worktree Diff/Approval Gate
 //   - Persistent Feature Mini-Chat + 3 North-Star KPIs + Proactive Findings
 
-import { openDiffApprovalModal, renderFindingsPanel } from './diff-approval.js?v=3';
-import { mountFeatureMiniChat, renderKPISummary } from './project-chat.js?v=2';
-
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { openDiffApprovalModal, renderFindingsPanel } from './diff-approval.js?v=4';
+import { mountFeatureMiniChat, renderKPISummary } from './project-chat.js?v=3';
+import { apiJson as cpFetch } from './api-json.js?v=1';
 
 let activeEventSource = null;
 let activeRunId = '';
@@ -24,17 +23,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function cpFetch(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function statusPill(label, kind) {

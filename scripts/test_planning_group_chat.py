@@ -53,6 +53,32 @@ from control_plane.planning_chat import (  # noqa: E402
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 
 
+class TestPlanningVotes(unittest.TestCase):
+    def test_revision_resets_approvals_without_mutating_prior_votes(self) -> None:
+        from control_plane.planning_chat import _apply_planning_vote, _debate_outcome
+
+        roster = {"a", "b", "c"}
+        prior = {"a", "b"}
+        agreed, questions, revised = _apply_planning_vote(prior, {"c"}, "c", VERDICT_REVISE, opening=False)
+        self.assertEqual(prior, {"a", "b"})
+        self.assertEqual((agreed, questions, revised), ({"c"}, set(), True))
+        self.assertIsNone(_debate_outcome(roster, roster, agreed, questions))
+        self.assertIsNone(_debate_outcome(roster, prior, roster, set()))
+        self.assertEqual(_debate_outcome(roster, roster, roster, set()), "consensus")
+        self.assertEqual(_debate_outcome(roster, roster, set(), prior), "need_user_input")
+        self.assertEqual(_debate_outcome({"a"}, roster, prior, set()), "solo_fallback")
+
+    def test_executor_policy_and_explicit_verdict_precedence(self) -> None:
+        participants = [{"id": "a", "adapter_id": "one"}, {"id": "b", "adapter_id": "two"}]
+        verified = [{"adapter_id": aid, "production_enabled": 1} for aid in ("one", "two")]
+        cfg = {"participants": participants, "executor": {"adapter_id": "unverified"}}
+        self.assertEqual(normalize_planning_config(cfg, verified_adapters=verified)["executor"]["adapter_id"], "one")
+        with self.assertRaises(ValueError):
+            normalize_planning_config({**cfg, "auto_execute": True}, verified_adapters=verified)
+        self.assertEqual(parse_agent_verdict("Ok\n[VERDICT: REVISE]", explicit_verdict="agree"), ("AGREE", "Ok"))
+        self.assertEqual(parse_review_verdict("Text [VERDICT: PASS]\na\nb\nc")[0], REVIEW_VERDICT_NEEDS_FIX)
+
+
 class TestSequentialConsensusPlanningChat(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="sf_plan_seq_")
@@ -117,6 +143,7 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
             )
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def _three_agent_config(self, **extra) -> dict:

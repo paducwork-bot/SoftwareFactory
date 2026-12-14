@@ -44,7 +44,7 @@ SAFE_EXAMPLE_RE = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECASE
 TEST_PATH_RE = re.compile(
     r"(^|/)(__tests__|tests|test|e2e|spec)/|"
     r"\.(test|spec)\.[a-z0-9]+$|"
-    r"(^|/)test_[^/]+\.py$|"
+    r"(^|/)test_[^/]+\.(?:py|mjs)$|"
     r"(^|/)(conftest\.py|pytest\.ini|vitest\.config\.[a-z]+|jest\.config\.[a-z]+|playwright\.config\.[a-z]+)$|"
     r"^project-os/verification/",
     re.IGNORECASE,
@@ -119,7 +119,7 @@ def match_glob_or_prefix(rel_posix: str, pattern: str) -> bool:
     """Match a normalized POSIX relative path against a directory prefix or glob (`**` aware, `*` never crosses `/`)."""
     norm = _strip_dot_slash(posixpath.normpath(rel_posix))
     pat = _strip_dot_slash((pattern or "").strip())
-    if not pat:
+    if not pat or pat in (".", "..", "/"):
         return False
     # Directory prefix ending with '/'
     if pat.endswith("/"):
@@ -134,6 +134,43 @@ def _matches_any(rel_posix: str, patterns: list[str]) -> bool:
     return any(match_glob_or_prefix(rel_posix, p) for p in patterns)
 
 
+_PROTECTED_TEST_INFRA_NAMES: frozenset[str] = frozenset({
+    "conftest.py",
+    "__init__.py",
+    "package.json",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+})
+
+
+def _is_additive_new_test_file(
+    wt: Path,
+    base_commit: str,
+    rel_posix: str,
+    xy: str,
+    orig_p: str,
+) -> bool:
+    """Return True ONLY when `rel_posix` is a brand-new standalone test file absent from `base_commit`.
+
+    Existing tests, renames, deletions, `standards/**`, `project-os/verification/**`, and test harness
+    config files (`conftest.py`, `package.json`, `vitest.config.*`, `jest.config.*`) remain strictly immutable.
+    """
+    if orig_p or xy not in ("??", "A ", " A", "AM", "AA"):
+        return False
+    norm = _strip_dot_slash(posixpath.normpath(rel_posix))
+    if not norm or norm.startswith(("standards/", "project-os/verification/")):
+        return False
+    fname = Path(norm).name.lower()
+    if fname in _PROTECTED_TEST_INFRA_NAMES or fname.startswith(("vitest.config.", "jest.config.", "playwright.config.")):
+        return False
+    if not is_test_or_verification_path(norm):
+        return False
+    ref = str(base_commit or "").strip() or "HEAD"
+    chk = run_git(wt, ["cat-file", "-e", f"{ref}:{norm}"])
+    return chk.returncode != 0
+
+
 def validate_worktree_paths(
     worktree_path: Path | str,
     *,
@@ -144,6 +181,7 @@ def validate_worktree_paths(
     base_commit: str = "",
     allow_empty_repair_paths: bool = False,
     immutable_globs: list[str] | None = None,
+    allow_new_test_files: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic Path Policy Engine on a worktree; returns H3 verdict & violations."""
     wt = Path(worktree_path).resolve()
@@ -213,7 +251,12 @@ def validate_worktree_paths(
             seen_violations.add(key)
             violations.append({"code": code, "path": path, "message": message})
 
-    allowed_fix = list(repair_paths or []) + list(allowed_repair_override or [])
+    raw_fix = list(repair_paths or []) + list(allowed_repair_override or [])
+    had_explicit_fix_scope = len(raw_fix) > 0
+    allowed_fix = [
+        p for p in (_strip_dot_slash(str(x or "").strip().replace("\\", "/")) for x in raw_fix)
+        if p and p not in (".", "..", "/") and not p.startswith("/")
+    ]
     allowed_build = allowed_fix + list(declared_test_paths or [])
 
     all_entries = entries + committed_entries
@@ -334,15 +377,18 @@ def validate_worktree_paths(
 
             elif execution_profile == "kaizen_optimize":
                 # Phase 10 Immutable Verification Harness Guard (anti-Goodhart):
-                # Optimizing agents may NEVER modify/delete/rename test, benchmark, or verification files.
+                # Optimizing agents may NEVER modify/delete/rename existing test, benchmark, or verification files.
+                # Brand-new additive regression test files absent from base_commit may be allowed when opted in.
                 extra_imm = list(immutable_globs or [])
                 if is_test_or_verification_path(p_raw) or (extra_imm and _matches_any(p_raw, extra_imm)):
+                    if allow_new_test_files and _is_additive_new_test_file(wt, base_commit, p_raw, xy, orig_p):
+                        continue
                     _add_violation(
                         "immutable_harness_tampering",
                         p_raw,
                         f"Kaizen optimizer is prohibited from editing immutable test/verification file: {p_raw}",
                     )
-                elif allowed_fix and not _matches_any(p_raw, allowed_fix):
+                elif (allowed_fix and not _matches_any(p_raw, allowed_fix)) or (had_explicit_fix_scope and not allowed_fix):
                     _add_violation(
                         "outside_kaizen_scope",
                         p_raw,
@@ -439,6 +485,7 @@ def validate_kaizen_immutable_harness(
     base_commit: str = "",
     extra_immutable_globs: list[str] | None = None,
     allowed_target_paths: list[str] | None = None,
+    allow_new_test_files: bool = True,
 ) -> dict[str, Any]:
     """Phase 10 Immutable Verification Harness Guard — blocks metric gaming & test tampering."""
     base_verdict = validate_worktree_paths(
@@ -448,6 +495,7 @@ def validate_kaizen_immutable_harness(
         base_commit=base_commit,
         allow_empty_repair_paths=True,
         immutable_globs=extra_immutable_globs,
+        allow_new_test_files=allow_new_test_files,
     )
     wt = Path(worktree_path).resolve()
     violations = list(base_verdict.get("violations") or [])

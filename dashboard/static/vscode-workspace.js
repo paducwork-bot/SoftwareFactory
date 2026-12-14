@@ -2,10 +2,9 @@
 // Full per-project IDE workspace with resizable panes, split editors, file explorer,
 // search, git diff/timeline, integrated scoped terminal, and docked multi-CLI AI Chat.
 
-import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=29';
-import { mountWorkspaceBrowser } from './workspace-browser.js?v=6';
-
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=32';
+import { mountWorkspaceBrowser } from './workspace-browser.js?v=7';
+import { apiJson as wsApi } from './api-json.js?v=1';
 const LAYOUT_KEY = 'sf_vsc_layout_v1';
 const PROJ_KEY_PREFIX = 'sf_vsc_proj_v1:';
 
@@ -81,17 +80,6 @@ function esc(s) {
 
 function safeDecode(s) {
   try { return decodeURIComponent(s); } catch (_) { return String(s || ''); }
-}
-
-async function wsApi(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function loadLayout() {

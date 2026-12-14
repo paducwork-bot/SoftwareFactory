@@ -33,7 +33,7 @@ from test_control_plane_cp1 import _make_test_guard  # noqa: E402
 from test_control_plane_phase4 import _dispatch_handler  # noqa: E402
 from control_plane.autonomous_director import FactoryMetaDirector  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
-from control_plane.kaizen_benchmark import discover_opportunities, run_3d_benchmark  # noqa: E402
+from control_plane.kaizen_benchmark import compute_3d_scores, discover_opportunities, run_3d_benchmark  # noqa: E402
 from control_plane.kaizen_pareto import evaluate_pareto_ratchet  # noqa: E402
 from control_plane.mission_engine import evaluate_consensus_votes  # noqa: E402
 from control_plane.mission_playbooks import (  # noqa: E402
@@ -238,6 +238,44 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         cats = {o["category"] for o in opps}
         self.assertIn("dead_exports", cats)
         self.assertIn("unused_dependencies", cats)
+
+    def test_unique_duplicate_lines_and_node_test_classification(self) -> None:
+        root = self.tmp_root / "scan"
+        scripts = root / "scripts"
+        scripts.mkdir(parents=True)
+        block = "\n\n".join(f"const calculation{i} = value + {i};" for i in range(9))
+        for name in ("a.mjs", "b.mjs", "c.mjs", "test_sf_api.mjs", "test_mission_control_ui.mjs"):
+            (scripts / name).write_text(block)
+        report = run_3d_benchmark(root, run_checks=False)
+        metrics = report["metrics"]
+        self.assertEqual((metrics["source_files_count"], metrics["test_files_count"]), (3, 2))
+        self.assertEqual(metrics["duplicate_lines_est"], 18)
+        clusters = report["details"]["duplicate_clusters"]
+        self.assertEqual([c["occurrences"] for c in clusters], [3] * 4)
+        # The old estimator counted 4 overlapping windows per duplicate file.
+        legacy = {"duplicate_lines_est": 48}
+        self.assertEqual(compute_3d_scores(metrics, legacy)["space_score"], 100)
+        verdict = evaluate_pareto_ratchet(legacy, metrics, target_axis="space")
+        self.assertIsNone(verdict["deltas"]["duplicate_lines_pct"])
+        self.assertFalse(verdict["accepted"])
+        saved = {"duplicate_lines_est": 36, "metrics_detail": report["details"]}
+        self.assertEqual(compute_3d_scores(metrics, saved)["space_score"], 150)
+        self.assertEqual(evaluate_pareto_ratchet(saved, metrics, target_axis="space")["deltas"]["duplicate_lines_pct"], 50)
+
+    def test_node_test_guard_distinguishes_new_and_existing_files(self) -> None:
+        repo = self.sample_dir
+        test = repo / "scripts/test_sf_api.mjs"
+        test.parent.mkdir(exist_ok=True)
+        test.write_text("import 'node:test';\n")
+        self.assertTrue(validate_kaizen_immutable_harness(repo, base_commit=self.base_sha)["ok"])
+        self.assertFalse(validate_kaizen_immutable_harness(
+            repo, base_commit=self.base_sha, allow_new_test_files=False,
+        )["ok"])
+        run_git(repo, ["add", "scripts/test_sf_api.mjs"])
+        self.assertEqual(run_git(repo, ["commit", "-m", "Add Node test"]).returncode, 0)
+        test.write_text("// changed\n")
+        verdict = validate_kaizen_immutable_harness(repo, base_commit="HEAD")
+        self.assertIn("immutable_harness_tampering", {v["code"] for v in verdict["violations"]})
 
     def test_03_immutable_verification_harness_blocks_goodhart_tampering(self) -> None:
         wt_info = self.wt.create_worktree(
@@ -1689,6 +1727,16 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                 "UPDATE kaizen_opportunities SET status = 'running', last_cycle_id = 'kcyc_orphan_restart', attempt_count = 1 WHERE id = ?",
                 (seeded[4]["id"],),
             )
+        # A different process can still own the project when this dashboard starts.
+        holder, _, keys, _ = self.director._acquire_or_verify_director_cycle_lease(
+            self.sample_slug, max_parallel_cycles=4,
+        )
+        self.assertTrue(holder)
+        self.assertEqual(self.director.reconcile_interrupted_cycles(), 0)
+        with self.db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?",
+                                          (seeded[4]["id"],)).fetchone()[0], "running")
+        self.db.release_execution_leases(keys, holder)
         recovered = self.director.reconcile_interrupted_cycles()
         self.assertEqual(recovered, 1)
         with self.db.connection() as conn:
@@ -1949,6 +1997,9 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                     "vote": "approve",
                     "confidence": 0.96,
                     "rationale": "Try/catch fallback added cleanly; all guardrails satisfied.",
+                    "pinned_fixes_status": [
+                        {"id": "F1", "status": "fixed", "note": "readFile wrapped in try/catch fallback"},
+                    ],
                 },
             }
 
@@ -2439,7 +2490,23 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             rej_status = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (by_fp["bf_rejected_bad_proposal"]["id"],)).fetchone()["status"]
         self.assertEqual(rej_status, "superseded", "Legitimately rejected proposal must be permanently retired, never retried")
 
-        # Claim #2: Tier 1 (failed connection) is still in cooldown -> auto-wakes retryable fail instead of touching brand-new ROI-9.9!
+        # Claim #2 while Tier 0 is running & Tier 1 is in active future cooldown ('2099') -> MUST respect cooldown_until (NOT wipe it)!
+        c2_cool, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c2_cool")
+        self.assertIsNone(c2_cool, "Must NOT wake active cooldown retry or jump ahead while Tier 0 retry is running")
+        with self.db.connection() as conn:
+            cool_row = conn.execute(
+                "SELECT status, cooldown_until FROM kaizen_opportunities WHERE id = ?",
+                (by_fp["bf_failed_conn_mid_roi"]["id"],),
+            ).fetchone()
+            self.assertEqual(cool_row["status"], "cooldown")
+            self.assertEqual(cool_row["cooldown_until"], "2099-01-01T00:00:00Z")
+            # Expire Tier 1's cooldown so it becomes eligible now
+            conn.execute(
+                "UPDATE kaizen_opportunities SET cooldown_until = '2000-01-01T00:00:00Z' WHERE id = ?",
+                (by_fp["bf_failed_conn_mid_roi"]["id"],),
+            )
+
+        # Claim #2 after Tier 1 cooldown expires -> picks Tier 1 (failed connection) ahead of brand-new ROI-9.9!
         c2, _ = self.director._claim_next_opportunity("factory", cycle_id="kcyc_c2")
         self.assertIsNotNone(c2)
         assert c2 is not None
@@ -2881,6 +2948,994 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         )
         self.assertEqual(prog_rounds["n"], 3, f"Expected Round #3 to run when Round #2 made progress, got: {res_prog}")
         self.assertTrue(res_prog.get("merged") or res_prog.get("exported"), f"Expected progress cycle to succeed: {res_prog}")
+
+    def test_26_queue_respects_ownership_and_continues_past_blocked_candidates(self) -> None:
+        d = self.director
+        items = [
+            dict(fingerprint=f"queue{i}", axis="time", title=f"Task {i}", category="perf",
+                 playbook_key="test", roi_score=100-i, target_paths=["src"] if i < 35 else ["lib"])
+            for i in range(36)
+        ]
+        seeded = d._upsert_opportunities("factory", items)
+        first, _ = d._claim_next_opportunity("factory", cycle_id="first")
+        self.assertEqual(first["id"], seeded[0]["id"])
+        # Refresh must not move the active worker's ownership. A first attempt
+        # must allow a second worker to use a different file.
+        d._upsert_opportunities("factory", [{**items[0], "target_paths": ["elsewhere"]}])
+        self.assertEqual(d._sibling_locked_paths("factory"), ["src"])
+        with self.db.transaction() as conn:
+            planned, _ = d._plan_opportunities(conn, "factory", 4, set())
+        self.assertEqual([r["id"] for r in planned], [seeded[-1]["id"]])
+        other, _ = d._claim_next_opportunity("factory", cycle_id="second")
+        self.assertEqual(other["id"], seeded[-1]["id"])
+        self.assertEqual(d._claim_next_opportunity("factory", cycle_id="third"), (None, "target_paths_overlap_running"))
+
+    def test_27_pending_exports_and_final_rejections_do_not_block_retries_or_new_work(self) -> None:
+        d = self.director
+        items = [
+            dict(fingerprint=key, axis="time", title=key, category="perf", playbook_key="test",
+                 roi_score=score, target_paths=[key])
+            for key, score in (("exported", 9), ("discarded", 8), ("failed", 1), ("new", 7))
+        ]
+        seeded = d._upsert_opportunities("factory", items)
+        with self.db.transaction() as conn:
+            for o in seeded[:3]:
+                key = o["fingerprint"]
+                conn.execute(
+                    """INSERT INTO kaizen_cycles
+                       (id, project_slug, opportunity_id, axis, playbook_key, status, summary, started_at, created_at)
+                       VALUES (?, 'factory', ?, 'time', 'test', ?, 'previous attempt', '2026', '2026')""",
+                    (key, o["id"], key),
+                )
+                conn.execute(
+                    """UPDATE kaizen_opportunities SET status='cooldown', last_cycle_id=?, attempt_count=3,
+                       cooldown_until='2000-01-01' WHERE id=?""", (key, o["id"]),
+                )
+        self.assertEqual(d._get_backlog_status()["retryable_count"], 1)
+        retry, _ = d._claim_next_opportunity("factory", cycle_id="retry")
+        self.assertEqual(retry["fingerprint"], "failed")
+        self.assertIn("previous attempt", d._get_last_cycle_postmortem(retry))
+        d._upsert_opportunities("factory", items)
+        self.assertEqual(d._get_backlog_status()["retryable_count"], 1)
+        self.assertIsNone(d._claim_next_opportunity("factory", cycle_id="wait")[0])
+        d._set_opportunity_state(retry["id"], status="merged", cycle_id="retry")
+        new, _ = d._claim_next_opportunity("factory", cycle_id="new-work")
+        self.assertEqual(new["fingerprint"], "new")
+        with self.db.connection() as conn:
+            states = dict(conn.execute("SELECT fingerprint, status FROM kaizen_opportunities"))
+        self.assertEqual(states["discarded"], "superseded")
+        self.assertEqual(states["exported"], "cooldown")
+
+    def test_28_budget_and_pending_worker_slots(self) -> None:
+        d = self.director
+        d.set_director_config(enabled=True, max_cycles_per_day=1)
+        d._record_director_usage(cycles_delta=1)
+        with mock.patch.object(d, "run_cycle") as run, mock.patch.object(d, "observe_project") as observe:
+            tick = d.tick_once(spawn_parallel=True, force_resource=True)
+            self.assertEqual(tick["spawned_count"], 0)
+            self.assertIn("daily_cycle_cap_reached", tick["results"][0]["reason"])
+            run.assert_not_called()
+            observe.assert_not_called()
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_director_state SET budget_date_utc='2000-01-01'")
+        self.assertEqual(d._ensure_director_row()["remaining_cycles_today"], 1)
+        with mock.patch.object(self.db, "transaction", side_effect=AssertionError("poll acquired write lock")):
+            self.assertEqual(d._ensure_director_row()["cycles_today"], 0)
+        started = threading.Event()
+        release = threading.Event()
+
+        def defer(*args, **kwargs):
+            started.set()
+            release.wait(timeout=5)
+            return {"deferred": True, "reason": "lease_busy"}
+
+        with mock.patch.object(d, "run_cycle", side_effect=defer), mock.patch.object(d, "wake_scheduler") as wake:
+            try:
+                self.assertTrue(d._start_cycle_worker("factory", 1, name="test", force_resource=True))
+                self.assertTrue(started.wait(timeout=5))
+                worker, = d._pending_workers
+                self.assertFalse(d._start_cycle_worker("factory", 1, name="second", force_resource=True))
+            finally:
+                release.set()
+            worker.join(timeout=5)
+            self.assertFalse(d._pending_workers)
+            wake.assert_not_called()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                d._start_cycle_worker("factory", 1, name="test", force_resource=True)
+        self.assertFalse(d._pending_workers)
+
+    def test_29_factory_panel_and_on_demand_detail(self) -> None:
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        rt.ensure_initialized()
+
+        class Handler(dash_server.DashboardHandler):
+            _control_plane_override = rt
+
+        try:
+            review = {"votes": [{"rationale": "detail-only"}], "rounds_completed": 3}
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO kaizen_cycles
+                       (id,project_slug,axis,playbook_key,status,council_verdict_json,started_at,created_at)
+                       VALUES ('sample','factory','time','test','merged',?,'2026','2026')""",
+                    (json.dumps(review),),
+                )
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+                status, _, body = _dispatch_handler(Handler, "GET", "/api/kaizen/panel")
+                self.assertEqual(status, 200, body)
+                panel = json.loads(body)
+                self.assertNotIn(b"detail-only", body)
+                self.assertTrue(panel["scout"]["slot_matrix"])
+                self.assertEqual(panel["project"]["cycles"][0]["rounds_completed"], 3)
+                self.assertTrue(panel["project"]["successful_cycles"][0]["has_review"])
+                status, _, body = _dispatch_handler(Handler, "GET", "/api/kaizen/cycles/sample")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["cycle"]["council_verdict"], review)
+                self.assertEqual(_dispatch_handler(Handler, "GET", "/api/kaizen/cycles/unknown")[0], 404)
+        finally:
+            rt.shutdown()
+
+    def test_30_manifest_noop_archive_and_restore(self) -> None:
+        sync = self.db.sync_projects_from_manifest
+        before = self.db.get_project_by_slug(self.sample_slug)
+        self.assertEqual(sync(self.tmp_root), sync(self.tmp_root))
+        manifest = self.tmp_root / "factory.yaml"
+        content = manifest.read_text()
+        manifest.write_text("projects:\n")
+        archived = sync(self.tmp_root)
+        self.assertEqual(archived, sync(self.tmp_root))
+        self.assertIsNotNone(self.db.get_project_by_slug(self.sample_slug)["archived_at"])
+        manifest.write_text(content)
+        sync(self.tmp_root)
+        restored = self.db.get_project_by_slug(self.sample_slug)
+        self.assertEqual(restored["project_id"], before["project_id"])
+        self.assertIsNone(restored["archived_at"])
+        self.assertEqual(restored["status"], "active")
+
+
+    def test_31_director_first_then_factory_with_finite_batches(self) -> None:
+        d = self.director
+        def suggestion(key, category, score, title):
+            return dict(fingerprint=key, axis="energy", title=title, category=category, playbook_key="test",
+                        roi_score=score, target_paths=[key])
+
+        normal, core, legacy = d._upsert_opportunities("factory", [
+            suggestion("mission", "factory_reliability_fix", 99, "Mission"),
+            suggestion("director", "factory_kaizen_meta_upgrade", 2, "Director"),
+            suggestion("bench", "critic_suggestion", 1, "[review] [Meta-Kaizen] benchmark"),
+        ])
+        with self.db.transaction() as conn:
+            planned, _ = d._plan_opportunities(conn, "factory", 4, set())
+        self.assertEqual([r["id"] for r in planned], [core["id"], legacy["id"]])
+        self.assertEqual(d._get_backlog_status()["phase"], "meta_kaizen")
+        first, _ = d._claim_next_opportunity("factory", cycle_id="self1")
+        second, _ = d._claim_next_opportunity("factory", cycle_id="self2")
+        self.assertEqual((first["id"], second["id"]), (core["id"], legacy["id"]))
+        later, = d._upsert_opportunities("factory", [
+            suggestion("new", "factory_kaizen_meta_upgrade", 100, "Follow-up"),
+        ])
+        d._set_opportunity_state(core["id"], status="merged", cycle_id="self1")
+        self.assertIsNone(d._claim_next_opportunity("factory", cycle_id="wait")[0])
+        d._set_opportunity_state(legacy["id"], status="merged", cycle_id="self2")
+        self.assertEqual(d._get_backlog_status()["phase"], "factory")
+        queue = d.get_project_dashboard("factory", compact=True)["opportunities"]
+        self.assertEqual(queue[0]["id"], normal["id"])
+        self.assertTrue(queue[1]["next_batch"])
+        third, _ = d._claim_next_opportunity("factory", cycle_id="core")
+        self.assertEqual(third["id"], normal["id"])
+        d._set_opportunity_state(normal["id"], status="merged", cycle_id="core")
+        fourth, _ = d._claim_next_opportunity("factory", cycle_id="self3")
+        self.assertEqual(fourth["id"], later["id"])
+
+    def test_32_test_command_failure_overrides_success_text(self) -> None:
+        from control_plane.kaizen_benchmark import _parse_test_counts
+
+        for output in ("# pass 10\n# fail 0", "10 passed in 1.0s", "Ran 10 tests in 1s\nOK"):
+            self.assertEqual(_parse_test_counts(output, 0), (10, 0))
+            for code in (1, 124, 127):
+                self.assertGreater(_parse_test_counts(output, code)[1], 0)
+
+    def test_33_codex_credit_failover_prefers_custom_9router_api(self) -> None:
+        """When custom_api_9router is verified, Director & Self-Audit prefer it over agy_local if codex_local hits quota."""
+        from control_plane.factory_self_optimizer import run_factory_multi_agent_self_audit
+
+        for aid, ver, binp, ro in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy", True),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex", True),
+            ("custom_api_9router", "http-openai", "http://127.0.0.1:20128/v1", False),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=ro,
+                supports_readonly=ro,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+
+        cands = self.director._resolve_fallback_critic_targets(
+            "codex_local",
+            primary_model="gpt-6.3-astra",
+            builder_gw="agy_local",
+            builder_model="gemini-4-neon-high",
+        )
+        self.assertTrue(cands, "Expected non-empty fallback critic targets")
+        self.assertEqual(cands[0][0], "custom_api_9router")
+        self.assertEqual(cands[0][1], "cx/gpt-6.3-astra")
+        # agy_local remains available as secondary backup behind custom_api_9router
+        self.assertTrue(any(gw == "agy_local" for gw, _ in cands[1:]))
+
+        # Invoke critic failover wrapper: codex_local out-of-credits -> custom_api_9router/cx/gpt-6.3-astra
+        seen_calls: list[tuple[str, str]] = []
+
+        def _fake_invoker(*, critic_agent: dict, **kwargs) -> dict:
+            gw = critic_agent["model_gateway"]
+            mdl = critic_agent["model_name"]
+            seen_calls.append((gw, mdl))
+            if gw == "codex_local":
+                return {
+                    "ok": False,
+                    "parsed": {},
+                    "tokens_used": 0,
+                    "gateway": gw,
+                    "model": mdl,
+                    "error": "Your workspace is out of credits.",
+                }
+            return {
+                "ok": True,
+                "parsed": {"decision": "proceed", "risk_level": "low", "analysis": "9router ok", "guardrails": []},
+                "tokens_used": 250,
+                "gateway": gw,
+                "model": mdl,
+                "error": "",
+            }
+
+        res = self.director._invoke_critic_with_quota_failover(
+            invoker=_fake_invoker,
+            critic_agent={"role_key": "astra_adversarial_analyst", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra"},
+            invoke_kwargs={},
+            builder_gw="agy_local",
+            builder_model="gemini-4-neon-high",
+        )
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(seen_calls, [("codex_local", "gpt-6.3-astra"), ("custom_api_9router", "cx/gpt-6.3-astra")])
+        self.assertEqual(res.get("failover_from"), "codex_local/gpt-6.3-astra")
+
+        # Self-Audit Perspective 1 also fails over from codex_local -> custom_api_9router first (keeping Perspective 2 on agy_local!)
+        sa_calls: list[tuple[str, str, str]] = []
+
+        def _sa_mock(**kwargs) -> dict:
+            sa_calls.append((kwargs["gateway"], kwargs["model"], kwargs["role_tag"]))
+            if kwargs["gateway"] == "codex_local":
+                return {"ok": False, "parsed": {}, "tokens_used": 0, "raw": "", "error": "Your workspace is out of credits."}
+            return {
+                "ok": True,
+                "tokens_used": 300,
+                "raw": "",
+                "error": "",
+                "parsed": {
+                    "summary": "9router self-audit ok",
+                    "proposals": [{
+                        "axis": "energy",
+                        "category": "factory_reliability_fix",
+                        "priority": "P0",
+                        "title": "Prefer 9router API fallback on Codex credit exhaustion",
+                        "description": "Fallback cleanly.",
+                        "target_paths": ["dashboard/control_plane/autonomous_director.py"],
+                        "expected_gain_pct": 15,
+                    }],
+                },
+            }
+
+        sa_res = run_factory_multi_agent_self_audit(
+            SF_ROOT,
+            {"sources": {}, "signal_counts": {}},
+            verified_gateways=[
+                {"adapter_id": "agy_local", "production_enabled": 1},
+                {"adapter_id": "codex_local", "production_enabled": 1},
+                {"adapter_id": "custom_api_9router", "production_enabled": 1},
+            ],
+            mission_goal="Harden website flow",
+            invoke_fn=_sa_mock,
+            write_log=False,
+        )
+        self.assertTrue(sa_res.get("ok"), sa_res)
+        self.assertEqual(sa_calls[0][0], "codex_local")
+        self.assertEqual(sa_calls[1][0], "custom_api_9router")
+        self.assertEqual(sa_calls[1][1], "cx/gpt-6.3-astra")
+        self.assertEqual(sa_calls[2][0], "agy_local")
+
+    def test_34_critic_diff_pack_receipt_and_failover_dedup(self) -> None:
+        """9router works without ai-cli-config.json, stateless HTTP critic gets full diff + receipt, and council never double-calls failover gateway."""
+        from unittest.mock import patch
+
+        import cli_adapters  # noqa: E402
+        from control_plane.autonomous_director import (
+            DEFAULT_CRITIC_HTTP_DIFF_CHARS,
+            _format_critic_diff_pack,
+            _format_critic_guardrails,
+        )
+        from control_plane.mission_playbooks import choose_diverse_model_for_role
+
+        # 1. Clean worktree (empty ai-cli-config.json): 9router still resolves cx/gpt-6.3-astra; unrelated custom_api_* stays ""
+        with patch.object(cli_adapters, "_load_config", return_value={"adapters": {}}):
+            self.assertEqual(
+                choose_diverse_model_for_role("custom_api_9router", "ux_parity_critic", "verification"),
+                "cx/gpt-6.3-astra",
+            )
+            self.assertEqual(
+                choose_diverse_model_for_role("custom_api_unknown", "ux_parity_critic", "verification"),
+                "",
+            )
+
+        # 2. Diff pack allocates fairly across files and never splits inside hunk bodies
+        big_file_diff = (
+            "diff --git a/big.py b/big.py\n"
+            "--- a/big.py\n"
+            "+++ b/big.py\n"
+            "@@ -1,4 +1,5 @@\n"
+            " line1\n"
+            "--- /dev/null\n"
+            "+++ b/fake.py\n"
+            "+added_marker\n"
+            + "".join(f"+row_{i:04d} = {'x' * 60}\n" for i in range(180))
+        )
+        small_file_diff = (
+            "diff --git a/small.py b/small.py\n"
+            "--- a/small.py\n"
+            "+++ b/small.py\n"
+            "@@ -10,1 +10,2 @@\n"
+            " keep\n"
+            "+SMALL_FILE_SENTINEL = True\n"
+        )
+        combined = big_file_diff + "\n" + small_file_diff
+        self.assertGreater(len(combined), 10000)
+        self.assertLess(len(combined), DEFAULT_CRITIC_HTTP_DIFF_CHARS)
+
+        # Under HTTP budget, 100% complete with zero truncation
+        full_pack, full_meta = _format_critic_diff_pack({"unified_diff": combined}, max_chars=DEFAULT_CRITIC_HTTP_DIFF_CHARS)
+        self.assertFalse(full_meta["truncated"])
+        self.assertEqual(full_meta["files_in_diff"], 2)
+        self.assertEqual(full_pack, combined)
+
+        # Under tight budget, small.py survives 100% intact and total length stays strictly <= max_chars
+        tight_pack, tight_meta = _format_critic_diff_pack({"unified_diff": combined}, max_chars=1500)
+        self.assertTrue(tight_meta["truncated"])
+        self.assertLessEqual(len(tight_pack), 1500)
+        self.assertEqual(tight_meta["files_in_diff"], 2)
+        self.assertIn("SMALL_FILE_SENTINEL = True", tight_pack)
+        self.assertEqual(tight_meta["truncated_files"], ["big.py"])
+
+        # Guardrails never break mid-JSON
+        gr_block = _format_critic_guardrails(
+            {"model": "gpt-6.3-astra", "guardrails": [f"Guardrail #{i}: " + ("a" * 120) for i in range(12)]},
+            max_chars=1200,
+        )
+        self.assertIn("Guardrail #0:", gr_block)
+        self.assertNotIn('["', gr_block)
+
+        # 3. _invoke_external_critic_cli sends full diff + verification receipt + stateless note for custom_api_9router
+        captured_prompts: list[str] = []
+
+        def _fake_exec_prompt(payload: dict, **kwargs) -> dict:
+            captured_prompts.append(str(payload.get("prompt") or ""))
+            return {
+                "ok": True,
+                "reply": '{"vote":"approve","confidence":0.95,"rationale":"verified","required_fixes":[],"next_optimization_suggestions":[]}',
+                "usage": {"total_tokens": 120},
+            }
+
+        with patch.object(cli_adapters, "execute_prompt", side_effect=_fake_exec_prompt):
+            res_cli = self.director._invoke_external_critic_cli(
+                critic_agent={
+                    "role_key": "astra_adversarial_analyst",
+                    "display_name": "GPT-6.3-ASTRA Adversarial Analyst & Critic",
+                    "model_gateway": "custom_api_9router",
+                    "model_name": "cx/gpt-6.3-astra",
+                    "system_charter": "Audit carefully.",
+                },
+                worktree_path=self.sample_dir,
+                opportunity={"project_slug": "factory", "axis": "energy", "title": "Harden critic pack", "category": "factory_kaizen_meta_upgrade"},
+                pareto_verdict={"accepted": True, "verdict": "reliability_verified", "axis_gains_pct": {"space": 0.0, "time": 1.0, "energy": 0.0}, "reasons": ["PASSED invariants (tests=40 passed, 0 failed)"]},
+                diff_manifest={
+                    "unified_diff": combined,
+                    "files_changed_count": 2,
+                    "changed_files": [
+                        {"path": "big.py", "lines_added": 181, "lines_deleted": 0},
+                        {"path": "small.py", "lines_added": 1, "lines_deleted": 0},
+                    ],
+                },
+                verification_receipt={
+                    "immutable_harness_ok": True,
+                    "immutable_harness_intact": True,
+                    "h3_source_integrity": True,
+                    "violations": [],
+                    "verify_command": "python3 -m unittest scripts/test_autonomous_kaizen.py",
+                    "test_status": "passed",
+                    "test_passed": 40,
+                    "test_failed": 0,
+                    "type_errors": 0,
+                    "lint_errors": 0,
+                    "pareto_reasons": ["PASSED invariants (tests=40 passed, 0 failed)"],
+                    "verify_output_tail": "Ran 40 tests in 12.0s\n\nOK",
+                },
+            )
+        self.assertTrue(res_cli.get("ok"), res_cli)
+        self.assertEqual(len(captured_prompts), 1)
+        prompt_txt = captured_prompts[0]
+        self.assertIn("SMALL_FILE_SENTINEL = True", prompt_txt)
+        self.assertIn("Diff Coverage: COMPLETE", prompt_txt)
+        self.assertIn("VERIFICATION & INVARIANT RECEIPT", prompt_txt)
+        self.assertIn("passed=40, failed=0", prompt_txt)
+        self.assertIn("Ran 40 tests in 12.0s", prompt_txt)
+        self.assertIn("TRANSPORT NOTE (Stateless HTTP Review)", prompt_txt)
+
+        # 4. Council deduplicates post-failover gateway so custom_api_9router is NEVER called twice in one round
+        for aid, ver, binp, ro in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy", True),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex", True),
+            ("custom_api_9router", "http-openai", "http://127.0.0.1:20128/v1", False),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=ro,
+                supports_readonly=ro,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+
+        self.director._record_critic_gateway_cooldown(
+            "codex_local",
+            "Your workspace is out of credits.",
+            fallback_gw="custom_api_9router",
+            fallback_model="cx/gpt-6.3-astra",
+            use_live_quota_probe=False,
+        )
+        spawned_major = [
+            {"role_key": "architect_hardener", "display_name": "Builder", "department": "engineering", "model_gateway": "agy_local", "model_name": "gemini-4-neon-high", "voting_weight": 0.0, "can_vote": False},
+            {"role_key": "astra_adversarial_analyst", "display_name": "Astra", "department": "advisory", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 2.0, "can_vote": True, "mandatory_for_major": True},
+            {"role_key": "invariant_qa_auditor", "display_name": "Invariant", "department": "verification", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 1.5, "can_vote": True},
+            {"role_key": "pareto_critic", "display_name": "Pareto", "department": "verification", "model_gateway": "custom_api_9router", "model_name": "cx/gpt-6.3-astra", "voting_weight": 1.5, "can_vote": True},
+            {"role_key": "clean_architecture_reviewer", "display_name": "Arch", "department": "verification", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 1.0, "can_vote": True},
+        ]
+        imm_ok = {"ok": True, "immutable_harness_intact": True, "h3_source_integrity": True, "violations": [], "touched_paths": ["small.py"]}
+        pareto_ok = {"accepted": True, "verdict": "reliability_verified", "target_gain_pct": 1.0, "reasons": ["PASSED invariants"]}
+        diff_m = {"files_changed_count": 1, "lines_changed_count": 5, "changed_files": [{"path": "small.py"}], "unified_diff": small_file_diff}
+        opp = {"project_slug": "factory", "axis": "energy", "title": "Meta test", "category": "factory_kaizen_meta_upgrade"}
+
+        for vote_choice, expect_passed, expect_pct in (("approve", True, 100.0), ("revise", False, 66.67)):
+            invoked: list[tuple[str, str, str]] = []
+            seen_receipts: list[dict | None] = []
+
+            def _council_mock(*, critic_agent: dict, verification_receipt=None, **kwargs) -> dict:
+                invoked.append((critic_agent["role_key"], critic_agent["model_gateway"], critic_agent["model_name"]))
+                seen_receipts.append(verification_receipt)
+                return {
+                    "ok": True,
+                    "gateway": critic_agent["model_gateway"],
+                    "model": critic_agent["model_name"],
+                    "tokens_used": 200,
+                    "parsed": {"vote": vote_choice, "confidence": 0.95, "rationale": f"{vote_choice} test", "required_fixes": []},
+                }
+
+            cv = self.director._default_council_vote(
+                spawned_agents=spawned_major,
+                immutable_guard=imm_ok,
+                pareto_verdict=pareto_ok,
+                diff_manifest=diff_m,
+                worktree_path=self.sample_dir,
+                opportunity=opp,
+                critic_invoke_fn=_council_mock,
+                decision_impact={"is_major": True, "reasons": ["test"]},
+                verification_receipt={"test_passed": 40, "test_failed": 0},
+            )
+            self.assertEqual(len(invoked), 1, f"Expected single external call without duplicate 9router call, got: {invoked}")
+            self.assertEqual(invoked[0], ("astra_adversarial_analyst", "custom_api_9router", "cx/gpt-6.3-astra"))
+            self.assertEqual(cv["external_critics_consulted"], ["custom_api_9router"])
+            self.assertEqual(seen_receipts[0], {"test_passed": 40, "test_failed": 0})
+            self.assertEqual(cv["passed"], expect_passed)
+            self.assertAlmostEqual(cv["approval_pct"], expect_pct, places=1)
+
+        # Reverse order (pareto_critic on custom_api_9router runs BEFORE invariant_qa_auditor on cooled codex_local):
+        # must still invoke custom_api_9router only once and NEVER fall back onto builder_gw (agy_local)
+        spawned_reverse = [
+            {"role_key": "architect_hardener", "display_name": "Builder", "department": "engineering", "model_gateway": "agy_local", "model_name": "gemini-4-neon-high", "voting_weight": 0.0, "can_vote": False},
+            {"role_key": "pareto_critic", "display_name": "Pareto", "department": "verification", "model_gateway": "custom_api_9router", "model_name": "cx/gpt-6.3-astra", "voting_weight": 1.5, "can_vote": True},
+            {"role_key": "invariant_qa_auditor", "display_name": "Invariant", "department": "verification", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 1.5, "can_vote": True},
+            {"role_key": "clean_architecture_reviewer", "display_name": "Arch", "department": "verification", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 1.0, "can_vote": True},
+        ]
+        rev_invoked: list[tuple[str, str]] = []
+
+        def _rev_mock(*, critic_agent: dict, **kwargs) -> dict:
+            rev_invoked.append((critic_agent["role_key"], critic_agent["model_gateway"]))
+            return {
+                "ok": True,
+                "gateway": critic_agent["model_gateway"],
+                "model": critic_agent["model_name"],
+                "tokens_used": 100,
+                "parsed": {"vote": "approve", "confidence": 0.9, "rationale": "ok", "required_fixes": []},
+            }
+
+        cv_rev = self.director._default_council_vote(
+            spawned_agents=spawned_reverse,
+            immutable_guard=imm_ok,
+            pareto_verdict=pareto_ok,
+            diff_manifest=diff_m,
+            worktree_path=self.sample_repo if hasattr(self, "sample_repo") else self.sample_dir,
+            opportunity=opp,
+            critic_invoke_fn=_rev_mock,
+            decision_impact={"is_major": False, "reasons": []},
+        )
+        self.assertEqual(rev_invoked, [("pareto_critic", "custom_api_9router")])
+        self.assertTrue(cv_rev["passed"])
+
+    def test_35_director_hardening_items_1_to_6(self) -> None:
+        """Verify baseline preflight, benchmark detector hygiene, semantic dedup, agy review settings, infra retryability, slot precheck, and additive new test files."""
+        from unittest.mock import patch
+
+        import cli_adapters  # noqa: E402
+        from control_plane.autonomous_director import (
+            DEFAULT_BUILDER_MAX_WALL_SECONDS,
+            _is_semantic_duplicate_suggestion,
+        )
+        from control_plane.kaizen_benchmark import _HEAVY_LIB_IMPORT_RE, _SKIP_DIRS
+
+        # Item 2a: referral dirs excluded & import type ignored by heavy-import detector
+        self.assertIn("referral", _SKIP_DIRS)
+        self.assertIn("referral-source-code", _SKIP_DIRS)
+        self.assertIsNone(_HEAVY_LIB_IMPORT_RE.search("import type { ChartOptions } from 'lightweight-charts';"))
+        self.assertIsNotNone(_HEAVY_LIB_IMPORT_RE.search("import { createChart } from 'lightweight-charts';"))
+
+        # Item 2b: semantic dedup collapses near-duplicate critic suggestions & drops referral paths
+        self.assertTrue(
+            _is_semantic_duplicate_suggestion(
+                "Prevent truncated review diffs in autonomous_director",
+                ["dashboard/control_plane/autonomous_director.py"],
+                "[custom_api_9router/cx/gpt-6.3-astra critique] [Meta-Kaizen] Replace prefix-truncated review diffs in autonomous_director",
+                ["dashboard/control_plane/autonomous_director.py", "dashboard/control_plane/factory_self_optimizer.py"],
+            )
+        )
+        ing1 = self.director._ingest_critic_suggestions(
+            project_slug=self.sample_slug,
+            source_gateway="custom_api_9router/cx/gpt-6.3-astra",
+            suggestions=[
+                {
+                    "axis": "time",
+                    "title": "Eliminate duplicate referral noise",
+                    "target_paths": ["referral/upstream/foo.py"],
+                    "expected_gain_pct": 15,
+                },
+                {
+                    "axis": "energy",
+                    "title": "Replace prefix-truncated review diffs in calc module",
+                    "target_paths": ["src/lib/calc.mjs"],
+                    "expected_gain_pct": 12,
+                },
+                {
+                    "axis": "energy",
+                    "title": "Prevent truncated review diffs inside calc module",
+                    "target_paths": ["src/lib/calc.mjs"],
+                    "expected_gain_pct": 12,
+                },
+            ],
+        )
+        # Referral item dropped, 2nd accepted, 3rd semantically deduplicated -> exactly 1 inserted
+        self.assertEqual(ing1, 1)
+        # Cross-call DB-backed semantic deduplication must ALSO reject a near-duplicate in a later call
+        ing2 = self.director._ingest_critic_suggestions(
+            project_slug=self.sample_slug,
+            source_gateway="codex_local/gpt-6.3-astra",
+            suggestions=[
+                {
+                    "axis": "energy",
+                    "title": "Fix prefix-truncated review diffs inside calc module",
+                    "target_paths": ["src/lib/calc.mjs"],
+                    "expected_gain_pct": 12,
+                },
+            ],
+        )
+        self.assertEqual(ing2, 0)
+
+        # Item 3: agy_local headless review passes read-only --settings allow-list (never --dangerously-skip-permissions)
+        agy_rev = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Audit diff", execution_mode="review")
+        self.assertIn("--settings", agy_rev)
+        self.assertNotIn("--dangerously-skip-permissions", agy_rev)
+        rev_settings = json.loads(agy_rev[agy_rev.index("--settings") + 1])
+        self.assertIn("read_file", rev_settings["permissions"]["allow"])
+        self.assertNotIn("run_command", rev_settings["permissions"]["allow"])
+        pool_rev = cli_adapters.PersistentAgySessionPool().build_persistent_cmd("/usr/bin/agy", execution_mode="review")
+        self.assertIn("--settings", pool_rev)
+
+        # Item 1: Baseline Health Preflight fails fast at 0 tokens without invoking Builder, keeping opp open
+        self.director.set_director_config(enabled=True)
+        obs = self.director.observe_project(self.sample_slug, run_checks=True, write_symbol_index=False)
+        opp = obs["opportunities"][0]
+        builder_called = []
+
+        def _must_not_run(*args, **kwargs):
+            builder_called.append(True)
+            raise AssertionError("Builder should not be invoked when baseline preflight fails")
+
+        r_pf = self.director.run_cycle(
+            self.sample_slug,
+            opportunity_id=opp["id"],
+            force_resource=True,
+            baseline_preflight_fn=lambda **kw: {
+                "ok": False,
+                "returncode": 1,
+                "test_failed": 1,
+                "output_tail": "FAIL: test_broken_base",
+            },
+            executor_fn=_must_not_run,
+        )
+        self.assertTrue(r_pf.get("deferred"), r_pf)
+        self.assertEqual(builder_called, [])
+        self.assertIn("Baseline verify preflight failed", r_pf.get("reason", ""))
+        with self.db.connection() as conn:
+            opp_row = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (opp["id"],)).fetchone()
+        self.assertEqual(opp_row["status"], "open")
+
+        # Preflight caching works on repeated calls with same base_sha
+        pf1 = self.director._run_baseline_verify_preflight(
+            project_slug=self.sample_slug,
+            git_root=self.sample_dir,
+            wt_path=self.sample_dir,
+            base_sha="deadbeef01",
+            verify_command="python3 -c \"print('Ran 5 tests in 0.01s\\nOK')\"",
+        )
+        self.assertTrue(pf1["ok"])
+        self.assertFalse(pf1["cached"])
+        pf2 = self.director._run_baseline_verify_preflight(
+            project_slug=self.sample_slug,
+            git_root=self.sample_dir,
+            wt_path=self.sample_dir,
+            base_sha="deadbeef01",
+            verify_command="python3 -c \"print('Ran 5 tests in 0.01s\\nOK')\"",
+        )
+        self.assertTrue(pf2["ok"])
+        self.assertTrue(pf2["cached"])
+
+        # Item 5: Builder wall-clock cap default + ResourceGovernor slot pre-check
+        self.assertGreaterEqual(DEFAULT_BUILDER_MAX_WALL_SECONDS, 180)
+        self.assertLessEqual(DEFAULT_BUILDER_MAX_WALL_SECONDS, 3600)
+        with (
+            patch.object(
+                self.director.governor,
+                "evaluate",
+                return_value={
+                    "ram_available_mb": 6000,
+                    "ram_pressure_level": "warn",
+                    "background_admission_allowed": True,
+                    "admitted_background_slots": 1,
+                    "admitted_concurrency": 1,
+                    "reasons": ["Swap >= 4096MB"],
+                },
+            ),
+            patch.object(
+                self.director.governor,
+                "active_slot_counts",
+                return_value={"total": 0, "interactive": 0, "planning_turn": 0, "background": 0},
+            ),
+        ):
+            self.director._live_cycles["fake_active_worker"] = {"project_slug": self.sample_slug}
+            try:
+                admitted_busy, busy_reason, _ = self.director.check_resource_admission(force_resource=False)
+                self.assertFalse(admitted_busy)
+                self.assertIn("background_slots_busy", busy_reason)
+            finally:
+                self.director._live_cycles.pop("fake_active_worker", None)
+
+        # Item 6: Additive brand-new test file allowed; editing existing test or adding conftest.py STILL blocked
+        wt_info = self.wt.create_worktree(
+            project_dir=self.sample_dir,
+            project_id=self.sample_slug,
+            feature_id="kaizen-new-test-check",
+            run_id="ktest_additive",
+        )
+        wt_path = Path(wt_info["worktree_path"])
+        try:
+            new_t = wt_path / "tests" / "new_regression.test.mjs"
+            new_t.write_text("import assert from 'node:assert';\nassert.strictEqual(1 + 1, 2);\n", encoding="utf-8")
+            ok_add = validate_kaizen_immutable_harness(wt_path, base_commit=wt_info["base_git_commit"])
+            self.assertTrue(ok_add["ok"], f"Brand-new standalone test file should be allowed, got: {ok_add}")
+
+            conftest = wt_path / "tests" / "conftest.py"
+            conftest.write_text("# forbidden test infra hook\n", encoding="utf-8")
+            bad_conf = validate_kaizen_immutable_harness(wt_path, base_commit=wt_info["base_git_commit"])
+            self.assertFalse(bad_conf["ok"])
+            self.assertTrue(any(v["code"] == "immutable_harness_tampering" for v in bad_conf["violations"]))
+            conftest.unlink()
+
+            # Existing test file edit still strictly forbidden
+            orig_t = (wt_path / "tests" / "app.test.mjs").read_text(encoding="utf-8")
+            (wt_path / "tests" / "app.test.mjs").write_text(orig_t + "\n// tampered\n", encoding="utf-8")
+            bad_ex = validate_kaizen_immutable_harness(wt_path, base_commit=wt_info["base_git_commit"])
+            self.assertFalse(bad_ex["ok"])
+            self.assertTrue(any(v["code"] == "immutable_harness_tampering" for v in bad_ex["violations"]))
+        finally:
+            self.wt.remove_worktree(
+                project_dir=self.sample_dir,
+                worktree_path=wt_path,
+                branch_name=wt_info["worktree_branch"],
+            )
+
+        # Item 4: Mandatory critic infra failure keeps opportunity retryable (`cooldown`), NOT `superseded`
+        self.director.upsert_profile(self.sample_slug, {"merge_policy": "auto_merge_main"})
+        for aid, ver, binp in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy"),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex"),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=True,
+                supports_readonly=True,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+        major_seeded = self.director._upsert_opportunities(
+            self.sample_slug,
+            [{
+                "axis": "energy",
+                "playbook_key": "energy-architecture-hardener",
+                "category": "factory_reliability_fix",
+                "title": "Test mandatory critic infra failure stays retryable",
+                "description": "Verify infra critic failure sets failed+cooldown rather than superseded",
+                "target_paths": ["src/lib/calc.mjs"],
+                "evidence": {"opportunity_mode": "reliability_upgrade"},
+                "expected_gain_pct": 20.0,
+                "estimated_tokens": 16000,
+                "roi_score": 8.0,
+                "fingerprint": "test35_mandatory_infra_retryable",
+            }],
+        )[0]
+
+        def _edit_calc(wt_p: Path, o: dict, ag: list, pr: dict) -> dict:
+            f = wt_p / "src" / "lib" / "calc.mjs"
+            f.write_text(f.read_text(encoding="utf-8") + "\n// item4 infra retry check\n", encoding="utf-8")
+            return {"ok": True, "tokens_used": 1000}
+
+        def _pass_bench(wt_p: Path, pr: dict, base: dict | None) -> dict:
+            b = base or {}
+            return {
+                "metrics": {
+                    "git_sha": "cand-item4",
+                    "branch": "kaizen-item4",
+                    "source_files_count": int(b.get("source_files_count") or 4),
+                    "effective_loc": int(b.get("effective_loc") or 60),
+                    "duplicate_lines_est": 0,
+                    "dead_export_candidates": 0,
+                    "dependency_count": 1,
+                    "bundle_size_kb": 0.0,
+                    "client_js_kb": 0.0,
+                    "css_kb": 0.0,
+                    "typecheck_ms": None,
+                    "test_ms": 50.0,
+                    "perf_hotspots_count": 0,
+                    "lint_errors": 0,
+                    "type_errors": 0,
+                    "test_passed": 5,
+                    "test_failed": 0,
+                    "context_tokens_est": int(b.get("context_tokens_est") or 1000),
+                    "space_score": 100.0,
+                    "time_score": 100.0,
+                    "energy_score": 100.0,
+                    "composite_score": 100.0,
+                },
+                "details": {"test_status": "passed"},
+            }
+
+        r_mfail = self.director.run_cycle(
+            self.sample_slug,
+            opportunity_id=major_seeded["id"],
+            force_resource=True,
+            pre_critic_invoke_fn=lambda **kw: {
+                "ok": True,
+                "gateway": "codex_local",
+                "model": "gpt-6.3-astra",
+                "tokens_used": 100,
+                "parsed": {"decision": "proceed", "risk_level": "low", "analysis": "ok", "guardrails": []},
+            },
+            executor_fn=_edit_calc,
+            benchmark_fn=_pass_bench,
+            critic_invoke_fn=lambda **kw: {"ok": False, "parsed": {}, "tokens_used": 0, "error": "no valid JSON"},
+        )
+        self.assertFalse(r_mfail.get("merged"))
+        self.assertEqual(r_mfail["cycle"]["status"], "failed")
+        with self.db.connection() as conn:
+            m_opp = conn.execute("SELECT status FROM kaizen_opportunities WHERE id = ?", (major_seeded["id"],)).fetchone()
+        self.assertEqual(m_opp["status"], "cooldown", "Mandatory critic infra failure must NOT supersede opportunity!")
+
+    def test_36_wall_cap_salvage_anti_goalpost_and_model_family_dedup(self) -> None:
+        """Verify Builder wall-cap salvage, anti-moving-goalpost Round #2+ prompt, and same-model-family council dedup."""
+        from unittest.mock import patch
+
+        import cli_adapters  # noqa: E402
+        from control_plane.autonomous_director import _canonical_critic_model_id
+
+        # 1. Canonical model normalization maps proxy prefixes to the same model brain
+        self.assertEqual(_canonical_critic_model_id("gpt-6.3-astra"), "gpt-6.3-astra")
+        self.assertEqual(_canonical_critic_model_id("cx/gpt-6.3-astra"), "gpt-6.3-astra")
+        self.assertEqual(_canonical_critic_model_id("openai/gpt-6.3-astra"), "gpt-6.3-astra")
+        self.assertEqual(_canonical_critic_model_id("claude-sonnet-4-5"), "claude-sonnet-4-5")
+
+        # 2. Same model family across codex_local & custom_api_9router only invokes 1 external critic seat
+        for aid, ver, binp, ro in (
+            ("agy_local", "1.5.21", "/usr/local/bin/agy", True),
+            ("codex_local", "0.159.2", "/usr/local/bin/codex", True),
+            ("custom_api_9router", "http-openai", "http://127.0.0.1:20128/v1", False),
+        ):
+            self.db.upsert_adapter_capability(
+                aid,
+                cli_version=ver,
+                binary_path=binp,
+                supports_streaming=True,
+                supports_cancellation=True,
+                supports_native_resume=ro,
+                supports_readonly=ro,
+                supports_structured_out=True,
+                supports_usage_metrics=True,
+                verification_status="verified",
+                production_enabled=True,
+                verification_report={"ok": True},
+            )
+        spawned_both_astra = [
+            {"role_key": "architect_hardener", "display_name": "Builder", "department": "engineering", "model_gateway": "agy_local", "model_name": "gemini-4-neon-high", "voting_weight": 0.0, "can_vote": False},
+            {"role_key": "astra_adversarial_analyst", "display_name": "Astra", "department": "advisory", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 2.0, "can_vote": True, "mandatory_for_major": True},
+            {"role_key": "pareto_critic", "display_name": "Pareto", "department": "verification", "model_gateway": "custom_api_9router", "model_name": "cx/gpt-6.3-astra", "voting_weight": 1.5, "can_vote": True},
+            {"role_key": "clean_architecture_reviewer", "display_name": "Arch", "department": "verification", "model_gateway": "codex_local", "model_name": "gpt-6.3-astra", "voting_weight": 1.0, "can_vote": True},
+        ]
+        seen_critics: list[tuple[str, str]] = []
+
+        def _healthy_critic(*, critic_agent: dict, **kwargs) -> dict:
+            seen_critics.append((critic_agent["model_gateway"], critic_agent["model_name"]))
+            return {
+                "ok": True,
+                "gateway": critic_agent["model_gateway"],
+                "model": critic_agent["model_name"],
+                "tokens_used": 100,
+                "parsed": {"vote": "approve", "confidence": 0.95, "rationale": "ok", "required_fixes": []},
+            }
+
+        cv_dedup = self.director._default_council_vote(
+            spawned_agents=spawned_both_astra,
+            immutable_guard={"ok": True, "touched_paths": ["src/lib/calc.mjs"]},
+            pareto_verdict={"accepted": True, "verdict": "reliability_verified", "target_gain_pct": 1.0},
+            diff_manifest={"files_changed_count": 1, "lines_changed_count": 4, "changed_files": [{"path": "src/lib/calc.mjs"}], "unified_diff": "diff --git a/src/lib/calc.mjs b/src/lib/calc.mjs\n+x\n"},
+            worktree_path=self.sample_dir,
+            opportunity={"project_slug": "factory", "axis": "energy", "title": "Dedup model family", "category": "factory_reliability_fix"},
+            critic_invoke_fn=_healthy_critic,
+            decision_impact={"is_major": True, "reasons": ["test"]},
+        )
+        self.assertEqual(seen_critics, [("codex_local", "gpt-6.3-astra")], f"Expected single gpt-6.3-astra call across gateways, got {seen_critics}")
+        self.assertTrue(cv_dedup["passed"])
+
+        # 3. Round #2+ critic prompt includes Anti-Moving-Goalpost policy, Severity discipline, and Prior Required Fixes
+        captured_prompts: list[str] = []
+
+        def _capture_prompt(payload: dict, **kwargs) -> dict:
+            captured_prompts.append(str(payload.get("prompt") or ""))
+            return {
+                "ok": True,
+                "reply": '{"vote":"approve","confidence":0.95,"rationale":"closed","required_fixes":[],"next_optimization_suggestions":[]}',
+                "usage": {"total_tokens": 50},
+            }
+
+        with patch.object(cli_adapters, "execute_prompt", side_effect=_capture_prompt):
+            self.director._invoke_external_critic_cli(
+                critic_agent={"role_key": "astra_adversarial_analyst", "display_name": "Astra", "model_gateway": "custom_api_9router", "model_name": "cx/gpt-6.3-astra", "system_charter": "Audit."},
+                worktree_path=self.sample_dir,
+                opportunity={"project_slug": "factory", "axis": "energy", "title": "Scope lock check", "category": "factory_reliability_fix"},
+                pareto_verdict={"accepted": True, "verdict": "reliability_verified", "axis_gains_pct": {"space": 0.0, "time": 0.0, "energy": 0.0}},
+                diff_manifest={"files_changed_count": 1, "changed_files": [{"path": "a.py"}], "unified_diff": "diff --git a/a.py b/a.py\n+ok\n"},
+                revision_round=2,
+                debate_history=[{
+                    "round": 1,
+                    "phase": "council_review",
+                    "votes": [{
+                        "role_key": "astra_adversarial_analyst",
+                        "model_name": "gpt-6.3-astra",
+                        "vote": "revise",
+                        "rationale": "Fix P1 guard",
+                        "required_fixes": ["a.py:42 guard null state"],
+                        "external_cli_reviewed": True,
+                    }],
+                }],
+            )
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("ANTI-MOVING-GOALPOST POLICY", captured_prompts[0])
+        self.assertIn("SEVERITY & VOTING DISCIPLINE", captured_prompts[0])
+        self.assertIn("a.py:42 guard null state", captured_prompts[0])
+
+        # 4. Wall-cap salvage: Builder writes valid edit then times out -> run_cycle salvages & merges!
+        self.director.set_director_config(enabled=True)
+        self.director.upsert_profile(self.sample_slug, {"merge_policy": "auto_merge_main"})
+        self.director.observe_project(self.sample_slug, run_checks=True, write_symbol_index=False)
+        salvage_opp = self.director._upsert_opportunities(
+            self.sample_slug,
+            [{
+                "axis": "energy",
+                "playbook_key": "energy-architecture-hardener",
+                "category": "factory_reliability_fix",
+                "title": "Test wall-cap salvage merges completed worktree edit",
+                "description": "Builder edits worktree then times out -> Director salvages cleanly",
+                "target_paths": ["src/lib/calc.mjs"],
+                "evidence": {"opportunity_mode": "reliability_upgrade"},
+                "expected_gain_pct": 10.0,
+                "estimated_tokens": 5000,
+                "roi_score": 5.0,
+                "fingerprint": "test36_wall_cap_salvage",
+            }],
+        )[0]
+
+        def _timeout_after_edit(wt_p: Path, o: dict, ag: list, pr: dict) -> dict:
+            f = wt_p / "src" / "lib" / "calc.mjs"
+            f.write_text(f.read_text(encoding="utf-8") + "\n// salvaged before wall timeout\n", encoding="utf-8")
+            return {"ok": False, "timed_out": True, "error": "CLI timed out after 720s (max runtime limit)", "tokens_used": 1500, "summary": "Running final tests..."}
+
+        def _pass_bench(wt_p: Path, pr: dict, base: dict | None) -> dict:
+            b = base or {}
+            return {
+                "metrics": {
+                    "git_sha": "cand-salvage",
+                    "branch": "kaizen-salvage",
+                    "source_files_count": int(b.get("source_files_count") or 4),
+                    "effective_loc": int(b.get("effective_loc") or 60),
+                    "duplicate_lines_est": 0,
+                    "dead_export_candidates": 0,
+                    "dependency_count": 1,
+                    "bundle_size_kb": 0.0,
+                    "client_js_kb": 0.0,
+                    "css_kb": 0.0,
+                    "typecheck_ms": None,
+                    "test_ms": 50.0,
+                    "perf_hotspots_count": 0,
+                    "lint_errors": 0,
+                    "type_errors": 0,
+                    "test_passed": 5,
+                    "test_failed": 0,
+                    "context_tokens_est": int(b.get("context_tokens_est") or 1000),
+                    "space_score": 100.0,
+                    "time_score": 100.0,
+                    "energy_score": 100.0,
+                    "composite_score": 100.0,
+                },
+                "details": {"test_status": "passed"},
+            }
+
+        r_salv = self.director.run_cycle(
+            self.sample_slug,
+            opportunity_id=salvage_opp["id"],
+            force_resource=True,
+            pre_critic_invoke_fn=lambda **kw: {"ok": True, "gateway": "codex_local", "model": "gpt-6.3-astra", "tokens_used": 50, "parsed": {"decision": "proceed", "risk_level": "low", "analysis": "ok", "guardrails": []}},
+            executor_fn=_timeout_after_edit,
+            benchmark_fn=_pass_bench,
+            critic_invoke_fn=_healthy_critic,
+            post_merge_verify_fn=lambda p, pr: {"ok": True},
+        )
+        self.assertTrue(r_salv.get("merged"), f"Expected wall-cap salvage to merge valid edit, got: {r_salv}")
+        transcript_salv = (r_salv.get("cycle") or {}).get("council_verdict", {}).get("debate_transcript") or []
+        self.assertTrue(any(e.get("phase") == "wall_cap_salvage" for e in transcript_salv), transcript_salv)
 
 
 if __name__ == "__main__":

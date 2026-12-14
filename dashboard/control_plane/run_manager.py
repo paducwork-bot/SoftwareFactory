@@ -448,7 +448,11 @@ class RunManager:
             procs = list(self._spawned_supervisors.values())
             self._spawned_supervisors.clear()
         for t in monitors:
-            t.join(timeout=2.0)
+            if t is not threading.current_thread() and t.ident is not None:
+                try:
+                    t.join(timeout=2.0)
+                except RuntimeError:
+                    pass
         # Reap already-finished supervisor handles; intentionally detach still-running ones
         for proc in procs:
             if proc.poll() is None:
@@ -895,7 +899,21 @@ class RunManager:
             event_payload={"supervisor_pid": meta.get("supervisor_pid"), "child_pgid": meta.get("child_pgid")},
         )
         self.notify_run_update(rid)
-        self._spawn_monitor(rid, lock_id)
+        try:
+            started_mon = self._spawn_monitor(rid, lock_id)
+        except Exception as mon_exc:
+            started_mon = False
+            self.governor.release_slot(f"cp_run:{rid}")
+            try:
+                self.db.append_run_event(
+                    rid,
+                    "lifecycle",
+                    {"action": "monitor_spawn_failed", "error": str(mon_exc)[:240]},
+                )
+            except Exception:
+                pass
+        if not started_mon:
+            self.governor.release_slot(f"cp_run:{rid}")
 
         # Cancel-startup race guard: if cancel_requested_at was set before spawn completed, signal supervisor now
         if updated_run.get("cancel_requested_at"):
@@ -915,12 +933,13 @@ class RunManager:
                     pass
         return True
 
-    def _spawn_monitor(self, run_id: str, lock_id: str | None) -> None:
+    def _spawn_monitor(self, run_id: str, lock_id: str | None) -> bool:
         with self._proc_lock:
             if self._stop_event.is_set():
-                return
-            if run_id in self._monitors and self._monitors[run_id].is_alive():
-                return
+                return False
+            existing = self._monitors.get(run_id)
+            if existing is not None and existing.is_alive():
+                return True
             t = threading.Thread(
                 target=self._monitor_loop,
                 args=(run_id, lock_id),
@@ -928,7 +947,13 @@ class RunManager:
                 name=f"RunMonitor-{run_id}",
             )
             self._monitors[run_id] = t
-            t.start()
+            try:
+                t.start()
+            except Exception:
+                if self._monitors.get(run_id) is t:
+                    self._monitors.pop(run_id, None)
+                raise
+            return True
 
     def _monitor_loop(self, run_id: str, lock_id: str | None) -> None:
         last_renew = time.monotonic()
@@ -1021,8 +1046,10 @@ class RunManager:
             with self._waiters_lock:
                 self._finalizing_runs.discard(run_id)
             self.notify_run_update(run_id)
+            cur_t = threading.current_thread()
             with self._proc_lock:
-                self._monitors.pop(run_id, None)
+                if self._monitors.get(run_id) is cur_t:
+                    self._monitors.pop(run_id, None)
             # Evict stale stream waiter conditions to prevent unbounded memory growth
             with self._waiters_lock:
                 if len(self._stream_waiters) > 128:

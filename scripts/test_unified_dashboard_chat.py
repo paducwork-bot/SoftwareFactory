@@ -51,6 +51,88 @@ class TestUnifiedDashboardAndFactoryProject(unittest.TestCase):
         self.cp.shutdown()
         self._tmp.cleanup()
 
+    def test_dashboard_totals_and_latest_verification_match_history(self) -> None:
+        db = self.cp.db
+        self.assertEqual(self.cp.kpi.run_totals(), {"all_runs_count": 0, "all_runs_tokens": 0})
+        work = db.create_work_item(
+            project_id="proj_factory", feature_id="feature", execution_profile="review", title="Review"
+        )
+        with db.transaction() as conn:
+            conn.executemany(
+                """INSERT INTO runs(id, work_item_id, project_id, feature_id, execution_profile,
+                       adapter_id, execution_status, repo_root, execution_cwd, log_dir,
+                       created_at, updated_at, input_tokens, output_tokens, total_tokens)
+                   VALUES (?, ?, 'proj_factory', 'feature', 'review', 'codex_local', 'succeeded',
+                           '.', '.', '.', ?, '0', ?, ?, ?)""",
+                [(str(i), work["id"], str(i), *tokens) for i, tokens in enumerate(
+                    [(2, 3, None), (None, 7, None), (4, 5, 0), (None, None, 11)]
+                )],
+            )
+            conn.executemany(
+                "INSERT INTO verification_results(id, run_id, created_at, score) VALUES (?, '2', ?, ?)",
+                [("latest", "3", 99), ("older", "1", 40), ("middle", "2", 88)],
+            )
+        totals = self.cp.kpi.run_totals()
+        self.assertEqual(totals, {"all_runs_count": 4, "all_runs_tokens": 23})
+        full = self.cp.kpi.compute_summary()["totals"]
+        self.assertEqual(totals, {key: full[key] for key in totals})
+        rows = db.list_runs(project_id="proj_factory", feature_id="feature", execution_status="succeeded", limit=2)
+        self.assertEqual([(r["id"], r["verification_score"]) for r in rows], [("3", None), ("2", 99)])
+        self.assertEqual(db.list_runs(execution_status="failed"), [])
+
+    def test_dashboard_counts_all_open_findings_but_only_loads_previews(self) -> None:
+        with self.cp.db.transaction() as conn:
+            conn.executemany(
+                """INSERT INTO findings(id, project_id, trigger_source, category, severity,
+                       evidence_json, fingerprint, created_at, last_seen_at, status)
+                   VALUES (?, 'proj_factory', 'manual', 'test', 'low', '{}', ?, '0', ?, ?)""",
+                [(str(i), str(i), str(i), "open" if i < 61 else "resolved") for i in range(65)],
+            )
+
+        class Handler(dash_server.DashboardHandler):
+            _control_plane_override = self.cp
+
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")), \
+             mock.patch.object(dash_server, "_get_factory_health_cached", return_value={}), \
+             mock.patch.object(dash_server, "api_storage_summary", return_value={}), \
+             mock.patch.object(self.cp.kpi, "compute_summary") as full_kpi, \
+             mock.patch.object(self.cp.kaizen, "summary_stats") as kaizen, \
+             mock.patch.object(self.cp.missions, "summary_stats") as missions:
+            for path in ("/api/dashboard/summary", "/api/runs/active"):
+                status, _, raw = _dispatch_handler(Handler, "GET", path)
+                self.assertEqual(status, 200)
+                payload = json.loads(raw)
+                info = payload.get("control_plane", payload)
+                self.assertTrue(info["ok"], info)
+                self.assertEqual(info["open_findings_count"], 61)
+                if path == "/api/dashboard/summary":
+                    self.assertEqual(len(info["open_findings"]), 8)
+            full_kpi.assert_not_called()
+            kaizen.assert_not_called()
+            missions.assert_not_called()
+
+    def test_maintenance_reuses_manifest_and_continues_after_missing_checkout(self) -> None:
+        with self.cp.db.transaction() as conn:
+            conn.execute("UPDATE projects_ref SET status = 'paused' WHERE slug != 'factory'")
+            for name in ("a-missing", "b-present", "c-present"):
+                project = self.vol / name
+                if name != "a-missing":
+                    project.mkdir()
+                conn.execute(
+                    """INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, updated_at)
+                       VALUES (?, ?, ?, ?, 'active', '0')""", (name, name, name, str(project)),
+                )
+        with mock.patch.object(self.cp.observer, "manifest_projects", return_value={}) as load, \
+             mock.patch.object(self.cp.governor, "evaluate", return_value={}):
+            report = self.cp.routines.run_maintenance_cycle(include_retention=False, force=True)
+            load.assert_called_once_with()
+            missing, *others = report["projects"]
+            self.assertEqual(missing["observe"]["reason"], "project_directory_missing")
+            self.assertEqual(missing["dispatched_repairs"], [])
+            self.assertEqual([r["observe"]["ok"] for r in others], [True, True])
+            with self.assertRaises(FileNotFoundError):
+                self.cp.routines.run_maintenance_cycle(project_slug="a-missing", include_retention=False, force=True)
+
     def test_01_factory_project_pinned_in_projects_ref_and_never_archived(self) -> None:
         rows = self.cp.db.sync_projects_from_manifest(SF_ROOT)
         by_slug = {r["slug"]: r for r in rows}

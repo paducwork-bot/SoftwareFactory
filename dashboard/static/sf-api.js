@@ -16,6 +16,23 @@
   const inflight = new Map(); // urlKey -> Promise<Response>
   const cache = new Map();    // urlKey -> { ts, ttl, status, statusText, headers, body }
   const MAX_CACHE_ENTRIES = 120;
+  const MAX_ENTRY_BYTES = 1_500_000;
+  const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+  let cachedBytes = 0;
+
+  function evict(key) {
+    const entry = cache.get(key);
+    if (entry) cachedBytes -= entry.body.byteLength;
+    cache.delete(key);
+  }
+
+  function clearCache() {
+    cache.clear();
+    cachedBytes = 0;
+    // Readers already waiting still receive their response. New readers must
+    // never join or cache an older request issued before the mutation.
+    inflight.clear();
+  }
 
   const TTL_RULES = [
     ['/api/missions/playbooks', 300000],
@@ -65,7 +82,7 @@
   }
 
   function makeResponseFromEntry(entry) {
-    return new Response(entry.body.slice(0), {
+    return new Response(entry.body, {
       status: entry.status,
       statusText: entry.statusText,
       headers: new Headers(entry.headers),
@@ -75,16 +92,20 @@
   function invalidateOnMutation(pathname) {
     // Always invalidate aggressively enough that UI immediately reflects mutations
     if (pathname.startsWith('/api/workspace/')) {
-      for (const k of Array.from(cache.keys())) {
-        if (k.includes('/api/workspace/') || k.includes('/api/projects/')) cache.delete(k);
+      for (const key of [...cache.keys(), ...inflight.keys()]) {
+        const path = key.split('?', 1)[0];
+        if (path.startsWith('/api/workspace/') || path === '/api/projects' || path.startsWith('/api/projects/')) {
+          evict(key);
+          inflight.delete(key);
+        }
       }
       return;
     }
-    cache.clear();
+    clearCache();
   }
 
   window.sfApiCache = {
-    clear() { cache.clear(); },
+    clear: clearCache,
     size() { return cache.size; },
   };
 
@@ -134,6 +155,7 @@
       if (hit && (now - hit.ts) < hit.ttl) {
         return Promise.resolve(makeResponseFromEntry(hit));
       }
+      if (hit) evict(urlKey);
     }
 
     const existing = inflight.get(urlKey);
@@ -142,15 +164,18 @@
     }
 
     const reqPromise = nativeFetch(input, init).then(async (resp) => {
-      if (ttlMs > 0 && resp.ok && resp.status === 200) {
+      if (ttlMs > 0 && resp.ok && resp.status === 200 && inflight.get(urlKey) === reqPromise) {
+        // Skip known oversized bodies before cloning. Check decoded bytes too for gzip.
+        if (Number(resp.headers.get('Content-Length')) > MAX_ENTRY_BYTES) return resp;
         try {
           const buf = await resp.clone().arrayBuffer();
-          if (buf.byteLength <= 1_500_000) {
+          if (buf.byteLength <= MAX_ENTRY_BYTES && inflight.get(urlKey) === reqPromise) {
             const headersArr = [];
             resp.headers.forEach((v, k) => headersArr.push([k, v]));
-            if (cache.size >= MAX_CACHE_ENTRIES) {
-              cache.delete(cache.keys().next().value);
+            while (cache.size >= MAX_CACHE_ENTRIES || cachedBytes + buf.byteLength > MAX_CACHE_BYTES) {
+              evict(cache.keys().next().value);
             }
+            cachedBytes += buf.byteLength;
             cache.set(urlKey, {
               ts: Date.now(),
               ttl: ttlMs,
@@ -163,11 +188,13 @@
         } catch (_) {}
       }
       return resp;
-    }).finally(() => {
-      inflight.delete(urlKey);
     });
 
     inflight.set(urlKey, reqPromise);
-    return reqPromise.then((resp) => resp.clone());
+    // Only concurrent readers need a clone. Remove the entry before the first
+    // caller can consume the original, after all waiting readers have subscribed.
+    return reqPromise.finally(() => {
+      if (inflight.get(urlKey) === reqPromise) inflight.delete(urlKey);
+    });
   };
 })();

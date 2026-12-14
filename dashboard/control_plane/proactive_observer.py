@@ -99,6 +99,9 @@ class ProactiveObserver:
         self.gov = gov_store
         self.sf_root = sf_root
 
+    def manifest_projects(self) -> dict[str, Any]:
+        return factory_health.parse_factory_manifest(self.sf_root).get("projects") or {}
+
     def observe_project(
         self,
         project_slug: str,
@@ -106,6 +109,7 @@ class ProactiveObserver:
         trigger_source: str = "schedule",
         trigger_idempotency_key: str | None = None,
         stale_doc_days: int = 14,
+        manifest_projects: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run strictly read-only evidence collection and emit deduplicated Findings (AC-15)."""
         if project_slug == "factory":
@@ -138,11 +142,10 @@ class ProactiveObserver:
         if not project_dir.is_dir():
             raise FileNotFoundError(f"Project directory not found: {project_dir}")
 
-        manifest = factory_health.parse_factory_manifest(self.sf_root)
         health = factory_health.evaluate_project(
             self.sf_root,
             project_dir,
-            manifest_projects=manifest.get("projects") or {},
+            manifest_projects=self.manifest_projects() if manifest_projects is None else manifest_projects,
             status_override=str(proj.get("status") or ""),
             include_disk=False,
         )

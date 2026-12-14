@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -132,6 +133,25 @@ class ScaffoldAndManifestTests(unittest.TestCase):
 
 
 class GitSecretAndQualityGateTests(unittest.TestCase):
+    def test_engineering_signals_check_boundary_names_without_opening_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "apps" / "demo" / "src"
+            deep = src / "ignored"
+            deep.mkdir(parents=True)
+            (deep / "test_deep.py").touch()
+            (deep / "Dockerfile").touch()
+            (deep / "tsconfig.json").touch()
+            with mock.patch.object(fh.os, "scandir", wraps=fh.os.scandir) as scan:
+                self.assertFalse(any(fh.inspect_engineering_signals(root).values()))
+                self.assertNotIn(deep, [Path(c.args[0]) for c in scan.call_args_list])
+            (src / "tests").mkdir()
+            (src / ".pnpm-store").mkdir()
+            (src / "Dockerfile").touch()
+            (src / "eslint.config.js").touch()
+            self.assertTrue(all(fh.inspect_engineering_signals(root).values()))
+
+
     def _init_git_repo(self, repo: Path) -> None:
         git = fh.get_git_bin()
         subprocess.run([git, "init", "-q"], cwd=repo, check=True)

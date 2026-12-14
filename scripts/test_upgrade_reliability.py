@@ -540,6 +540,8 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
             ],
         }
 
+        # Heavy workloads are telemetry-only unless throttling is explicitly enabled.
+        self.cp.governor.thresholds.throttle_on_heavy_workloads = True
         # Under warn pressure -> admitted_concurrency = 1 -> peak concurrent turns MUST be 1
         self.probe_state["heavy_workloads"] = ["chrome-automation"]
         in_flight = {"cur": 0, "peak": 0}
@@ -594,7 +596,7 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
         self.assertEqual(self.cp.governor.active_slot_count(), 0)
 
     def test_05b_default_ram_gate_allows_10_concurrent_sessions_above_4gb_and_blocks_below_4gb(self) -> None:
-        """Default ResourceGovernor policy: uncapped sessions when RAM >= 4 GB (even with chrome-automation), hard block < 4 GB."""
+        """Default ResourceGovernor policy: uncapped sessions when RAM > 4 GB (even with chrome-automation), hard block <= 4 GB."""
         prev_gov = self.cp.governor
         default_gov = ResourceGovernor(
             self.cp.db,
@@ -609,7 +611,7 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
             lambda: {r["id"] for r in self.cp.run_manager._list_non_terminal_active_runs()}
         )
 
-        # Even with chrome-automation active, RAM = 8 GB (>= 4 GB) MUST allow 10+ concurrent chat sessions!
+        # Even with chrome-automation active, RAM = 8 GB (> 4 GB) MUST allow 10+ concurrent chat sessions!
         self.probe_state["ram_available_mb"] = 8192
         self.probe_state["heavy_workloads"] = ["chrome-automation"]
         convs = [
@@ -653,7 +655,7 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
                         headers=csrf,
                         body=json.dumps({"content": f"Session {idx}", "mode": "auto", "async": True, "live_cli": False}).encode(),
                     )
-                    self.assertEqual(st, 202, f"Session {idx} should be admitted when RAM >= 4 GB: {body}")
+                    self.assertEqual(st, 202, f"Session {idx} should be admitted when RAM > 4 GB: {body}")
                     job_ids.append((cid, json.loads(body)["job"]["job_id"]))
 
                 for cid, ev in entered_events.items():
@@ -678,14 +680,27 @@ class TestUpgradeReliabilityPhases1And2(unittest.TestCase):
                 self.assertIn("4.0 GB", plow["error"])
                 self.assertEqual(default_gov.active_slot_count(), 10)
 
-                # Recover RAM to exact 4.0 GB (4096 MB) -> 11th session MUST succeed immediately!
+                # The default gate is strict. Existing sessions survive at the boundary.
                 self.probe_state["ram_available_mb"] = 4096
+                st_boundary, _, b_boundary = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    f"/api/conversations/{convs[10]}/messages",
+                    headers=csrf,
+                    body=json.dumps({"content": "At 4GB", "mode": "auto", "async": True, "live_cli": False}).encode(),
+                )
+                self.assertEqual(st_boundary, 503, b_boundary)
+                self.assertEqual(json.loads(b_boundary)["pressure_level"], "critical")
+                self.assertEqual(default_gov.active_slot_count(), 10)
+
+                # Just above 4 GB the 11th session must succeed immediately.
+                self.probe_state["ram_available_mb"] = 4097
                 st_ok, _, b_ok = _dispatch_handler(
                     dash_server.DashboardHandler,
                     "POST",
                     f"/api/conversations/{convs[10]}/messages",
                     headers=csrf,
-                    body=json.dumps({"content": "Admitted at 4GB", "mode": "auto", "async": True, "live_cli": False}).encode(),
+                    body=json.dumps({"content": "Admitted above 4GB", "mode": "auto", "async": True, "live_cli": False}).encode(),
                 )
                 self.assertEqual(st_ok, 202, b_ok)
                 j11_id = json.loads(b_ok)["job"]["job_id"]

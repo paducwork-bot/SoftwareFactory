@@ -46,28 +46,28 @@ DITTU_WRAPPER = WD_BLACK_TOOLS_DIR / "dittu-run.sh"
 _AUTH_HEAVY_DOMAINS: dict[str, dict[str, Any]] = {
     "tiktok.com": {
         "archetype": "social_video_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": True,
         "needs_video_media": True,
         "notes": "TikTok yêu cầu phiên đăng nhập ổn định để xem đầy đủ For You, Following, Comment, DM, Creator Studio và chống chặn anti-bot.",
     },
     "douyin.com": {
         "archetype": "social_video_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": True,
         "needs_video_media": True,
         "notes": "Douyin yêu cầu phiên Chrome đã đăng nhập để khảo sát luồng feed, tìm kiếm và hồ sơ.",
     },
     "youtube.com": {
         "archetype": "social_video_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": False,
         "needs_video_media": True,
         "notes": "YouTube có thể xem công khai nhưng nên đăng nhập profile Chrome để khảo sát Subscriptions, Studio và History.",
     },
     "bilibili.com": {
         "archetype": "social_video_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": True,
         "needs_video_media": True,
         "notes": "Bilibili cần đăng nhập để xem đầy đủ video HD, danmaku và luồng người dùng.",
@@ -81,14 +81,14 @@ _AUTH_HEAVY_DOMAINS: dict[str, dict[str, Any]] = {
     },
     "x.com": {
         "archetype": "social_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": True,
         "needs_video_media": True,
         "notes": "X/Twitter chặn hầu hết luồng feed/search khi chưa đăng nhập.",
     },
     "instagram.com": {
         "archetype": "social_video_feed",
-        "recommended_profile": "feedcontrolbot",
+        "recommended_profile": "shared",
         "needs_login": True,
         "needs_video_media": True,
         "notes": "Instagram yêu cầu phiên đăng nhập để xem Feed, Reels, Stories và DM.",
@@ -198,6 +198,7 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
         )
 
     chrome_profiles: list[dict[str, Any]] = []
+    default_chrome_profile = "shared"
     try:
         import sys
         scripts_dir = str(sf_root / "scripts")
@@ -206,6 +207,7 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
         import chrome_profiles as cp_mod  # noqa: E402
 
         manifest = cp_mod.parse_chrome_profiles_manifest(sf_root)
+        default_chrome_profile = str(manifest.get("default_profile") or "shared").strip() or "shared"
         for name, cfg in (manifest.get("profiles") or {}).items():
             chrome_profiles.append({
                 "name": name,
@@ -231,6 +233,7 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
         "wd_black_tools_dir": str(WD_BLACK_TOOLS_DIR),
         "node24_ready": WD_BLACK_NODE24_BIN.is_file(),
         "playwright_browsers": pw_browsers,
+        "default_chrome_profile": default_chrome_profile,
         "chrome_profiles": chrome_profiles,
         "blackbox_login": bb_info,
         "tools": {
@@ -430,11 +433,12 @@ def run_website_preflight(
     )
 
     # Pick designated centralized Chrome profile:
-    # 1. Domain-specific profile hint (e.g. feedcontrolbot for tiktok/facebook)
-    # 2. Configured signed-in Gmail Chrome profile (`shared/credentials/web-qa-mail.json` -> chrome_gmail_profile)
-    #    so Google OAuth & Gmail OTP/magic-link work 100% hands-free on the very first attempt!
-    # 3. Dedicated `web-qa` profile -> `shared` fallback
+    # 1. Domain-specific profile hint (e.g. shared for tiktok/facebook)
+    # 2. Factory `default_profile` (currently `shared` — unified across all projects)
+    # 3. Configured signed-in Gmail Chrome profile (`shared/credentials/web-qa-mail.json` -> chrome_gmail_profile)
+    # 4. Fallback `web-qa` -> `shared` -> first available
     available_profiles = {p["name"]: p for p in toolchain.get("chrome_profiles") or []}
+    default_factory_profile = str(toolchain.get("default_chrome_profile") or "").strip()
     bb_tool_meta = (toolchain.get("tools") or {}).get("blackbox_login") or {}
     signed_gmail_profile = str(bb_tool_meta.get("chrome_gmail_profile") or "").strip()
     chosen_profile = chrome_profile.strip() if chrome_profile else ""
@@ -442,6 +446,8 @@ def run_website_preflight(
         pref = str(domain_hints.get("recommended_profile") or "")
         if pref and pref in available_profiles:
             chosen_profile = pref
+        elif default_factory_profile and default_factory_profile in available_profiles:
+            chosen_profile = default_factory_profile
         elif signed_gmail_profile and signed_gmail_profile in available_profiles:
             chosen_profile = signed_gmail_profile
         elif not pref and "web-qa" in available_profiles:
@@ -449,11 +455,11 @@ def run_website_preflight(
         elif "shared" in available_profiles:
             chosen_profile = "shared"
         else:
-            chosen_profile = pref or next(iter(available_profiles.keys()), "shared")
-    profile_info = available_profiles.get(chosen_profile, {"name": chosen_profile, "debug_port": 9220})
+            chosen_profile = pref or next(iter(available_profiles.keys()), default_factory_profile or "shared")
+    profile_info = available_profiles.get(chosen_profile, {"name": chosen_profile, "debug_port": 9222})
 
     # Check whether Chrome CDP port for chosen profile is already live
-    cdp_port = int(profile_info.get("debug_port") or 9220)
+    cdp_port = int(profile_info.get("debug_port") or 9222)
     cdp_live = False
     try:
         with socket.create_connection(("127.0.0.1", cdp_port), timeout=0.6):
@@ -928,7 +934,7 @@ def choose_diverse_model_for_role(
         return pool[bucket % len(pool)] if pool else f"gemini-4-{want_fam}-high"
 
     if adapter_id == "codex_local":
-        defaults = [CODEX_DEFAULT_MODEL, "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]
+        defaults = [CODEX_DEFAULT_MODEL]
         pool = avail or defaults
         native_pool = [m for m in pool if not m.lower().startswith("cx/")]
         search_pool = native_pool or pool
@@ -947,6 +953,51 @@ def choose_diverse_model_for_role(
         if astra_match:
             return astra_match
         return search_pool[0]
+
+    if adapter_id.startswith("custom_api_") or "9router" in adapter_id.lower() or adapter_id == "openai_api":
+        is_9router = adapter_id == "custom_api_9router" or "9router" in adapter_id.lower()
+        if not avail:
+            try:
+                import cli_adapters  # noqa: E402
+
+                cfg = cli_adapters._load_config()
+                acfg = (cfg.get("adapters") or {}).get(adapter_id) or {}
+                loaded_pool: list[str] = []
+                for cand in (
+                    str(acfg.get("default_model") or "").strip(),
+                    str((acfg.get("models_cache") or {}).get("cli_default_model") or "").strip(),
+                ):
+                    if cand and cand not in loaded_pool:
+                        loaded_pool.append(cand)
+                items = (acfg.get("models_cache") or {}).get("items") or []
+                for it in items:
+                    if isinstance(it, dict) and it.get("id"):
+                        mid = str(it.get("id") or "").strip()
+                        if mid and mid not in loaded_pool:
+                            loaded_pool.append(mid)
+                avail = loaded_pool
+            except Exception:
+                pass
+        if avail:
+            non_review = [m for m in avail if "auto-review" not in m.lower() and not m.lower().endswith("-review")]
+            search_pool = non_review or avail
+            api_astra = CODEX_DEFAULT_MODEL if CODEX_DEFAULT_MODEL.startswith("cx/") else f"cx/{CODEX_DEFAULT_MODEL}"
+            for target in (api_astra, "cx/gpt-6.3-astra", CODEX_DEFAULT_MODEL, "gpt-6.3-astra"):
+                if target and target in search_pool:
+                    return target
+            a63_base = next((m for m in search_pool if "6.3-astra" in m.lower() and "[1m]" not in m.lower()), "")
+            if a63_base:
+                return a63_base
+            a63_any = next((m for m in search_pool if "6.3-astra" in m.lower()), "")
+            if a63_any:
+                return a63_any
+            for target in ("cx/gpt-6.2-astra", "gpt-6.2-astra"):
+                if target in search_pool:
+                    return target
+            return search_pool[0]
+        if is_9router:
+            return CODEX_DEFAULT_MODEL if CODEX_DEFAULT_MODEL.startswith("cx/") else f"cx/{CODEX_DEFAULT_MODEL}"
+        return ""
 
     if avail:
         return avail[bucket % len(avail)]
@@ -974,7 +1025,16 @@ MAJOR_OPTIMIZATION_CATEGORIES: frozenset[str] = frozenset({
     "factory_session_feedback_upgrade",
     "factory_reliability_fix",
     "factory_director_self_audit",
+    "factory_kaizen_meta_upgrade",
 })
+
+# Calibrated token threshold for classifying an opportunity as a MAJOR scope task.
+# Historically 15,000 when estimates were uncalibrated; with real history-calibrated estimates
+# (typically 40K-300K+), keep this threshold decoupled so small tasks aren't forced into major tier.
+MAJOR_TOKEN_SCOPE_THRESHOLD = max(
+    50_000,
+    int(os.environ.get("SF_KAIZEN_MAJOR_TOKEN_THRESHOLD", "250000") or 250_000),
+)
 
 
 def classify_kaizen_decision_impact(
@@ -990,9 +1050,11 @@ def classify_kaizen_decision_impact(
     expected_gain = float(opp.get("expected_gain_pct") or 0.0)
     reasons: list[str] = []
 
+    if cat == "critic_suggestion" and opp.get("project_slug") == "factory":
+        reasons.append("factory_critic_suggestion")
     if cat in MAJOR_OPTIMIZATION_CATEGORIES:
         reasons.append(f"major_category:{cat}")
-    if est_tokens >= 15000:
+    if est_tokens >= MAJOR_TOKEN_SCOPE_THRESHOLD:
         reasons.append(f"high_token_scope:{est_tokens}")
     if len(tpaths) >= 4:
         reasons.append(f"multi_file_targets:{len(tpaths)}")
@@ -1051,6 +1113,8 @@ _CRITIC_PRIORITY_PREFIXES = (
     "anthropic",
     "deepseek",
     "codex",
+    "custom_api_9router",
+    "9router",
     "openai",
     "gemini",
     "openrouter",
@@ -1115,9 +1179,38 @@ def resolve_asymmetric_gateway_roles(
         exec_gw = agy_match or seen[0]
 
     external_critics = sorted([a for a in seen if a != exec_gw], key=_critic_sort_key)
-    has_astra = MAJOR_CRITIC_DEFAULT_GATEWAY in seen
-    major_gw = MAJOR_CRITIC_DEFAULT_GATEWAY if has_astra else (external_critics[0] if external_critics else "")
-    major_model = MAJOR_CRITIC_DEFAULT_MODEL if has_astra else ""
+    has_primary_astra = MAJOR_CRITIC_DEFAULT_GATEWAY in seen
+    codex_proxy_api = next(
+        (
+            a for a in external_critics
+            if a == "custom_api_9router" or "9router" in a.lower()
+        ),
+        "",
+    )
+    if not codex_proxy_api:
+        try:
+            import cli_adapters  # noqa: E402
+
+            codex_proxy_api = next(
+                (a for a in external_critics if cli_adapters.is_codex_proxy_api_adapter(a)),
+                "",
+            )
+        except Exception:
+            codex_proxy_api = ""
+    if has_primary_astra:
+        has_astra = True
+        major_gw = MAJOR_CRITIC_DEFAULT_GATEWAY
+        major_model = MAJOR_CRITIC_DEFAULT_MODEL
+    elif codex_proxy_api:
+        has_astra = True
+        major_gw = codex_proxy_api
+        major_model = choose_diverse_model_for_role(codex_proxy_api, "ux_parity_critic", "verification") or (
+            CODEX_DEFAULT_MODEL if CODEX_DEFAULT_MODEL.startswith("cx/") else f"cx/{CODEX_DEFAULT_MODEL}"
+        )
+    else:
+        has_astra = False
+        major_gw = external_critics[0] if external_critics else ""
+        major_model = ""
     return {
         "policy": "agy_primary_execution_external_cli_critique",
         "execution_gateway": exec_gw,
@@ -1602,7 +1695,7 @@ def run_rea_discovery_step(
     *,
     resolved_url: str,
     artifacts_dir: Path,
-    chrome_debug_port: int = 9220,
+    chrome_debug_port: int = 9222,
     run_external_tools: bool = True,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
@@ -2012,13 +2105,29 @@ def design_kaizen_org_chart(
         },
     ]
 
-    if is_major and major_critic_gateway in (routing.get("all_verified_gateways") or []):
+    all_verified_gws = routing.get("all_verified_gateways") or []
+    eff_major_gw = ""
+    eff_major_model = major_critic_model
+    if is_major:
+        if major_critic_gateway in all_verified_gws:
+            eff_major_gw = major_critic_gateway
+            eff_major_model = major_critic_model
+        elif (
+            major_critic_gateway == MAJOR_CRITIC_DEFAULT_GATEWAY
+            and routing.get("has_astra_major_critic")
+            and routing.get("major_critic_gateway") in all_verified_gws
+        ):
+            eff_major_gw = str(routing["major_critic_gateway"])
+            eff_major_model = str(routing.get("major_critic_model") or "") or choose_diverse_model_for_role(
+                eff_major_gw, "ux_parity_critic", "verification"
+            )
+    if is_major and eff_major_gw:
         roles.append(
             build_astra_major_critic_agent(
                 project_slug=project_slug,
                 axis=ax,
-                gateway_id=major_critic_gateway,
-                model_name=major_critic_model,
+                gateway_id=eff_major_gw,
+                model_name=eff_major_model,
             )
         )
 

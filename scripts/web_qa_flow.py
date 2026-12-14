@@ -80,7 +80,7 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--profile",
         default=None,
-        help="Registered SoftwareFactory Chrome profile name (default: 'web-qa' if registered, else 'shared')",
+        help="Registered SoftwareFactory Chrome profile name (default: factory.yaml default_profile, currently 'shared')",
     )
     parser.add_argument(
         "--fresh-context",
@@ -207,13 +207,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 6. Gmail / Mail helpers
     p_gstat = sub.add_parser("gmail-status", help="Check Gmail CLI, IMAP, and Chrome profile Gmail sign-in readiness")
-    p_gstat.add_argument("--profile", default=None, help="Chrome profile to inspect (default: web-qa or shared)")
+    p_gstat.add_argument("--profile", default=None, help="Chrome profile to inspect (default: factory.yaml default_profile)")
     p_gstat.add_argument("--gmail-account", default=os.environ.get("SF_WEBQA_GMAIL_ACCOUNT"))
     p_gstat.add_argument("--check-chrome", action="store_true", help="Open Chrome briefly to verify active Gmail web session in the profile")
     p_gstat.add_argument("--json", action="store_true", dest="as_json")
 
     p_gsetup = sub.add_parser("gmail-setup", help="One-time guided Gmail sign-in on Chrome QA profile (enables Google OAuth & chrome-gmail)")
-    p_gsetup.add_argument("--profile", default=None, help="Chrome profile to sign into Gmail (default: web-qa)")
+    p_gsetup.add_argument("--profile", default=None, help="Chrome profile to sign into Gmail (default: factory.yaml default_profile)")
     p_gsetup.add_argument("--timeout", type=float, default=240.0, help="Max seconds to wait for manual Google sign-in (default: 240)")
     p_gsetup.add_argument("--json", action="store_true", dest="as_json")
 

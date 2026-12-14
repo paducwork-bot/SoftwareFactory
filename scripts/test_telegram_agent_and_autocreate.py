@@ -568,6 +568,15 @@ class TestTelegramAutoCreateAndAgent(unittest.TestCase):
             self.assertFalse(d2["ok"])
             self.assertIn("Bot session", d2["error"])
 
+    def test_importing_telegram_helpers_does_not_allocate_event_loops(self) -> None:
+        import runpy
+
+        for name in ("telegram_mtproto_mcp.py", "telegram_auth_helper.py"):
+            with self.subTest(name=name), mock.patch.object(asyncio, "get_event_loop", side_effect=RuntimeError), \
+                    mock.patch.object(asyncio, "new_event_loop") as new_loop, mock.patch.object(asyncio, "set_event_loop"):
+                runpy.run_path(str(SF_ROOT / "dashboard" / "mcp_servers" / name))
+                new_loop.assert_not_called()
+
     def test_07_auth_helper_commits_migrated_dc_storage_before_disconnect(self) -> None:
         """Regression: telegram_auth_helper._do_start MUST call storage.save() before disconnect()
         so DC migration (e.g. DC2 -> DC5 for +84) is persisted instead of rolling back and causing PhoneCodeExpired."""

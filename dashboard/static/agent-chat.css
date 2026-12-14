@@ -2163,7 +2163,8 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   gap: 8px;
 }
 
-.ag-plan-panel-head {
+.ag-plan-panel-head,
+.ag-plan-autoexec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2186,7 +2187,8 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   color: var(--cyan);
 }
 
-.ag-plan-controls {
+.ag-plan-controls,
+.ag-plan-autoexec-row {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2266,32 +2268,7 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   flex-shrink: 0;
 }
 
-.ag-lead-btn {
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--ag-border);
-  background: transparent;
-  color: var(--ag-text-muted);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.ag-lead-btn:hover {
-  background: var(--ag-surface-hover);
-  color: var(--ag-text);
-}
-
-.ag-lead-btn.active {
-  border-color: rgba(63, 185, 80, 0.45);
-  background: rgba(63, 185, 80, 0.12);
-  color: var(--green);
-  font-weight: 600;
-}
-
+.ag-lead-btn,
 .ag-exec-pick-btn {
   height: 24px;
   padding: 0 7px;
@@ -2306,9 +2283,17 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
+.ag-lead-btn:hover,
 .ag-exec-pick-btn:hover {
   background: var(--ag-surface-hover);
   color: var(--ag-text);
+}
+
+.ag-lead-btn.active {
+  border-color: rgba(63, 185, 80, 0.45);
+  background: rgba(63, 185, 80, 0.12);
+  color: var(--green);
+  font-weight: 600;
 }
 
 .ag-exec-pick-btn.active {
@@ -2332,14 +2317,6 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
 .ag-plan-autoexec-box.is-enabled {
   border-color: rgba(249, 115, 22, 0.34);
   background: linear-gradient(180deg, rgba(249, 115, 22, 0.05) 0%, var(--ag-composer-bg) 100%);
-}
-
-.ag-plan-autoexec-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .ag-plan-autoexec-toggle {
@@ -2366,13 +2343,6 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   border-radius: 999px;
   border: 1px solid var(--ag-border);
   color: var(--ag-text-muted);
-}
-
-.ag-plan-autoexec-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
 }
 
 .ag-plan-autoexec-label {
@@ -2990,6 +2960,58 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   opacity: 0.78;
   font-family: 'SF Mono', Monaco, Menlo, Consolas, monospace;
   font-size: 10.5px;
+}
+
+.ag-tool-chip.is-clickable {
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.ag-tool-chip.is-clickable:hover {
+  background: var(--ag-surface-hover);
+  border-color: var(--accent, #58a6ff);
+}
+
+.ag-msg-tool-trail {
+  margin: 0 0 8px 0;
+  border: 1px solid var(--ag-border);
+  border-radius: 8px;
+  background: var(--ag-composer-bg);
+  padding: 5px 10px;
+  font-size: 11.5px;
+}
+
+.ag-msg-tool-trail summary {
+  cursor: pointer;
+  color: var(--ag-text-muted);
+  font-weight: 500;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ag-msg-tool-trail summary::-webkit-details-marker {
+  display: none;
+}
+
+.ag-msg-tool-trail summary::before {
+  content: '▸';
+  font-size: 10px;
+  opacity: 0.8;
+  transition: transform 0.14s ease;
+}
+
+.ag-msg-tool-trail[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.ag-msg-tool-trail-body {
+  margin-top: 7px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .ag-live-thought {

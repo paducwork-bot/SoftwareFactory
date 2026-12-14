@@ -135,6 +135,7 @@ class ControlPlaneRuntime:
             sf_root=sf_root,
             notifier=self.notifier,
             deploy_coordinator=self.deploy_coord,
+            defer_cooldown_load=True,
         )
         self.scout = GitHubScoutEngine(
             self.db,
@@ -269,6 +270,7 @@ class ControlPlaneRuntime:
             if self._initialized:
                 return {"ok": True}
             self.db.initialize()
+            self.missions.load_persisted_cooldowns()
             self.db.sync_projects_from_manifest(self.sf_root)
             self.harness.seed_unverified_catalog()
             self.scout.ensure_default_slots()
@@ -382,31 +384,15 @@ class ControlPlaneRuntime:
         except Exception:
             pass
 
-    def status_summary(self, *, include_toolchain: bool = True) -> dict[str, Any]:
+    def status_summary(self, *, include_toolchain: bool = True, include_details: bool = True) -> dict[str, Any]:
         self.ensure_initialized()
         headroom = self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
         ident = headroom["volume"]
-        active = self.run_manager._list_non_terminal_active_runs()
-        queued_runs = self.db.list_runs(execution_status="queued", limit=200)
-        total_active_slots = max(len(active), self.governor.active_slot_count())
+        active_count, queued_count = self.db.count_run_activity()
+        total_active_slots = max(active_count, self.governor.active_slot_count())
         gov = self.governor.evaluate(active_agent_runs=total_active_slots, persist=False)
-        gov["pending_background_runs"] = len(queued_runs)
+        gov["pending_background_runs"] = queued_count
         adapters = self.db.list_adapter_capabilities()
-        missions_stats = {}
-        try:
-            missions_stats = self.missions.summary_stats()
-        except Exception:
-            missions_stats = {}
-        kaizen_stats = {}
-        try:
-            kaizen_stats = self.kaizen.summary_stats()
-        except Exception:
-            kaizen_stats = {}
-        active_leases: list[dict[str, Any]] = []
-        try:
-            active_leases = self.db.list_execution_leases(include_expired=False)
-        except Exception:
-            active_leases = []
         out: dict[str, Any] = {
             "ok": True,
             "volume": {
@@ -418,13 +404,20 @@ class ControlPlaneRuntime:
             },
             "governor": gov,
             "sandbox_gate": self.sandbox_gate.status(),
-            "active_runs": len(active),
+            "active_runs": active_count,
             "active_slots": total_active_slots,
-            "active_leases": active_leases,
             "verified_adapters": [a["adapter_id"] for a in adapters if a.get("production_enabled")],
-            "missions": missions_stats,
-            "kaizen": kaizen_stats,
         }
+        if include_details:
+            for key, service in (("missions", self.missions), ("kaizen", self.kaizen)):
+                try:
+                    out[key] = service.summary_stats()
+                except Exception:
+                    out[key] = {}
+            try:
+                out["active_leases"] = self.db.list_execution_leases(include_expired=False)
+            except Exception:
+                out["active_leases"] = []
         if include_toolchain:
             out["toolchain"] = inspect_toolchain_status(self.sf_root)
         return out

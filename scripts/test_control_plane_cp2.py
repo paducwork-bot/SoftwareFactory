@@ -105,6 +105,7 @@ class TestCheckpoint2ControlPlane(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.rm.shutdown()
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_ac03_env_allowlist_and_secret_redaction(self) -> None:

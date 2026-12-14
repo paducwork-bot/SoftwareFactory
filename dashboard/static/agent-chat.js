@@ -6,8 +6,8 @@ import {
   renderStreamingVisualPlaceholder,
   renderVisualFence,
 } from './chat-visuals.js?v=2';
+import { apiJson } from './api-json.js?v=1';
 
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
 const FACTORY_PROJECT_SLUG = 'factory';
 
 const ADAPTER_META = {
@@ -234,17 +234,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function apiJson(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function formatRelativeTime(iso) {
@@ -1481,6 +1470,52 @@ export async function renderAntigravityChat(
     return `${toggleHtml}${chipsHtml}`;
   }
 
+  function renderPersistedToolTrailHtml(steps) {
+    if (!Array.isArray(steps) || !steps.length) return '';
+    let readCount = 0;
+    let searchCount = 0;
+    let editCount = 0;
+    let cmdCount = 0;
+    for (const s of steps) {
+      const n = String(s?.name || '').toLowerCase();
+      if (n === 'read_file' || n === 'view_file' || n === 'list_dir' || n === 'workspace_stats') readCount += 1;
+      else if (n === 'grep_search' || n === 'find_files' || n === 'find_by_name') searchCount += 1;
+      else if (n === 'edit_file' || n === 'write_file' || n === 'file_change') editCount += 1;
+      else if (n === 'run_command' || n === 'command_execution') cmdCount += 1;
+    }
+    const summaryParts = [];
+    if (readCount) summaryParts.push(`đọc ${readCount}`);
+    if (searchCount) summaryParts.push(`tìm ${searchCount}`);
+    if (editCount) summaryParts.push(`sửa ${editCount}`);
+    if (cmdCount) summaryParts.push(`lệnh ${cmdCount}`);
+    const breakdown = summaryParts.length ? ` · ${summaryParts.join(' · ')}` : '';
+    const chipsHtml = steps.map((t) => {
+      const st = t?.state || 'done';
+      const isDone = st === 'completed' || st === 'done';
+      const cls = isDone ? 'is-done' : (st === 'error' ? 'is-error' : 'is-running');
+      const icon = isDone ? '✓' : (st === 'error' ? '✕' : '●');
+      const rawLbl = t?.label || t?.name || 'tool';
+      const rawDet = t?.detail || '';
+      const fullTitle = rawDet && !String(rawLbl).includes(String(rawDet).slice(0, 24))
+        ? `${rawLbl}: ${rawDet}`
+        : rawLbl;
+      const { primary, secondary } = formatCompactToolLine(rawLbl, rawDet);
+      const secHtml = secondary ? `<span class="ag-tool-detail">${esc(secondary)}</span>` : '';
+      const n = String(t?.name || '').toLowerCase();
+      const canOpenFile = (n === 'read_file' || n === 'view_file' || n === 'edit_file' || n === 'write_file') && rawDet && !rawDet.includes(' ');
+      if (canOpenFile) {
+        return `<button type="button" class="ag-tool-chip is-clickable ${cls}" data-open-file="${esc(rawDet)}" title="${esc(fullTitle)} (bấm để mở tệp)"><span class="ag-tool-ic">${icon}</span><span class="ag-tool-label">${esc(primary)}</span>${secHtml}</button>`;
+      }
+      return `<span class="ag-tool-chip ${cls}" title="${esc(fullTitle)}"><span class="ag-tool-ic">${icon}</span><span class="ag-tool-label">${esc(primary)}</span>${secHtml}</span>`;
+    }).join('');
+    return `
+      <details class="ag-msg-tool-trail">
+        <summary>Đã thực hiện ${steps.length} bước${esc(breakdown)}</summary>
+        <div class="ag-msg-tool-trail-body">${chipsHtml}</div>
+      </details>
+    `;
+  }
+
   function planningThinkingTitleHtml(job, liveAgents) {
     const phase = String(job?.planning_phase || '').toLowerCase();
     const projCode = `<code>${esc(state.selectedProject)}</code>`;
@@ -1948,10 +1983,27 @@ export async function renderAntigravityChat(
 
   function pickDistinctModel(adapterId, usedKeys) {
     const info = getAdapterModelsInfo(adapterId);
+    const aidLow = String(adapterId || '').toLowerCase();
+    const isCodexCli = aidLow === 'codex_local';
+    const is9Router = aidLow === 'custom_api_9router' || aidLow.includes('9router');
     const ordered = [];
-    if (info.cliDefault) ordered.push(info.cliDefault);
+    if (isCodexCli) {
+      ordered.push('gpt-6.3-astra');
+    } else if (is9Router) {
+      ordered.push('cx/gpt-6.3-astra');
+    }
+    if (info.cliDefault && !ordered.includes(info.cliDefault)) ordered.push(info.cliDefault);
     for (const it of info.items) {
-      if (it.id && !ordered.includes(it.id)) ordered.push(it.id);
+      if (!it.id || ordered.includes(it.id)) continue;
+      const low = String(it.id).toLowerCase();
+      if (isCodexCli && low.startsWith('cx/')) continue;
+      if (is9Router && (low.includes('auto-review') || low.endsWith('-review'))) continue;
+      ordered.push(it.id);
+    }
+    if (isCodexCli || is9Router) {
+      const astra = ordered[0] || (is9Router ? 'cx/gpt-6.3-astra' : 'gpt-6.3-astra');
+      usedKeys.add(`${adapterId}::${astra}`);
+      return astra;
     }
     for (const mid of ordered) {
       const key = `${adapterId}::${mid}`;
@@ -2643,7 +2695,7 @@ export async function renderAntigravityChat(
                   ${ICONS.refresh}
                 </button>
               ` : `
-                <div class="ag-adapter-wrap" title="Chọn CLI Adapter (đổi giữa hội thoại không mất ngữ cảnh)">
+                <div class="ag-adapter-wrap" title="Chọn AI CLI hoặc API Adapter (đều hỗ trợ công cụ đọc/sửa file &amp; terminal; đổi giữa hội thoại không mất ngữ cảnh)">
                   ${renderAdapterBadgeIcon(effAid)}
                   <select id="ag-adapter-select" class="ag-chip-select" aria-label="Select CLI adapter">
                     ${adapterOpts}
@@ -3001,6 +3053,7 @@ export async function renderAntigravityChat(
               <span class="ag-agent-name">${esc(displayName)}</span>
               ${isPlanMsg && rm.label ? `<span style="font-size:11px;color:var(--ag-text-muted)">(${esc(rm.label)})</span>` : ''}
               ${m.model ? `<span class="ag-model-badge">${esc(m.model)}</span>` : (m.adapter_id ? `<span class="mono" style="font-size:10.5px">${esc(m.adapter_id)}</span>` : '')}
+              ${md.failover_from ? `<span class="ag-meta-pill" style="border-color:rgba(210,153,34,.45);color:var(--yellow,#d29922)" title="${esc(md.failover_reason || 'Fallback tự động')}">↪ fallback từ ${esc(md.failover_from)}</span>` : ''}
               ${!isPlanMsg && md.execution_mode === 'review' ? '<span class="ag-exec-mode-badge is-review">Request Review</span>' : ''}
               ${!isPlanMsg && md.execution_mode === 'turbo' ? '<span class="ag-exec-mode-badge is-turbo">⚡ Turbo</span>' : ''}
               ${isPermDenied ? '<span class="ag-exec-mode-badge is-perm-denied">🔒 Thiếu quyền</span>' : ''}
@@ -3015,6 +3068,7 @@ export async function renderAntigravityChat(
               <button type="button" class="ag-icon-btn" data-copy-msg="${idx}" title="Copy phản hồi" aria-label="Copy reply" style="width:24px;height:24px">${ICONS.copy}</button>
             </div>
           </div>
+          ${renderPersistedToolTrailHtml(md.tool_steps)}
           <div class="ag-md">${mdHtml}</div>
           ${(canRetryTurbo || hasDeniedCmds) ? `
             <div class="ag-plan-final-actions">

@@ -145,6 +145,7 @@ class TestPhase3SandboxChatContextRetentionKPI(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.rm.shutdown()
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_ac26_hard_sandbox_gate_and_phase3_sbpl_isolation(self) -> None:

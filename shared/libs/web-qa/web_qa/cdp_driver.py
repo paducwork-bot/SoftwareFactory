@@ -460,15 +460,18 @@ class TelemetryRecorder:
 
 
 def resolve_default_qa_profile(sf_root: Path | None = None, preferred: str | None = None) -> str:
-    """Pick explicit profile if given, else dedicated `web-qa` if registered, else `shared`."""
+    """Pick explicit profile if given, else factory `default_profile` (if registered), else `web-qa`/`shared`."""
     root = get_sf_root(sf_root)
     manifest = cp.parse_chrome_profiles_manifest(root)
     profiles = manifest.get("profiles") or {}
     if preferred and preferred.strip():
         return preferred.strip()
+    default_prof = str(manifest.get("default_profile") or "").strip()
+    if default_prof and default_prof in profiles:
+        return default_prof
     if "web-qa" in profiles:
         return "web-qa"
-    return str(manifest.get("default_profile") or "shared")
+    return default_prof or "shared"
 
 
 class AuxCDPTab:

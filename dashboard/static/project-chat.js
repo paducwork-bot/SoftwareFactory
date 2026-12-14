@@ -1,6 +1,6 @@
 // SoftwareFactory Control Plane — Phase 3 Persistent Project Chat, Mini-Chat & KPIs ES Module (v4.0.1)
 
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { apiJson } from './api-json.js?v=1';
 
 function esc(s) {
   return String(s ?? '')
@@ -9,17 +9,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function apiJson(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 export async function mountFeatureMiniChat(container, projectSlug, featureId, adapters = []) {

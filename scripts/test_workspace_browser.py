@@ -222,6 +222,14 @@ class TestPreviewBrowserUnit(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 preview_browser._ensure_wd_black_temp_dir()
 
+    def test_probe_closes_connection_even_on_http_timeout(self):
+        with (mock.patch.object(socket, "create_connection"),
+              mock.patch.object(preview_browser.http.client, "HTTPConnection") as http):
+            http.return_value.getresponse.side_effect = TimeoutError()
+            result = preview_browser._probe_single_port(3456, set())
+            self.assertFalse(result["is_http"])
+            http.return_value.close.assert_called_once()
+
     def test_simple_ws_client_roundtrip(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -504,6 +512,155 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
                 preview_browser.resolve_safe_unpacked_extension_dir(
                     sf_root, project_dir=proj, ext_path="../../etc"
                 )
+
+    def test_trigger_extension_action_does_not_deadlock_and_syncs_window_bounds(self):
+        """Regression test: trigger_extension_action must not self-deadlock on _lock -> status_dict()
+        and must expand Chrome window bounds + refresh main page screencast so the webpage stays full-width."""
+        calls: list[tuple[str, dict | None]] = []
+
+        class _FakeCDP:
+            def __init__(self, role: str):
+                self.role = role
+                self._alive = True
+
+            def call(self, method: str, params=None, timeout: float = 12.0):
+                calls.append((f"{self.role}:{method}", params))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 42, "bounds": {"width": 500, "height": 800, "windowState": "normal"}}
+                if method == "Target.getTargets":
+                    filt = (params or {}).get("filter") or []
+                    if any(f.get("type") == "tab" for f in filt):
+                        return {"targetInfos": [{"targetId": "tab-1", "type": "tab", "embedderData": {"tabActive": True}}]}
+                    # Return spawned sidepanel target only after triggerAction ran
+                    if any(c[0] == "browser:Extensions.triggerAction" for c in calls):
+                        return {
+                            "targetInfos": [{
+                                "targetId": "ext-sp-1",
+                                "type": "page",
+                                "url": "chrome-extension://ext123/sidepanel.html",
+                            }]
+                        }
+                    return {"targetInfos": []}
+                return {}
+
+            def send_async(self, method: str, params=None):
+                calls.append((f"{self.role}:{method}", params))
+
+            def close(self):
+                self._alive = False
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        class _FakeExtView:
+            def __init__(self, **kwargs):
+                self.view_id = "ev_test1"
+                self.target_id = kwargs["target_id"]
+                self.url = kwargs["url"]
+                self.extension_id = kwargs["extension_id"]
+                self.extension_name = kwargs["extension_name"]
+                self.kind = kwargs["kind"]
+                self.width = kwargs["width"]
+                self.height = kwargs["height"]
+                self._alive = True
+
+            def is_alive(self):
+                return self._alive
+
+            def status_dict(self):
+                return {
+                    "view_id": self.view_id,
+                    "target_id": self.target_id,
+                    "extension_id": self.extension_id,
+                    "extension_name": self.extension_name,
+                    "kind": self.kind,
+                    "url": self.url,
+                    "title": self.extension_name,
+                    "width": self.width,
+                    "height": self.height,
+                    "alive": self._alive,
+                }
+
+            def set_viewport(self, w: int, h: int):
+                self.width = int(w)
+                self.height = int(h)
+                return self.status_dict()
+
+            def close(self, browser_cdp=None):
+                self._alive = False
+
+        sess = preview_browser.CDPBrowserSession.__new__(preview_browser.CDPBrowserSession)
+        sess.session_id = "cdp_test"
+        sess.width = 1280
+        sess.height = 800
+        sess.current_url = "https://www.bilibili.com/en"
+        sess.title = "Bilibili"
+        sess.console_errors = []
+        sess._console_lock = threading.Lock()
+        sess.loaded_extensions = [{
+            "id": "ext123",
+            "name": "Onlydict",
+            "version": "0.1.2",
+            "manifest_version": 3,
+            "path": "app/apps/extension/build/chrome-mv3-prod",
+            "abs_path": "/Volumes/WD_BLACK/ext",
+            "project": "language-extension",
+            "default_popup": "",
+            "side_panel": "sidepanel.html",
+            "options_page": "options.html",
+            "has_action": True,
+            "has_content_scripts": True,
+            "popup_url": "",
+            "sidepanel_url": "chrome-extension://ext123/sidepanel.html",
+            "options_url": "chrome-extension://ext123/options.html",
+        }]
+        sess.extension_id = "ext123"
+        sess.extension_name = "Onlydict"
+        sess.extension_popup_url = "chrome-extension://ext123/sidepanel.html"
+        sess.extension_warning = ""
+        sess._ext_view = None
+        sess.main_page_target_id = "main-page-1"
+        sess.debug_port = 55555
+        sess.last_activity = 0.0
+        sess._lock = threading.RLock()
+        sess._frame_cond = threading.Condition()
+        sess._closed = False
+        sess.is_persistent_profile = False
+        sess._proc = _FakeProc()
+        sess._browser_cdp = _FakeCDP("browser")
+        sess._page_cdp = _FakeCDP("page")
+
+        result_box: dict = {}
+        err_box: list[BaseException] = []
+
+        def _run():
+            try:
+                with mock.patch.object(preview_browser, "_ExtViewPanel", _FakeExtView):
+                    result_box["res"] = sess.trigger_extension_action("ext123", mode="action", width=380, height=720)
+            except BaseException as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(timeout=3.0)
+        self.assertFalse(t.is_alive(), "trigger_extension_action deadlocked on self._lock!")
+        self.assertEqual(err_box, [])
+        res = result_box["res"]
+        self.assertTrue(res["triggered"])
+        self.assertTrue(res["view_opened"])
+        self.assertEqual(res["ext_view"]["kind"], "sidepanel")
+        self.assertEqual(res["ext_view"]["extension_id"], "ext123")
+
+        # Verify Chrome window bounds were enlarged beyond 1280+380 and main screencast was refreshed
+        bounds_calls = [p for m, p in calls if m == "browser:Browser.setWindowBounds"]
+        self.assertTrue(bounds_calls, "Expected Browser.setWindowBounds to expand narrow window")
+        self.assertGreaterEqual(bounds_calls[0]["bounds"]["width"], 1280 + 480)
+        self.assertGreaterEqual(bounds_calls[0]["bounds"]["height"], 800 + 160)
+        page_methods = [m for m, _ in calls if m.startswith("page:")]
+        self.assertIn("page:Emulation.clearDeviceMetricsOverride", page_methods)
+        self.assertIn("page:Emulation.setDeviceMetricsOverride", page_methods)
+        self.assertIn("page:Page.startScreencast", page_methods)
 
 
 if __name__ == "__main__":

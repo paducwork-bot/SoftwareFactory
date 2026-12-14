@@ -560,7 +560,8 @@ html[data-theme="light"] .ac-tag-chat {
   overflow-wrap: anywhere;
 }
 
-.ac-identity-actions {
+.ac-identity-actions,
+.ac-test-actions {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -672,14 +673,6 @@ html[data-theme="light"] .ac-default-pill {
   color: var(--muted);
   margin-top: 2px;
   line-height: 1.45;
-}
-
-.ac-test-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
 }
 
 .ac-test-details {

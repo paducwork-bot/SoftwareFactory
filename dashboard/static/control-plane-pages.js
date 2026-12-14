@@ -1,12 +1,11 @@
 // SoftwareFactory Control Plane — Full Phases 1–4 Dashboard, Operations, Policy & Persistent Chat UI (v4.0.1)
 // Zero build tooling; consumes verified Control Plane APIs with Auth + CSRF headers.
 
-import { openDiffApprovalModal } from './diff-approval.js?v=3';
-import { renderAntigravityChat } from './agent-chat.js?v=29';
-import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=5';
-import { mountKaizenControl } from './kaizen-control.js?v=18';
-
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { openDiffApprovalModal } from './diff-approval.js?v=4';
+import { renderAntigravityChat } from './agent-chat.js?v=32';
+import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=9';
+import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=23';
+import { apiJson as cpApi } from './api-json.js?v=1';
 
 function esc(s) {
   return String(s ?? '')
@@ -19,17 +18,6 @@ function esc(s) {
 
 function safeDecode(s) {
   try { return decodeURIComponent(s); } catch (_) { return String(s || ''); }
-}
-
-async function cpApi(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function pill(label, colorVar = 'var(--muted)') {
@@ -152,6 +140,7 @@ function updateNavCpBadge(activeCount, openFindingsCount = cpCachedOpenFindings)
 
 function stopControlPlaneLiveTimers() {
   stopMissionControlPolling();
+  stopKaizenPolling();
   if (cpPollTimer) {
     clearTimeout(cpPollTimer);
     cpPollTimer = null;
@@ -166,49 +155,34 @@ function isControlPlanePageActive() {
   return Boolean(document.getElementById('page-control-plane')?.classList.contains('active'));
 }
 
+// The sidebar only needs counters. Reuse the live runs request across views.
+let _cpStripInFlight = null;
+
 function ensureSidebarLiveBadgePolling() {
   if (cpBadgeTimer) return;
-  cpBadgeTimer = setInterval(async () => {
-    if (document.hidden || isControlPlanePageActive()) return;
-    try {
-      const { status: bSt, data } = await cpApi('/api/runs/active');
-      if (bSt === 404) {
-        clearInterval(cpBadgeTimer);
-        cpBadgeTimer = null;
-        return;
-      }
-      if (data && data.ok) {
-        updateNavCpBadge(data.count || 0, cpCachedOpenFindings);
-      }
-    } catch (_) {}
+  cpBadgeTimer = setInterval(() => {
+    if (!document.hidden && !isControlPlanePageActive()) renderDashboardControlPlaneStrip();
   }, 8000);
 }
 
-// ── 1. Dashboard Overview Strip (Phases 1–4 Live Telemetry + 3 North-Star KPIs) ──
-
-let _cpStripInFlight = null;
-
 export async function renderDashboardControlPlaneStrip() {
   const el = document.getElementById('dash-cp-strip');
-  const navBadge = document.getElementById('nav-cp-badge');
-  if (!el && !navBadge) return;
+  if (el) el.style.display = 'none';
+  if (!document.getElementById('nav-cp-badge') || isControlPlanePageActive()) return;
   if (_cpStripInFlight) return _cpStripInFlight;
+  ensureSidebarLiveBadgePolling();
   _cpStripInFlight = (async () => {
     try {
-      const [{ data: st }, { data: fnd }] = await Promise.all([
-        cpApi('/api/control-plane/status'),
-        cpApi('/api/findings?status=open&limit=50'),
-      ]);
-      if (!st || !st.ok) {
-        if (el) el.style.display = 'none';
-        return;
+      const { status, data } = await cpApi('/api/runs/active');
+      if (status === 404) {
+        clearInterval(cpBadgeTimer);
+        cpBadgeTimer = null;
+      } else if (data?.ok && !isControlPlanePageActive()) {
+        cpCachedOpenFindings = data.open_findings_count ?? cpCachedOpenFindings;
+        updateNavCpBadge(data.count || 0);
       }
-      cpCachedOpenFindings = (fnd && fnd.ok && Array.isArray(fnd.findings)) ? fnd.findings.length : 0;
-      updateNavCpBadge(st.active_runs || 0, cpCachedOpenFindings);
-      ensureSidebarLiveBadgePolling();
-      if (el) el.style.display = 'none';
     } catch (_) {
-      if (el) el.style.display = 'none';
+      // Keep the last successful counters until the next poll.
     } finally {
       _cpStripInFlight = null;
     }
@@ -480,6 +454,7 @@ async function pollActiveRunsNow() {
         const nextIds = new Set(nextActive.map((r) => r.id));
         const anyFinished = Array.from(cpLastActiveIds).some((id) => !nextIds.has(id));
         cpLastActiveIds = nextIds;
+        cpCachedOpenFindings = data.open_findings_count ?? cpCachedOpenFindings;
         patchActiveRunsDom(nextActive);
         if (anyFinished) {
           refreshHistoryInPlace();
@@ -530,7 +505,7 @@ export async function loadControlPlanePage() {
           : rawRuns.filter((r) => ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase())));
     const historyRuns = rawRuns.filter((r) => !ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase()));
     const findings = (fndR.data && fndR.data.findings) || [];
-    cpCachedOpenFindings = findings.filter((f) => f.status === 'open').length;
+    cpCachedOpenFindings = st.open_findings_count ?? findings.filter((f) => f.status === 'open').length;
     cpCachedHistoryRuns = historyRuns;
     cpLiveRunsSnapshot = activeRuns;
     cpLiveFetchedAt = Date.now();
@@ -721,7 +696,7 @@ export async function loadControlPlanePage() {
     });
 
     const kzRoot = root.querySelector('#cp-kaizen-control-root');
-    if (kzRoot) {
+    if (kzRoot && isControlPlanePageActive()) {
       mountKaizenControl(kzRoot, {
         projects,
         onMutated: () => {
@@ -731,7 +706,7 @@ export async function loadControlPlanePage() {
     }
 
     const mcRoot = root.querySelector('#cp-mission-control-root');
-    if (mcRoot) {
+    if (mcRoot && isControlPlanePageActive()) {
       mountMissionControl(mcRoot, {
         onMutated: () => {
           pollActiveRunsNow();

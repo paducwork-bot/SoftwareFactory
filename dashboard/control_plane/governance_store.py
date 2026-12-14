@@ -275,6 +275,11 @@ class GovernanceStore:
                 "dedup_reason": "" if created else "active_fingerprint",
             }
 
+    def count_open_findings(self) -> int:
+        """Use the status index, independent of pagination and evidence size."""
+        with self.db.connection() as conn:
+            return conn.execute("SELECT COUNT(*) FROM findings WHERE status = 'open'").fetchone()[0]
+
     def list_findings(
         self,
         *,

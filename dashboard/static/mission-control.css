@@ -285,7 +285,8 @@
   gap: 10px;
   flex-wrap: wrap;
 }
-.mc-detail-actions {
+.mc-detail-actions,
+.mc-req-actions {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -336,13 +337,6 @@
   margin-top: 4px;
   line-height: 1.45;
 }
-.mc-req-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 /* ── 8-Stage Phase Pipeline Stepper ── */
 .mc-stepper {
   display: grid;

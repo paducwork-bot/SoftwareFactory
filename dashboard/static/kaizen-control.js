@@ -2,7 +2,7 @@
 // Renders Global Meta-Director Kill-Switch, Daily Energy Budget, 3D Space/Time/Energy
 // Frontier Scorecard, Top-ROI Opportunities Queue, and Autonomous Cycle Audit Trail.
 
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { apiJson as kzApi } from './api-json.js?v=1';
 
 function esc(s) {
   return String(s ?? '')
@@ -11,17 +11,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function kzApi(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function kzPill(label, tone = '') {
@@ -55,17 +44,41 @@ function axisBadge(axis) {
   return kzPill(m.label, m.tone);
 }
 
-function cycleBadge(status) {
+function resolveOutcomeClass(cycleOrStatus, explicitOutcome = '') {
+  const rawOc = String(
+    explicitOutcome || (typeof cycleOrStatus === 'object' && cycleOrStatus ? cycleOrStatus.outcome_class : '') || ''
+  ).trim().toUpperCase();
+  if (rawOc) return rawOc;
+  const st = String(
+    typeof cycleOrStatus === 'object' && cycleOrStatus ? cycleOrStatus.status : cycleOrStatus || ''
+  ).toLowerCase();
+  if (st === 'merged') return 'MERGED';
+  if (st === 'exported') return 'VERIFIED';
+  if (st === 'rolled_back') return 'ROLLED_BACK';
+  if (st === 'discarded') return 'REJECTED';
+  if (st === 'running') return 'RUNNING';
+  if (st === 'deferred') return 'DEFERRED';
+  if (st === 'failed') return 'INFRA_ERROR';
+  return 'UNKNOWN';
+}
+
+function cycleBadge(status, outcomeClass = '') {
+  const oc = resolveOutcomeClass(status, outcomeClass);
   const map = {
-    merged: { label: '✓ Success', tone: 'is-ok' },
-    exported: { label: '✓ Chờ gộp', tone: 'is-cyan' },
-    rolled_back: { label: '✕ Rejected (Rollback)', tone: 'is-err' },
-    discarded: { label: '✕ Rejected', tone: 'is-err' },
-    running: { label: '● Running', tone: 'is-accent' },
-    deferred: { label: '↻ Retry (Paused)', tone: 'is-warn' },
-    failed: { label: '↻ Retry (Failed)', tone: 'is-warn' },
+    MERGED: { label: '✓ Merged', tone: 'is-ok' },
+    VERIFIED: { label: '✓ Verified', tone: 'is-cyan' },
+    REJECTED: { label: '✕ Rejected', tone: 'is-err' },
+    NEEDS_REVISION: { label: '↻ Needs Revision', tone: 'is-warn' },
+    BASELINE_FAILED: { label: '⚠ Baseline Failed', tone: 'is-warn' },
+    INFRA_ERROR: { label: '⚡ Infra Error', tone: 'is-warn' },
+    GATEWAY_UNAVAILABLE: { label: '🔌 Gateway Unavail', tone: 'is-warn' },
+    CANCELLED: { label: '■ Cancelled', tone: '' },
+    ROLLED_BACK: { label: '↩ Rollback', tone: 'is-err' },
+    DRY_RUN_PASSED: { label: '✓ Dry-Run', tone: 'is-cyan' },
+    DEFERRED: { label: '⏸ Deferred', tone: 'is-warn' },
+    RUNNING: { label: '● Running', tone: 'is-accent' },
   };
-  const m = map[String(status || '').toLowerCase()] || { label: status || 'unknown', tone: '' };
+  const m = map[oc] || { label: String(status || oc || 'unknown'), tone: '' };
   return kzPill(m.label, m.tone);
 }
 
@@ -81,6 +94,9 @@ const kzState = {
   busy: false,
   onMutated: null,
   pollTimer: null,
+  refresh: null,
+  detail: null,
+  repoInput: '',
 };
 
 function openCycleDetailModal(cycle, live) {
@@ -117,12 +133,14 @@ function openCycleDetailModal(cycle, live) {
     <div style="background:var(--card, #111827);border:1px solid var(--border);border-radius:10px;max-width:860px;width:100%;max-height:86vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,0.5)">
       <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          ${cycleBadge(cycle.status)}
+          ${cycleBadge(cycle.status, cycle.outcome_class)}
           ${axisBadge(cycle.axis)}
           <span class="mono" style="font-size:12px;font-weight:700">${esc(cycle.id)}</span>
-          <span class="mono" style="font-size:11px;color:var(--green)">${fmtTokens(cTok)} tok</span>
+          <span class="mono" style="font-size:11px;color:var(--green)">${fmtTokens(cTok)} tok${Number(cycle.cached_input_tokens || 0) > 0 ? ` (bill ${fmtTokens(cycle.billable_tokens || cTok)} · cache ${fmtTokens(cycle.cached_input_tokens)})` : ''}</span>
           ${cycle.duration_ms ? `<span class="mono" style="font-size:11px;color:var(--muted)">${Math.round(Number(cycle.duration_ms) / 1000)}s</span>` : ''}
           ${cv.rounds_completed ? pill(`💬 ${cv.rounds_completed} vòng phản biện`, 'var(--cyan)') : ''}
+          ${cycle.checkpoint_path ? pill('💾 Checkpoint saved', 'var(--yellow)') : ''}
+          ${cycle.resumed_from_cycle_id ? pill(`↩ Resumed ${String(cycle.resumed_from_cycle_id).slice(-7)}`, 'var(--cyan)') : ''}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
           ${awaitingMerge ? `<button class="btn btn-xs" id="kz-modal-reject-branch-btn" style="color:var(--red);border-color:rgba(241,91,88,.45)">Bỏ nhánh này</button>` : ''}
@@ -131,8 +149,10 @@ function openCycleDetailModal(cycle, live) {
       </div>
       <div style="padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;font-size:12px">
         <div style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
-          <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px">TÓM TẮT KẾT QUẢ</div>
+          <div style="font-size:11px;font-weight:700;color:var(--muted);margin-bottom:4px">TÓM TẮT KẾT QUẢ${cycle.failure_reason ? ` · ${esc(cycle.failure_reason)}` : ''}</div>
           <div style="white-space:pre-wrap;line-height:1.5;color:var(--text)">${esc(cycle.summary || cycle.rollback_reason || live?.stage || 'Đang chạy...')}</div>
+          ${Array.isArray(cv.pinned_required_fixes) && cv.pinned_required_fixes.length ? renderList('Danh sách lỗi cố định (Scope-Locked)', cv.pinned_required_fixes.map((p) => `[${p.id || 'F?'}] (${p.status || 'open'}) ${p.text || ''}`), 'var(--yellow)') : ''}
+          ${Array.isArray(cv.deferred_improvements) && cv.deferred_improvements.length ? renderList('Cải tiến phụ chuyển sang đợt sau', cv.deferred_improvements, 'var(--muted)') : ''}
           ${cycle.exported_branch ? `
             <div class="mono" style="margin-top:6px;font-size:11px;color:var(--cyan)">
               ⎇ Branch: <strong>${esc(cycle.exported_branch)}</strong>${cycle.pushed_remote ? ' · ↑ ' + esc(cycle.pushed_remote) : ''}
@@ -260,75 +280,103 @@ function fmtShortTime(iso) {
 function fmtTickReason(reason) {
   const r = String(reason || '').trim();
   if (!r) return 'ok';
+  if (r.startsWith('daily_token_cap_reached')) return 'đã hết ngân sách token hôm nay';
+  if (r.startsWith('daily_cycle_cap_reached')) return 'đã đạt giới hạn chu kỳ hôm nay';
+  if (r === 'daily_cycle_budget_reserved') return 'các lượt còn lại hôm nay đang chạy';
   if (r === 'active_mission_in_progress') return 'nhường Mission cùng project';
   if (r === 'no_eligible_opportunity') return 'hết cơ hội open';
   if (r === 'lease_busy') return 'đang giữ lock project/slot';
   if (r === 'parallel_slots_full' || r === 'running_at_capacity') return 'đang chạy đủ luồng song song';
   if (r === 'running_active_cycles') return 'đang chạy các vòng hiện tại';
   if (r === 'target_paths_overlap_running') return 'chờ luồng khác nhả file trùng';
+  if (r === 'baseline_fix_in_progress') return 'đang xử lý tác vụ sửa lỗi nền duy nhất';
+  if (r === 'baseline_failed_awaiting_manual_fix') return 'tạm dừng do lỗi kiểm thử nền (cần xử lý lỗi nền trước)';
   if (r === 'draining_for_auto_deploy' || r === 'draining_for_coordinated_deploy') return 'đang hẹn các bên chốt lượt để cùng Deploy';
   if (r.startsWith('parallel_dispatched')) return r.replace('parallel_dispatched', 'đã kích hoạt song song');
   return r;
 }
 
 async function refreshKaizen() {
-  if (!kzState.rootEl || !kzState.rootEl.isConnected) return;
+  const root = kzState.rootEl;
+  if (!root?.isConnected) return;
+  kzState.refresh?.abort();
+  const controller = new AbortController();
+  kzState.refresh = controller;
+  const { signal } = controller;
   try {
-    const [{ data: st }, { data: scout }] = await Promise.all([
-      kzApi('/api/kaizen/status'),
-      kzApi('/api/kaizen/scout/status'),
-    ]);
-    if (!st || !st.ok) {
-      kzState.rootEl.innerHTML = `<div class="card" style="margin-bottom:12px;color:var(--muted)">Autonomous Kaizen chưa sẵn sàng: ${esc(st?.error || 'unknown')}</div>`;
-      return;
+    let { status, data } = await kzApi('/api/kaizen/panel', { signal });
+    // Static modules can be updated before the running Python process reloads.
+    if (status === 404) {
+      const [state, project, scout] = await Promise.all([
+        kzApi('/api/kaizen/status', { signal }),
+        kzApi('/api/kaizen/projects/factory', { signal }),
+        kzApi('/api/kaizen/scout/status', { signal }),
+      ]);
+      data = { ...state.data, project: project.data, scout: scout.data };
     }
-    kzState.statusData = st;
-    kzState.scoutData = scout && scout.ok ? scout : null;
-    kzState.selectedSlug = 'factory';
-
-    const { data: pdata } = await kzApi('/api/kaizen/projects/factory');
-    kzState.projectData = pdata && pdata.ok ? pdata : null;
+    if (signal.aborted || !root.isConnected || kzState.busy) return;
+    if (!data?.ok) throw new Error(data?.error || 'Không lấy được trạng thái Director');
+    kzState.statusData = data;
+    kzState.scoutData = data.scout;
+    kzState.projectData = data.project;
     renderKaizenPanel();
   } catch (err) {
-    if (kzState.rootEl) {
-      kzState.rootEl.innerHTML = `<div class="card" style="margin-bottom:12px;color:var(--red)">Kaizen UI error: ${esc(err.message)}</div>`;
+    if (!signal.aborted && root.isConnected) {
+      root.innerHTML = `<div class="card" style="margin-bottom:12px;color:var(--red)">Kaizen UI error: ${esc(err.message)}</div>`;
     }
+  } finally {
+    if (kzState.refresh === controller) kzState.refresh = null;
   }
 }
 
 function renderKaizenPanel() {
   const el = kzState.rootEl;
   if (!el || !kzState.statusData) return;
+  const scrollOffsets = Array.from(el.querySelectorAll('.kz-scroll-list'), list => list.scrollTop);
   const dir = kzState.statusData.director || {};
   const pdata = kzState.projectData || {};
   const prof = pdata.profile || {};
   const snap = pdata.frontier_snapshot || null;
   const opps = Array.isArray(pdata.opportunities) ? pdata.opportunities : [];
-  const activeOpps = opps
-    .filter((o) => {
-      const st = String(o.status || '').toLowerCase();
-      return st === 'running' || st === 'open';
-    })
-    .sort((a, b) => {
-      const aRun = String(a.status || '').toLowerCase() === 'running' ? 0 : 1;
-      const bRun = String(b.status || '').toLowerCase() === 'running' ? 0 : 1;
-      if (aRun !== bRun) return aRun - bRun;
-      return Number(b.roi_score || 0) - Number(a.roi_score || 0);
-    });
+  // The server orders the active batch by phase, retry tier and ROI.
+  const activeOpps = opps.filter(o => ['running', 'open'].includes(o.status));
   const cycles = Array.isArray(pdata.cycles) ? pdata.cycles : [];
   const successfulCycles = Array.isArray(pdata.successful_cycles)
     ? pdata.successful_cycles
     : cycles.filter((c) => c.status === 'exported' || c.status === 'merged');
   const statusCounts = pdata.cycle_status_counts || {};
-  const countSuccess = Number((statusCounts.exported || 0) + (statusCounts.merged || 0)) || successfulCycles.length;
-  const countRunning = Number(statusCounts.running || cycles.filter((c) => c.status === 'running').length);
-  const countRejected = Number((statusCounts.discarded || 0) + (statusCounts.rolled_back || 0)) || cycles.filter((c) => c.status === 'discarded' || c.status === 'rolled_back').length;
-  const countRetryable = Number((statusCounts.deferred || 0) + (statusCounts.failed || 0)) || cycles.filter((c) => c.status === 'deferred' || c.status === 'failed').length;
+  const outcomeCounts = pdata.cycle_outcome_counts || kzState.statusData.outcome_counts || {};
+  const hasOutcomeCounts = Object.values(outcomeCounts).some((v) => Number(v || 0) > 0);
+  const countMerged = hasOutcomeCounts ? Number(outcomeCounts.MERGED || 0) : Number(statusCounts.merged || 0);
+  const countVerified = hasOutcomeCounts ? Number(outcomeCounts.VERIFIED || 0) : Number(statusCounts.exported || 0);
+  const countSuccess = (countMerged + countVerified) || successfulCycles.length;
+  const countRunning = hasOutcomeCounts
+    ? Number(outcomeCounts.RUNNING || 0)
+    : Number(statusCounts.running || cycles.filter((c) => c.status === 'running').length);
+  const countTrueRejected = hasOutcomeCounts
+    ? Number((outcomeCounts.REJECTED || 0) + (outcomeCounts.ROLLED_BACK || 0))
+    : Number((statusCounts.discarded || 0) + (statusCounts.rolled_back || 0));
+  const countNeedsRevision = hasOutcomeCounts ? Number(outcomeCounts.NEEDS_REVISION || 0) : 0;
+  const countInfraOrGateway = hasOutcomeCounts
+    ? Number((outcomeCounts.INFRA_ERROR || 0) + (outcomeCounts.GATEWAY_UNAVAILABLE || 0) + (outcomeCounts.BASELINE_FAILED || 0))
+    : Number(statusCounts.failed || 0);
+  const countDeferredOnly = hasOutcomeCounts ? Number(outcomeCounts.DEFERRED || 0) : Number(statusCounts.deferred || 0);
+  const countInfraTab = countInfraOrGateway + countDeferredOnly;
+  const countCancelled = hasOutcomeCounts ? Number(outcomeCounts.CANCELLED || 0) : 0;
+  const directResolvedCnt = Number(pdata.direct_resolved_count ?? kzState.statusData.direct_resolved_count ?? 0);
+  const baselineHealth = pdata.baseline_health || kzState.statusData.baseline_health || {};
+  const baselineFailed = String(baselineHealth.status || '').toLowerCase() === 'failed';
   const filteredCycles = (() => {
     if (kzState.cycleFilter === 'success') return successfulCycles;
-    if (kzState.cycleFilter === 'running') return cycles.filter((c) => c.status === 'running');
-    if (kzState.cycleFilter === 'rejected' || kzState.cycleFilter === 'discarded') return cycles.filter((c) => c.status === 'discarded' || c.status === 'rolled_back');
-    if (kzState.cycleFilter === 'retryable' || kzState.cycleFilter === 'deferred') return cycles.filter((c) => c.status === 'deferred' || c.status === 'failed');
+    if (kzState.cycleFilter === 'running') return cycles.filter((c) => resolveOutcomeClass(c) === 'RUNNING');
+    if (kzState.cycleFilter === 'needs_revision') return cycles.filter((c) => resolveOutcomeClass(c) === 'NEEDS_REVISION');
+    if (kzState.cycleFilter === 'rejected' || kzState.cycleFilter === 'discarded') {
+      return cycles.filter((c) => ['REJECTED', 'ROLLED_BACK'].includes(resolveOutcomeClass(c)));
+    }
+    if (kzState.cycleFilter === 'infra' || kzState.cycleFilter === 'retryable' || kzState.cycleFilter === 'deferred') {
+      return cycles.filter((c) => ['INFRA_ERROR', 'GATEWAY_UNAVAILABLE', 'BASELINE_FAILED', 'DEFERRED'].includes(resolveOutcomeClass(c)));
+    }
+    if (kzState.cycleFilter === 'cancelled') return cycles.filter((c) => resolveOutcomeClass(c) === 'CANCELLED');
     return cycles;
   })();
   const cycleById = new Map([...cycles, ...successfulCycles].map((c) => [String(c.id || ''), c]));
@@ -372,6 +420,9 @@ function renderKaizenPanel() {
   const tokInFlight = Number(tokTel.tokens_in_flight || 0);
   const tokTodayEff = Number(tokTel.effective_tokens_today ?? (tokCompletedToday + tokInFlight));
   const tok24h = Number(tokTel.tokens_last_24h ?? tokTodayEff);
+  const tokBillableAll = Number(tokTel.billable_tokens_all_time ?? tokTel.tokens_all_time ?? tokTodayEff);
+  const tokCachedAll = Number(tokTel.cached_input_tokens_all_time || 0);
+  const tokCacheHitPct = Number(tokTel.cache_hit_rate_pct || 0);
   const tokAllTime = Number(tokTel.tokens_all_time ?? tokTodayEff);
   const tokAvgCycle = Number(tokTel.avg_tokens_per_cycle || 0);
   const recentTokList = Array.isArray(tokTel.recent_cycle_tokens) ? tokTel.recent_cycle_tokens : [];
@@ -409,7 +460,10 @@ function renderKaizenPanel() {
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
           ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
           ${prof.merge_policy === 'auto_merge_main' ? kzPill('Auto Deploy + Push kaizen', 'is-ok') : ''}
+          ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`1 · Tự tối ưu Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
+          ${backlogStatus.phase === 'factory' ? kzPill(`2 · Tối ưu Factory (${backlogStatus.phase_remaining})`, 'is-accent') : ''}
           ${backlogStatus.backlog_drain_mode ? kzPill(`🔁 Chạy lại lỗi/tạm dừng: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
+          ${baselineFailed ? kzPill(`⚠ Baseline Failed (${String(baselineHealth.failure_signature || 'verify').slice(0, 28)})`, 'is-err') : ''}
           ${pendingDeploy ? kzPill(`🚦 Lượt nghỉ (${deploySyncTarget === 'main' ? 'Merge + Push main' : 'Deploy + Push kaizen'})${deployWaiting.length ? ` · chờ ${deployWaiting.join(', ')}` : ''}`, 'is-cyan') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
           ${pendingExportedCnt > 0 ? kzPill(`${pendingExportedCnt} chờ gộp`, 'is-warn') : ''}
@@ -438,7 +492,7 @@ function renderKaizenPanel() {
             ${fmtTokens(tokTodayEff)}
             ${tokInFlight > 0 ? `<span style="font-size:11px;color:var(--cyan);font-weight:500"> +${fmtTokens(tokInFlight)}</span>` : ''}
           </div>
-          <div class="kz-kpi-sub mono">24h ${fmtTokens(tok24h)} · TB ${fmtTokens(tokAvgCycle)}/vòng</div>
+          <div class="kz-kpi-sub mono">24h ${fmtTokens(tok24h)}${tokCachedAll > 0 ? ` · Cache ${tokCacheHitPct.toFixed(0)}%` : ''} · TB ${fmtTokens(tokAvgCycle)}/vòng</div>
         </div>
 
         <div class="kz-kpi-tile">
@@ -447,9 +501,9 @@ function renderKaizenPanel() {
             <span class="mono">${dir.cycles_today || 0}/${cycUnlimited ? '∞' : cycCapRaw}</span>
           </div>
           <div class="kz-kpi-v mono">
-            <span style="color:var(--green)">${dir.total_merged_cycles || 0}</span> merged
+            <span style="color:var(--green)">${countMerged}</span> merged${countVerified > 0 ? ` <span style="font-size:11px;color:var(--cyan)">· ${countVerified} verified</span>` : ''}${directResolvedCnt > 0 ? ` <span style="font-size:11px;color:var(--muted)">(+${directResolvedCnt} direct)</span>` : ''}
           </div>
-          <div class="kz-kpi-sub mono">Running ${activeParallel}/${maxParallel} · Rejected ${dir.total_discarded_cycles || 0}</div>
+          <div class="kz-kpi-sub mono">Rejected ${countTrueRejected} · Revise ${countNeedsRevision} · Infra ${countInfraOrGateway}</div>
         </div>
 
         <div class="kz-kpi-tile">
@@ -516,6 +570,17 @@ function renderKaizenPanel() {
         ` : ''}
       </div>
 
+      ${baselineFailed ? `
+        <div class="kz-item" style="margin-bottom:10px;border-color:rgba(241,91,88,.45);background:rgba(241,91,88,.07)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12px;color:var(--red)">⚠ Lỗi kiểm thử nền (BASELINE_FAILED) — Đã tạm dừng các tác vụ khác</strong>
+            <span class="mono" style="font-size:10.5px;color:var(--muted)">${esc(baselineHealth.failure_signature || '')}${baselineHealth.affected_cycles_count ? ` · chặn ${baselineHealth.affected_cycles_count} lượt` : ''}</span>
+          </div>
+          <div class="mono" style="font-size:11px;color:var(--text);margin-top:4px">${esc(baselineHealth.error_summary || 'Kiểm thử nền thất bại trước khi sửa code.')}</div>
+          ${baselineHealth.fix_opportunity_id ? `<div class="mono" style="font-size:10.5px;color:var(--cyan);margin-top:3px">Đang gom vào duy nhất 1 tác vụ sửa lỗi nền: ${esc(baselineHealth.fix_opportunity_id)}</div>` : ''}
+        </div>
+      ` : ''}
+
       <!-- Synchronized Batch Merge, Rest-Round Deploy & GitHub Push Box -->
       ${showSyncBox ? `
         <div class="kz-approvals-box">
@@ -577,12 +642,12 @@ function renderKaizenPanel() {
             <div style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto">
               ${successfulCycles.map((c) => {
                 const awaitingMerge = c.status === 'exported' && c.exported_branch && c.approval_status !== 'approved_merged' && c.approval_status !== 'rejected';
-                const roundsDone = Number(c.council_verdict?.rounds_completed || 0);
+                const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
                 return `
                   <div class="kz-item ${awaitingMerge ? 'is-awaiting' : 'is-merged'}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
                     <div style="min-width:0;flex:1">
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                        ${cycleBadge(c.status)} ${axisBadge(c.axis)}
+                        ${cycleBadge(c.status, c.outcome_class)} ${axisBadge(c.axis)}
                         ${roundsDone > 1 ? kzPill(`${roundsDone} vòng`, 'is-cyan') : ''}
                         <span class="mono" style="font-size:10.5px;color:var(--muted)">${fmtTokens(c.tokens_used)} tok</span>
                         ${c.pushed_remote ? kzPill(`↑ ${c.pushed_remote}`, c.pushed_remote === 'origin/main' ? 'is-ok' : 'is-cyan') : ''}
@@ -614,7 +679,11 @@ function renderKaizenPanel() {
               return activeOpps.map((o) => {
                 const st = String(o.status || 'open').toLowerCase();
                 let queuePill = kzPill('Running', 'is-accent');
-                if (st === 'open') {
+                if (o.next_batch && st === 'open') {
+                  queuePill = kzPill('Đợt sau');
+                } else if (st === 'open' && backlogStatus.phase === 'meta_kaizen' && !o.meta_kaizen) {
+                  queuePill = kzPill('Chờ Director');
+                } else if (st === 'open') {
                   openRank += 1;
                   queuePill = kzPill(openRank === 1 ? 'Next #1' : `#${openRank}`, openRank === 1 ? 'is-ok' : '');
                 }
@@ -646,8 +715,10 @@ function renderKaizenPanel() {
                 { k: 'all', label: `All (${cycles.length})` },
                 { k: 'success', label: `Success (${countSuccess})` },
                 { k: 'running', label: `Run (${countRunning})` },
-                { k: 'rejected', label: `Rejected (${countRejected})` },
-                { k: 'retryable', label: `Retry (${countRetryable})` },
+                { k: 'needs_revision', label: `Revise (${countNeedsRevision})` },
+                { k: 'infra', label: `Infra (${countInfraTab})` },
+                { k: 'rejected', label: `Rejected (${countTrueRejected})` },
+                ...(countCancelled > 0 ? [{ k: 'cancelled', label: `Cancel (${countCancelled})` }] : []),
               ].map((t) => `<button class="btn btn-xs kz-cycle-filter-btn ${kzState.cycleFilter === t.k ? 'btn-primary' : ''}" data-filter="${t.k}" style="padding:2px 7px;font-size:10.5px">${esc(t.label)}</button>`).join('')}
             </div>
           </div>
@@ -661,9 +732,9 @@ function renderKaizenPanel() {
               const cSummary = (c.status === 'running' && live?.stage)
                 ? `${live.prompt_preview ? live.prompt_preview + ' — ' : ''}${live.stage}`
                 : (c.summary || c.rollback_reason || '—');
-              const roundsDone = Number(c.council_verdict?.rounds_completed || 0);
+              const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
               const hasDetail = Boolean(
-                c.council_verdict?.pre_critique
+                c.has_review || c.council_verdict?.pre_critique
                 || (Array.isArray(c.council_verdict?.debate_transcript) && c.council_verdict.debate_transcript.length)
                 || (Array.isArray(c.council_verdict?.votes) && c.council_verdict.votes.length)
                 || (cSummary && cSummary.length > 140)
@@ -674,8 +745,10 @@ function renderKaizenPanel() {
                 <div class="kz-item ${rowCls}">
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
                     <span style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                      ${cycleBadge(c.status)} ${axisBadge(c.axis)}
+                      ${cycleBadge(c.status, c.outcome_class)} ${axisBadge(c.axis)}
                       ${roundsDone > 1 ? kzPill(`${roundsDone}v`, 'is-cyan') : ''}
+                      ${c.checkpoint_path ? kzPill('💾 ckpt', 'is-warn') : ''}
+                      ${c.resumed_from_cycle_id ? kzPill('↩ resumed', 'is-cyan') : ''}
                     </span>
                     <span style="display:flex;align-items:center;gap:6px">
                       <span class="mono" style="font-size:10.5px;color:var(--muted)">${isEstLive ? '~' : ''}${fmtTokens(cTok)} · ${c.merged_sha ? esc(c.merged_sha.slice(0, 7)) : esc(c.id.slice(-7))}</span>
@@ -735,7 +808,7 @@ function renderKaizenPanel() {
       <!-- Progressive Disclosure: Capability Slot Matrix & Knowledge Radar -->
       <details class="kz-fold" data-kz-fold="scout" ${kzState.openFolds?.scout ? 'open' : ''}>
         <summary>
-          <span>Capability Slots (${slotMatrix.length}) · Watchlist (${watchlist.length}) · Knowledge Radar (${Number(knowledgeRadar.total_items || knowledgeItems.length || 0)})</span>
+          <span>Capability Slots (${slotMatrix.length}) · Watchlist (${scout.watchlist_count ?? watchlist.length}) · Knowledge Radar (${Number(knowledgeRadar.total_items || knowledgeItems.length || 0)})</span>
           <span class="mono" style="font-size:11px;color:var(--muted)">Mở rộng ▾</span>
         </summary>
         <div class="kz-fold-body">
@@ -786,6 +859,15 @@ function renderKaizenPanel() {
     </div>
   `;
 
+  el.querySelectorAll('.kz-scroll-list').forEach((list, index) => {
+    list.scrollTop = scrollOffsets[index] || 0;
+  });
+  const input = el.querySelector('#kz-scout-repo-input');
+  if (input) {
+    input.value = kzState.repoInput;
+    input.addEventListener('input', () => { kzState.repoInput = input.value; });
+  }
+
   el.querySelectorAll('details[data-kz-fold]').forEach((det) => {
     det.addEventListener('toggle', () => {
       const key = det.getAttribute('data-kz-fold');
@@ -801,10 +883,26 @@ function renderKaizenPanel() {
   });
 
   el.querySelectorAll('.kz-view-cycle-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const cid = btn.getAttribute('data-cycle-id') || '';
       const cyc = cycleById.get(cid);
-      if (cyc) openCycleDetailModal(cyc, liveById.get(cid));
+      if (!cyc) return;
+      if (cyc.council_verdict) return openCycleDetailModal(cyc, liveById.get(cid));
+      kzState.detail?.abort();
+      const controller = new AbortController();
+      kzState.detail = controller;
+      btn.disabled = true;
+      try {
+        const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}`, { signal: controller.signal });
+        if (controller.signal.aborted || !el.isConnected) return;
+        if (!data?.cycle) throw new Error(data?.error || 'Không tải được chi tiết chu kỳ');
+        openCycleDetailModal(data.cycle, liveById.get(cid));
+      } catch (err) {
+        if (!controller.signal.aborted) window.toast?.(err.message);
+      } finally {
+        btn.disabled = false;
+        if (kzState.detail === controller) kzState.detail = null;
+      }
     });
   });
 
@@ -832,7 +930,9 @@ function renderKaizenPanel() {
       });
       if (typeof window.toast === 'function') {
         window.toast(
-          data?.ok
+          data?.skipped
+            ? (data.reason === 'audit_in_progress' ? 'Factory đang tự kiểm tra.' : 'Đã bỏ qua lượt tự kiểm tra này.')
+            : data?.ok
             ? `🧠 Factory Self-Audit xong: +${data.opportunities_upserted || 0} đề xuất tối ưu mới (từ sessions, feedback, lỗi & website missions)`
             : `❌ ${data?.error || 'Self-audit failed'}`
         );
@@ -990,23 +1090,24 @@ function renderKaizenPanel() {
   });
 }
 
+export function stopKaizenPolling() {
+  clearInterval(kzState.pollTimer);
+  kzState.pollTimer = null;
+  kzState.refresh?.abort();
+  kzState.detail?.abort();
+  kzState.rootEl = null;
+}
+
 export async function mountKaizenControl(containerEl, opts = {}) {
+  stopKaizenPolling();
   kzState.rootEl = containerEl;
   kzState.projects = Array.isArray(opts.projects) ? opts.projects : [];
   kzState.onMutated = opts.onMutated || null;
-  if (kzState.pollTimer) {
-    clearInterval(kzState.pollTimer);
-    kzState.pollTimer = null;
-  }
-  await refreshKaizen();
   kzState.pollTimer = setInterval(() => {
-    if (!kzState.rootEl || !kzState.rootEl.isConnected) {
-      clearInterval(kzState.pollTimer);
-      kzState.pollTimer = null;
-      return;
-    }
-    if (!kzState.busy) {
-      refreshKaizen();
-    }
+    if (!containerEl.isConnected) return stopKaizenPolling();
+    if (document.hidden || kzState.busy || kzState.refresh || kzState.detail) return;
+    if (containerEl.querySelector('input:focus, select:focus')) return;
+    refreshKaizen();
   }, 12000);
+  await refreshKaizen();
 }

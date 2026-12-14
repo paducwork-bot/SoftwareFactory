@@ -172,12 +172,15 @@ class TestResourceIntelligenceV2(unittest.TestCase):
 
         captured_headers: dict[str, str] = {}
 
+        err_304 = urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+
         def _raise_304(req, timeout=12):
             captured_headers.update(dict(req.header_items()))
-            raise urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+            raise err_304
 
         with mock.patch("urllib.request.urlopen", side_effect=_raise_304):
             d3 = self.scout._github_get_json(url, ttl_seconds=3600)
+        self.assertTrue(err_304.closed)
         self.assertEqual(d3["stargazers_count"], 999)
         self.assertEqual(captured_headers.get("If-none-match"), 'W/"abc123"')
         self.assertEqual(self.scout._http_stats["not_modified_304"], 1)
@@ -188,6 +191,7 @@ class TestResourceIntelligenceV2(unittest.TestCase):
         err_429 = urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
         with mock.patch("urllib.request.urlopen", side_effect=err_429):
             d4 = self.scout._github_get_json(url, ttl_seconds=3600)
+        self.assertTrue(err_429.closed)
         self.assertEqual(d4["stargazers_count"], 999)
         self.assertEqual(self.scout._http_stats["stale_fallbacks"], 1)
 
@@ -407,6 +411,18 @@ class TestResourceIntelligenceV2(unittest.TestCase):
     def test_07_enricher_and_scanner_scoring_helpers(self) -> None:
         enrich_mod = _load_script_module("enrich_registry_v4", SF_ROOT / "scripts" / "enrich-registry.py")
         scan_mod = _load_script_module("scan_resources_v3", SF_ROOT / "scripts" / "scan-resources.py")
+
+        score = dash_server.compute_combined_score
+        self.assertIs(score, scan_mod.compute_combined_score)
+        self.assertIs(score, enrich_mod.compute_combined_score)
+        self.assertIsNone(score({"auto_metrics": {"auto_score": 9}}))
+        self.assertEqual(score({"experience": {"experience_score": 0}}), 0)
+        self.assertEqual(score({"auto_experience": {"experience_score": 8}}), 8)
+        self.assertEqual(score({
+            "auto_metrics": {"auto_score": 9},
+            "auto_experience": {"experience_score": 4},
+            "experience": {"experience_score": 8},
+        }), 7.3)
 
         self.assertEqual(enrich_mod.compute_version_drift(["^1.40.0"], "v1.45.2"), "minor_behind")
         self.assertEqual(enrich_mod.compute_version_drift(["^1.40.0"], "v2.0.0"), "major_behind")

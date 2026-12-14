@@ -107,7 +107,7 @@ _sf_help() {
     echo "  sf templates [--json]                                List all starter templates (Phase 1 & Phase 2)"
     echo "  sf chrome list [--json]                              List centralized chrome profiles (shared + dedicated)"
     echo "  sf chrome status [<profile>] [--json]                Inspect chrome profile metadata, crash temps & status"
-    echo "  sf chrome path [<profile>]                           Print canonical path (defaults to 'shared')"
+    echo "  sf chrome path [<profile>]                           Print canonical path (defaults to factory default_profile)"
     echo "  sf chrome open [<profile>] [<url>] [--new-window|--no-new-window] [--wait-ready] Open profile (or separate window if running)"
     echo "  sf chrome close [<profile>] [--settle-seconds <n>]   Gracefully close chrome profile (settle + CDP)"
     echo "  sf chrome create <name> [--project <p>] [--port <n>] Create & register dedicated profile with unique port"
@@ -471,9 +471,14 @@ _sf_chrome() {
             SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" "$subcmd" "$@"
             ;;
         use)
-            local profile="${1:-shared}"
+            local profile="${1:-}"
             local profile_path
-            profile_path="$(SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" path "$profile")" || return 1
+            if [[ -n "$profile" ]]; then
+                profile_path="$(SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" path "$profile")" || return 1
+            else
+                profile_path="$(SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" path)" || return 1
+                profile="$(basename "$profile_path")"
+            fi
             if [[ ! -d "$profile_path" ]]; then
                 echo -e "${_sf_red}Profile not found: $profile ($profile_path)${_sf_reset}"
                 echo -e "${_sf_yellow}Tip: create a dedicated profile via: sf chrome create $profile --project projects/<cat>/<name>${_sf_reset}"

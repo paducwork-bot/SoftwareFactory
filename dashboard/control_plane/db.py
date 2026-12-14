@@ -39,6 +39,9 @@ from .contracts import (
 )
 from .storage_guard import StorageGuard
 
+DIRECTOR_SINGLETON_LEASE_KEY = "singleton:kaizen_director"
+DIRECTOR_SLOT_LEASE_PREFIX = "kaizen_director:slot:"
+
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _MIGRATION_RE = re.compile(r"^(\d+)_(.+)\.sql$")
 
@@ -581,84 +584,44 @@ class ControlPlaneDB:
         manifest = factory_health.parse_factory_manifest(sf_root)
         projects = manifest.get("projects") or {}
         now = utc_now_iso()
-        factory_slug = "factory"
-        factory_root_path = str(sf_root.resolve())
-        seen_slugs: set[str] = {factory_slug}
+        # Resolve filesystem paths before taking the SQLite writer lock.
+        desired = {"factory": ("SoftwareFactory", str(sf_root.resolve()), "active")}
+        for slug, meta in sorted(projects.items()):
+            if slug == "factory":
+                continue
+            rel_path = str(meta.get("path") or "").strip()
+            canonical_path = str((sf_root / rel_path).resolve()) if rel_path else ""
+            desired[slug] = (slug, canonical_path, str(meta.get("status") or "paused").strip())
 
         with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            existing_by_slug = {
-                row["slug"]: dict(row)
-                for row in conn.execute("SELECT * FROM projects_ref").fetchall()
-            }
-            # Built-in pinned SoftwareFactory root project (always active & never soft-archived)
-            if factory_slug in existing_by_slug:
-                conn.execute(
-                    """
-                    UPDATE projects_ref
-                       SET display_name = ?, canonical_path = ?, status = 'active',
-                           archived_at = NULL, updated_at = ?
-                     WHERE slug = ?
-                    """,
-                    ("SoftwareFactory", factory_root_path, now, factory_slug),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, archived_at, updated_at)
-                    VALUES ('proj_factory', ?, 'SoftwareFactory', ?, 'active', NULL, ?)
-                    """,
-                    (factory_slug, factory_root_path, now),
-                )
-
-            for slug, meta in sorted(projects.items()):
-                if slug == factory_slug:
-                    continue
-                seen_slugs.add(slug)
-                rel_path = str(meta.get("path") or "").strip()
-                canonical_path = str((sf_root / rel_path).resolve()) if rel_path else ""
-                status = str(meta.get("status") or "paused").strip()
-                display_name = slug
-
-                if slug in existing_by_slug:
-                    # Preserve stable immutable project_id
-                    conn.execute(
-                        """
-                        UPDATE projects_ref
-                           SET display_name = ?, canonical_path = ?, status = ?,
-                               archived_at = CASE WHEN ? = 'archived' THEN COALESCE(archived_at, ?) ELSE NULL END,
-                               updated_at = ?
-                         WHERE slug = ?
-                        """,
-                        (display_name, canonical_path, status, status, now, now, slug),
-                    )
-                else:
+            existing = {row["slug"]: row for row in conn.execute("SELECT * FROM projects_ref")}
+            for slug, (name, path, status) in desired.items():
+                row = existing.get(slug)
+                archived_at = ((row["archived_at"] if row else None) or now) if status == "archived" else None
+                values = (name, path, status, archived_at)
+                if row is None:
                     safe_slug = re.sub(r"[^a-zA-Z0-9]+", "_", slug).strip("_").lower()
-                    project_id = f"proj_{safe_slug}"
-                    archived_at = now if status == "archived" else None
                     conn.execute(
-                        """
-                        INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, archived_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (project_id, slug, display_name, canonical_path, status, archived_at, now),
+                        """INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, archived_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (f"proj_{safe_slug}", slug, *values, now),
                     )
-
-            # Soft-archive projects removed from factory.yaml (never hard-delete audit FKs)
-            for slug in existing_by_slug:
-                if slug not in seen_slugs:
+                elif values != (row["display_name"], row["canonical_path"], row["status"], row["archived_at"]):
                     conn.execute(
-                        """
-                        UPDATE projects_ref
-                           SET status = 'archived',
-                               archived_at = COALESCE(archived_at, ?),
-                               updated_at = ?
-                         WHERE slug = ?
-                        """,
+                        """UPDATE projects_ref SET display_name = ?, canonical_path = ?, status = ?,
+                                  archived_at = ?, updated_at = ? WHERE slug = ?""",
+                        (*values, now, slug),
+                    )
+            # Keep audit references and original archival dates on repeated syncs.
+            for slug in existing.keys() - desired.keys():
+                row = existing[slug]
+                if row["status"] != "archived" or not row["archived_at"]:
+                    conn.execute(
+                        """UPDATE projects_ref SET status = 'archived',
+                                  archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE slug = ?""",
                         (now, now, slug),
                     )
-
-            rows = conn.execute("SELECT * FROM projects_ref ORDER BY slug ASC").fetchall()
-            return [dict(r) for r in rows]
+            return [dict(r) for r in conn.execute("SELECT * FROM projects_ref ORDER BY slug")]
 
     def get_project_by_slug(self, slug: str) -> dict[str, Any] | None:
         with self.connection() as conn:
@@ -1296,7 +1259,20 @@ class ControlPlaneDB:
             boot_id = str(host_boot_id).strip()
         cur_boot_base = boot_id.split("|pid=", 1)[0].strip()
         expires_at = _add_seconds_from_iso(now, ttl)
-        placeholders = ", ".join("?" for _ in norm_keys)
+        # Director slots may share a project with other slots. An exclusive
+        # project lease (Mission) and the Director singleton (observe/tick)
+        # must conflict in BOTH acquisition orders, under the same write lock.
+        check_keys = list(norm_keys)
+        if any(k.startswith(DIRECTOR_SLOT_LEASE_PREFIX) for k in norm_keys):
+            check_keys.extend([DIRECTOR_SINGLETON_LEASE_KEY, f"project:{project_slug}"])
+        predicates = [f"lease_key IN ({', '.join('?' for _ in check_keys)})"]
+        projects = [k.removeprefix("project:") for k in norm_keys if k.startswith("project:")]
+        if DIRECTOR_SINGLETON_LEASE_KEY in norm_keys:
+            predicates.append("lease_key GLOB ?")
+            check_keys.append(DIRECTOR_SLOT_LEASE_PREFIX + "*")
+        elif projects:
+            predicates.append(f"(lease_key GLOB ? AND project_slug IN ({', '.join('?' for _ in projects)}))")
+            check_keys.extend([DIRECTOR_SLOT_LEASE_PREFIX + "*", *projects])
 
         def _is_dead_owner_pid(raw_boot: str) -> bool:
             if "|pid=" not in raw_boot:
@@ -1318,19 +1294,16 @@ class ControlPlaneDB:
                 SELECT lease_key, holder_id, workload_kind, project_slug, host_boot_id,
                        acquired_at, heartbeat_at, expires_at
                   FROM factory_execution_leases
-                 WHERE lease_key IN ({placeholders})
+                 WHERE {" OR ".join(predicates)}
                 """,
-                norm_keys,
+                check_keys,
             ).fetchall()
             existing_by_key = {str(r["lease_key"]): dict(r) for r in existing_rows}
 
             conflicts: list[dict[str, Any]] = []
             reclaimed: list[dict[str, Any]] = []
 
-            for k in norm_keys:
-                row = existing_by_key.get(k)
-                if row is None:
-                    continue
+            for k, row in existing_by_key.items():
                 if row["holder_id"] == holder:
                     continue
                 row_expires = str(row.get("expires_at") or "")
@@ -2098,19 +2071,6 @@ class ControlPlaneDB:
             conv_col_sql = "w.conversation_id AS conversation_id" if has_conv_id else "NULL AS conversation_id"
             rows = conn.execute(
                 f"""
-                WITH target_runs AS (
-                    SELECT r.*
-                      FROM runs r
-                      {where}
-                     ORDER BY r.created_at DESC
-                     LIMIT ?
-                ),
-                latest_verif AS (
-                    SELECT v.run_id, v.score, v.h1_deterministic, v.h2_security, v.h3_source_integrity,
-                           ROW_NUMBER() OVER (PARTITION BY v.run_id ORDER BY v.created_at DESC) AS rn
-                      FROM verification_results v
-                     WHERE v.run_id IN (SELECT id FROM target_runs)
-                )
                 SELECT r.*,
                        p.slug AS project_slug,
                        p.display_name AS project_name,
@@ -2122,15 +2082,32 @@ class ControlPlaneDB:
                        lv.h1_deterministic AS h1_deterministic,
                        lv.h2_security AS h2_security,
                        lv.h3_source_integrity AS h3_source_integrity
-                  FROM target_runs r
+                  FROM runs r
                   JOIN projects_ref p ON p.project_id = r.project_id
                   JOIN work_items w ON w.id = r.work_item_id
-                  LEFT JOIN latest_verif lv ON lv.run_id = r.id AND lv.rn = 1
+                  -- idx_verif_run supplies the latest row without ranking the full history.
+                  LEFT JOIN verification_results lv ON lv.rowid = (
+                      SELECT v.rowid FROM verification_results v
+                       WHERE v.run_id = r.id
+                       ORDER BY v.created_at DESC, v.rowid ASC LIMIT 1
+                  )
+                  {where}
                  ORDER BY r.created_at DESC
+                 LIMIT ?
                 """,
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_run_activity(self) -> tuple[int, int]:
+        """Return active and queued counts directly from the execution status index."""
+        with self.connection() as conn:
+            row = conn.execute(
+                """SELECT COUNT(*) FILTER (WHERE execution_status != 'queued'),
+                          COUNT(*) FILTER (WHERE execution_status = 'queued')
+                     FROM runs WHERE execution_status IN ('claimed', 'starting', 'running', 'queued')"""
+            ).fetchone()
+        return row[0], row[1]
 
     def list_active_runs(
         self,

@@ -31,7 +31,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +45,7 @@ for _code_dir in (_SERVER_REPO_ROOT / "scripts", _SERVER_REPO_ROOT / "dashboard"
     if _code_str not in sys.path:
         sys.path.insert(0, _code_str)
 import factory_health  # noqa: E402
+from resource_scoring import compute_combined_score  # noqa: E402
 import chrome_profiles  # noqa: E402
 import project_scanner  # noqa: E402
 import cli_adapters  # noqa: E402
@@ -70,6 +71,10 @@ from control_plane.chat_job_worker import (  # noqa: E402
     init_queue_state as _chat_init_queue_state,
     read_queue_state as _chat_read_queue_state,
     request_cancel_locked as _chat_request_cancel_locked,
+)
+from control_plane.chat_service import classify_chat_intent  # noqa: E402
+from control_plane.gateway_cooldowns import (  # noqa: E402
+    GatewayCooldown, clear_gateway, read_gateway_cooldown, save_gateway,
 )
 from control_plane.planning_chat import normalize_planning_config  # noqa: E402
 from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
@@ -1336,6 +1341,73 @@ def _reattach_detached_chat_jobs(cp: ControlPlaneRuntime) -> list[str]:
     return reattached
 
 
+def _cp_verified_adapter_ids(cp: ControlPlaneRuntime | None) -> list[str] | None:
+    if cp is None:
+        return None
+    try:
+        caps = cp.db.list_adapter_capabilities()
+        return [
+            str(c["adapter_id"]).strip()
+            for c in caps
+            if isinstance(c, dict) and int(c.get("production_enabled") or 0) == 1 and str(c.get("adapter_id") or "").strip()
+        ]
+    except Exception:
+        return None
+
+
+def _cp_get_gateway_cooldown_reason(cp: ControlPlaneRuntime | None, adapter_id: str) -> str:
+    """Read active gateway-wide cooldown from shared SQLite `gateway_cooldowns`."""
+    cooldown = read_gateway_cooldown(getattr(cp, "db", None), adapter_id)
+    return (cooldown.reason or "gateway_cooldown")[:200] if cooldown else ""
+
+
+def _observe_codex(
+    cp: ControlPlaneRuntime | None, adapter_id: str, allow_skip: bool,
+) -> tuple[GatewayCooldown | None, str]:
+    if cp is None or adapter_id != "codex_local":
+        return None, ""
+    observed = read_gateway_cooldown(getattr(cp, "db", None), adapter_id, include_expired=True)
+    if allow_skip and observed and observed.remaining > 1.0:
+        return observed, (observed.reason or "gateway_cooldown")[:200]
+    return observed, ""
+
+
+def _cp_set_gateway_cooldown(
+    cp: ControlPlaneRuntime | None,
+    adapter_id: str,
+    *,
+    reason: str = "",
+    failure_kind: str = "quota_exhausted",
+    ttl_seconds: float = 1800.0,
+    clear: bool = False,
+) -> None:
+    aid = str(adapter_id or "").strip()
+    db = getattr(cp, "db", None)
+    if clear:
+        clear_gateway(db, aid, read_gateway_cooldown(db, aid, include_expired=True))
+    else:
+        until = datetime.now(timezone.utc) + timedelta(seconds=max(60.0, float(ttl_seconds)))
+        save_gateway(
+            db, aid, reason=reason or failure_kind, failure_kind=failure_kind,
+            expires_at=until.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        )
+
+
+def _record_codex_cooldown(
+    cp: ControlPlaneRuntime | None, adapter_id: str, run: dict, *,
+    observed: GatewayCooldown | None, skip_requested: bool,
+) -> None:
+    """Only an actual CLI attempt can change its cooldown."""
+    if cp is None or adapter_id != "codex_local":
+        return
+    if run.get("failover_from"):
+        kind = run.get("failover_kind")
+        if not skip_requested and kind in ("quota_exhausted", "auth_error", "binary_unavailable"):
+            _cp_set_gateway_cooldown(cp, adapter_id, reason=str(run.get("failover_reason") or kind), failure_kind=kind)
+    elif run.get("ok"):
+        clear_gateway(getattr(cp, "db", None), adapter_id, observed)
+
+
 def _execute_tracked_cli_prompt(body: dict, *, cp: ControlPlaneRuntime | None = None) -> dict:
     """Wrap direct `/api/ai-cli/run` execution with unified ResourceGovernor slot admission & cancellation."""
     run_id = f"clirun-{secrets.token_hex(6)}"
@@ -1375,7 +1447,9 @@ def _execute_tracked_cli_prompt(body: dict, *, cp: ControlPlaneRuntime | None = 
             cur = _ACTIVE_CLI_RUNS.get(run_id)
             if not cur:
                 return
-            if prog.get("model") and not cur.get("model"):
+            if prog.get("adapter_id"):
+                cur["adapter_id"] = str(prog["adapter_id"])[:80]
+            if prog.get("model"):
                 cur["model"] = str(prog["model"])[:100]
             if prog.get("stage"):
                 cur["stage"] = str(prog["stage"])[:140]
@@ -1383,7 +1457,30 @@ def _execute_tracked_cli_prompt(body: dict, *, cp: ControlPlaneRuntime | None = 
                 cur["steps"] = int(cur.get("steps") or 0) + 1
 
     try:
-        return cli_adapters.execute_prompt(body, cancel_event=cancel_ev, on_progress=_on_prog)
+        req_aid = str(body.get("adapter_id") or "").strip()
+        req_mode = str(body.get("execution_mode") or "").strip().lower()
+        is_probe = bool(body.get("_probe_mode", False))
+        run_body = dict(body)
+        if "enable_tools" not in run_body and not is_probe:
+            run_body["enable_tools"] = True
+        allow_codex_fb = (
+            req_aid == "codex_local"
+            and not is_probe
+            and body.get("allow_api_fallback", True) is not False
+        )
+        observed, cooled_reason = _observe_codex(cp, req_aid, allow_codex_fb)
+        res = cli_adapters.execute_prompt_with_codex_api_fallback(
+            run_body,
+            verified_adapter_ids=_cp_verified_adapter_ids(cp) if cp is not None else None,
+            allow_api_fallback=allow_codex_fb,
+            allow_write_fallback=not bool(run_body.get("readonly", False)) and req_mode != "review",
+            skip_codex_cli=bool(cooled_reason),
+            skip_reason=cooled_reason,
+            cancel_event=cancel_ev,
+            on_progress=_on_prog,
+        )
+        _record_codex_cooldown(cp, req_aid, res, observed=observed, skip_requested=bool(cooled_reason))
+        return res
     finally:
         with _ACTIVE_CLI_RUNS_LOCK:
             _ACTIVE_CLI_RUNS.pop(run_id, None)
@@ -1671,7 +1768,7 @@ def _format_cli_failure_details(run: dict) -> tuple[str, str]:
 def _format_timeout_suggestion(adapter_id: str) -> str:
     fast_examples = {
         "agy_local": "`gemini-4-neon-medium`, `gemini-4-carbon-medium`",
-        "codex_local": "`gpt-5.6-sol`, `gpt-5.5`",
+        "codex_local": "`gpt-6.3-astra`, `gpt-5.6-sol` (hoặc API `custom_api_9router` · `cx/gpt-6.3-astra`)",
         "claude_local": "`sonnet`, `haiku`",
         "gemini_local": "`gemini-2.5-flash`",
     }
@@ -1882,6 +1979,46 @@ def _is_stale_session_error(run: dict) -> bool:
     return bool(_STALE_SESSION_ERR_RE.search(haystack))
 
 
+def _make_tool_step_collector(inner_on_progress):
+    """Wrap `on_progress` to collect compact deduplicated tool steps for persisted chat message metadata."""
+    collected: list[dict[str, str]] = []
+
+    def _record_event(te: dict[str, Any]) -> None:
+        tid = str(te.get("id") or "")
+        compact = {
+            "id": tid,
+            "name": str(te.get("name") or "tool")[:48],
+            "state": str(te.get("state") or "done")[:16],
+            "label": str(te.get("label") or te.get("name") or "tool")[:120],
+            "detail": str(te.get("detail") or "")[:140],
+        }
+        if tid:
+            for idx in range(len(collected) - 1, -1, -1):
+                if collected[idx].get("id") == tid:
+                    collected[idx] = compact
+                    return
+        collected.append(compact)
+        if len(collected) > 30:
+            del collected[:-30]
+
+    def _wrapped(prog: dict[str, Any]) -> None:
+        if isinstance(prog, dict):
+            te = prog.get("tool_event")
+            if isinstance(te, dict):
+                _record_event(te)
+        if inner_on_progress is not None:
+            inner_on_progress(prog)
+
+    def _finalize(run: dict[str, Any] | None = None) -> list[dict[str, str]]:
+        if not collected and isinstance(run, dict) and isinstance(run.get("tool_events"), list):
+            for te in run["tool_events"]:
+                if isinstance(te, dict):
+                    _record_event(te)
+        return [dict(item) for item in collected]
+
+    return _wrapped, _finalize
+
+
 def _make_chat_qa_responder(
     *,
     cp: ControlPlaneRuntime | None = None,
@@ -1980,11 +2117,18 @@ def _make_chat_qa_responder(
             parts.append(f"## Current User Message\n{content}")
             return "\n\n".join(parts)
 
+        if adapter_id == "codex_local" and (not req_model or req_model.lower().startswith("cx/")):
+            req_model = cli_adapters.CODEX_ASTRA_MODEL
+        elif cli_adapters.is_codex_proxy_api_adapter(adapter_id) and not req_model:
+            req_model = cli_adapters.resolve_astra_model_for_adapter(adapter_id)
+
         prompt = _build_prompt(bool(resume_sid), prompt_ctx)
 
-        if on_progress is not None:
+        wrapped_progress, finalize_tool_steps = _make_tool_step_collector(on_progress)
+
+        if wrapped_progress is not None:
             try:
-                on_progress({"stage": f"Đang khởi chạy {adapter_id} ({mode_label})...", "step": False})
+                wrapped_progress({"stage": f"Đang khởi chạy {adapter_id} ({mode_label})...", "step": False})
             except Exception:
                 pass
 
@@ -1996,7 +2140,42 @@ def _make_chat_qa_responder(
                 default_seconds=420 if is_review else 600,
             )
         )
-        run = cli_adapters.execute_prompt(
+        can_codex_api_fb = bool(adapter_id == "codex_local")
+        observed, codex_cooled_reason = _observe_codex(cp, adapter_id, can_codex_api_fb)
+        http_fallback_prompt: str | None = None
+        if can_codex_api_fb:
+            fb_ctx_text = prompt_ctx
+            if not fb_ctx_text and resume_sid and cp is not None and conv_id:
+                try:
+                    det = cp.chat.get_conversation_detail(conv_id)
+                    msgs = det["messages"] if det else []
+                    recompiled = cp.compiler.compile_context(
+                        project_dir=cwd,
+                        project_slug=slug,
+                        feature_id=feature_id,
+                        execution_profile=str(handoff_ctx.get("execution_profile") or "investigate"),
+                        conversation_history=msgs,
+                        token_budget=int(compiled.get("budget_tokens") or 6000),
+                        custom_instructions=content,
+                    )
+                    fb_ctx_text = str(recompiled.get("prompt_context") or "").strip()
+                except Exception:
+                    fb_ctx_text = prompt_ctx
+            http_fallback_prompt = _build_prompt(False, fb_ctx_text)
+
+        chat_http_note = (
+            "HTTP API AGENT MODE (READ-ONLY WORKSPACE TOOLS): "
+            "Use the attached read-only workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats) "
+            "to inspect real project files before answering. Do NOT modify files."
+            if is_review
+            else (
+                "HTTP API AGENT MODE (FULL WORKSPACE TOOLS): "
+                "Use the attached workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats, "
+                "edit_file, write_file, run_command) to inspect, edit, and verify changes directly in the workspace."
+            )
+        )
+
+        run = cli_adapters.execute_prompt_with_codex_api_fallback(
             {
                 "adapter_id": adapter_id,
                 "prompt": prompt,
@@ -2008,15 +2187,23 @@ def _make_chat_qa_responder(
                 "timeout_seconds": eff_timeout,
                 "readonly": is_review,
                 "execution_mode": exec_mode,
+                "enable_tools": True,
             },
+            verified_adapter_ids=_cp_verified_adapter_ids(cp),
+            allow_api_fallback=can_codex_api_fb,
+            allow_write_fallback=not is_review,
+            skip_codex_cli=bool(codex_cooled_reason),
+            skip_reason=codex_cooled_reason,
+            http_prompt=http_fallback_prompt,
+            http_context_note=chat_http_note,
             cancel_event=cancel_event,
-            on_progress=on_progress,
+            on_progress=wrapped_progress,
         )
 
         # Automatic self-healing when a previously valid CLI session no longer exists:
         # drop stale session_id, recompile full thread context if fastpath skipped it, and retry once.
         session_reset = False
-        if resume_sid and _is_stale_session_error(run):
+        if resume_sid and not run.get("failover_from") and _is_stale_session_error(run):
             session_reset = True
             if adapter_id == "agy_local" and conv_id:
                 try:
@@ -2040,16 +2227,17 @@ def _make_chat_qa_responder(
                     fallback_ctx = str(recompiled.get("prompt_context") or "").strip()
                 except Exception:
                     fallback_ctx = prompt_ctx
-            if on_progress is not None:
+            if wrapped_progress is not None:
                 try:
-                    on_progress({
+                    wrapped_progress({
                         "stage": f"Phiên {adapter_id} cũ không còn tồn tại — đang tạo phiên mới với đầy đủ ngữ cảnh...",
                         "step": False,
                     })
                 except Exception:
                     pass
             retry_prompt = _build_prompt(False, fallback_ctx)
-            run = cli_adapters.execute_prompt(
+            observed, codex_cooled_reason = _observe_codex(cp, adapter_id, allow_skip=False)
+            run = cli_adapters.execute_prompt_with_codex_api_fallback(
                 {
                     "adapter_id": adapter_id,
                     "prompt": retry_prompt,
@@ -2061,17 +2249,35 @@ def _make_chat_qa_responder(
                     "timeout_seconds": eff_timeout,
                     "readonly": is_review,
                     "execution_mode": exec_mode,
+                    "enable_tools": True,
                 },
+                verified_adapter_ids=_cp_verified_adapter_ids(cp),
+                allow_api_fallback=can_codex_api_fb,
+                allow_write_fallback=not is_review,
+                http_prompt=retry_prompt,
+                http_context_note=chat_http_note,
                 cancel_event=cancel_event,
-                on_progress=on_progress,
+                on_progress=wrapped_progress,
             )
 
+        _record_codex_cooldown(cp, adapter_id, run, observed=observed, skip_requested=bool(codex_cooled_reason))
+
+        actual_adapter_id = str(run.get("adapter_id") or adapter_id).strip() or adapter_id
         run_sid = str(run.get("session_id") or "").strip()
-        if session_reset:
+        if session_reset or run.get("failover_from"):
             returned_sid = run_sid if (run.get("ok") and is_real_cli_session_id(run_sid)) else ""
         else:
             returned_sid = run_sid or raw_sid
         used_model = str(run.get("model") or req_model or "").strip()
+        failover_meta = (
+            {
+                "failover_from": str(run.get("failover_from") or ""),
+                "failover_reason": str(run.get("failover_reason") or ""),
+                "failover_adapter_id": actual_adapter_id,
+            }
+            if run.get("failover_from")
+            else {}
+        )
 
         # Record conversational turn into unified Control Plane `runs` ledger for KPI & daily budgets
         if cp is not None and proj.get("project_id"):
@@ -2079,7 +2285,7 @@ def _make_chat_qa_responder(
                 project_id=str(proj["project_id"]),
                 feature_id=feature_id,
                 conversation_id=conv_id or None,
-                adapter_id=adapter_id,
+                adapter_id=actual_adapter_id,
                 model=used_model,
                 run_kind="chat_qa",
                 title=content[:100] or "Chat Q&A",
@@ -2111,13 +2317,22 @@ def _make_chat_qa_responder(
         if run.get("ok"):
             reply = str(run.get("reply") or "").strip()
             if not reply:
-                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({adapter_id} completed with empty output)"
-            return {
+                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({actual_adapter_id} completed with empty output)"
+            out_ok: dict[str, Any] = {
                 "reply": reply,
                 "native_session_id": returned_sid,
                 "model": used_model,
                 "reset_session": session_reset,
             }
+            tool_steps = finalize_tool_steps(run)
+            combined_meta: dict[str, Any] = {}
+            if failover_meta:
+                combined_meta.update(failover_meta)
+            if tool_steps:
+                combined_meta["tool_steps"] = tool_steps
+            if combined_meta:
+                out_ok["metadata"] = combined_meta
+            return out_ok
 
         perm_formatted = _format_permission_denied_reply(
             adapter_id,
@@ -2321,12 +2536,19 @@ def _make_planning_agent_responder(
         session_slot = str(turn_ctx.get("session_slot") or participant.get("id") or "").strip()
         conv_key = f"{conv_id}:{session_slot}" if (conv_id and session_slot) else conv_id
 
-        if on_prog is not None:
+        wrapped_plan_prog, finalize_plan_tools = _make_tool_step_collector(on_prog)
+
+        if wrapped_plan_prog is not None:
             try:
                 mode_hint = " (Full quyền)" if (not turn_readonly and turn_exec_mode == "turbo") else ""
-                on_prog({"stage": f"Đang khởi chạy {adapter_id}{mode_hint}...", "step": False})
+                wrapped_plan_prog({"stage": f"Đang khởi chạy {adapter_id}{mode_hint}...", "step": False})
             except Exception:
                 pass
+
+        if adapter_id == "codex_local" and (not req_model or req_model.lower().startswith("cx/")):
+            req_model = cli_adapters.CODEX_ASTRA_MODEL
+        elif cli_adapters.is_codex_proxy_api_adapter(adapter_id) and not req_model:
+            req_model = cli_adapters.resolve_astra_model_for_adapter(adapter_id)
 
         eff_timeout = (
             int(timeout_seconds)
@@ -2336,7 +2558,20 @@ def _make_planning_agent_responder(
                 default_seconds=420 if turn_readonly else 600,
             )
         )
-        run = cli_adapters.execute_prompt(
+        allow_plan_codex_fb = bool(adapter_id == "codex_local")
+        observed, plan_codex_cooled = _observe_codex(cp, adapter_id, allow_plan_codex_fb)
+        plan_http_note = (
+            "HTTP API AGENT MODE (READ-ONLY WORKSPACE TOOLS): "
+            "Use the attached read-only workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats) "
+            "to inspect real project code and end with the exact required verdict tag. Do NOT modify files."
+            if turn_readonly
+            else (
+                "HTTP API AGENT MODE (FULL WORKSPACE TOOLS · TURBO): "
+                "Use the attached workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats, "
+                "edit_file, write_file, run_command) to implement and verify the approved plan end-to-end."
+            )
+        )
+        run = cli_adapters.execute_prompt_with_codex_api_fallback(
             {
                 "adapter_id": adapter_id,
                 "prompt": prompt,
@@ -2348,19 +2583,28 @@ def _make_planning_agent_responder(
                 "timeout_seconds": eff_timeout,
                 "readonly": turn_readonly,
                 "execution_mode": turn_exec_mode,
+                "enable_tools": True,
             },
+            verified_adapter_ids=_cp_verified_adapter_ids(cp),
+            allow_api_fallback=allow_plan_codex_fb,
+            allow_write_fallback=not turn_readonly,
+            fallback_on_timeout=True,
+            skip_codex_cli=bool(plan_codex_cooled),
+            skip_reason=plan_codex_cooled,
+            http_context_note=plan_http_note,
             cancel_event=cancel_ev,
-            on_progress=on_prog,
+            on_progress=wrapped_plan_prog,
         )
 
         # Self-heal stale CLI session on multi-round / multi-cycle resumes
-        if resume_sid and _is_stale_session_error(run):
+        if resume_sid and not run.get("failover_from") and _is_stale_session_error(run):
             if adapter_id == "agy_local" and conv_key:
                 try:
                     cli_adapters._AGY_POOL.close_conversation(conv_key)
                 except Exception:
                     pass
-            run = cli_adapters.execute_prompt(
+            observed, plan_codex_cooled = _observe_codex(cp, adapter_id, allow_skip=False)
+            run = cli_adapters.execute_prompt_with_codex_api_fallback(
                 {
                     "adapter_id": adapter_id,
                     "prompt": prompt,
@@ -2372,13 +2616,31 @@ def _make_planning_agent_responder(
                     "timeout_seconds": eff_timeout,
                     "readonly": turn_readonly,
                     "execution_mode": turn_exec_mode,
+                    "enable_tools": True,
                 },
+                verified_adapter_ids=_cp_verified_adapter_ids(cp),
+                allow_api_fallback=allow_plan_codex_fb,
+                allow_write_fallback=not turn_readonly,
+                fallback_on_timeout=True,
+                http_context_note=plan_http_note,
                 cancel_event=cancel_ev,
-                on_progress=on_prog,
+                on_progress=wrapped_plan_prog,
             )
 
+        _record_codex_cooldown(cp, adapter_id, run, observed=observed, skip_requested=bool(plan_codex_cooled))
+
+        actual_adapter_id = str(run.get("adapter_id") or adapter_id).strip() or adapter_id
         used_model = str(run.get("model") or req_model or "").strip()
-        returned_sid = str(run.get("session_id") or "").strip() or resume_sid
+        returned_sid = "" if run.get("failover_from") else (str(run.get("session_id") or "").strip() or resume_sid)
+        plan_failover_meta = (
+            {
+                "failover_from": str(run.get("failover_from") or ""),
+                "failover_reason": str(run.get("failover_reason") or ""),
+                "failover_adapter_id": actual_adapter_id,
+            }
+            if run.get("failover_from")
+            else {}
+        )
 
         run_kind = (
             "planning_exec"
@@ -2390,10 +2652,10 @@ def _make_planning_agent_responder(
                 project_id=str(proj["project_id"]),
                 feature_id=turn_ctx.get("feature_id"),
                 conversation_id=conv_id or None,
-                adapter_id=adapter_id,
+                adapter_id=actual_adapter_id,
                 model=used_model,
                 run_kind=run_kind,
-                title=f"Planning · {participant.get('name') or adapter_id} ({phase})",
+                title=f"Planning · {participant.get('name') or actual_adapter_id} ({phase})",
                 repo_root=cwd,
                 execution_cwd=cwd,
                 ok=bool(run.get("ok")),
@@ -2423,8 +2685,17 @@ def _make_planning_agent_responder(
         if run.get("ok"):
             reply = str(run.get("reply") or "").strip()
             if not reply:
-                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({adapter_id} completed with empty output)"
-            return {"ok": True, "reply": reply, "model": used_model, "session_id": returned_sid, "usage": run.get("usage") or {}}
+                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({actual_adapter_id} completed with empty output)"
+            out_plan: dict[str, Any] = {"ok": True, "reply": reply, "model": used_model, "session_id": returned_sid, "usage": run.get("usage") or {}}
+            plan_tool_steps = finalize_plan_tools(run)
+            combined_plan_meta: dict[str, Any] = {}
+            if plan_failover_meta:
+                combined_plan_meta.update(plan_failover_meta)
+            if plan_tool_steps:
+                combined_plan_meta["tool_steps"] = plan_tool_steps
+            if combined_plan_meta:
+                out_plan["metadata"] = combined_plan_meta
+            return out_plan
 
         err = str(run.get("error") or f"exit code {run.get('exit_code')}").strip()
         agent_name = str(participant.get("name") or adapter_id)
@@ -3694,71 +3965,10 @@ def resolve_link(path: Path) -> Path:
         return path
 
 
-def parse_factory_projects_meta() -> dict:
-    """Parse project category/tech/description from factory.yaml without pyyaml."""
-    fy = SF_ROOT / "factory.yaml"
-    meta = {}
-    if not fy.exists():
-        return meta
-    in_projects = False
-    cur = None
-    for line in fy.read_text(errors="ignore").splitlines():
-        if line.startswith("projects:"):
-            in_projects = True
-            continue
-        if in_projects and line and not line.startswith(" ") and not line.startswith("#"):
-            in_projects = False
-            continue
-        if not in_projects:
-            continue
-        m_proj = re.match(r"^  ([a-zA-Z0-9_-]+):\s*$", line)
-        if m_proj:
-            cur = m_proj.group(1)
-            meta[cur] = {"tech": [], "category": "other", "description": "", "status": ""}
-            continue
-        if cur:
-            m_cat = re.match(r"^\s+category:\s*(.+)", line)
-            if m_cat:
-                meta[cur]["category"] = m_cat.group(1).strip().strip('"\'')
-            m_st = re.match(r"^\s+status:\s*(.+)", line)
-            if m_st:
-                meta[cur]["status"] = m_st.group(1).strip().strip('"\'')
-            m_desc = re.match(r"^\s+description:\s*(.+)", line)
-            if m_desc:
-                meta[cur]["description"] = m_desc.group(1).strip().strip('"\'')
-            m_tech = re.match(r"^\s+tech:\s*\[([^\]]*)\]", line)
-            if m_tech:
-                items = [t.strip().strip('"\'') for t in m_tech.group(1).split(",") if t.strip()]
-                meta[cur]["tech"] = items
-    return meta
-
-
 def load_registry_data() -> dict:
     if not REGISTRY_PATH.exists():
         return {"resources": [], "trials": []}
     return json.loads(REGISTRY_PATH.read_text())
-
-
-def compute_combined_score(r: dict):
-    """Consistent 2-layer combined score: Auto Metrics (40%) + Experience (60%)."""
-    auto_score = r.get("auto_metrics", {}).get("auto_score")
-    ae_score = r.get("auto_experience", {}).get("experience_score")
-    man_score = r.get("experience", {}).get("experience_score")
-
-    if man_score is not None and ae_score is not None:
-        exp_layer = round(man_score * 0.55 + ae_score * 0.45, 1)
-    elif man_score is not None:
-        exp_layer = man_score
-    elif ae_score is not None:
-        exp_layer = ae_score
-    else:
-        exp_layer = None
-
-    if auto_score is not None and exp_layer is not None:
-        return round(auto_score * 0.4 + exp_layer * 0.6, 1)
-    if exp_layer is not None:
-        return round(exp_layer, 1)
-    return None
 
 
 def _get_display_score(r: dict) -> float:
@@ -4024,16 +4234,16 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
     if cp is not None:
         try:
             try:
-                st = cp.status_summary(include_toolchain=False)
+                st = cp.status_summary(include_toolchain=False, include_details=False)
             except TypeError:
                 st = cp.status_summary()
-            kpi = cp.kpi.compute_summary()
-            open_findings = cp.gov.list_findings(status="open", limit=30)
-            recent_runs_raw = cp.db.list_runs(limit=6)
+            tot = cp.kpi.run_totals()
+            open_findings_count = cp.gov.count_open_findings()
+            open_findings = cp.gov.list_findings(status="open", limit=8)
+            recent_runs_raw = cp.db.list_runs(limit=5)
             live_runs = _list_unified_active_runs(cp)
             gov = st.get("governor") or {}
             sg = st.get("sandbox_gate") or {}
-            tot = kpi.get("totals") or {}
 
             def _finding_preview(ev) -> str:
                 if not isinstance(ev, dict):
@@ -4075,7 +4285,7 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
                 "all_runs_tokens": int(tot.get("all_runs_tokens") or 0),
                 "verified_adapters": list(st.get("verified_adapters") or []),
                 "chat_job_durability": _get_chat_job_durability_status(),
-                "open_findings_count": len(open_findings),
+                "open_findings_count": open_findings_count,
                 "open_findings": [
                     {
                         "id": f.get("id"),
@@ -4086,7 +4296,7 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
                         "occurrence_count": int(f.get("occurrence_count") or 1),
                         "evidence_preview": _finding_preview(f.get("evidence")),
                     }
-                    for f in open_findings[:8]
+                    for f in open_findings
                 ],
                 "recent_runs": [
                     {
@@ -4102,7 +4312,7 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
                         "duration_ms": r.get("duration_ms"),
                         "created_at": r.get("created_at") or "",
                     }
-                    for r in recent_runs_raw[:5]
+                    for r in recent_runs_raw
                 ],
             }
         except Exception as exc:
@@ -8057,8 +8267,21 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     sess = mgr.get_session()
                     loaded_ext = (stat.get("extensions") or [None])[-1]
                 else:
-                    stat = sess.load_extension(ext_dir, ext_meta, reload_page=reload_page)
+                    req_url = str(body.get("url") or "").strip()
+                    cur_url = str(sess.current_url or "").strip()
+                    need_nav = False
+                    if req_url and not req_url.startswith("chrome-extension://") and req_url != "about:blank":
+                        if not cur_url or cur_url == "about:blank" or cur_url.startswith("chrome-extension://"):
+                            need_nav = True
+                        else:
+                            try:
+                                need_nav = urlparse(req_url).netloc != urlparse(cur_url).netloc
+                            except Exception:
+                                need_nav = False
+                    stat = sess.load_extension(ext_dir, ext_meta, reload_page=(reload_page and not need_nav))
                     loaded_ext = stat.get("extension")
+                    if need_nav:
+                        stat = sess.navigate(req_url)
                 if open_view and sess and loaded_ext and loaded_ext.get("id"):
                     try:
                         time.sleep(0.35)
@@ -8156,11 +8379,16 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/preview/cdp/extensions/view/viewport":
             sess = preview_browser.get_cdp_manager().get_session()
             ev = sess.get_extension_view() if sess else None
-            if not ev:
+            if not sess or not ev:
                 self._json_response({"ok": False, "error": "No active extension view"}, status=404)
                 return
             try:
-                stat = ev.set_viewport(int(body.get("width") or 380), int(body.get("height") or 720))
+                view_w = _parse_int_param(body.get("width"), 380, min_val=150, max_val=4096, name="width")
+                view_h = _parse_int_param(body.get("height"), 720, min_val=150, max_val=4096, name="height")
+                stat = sess.resize_extension_view(view_w, view_h)
+                if not stat:
+                    self._json_response({"ok": False, "error": "No active extension view"}, status=404)
+                    return
                 self._json_response({"ok": True, "ext_view": stat})
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
@@ -8672,7 +8900,23 @@ def _graceful_shutdown_active_jobs(timeout: float = 2.0) -> None:
         ev.wait(timeout=remaining)
 
 
+def _redirect_legacy_launchd_logs() -> None:
+    """Move only the legacy launchd streams to WD_BLACK. Leave terminals and pipes alone."""
+    if not SF_ROOT.is_relative_to("/Volumes/WD_BLACK"):
+        return
+    legacy = Path.home() / "Library/Logs/softwarefactory"
+    for fd, name in ((1, "dashboard.out.log"), (2, "dashboard.err.log")):
+        try:
+            redirect = os.path.samefile(fd, legacy / name)
+        except OSError:
+            continue
+        if redirect:
+            with (Path("/Volumes/WD_BLACK/System/Logs") / name).open("ab") as stream:
+                os.dup2(stream.fileno(), fd)
+
+
 if __name__ == "__main__":
+    _redirect_legacy_launchd_logs()
     start_auto_watcher()
     threading.Thread(target=lambda: api_storage(force_refresh=True), daemon=True, name="StoragePrewarm").start()
     try:

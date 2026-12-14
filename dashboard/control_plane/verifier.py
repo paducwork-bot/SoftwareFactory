@@ -599,6 +599,9 @@ class FixRunner:
                     if wrow:
                         attempt_hint = int(wrow["attempt_count"]) + 1
 
+            eff_model = str(model or cli_cfg.get("default_model") or "").strip()
+            if adapter_id == "codex_local" and (not eff_model or eff_model.lower().startswith("cx/")):
+                eff_model = cli_adapters.CODEX_ASTRA_MODEL
             if custom_cmd_builder is not None:
                 cmd = custom_cmd_builder(Path(wt_path), attempt_hint, instructions)
                 extra_read: list[str] = []
@@ -612,7 +615,7 @@ class FixRunner:
                     adapter_id,
                     binary_path,
                     prompt,
-                    model=model,
+                    model=eff_model,
                     cwd=wt_path,
                     timeout_seconds=timeout_seconds,
                     adapter_cfg=cli_cfg,
@@ -640,7 +643,7 @@ class FixRunner:
                 rendered_prompt=prompt,
                 adapter_env_keys=list(adapter_spec.get("env_keys") or []),
                 env_overrides=cli_cfg.get("env_overrides"),
-                model=model or str(cli_cfg.get("default_model") or ""),
+                model=eff_model,
                 base_git_commit=base_commit,
                 origin_surface=origin_surface,
                 timeout_seconds=timeout_seconds,

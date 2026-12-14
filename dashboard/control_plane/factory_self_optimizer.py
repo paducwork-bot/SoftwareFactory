@@ -32,8 +32,10 @@ from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
 
 from .contracts import utc_now_iso
+from .gateway_cooldowns import read_gateway_cooldown, save_gateway
 from .kaizen_benchmark import _fingerprint
 from .mission_engine import _classify_gateway_failure
 from .mission_playbooks import (
@@ -46,10 +48,11 @@ from .path_policy import is_sensitive_path, is_test_or_verification_path
 from .routines import LearningSignalExtractor
 
 DEFAULT_FACTORY_MISSION_GOAL = (
-    "Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session "
-    "chat/planning, human feedback, lỗi thực tế (runs/findings/kaizen) và luồng làm lại website "
-    "theo link (missions) để chuẩn hóa luồng build app web, luồng check lỗi, tự đề xuất nâng cấp "
-    "chính quy trình tự cải tiến (Meta-Kaizen), và tự động áp dụng + deploy mọi cải tiến đã kiểm chứng."
+    "Ưu tiên 1: Director tự tối ưu luồng cải tiến của chính mình (Meta-Kaizen), từ chọn việc, "
+    "phân công và kiểm chứng đến phản biện, phục hồi lỗi và đo hiệu quả. "
+    "Ưu tiên 2: tối ưu lõi SoftwareFactory và các luồng liên quan, gồm chat, planning, "
+    "build web, Mission, QA, quản lý tài nguyên và triển khai. Dùng phản hồi và số liệu thực tế. "
+    "Chỉ áp dụng thay đổi đã kiểm chứng theo chính sách gộp và triển khai hiện hành."
 )
 
 VALID_FOCUS_MODES: tuple[str, ...] = ("factory_first", "factory_only", "all_projects")
@@ -88,6 +91,83 @@ _FACTORY_FILE_REF_RE = re.compile(
 )
 
 _MODEL_FAILOVER_DETAIL_RE = re.compile(r"`([^`]+)`")
+_WEBSITE_PLAYBOOK_KEY = "website-reverse-engineer"
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_SENSITIVE_JSON_FIELD_RE = re.compile(
+    r'(?i)(["\'](?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|'
+    r'api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|'
+    r'password|passwd|session[_-]?token)["\']\s*:\s*["\'])[^"\']*(["\'])'
+)
+_SENSITIVE_HEADER_LINE_RE = re.compile(
+    r"(?im)(\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)\s*:\s*)[^\n]+"
+)
+_URL_USERINFO_RE = re.compile(r"((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)([^\s/@'\"<>]+)@")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:access_token|refresh_token|id_token|auth_token|token|api_key|apikey|key|secret|"
+    r"password|passwd|pwd|auth|signature|sig|session|session_id|sid|code|jwt|cookie)=)[^&\s'\"#<>]+"
+)
+_SENSITIVE_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|"
+    r"password|passwd|pwd|session[_-]?token)\s*=\s*['\"]?[^\s&,'\"};]{4,}['\"]?"
+)
+_SENSITIVE_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,})\b"
+)
+
+_TIMEOUT_FAMILY_NAMES: frozenset[str] = frozenset({
+    "timeout",
+    "cli_timeout",
+    "run_manager_deadline",
+    "cli_watchdog",
+    "http_provider_timeout",
+    "other_timeout",
+    "timeout_error",
+})
+_TIMEOUT_NON_EVENT_DIAGNOSTIC_RE = re.compile(
+    r"(?i)(?:no such column|must be an integer|unrecognized argument|unknown (?:flag|option)|"
+    r"invalid argument|unexpected keyword argument|missing required|usage:).{0,60}"
+    r"(?:timeout|timeout_seconds|--(?:print-)?timeout)|"
+    r"\b(?:timeout_seconds|--(?:print-)?timeout)\b.{0,40}(?:must be|invalid|required|not found|error)"
+)
+_TIMEOUT_SIGNAL_RE = re.compile(
+    r"(?i)(?:\btimed?\s*out\b|\bdeadline\s+exceeded\b|\bwatchdog\s+timeout\b|\bread\s+timeout\b|"
+    r"\bconnect(?:ion)?\s+timeout\b|\brequest\s+timeout\b|\bgateway\s+timeout\b|\bidle\s+timeout\b|"
+    r"\bwall(?:-|\s+)clock\s+(?:limit|cap|timeout)\b|hết thời gian chờ)"
+)
+_RUN_MANAGER_DEADLINE_RE = re.compile(
+    r"(?i)(?:^timed out after \d+(?:\.\d+)?s\b|\brun_manager\b|\brun_shim\b|\bdeadline\s+exceeded\b)"
+)
+_CLI_WATCHDOG_RE = re.compile(
+    r"(?i)(?:\bcli timed out after\b|\bwithout output\b|\bmax runtime limit\b|"
+    r"\bprint-timeout\b|\bwatchdog\b|\bstall timeout\b|\binactivity timeout\b)"
+)
+_HTTP_PROVIDER_TIMEOUT_RE = re.compile(
+    r"(?i)(?:hết thời gian chờ (?:phản hồi|kết nối) api|\bread timed out\b|"
+    r"\bconnect(?:ion)? timed? out\b|\bgateway timeout\b|\b504\b|"
+    r"\burlopen\b.{0,40}\btimed? out\b|\bhttp\b.{0,40}\btimed? out\b)"
+)
+_TIMEOUT_TARGET_PATHS: dict[str, list[str]] = {
+    "run_manager_deadline": [
+        "dashboard/control_plane/run_manager.py",
+        "dashboard/control_plane/run_shim.py",
+    ],
+    "cli_watchdog": [
+        "dashboard/cli_adapters.py",
+        "dashboard/adapters/parsing.py",
+    ],
+    "http_provider_timeout": [
+        "dashboard/adapters/http_provider.py",
+        "dashboard/cli_adapters.py",
+    ],
+    "other_timeout": [
+        "dashboard/cli_adapters.py",
+        "dashboard/control_plane/run_manager.py",
+    ],
+}
 
 _CHAT_JOBS_SAMPLE_LIMIT = 20
 _WORK_ITEMS_SAMPLE_LIMIT = 15
@@ -112,7 +192,7 @@ _PLAYBOOK_BY_AXIS: dict[str, str] = {
 
 _DIGEST_LIST_PRIORITY: dict[str, tuple[str, ...]] = {
     "website_missions": ("model_failover_hotspots", "recurring_gaps", "unverified_obligations_by_category", "missions"),
-    "errors": ("failed_runs_by_family", "noisy_findings", "findings_by_category"),
+    "errors": ("failed_runs_by_family", "timeout_groups", "noisy_findings", "findings_by_category"),
     "kaizen_health": ("sample_rejection_reasons",),
     "human_feedback": ("rejected_kaizen_branches", "mission_directives_and_reopens", "review_overrides_sample", "learning_recommendations"),
     "sessions": (
@@ -478,7 +558,110 @@ def filter_existing_factory_paths(
     return out
 
 
-def _normalize_run_error_family(error_family: str | None, error_message: str | None) -> str:
+def _redact_sensitive_text(raw: Any, *, max_len: int = 200) -> str:
+    """Strip ANSI noise/tracebacks and redact headers, credentials, URL userinfo, and tokens."""
+    txt = _ANSI_ESCAPE_RE.sub("", str(raw or ""))
+    if not txt.strip():
+        return ""
+    txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    txt = _SENSITIVE_JSON_FIELD_RE.sub(r"\1[REDACTED]\2", txt)
+    txt = _SENSITIVE_HEADER_LINE_RE.sub(r"\1[REDACTED]", txt)
+    txt = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", txt)
+    txt = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", txt)
+    txt = _SENSITIVE_BEARER_RE.sub(r"\1 [REDACTED]", txt)
+    txt = _SENSITIVE_KV_RE.sub(r"\1=[REDACTED]", txt)
+    txt = _SENSITIVE_TOKEN_RE.sub("[REDACTED]", txt)
+    lines = [ln.strip() for ln in txt.split("\n") if ln.strip()]
+    if lines and any(ln.startswith("Traceback (most recent call last):") for ln in lines[:2]):
+        txt = lines[-1]
+    else:
+        txt = " ".join(lines)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:max_len] if max_len > 0 else txt
+
+
+def _sanitize_url_for_telemetry(raw_url: Any, *, max_len: int = 180) -> str:
+    """Return scheme://host[:port]/path with userinfo, query string, and fragment stripped."""
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if parsed.netloc:
+            hostport = parsed.netloc.rsplit("@", 1)[-1]
+            cleaned = urlunsplit((parsed.scheme, hostport, parsed.path, "", ""))
+            return cleaned[:max_len]
+    except ValueError:
+        pass
+    base = raw.split("?", 1)[0].split("#", 1)[0]
+    return _redact_sensitive_text(base, max_len=max_len)
+
+
+def _extract_failover_hotspot_model(
+    payload_raw: Any,
+    message: str | None,
+    agent_role: str | None,
+) -> tuple[str, str]:
+    """Extract (failing_model, reason) preferring structured payload_json over message regex."""
+    payload = _safe_json(payload_raw, {})
+    reason = str(payload.get("reason") or "").strip().lower()[:48]
+    src_model = str(payload.get("from") or payload.get("failing_model") or "").strip()
+    if src_model:
+        return _redact_sensitive_text(src_model, max_len=120), reason
+
+    role_s = str(agent_role or "").strip()
+    toks = [t.strip() for t in _MODEL_FAILOVER_DETAIL_RE.findall(str(message or "")) if t.strip()]
+    if toks:
+        if role_s and toks[0] == role_s and len(toks) >= 2:
+            return _redact_sensitive_text(toks[1], max_len=120), reason
+        return _redact_sensitive_text(toks[0], max_len=120), reason
+    return "unknown_model", reason
+
+
+def _classify_timeout_source(
+    execution_status: str | None,
+    error_family: str | None,
+    error_message: str | None,
+    *,
+    adapter_id: str | None = None,
+    run_kind: str = "run",
+) -> str:
+    """Return canonical timeout source or '' if the failure is not an actual timeout."""
+    st = str(execution_status or "").strip().lower()
+    fam = str(error_family or "").strip().lower()
+    msg = str(error_message or "").strip()
+    aid = str(adapter_id or "").strip().lower()
+
+    explicit_timeout = st in ("timed_out", "timeout") or fam in _TIMEOUT_FAMILY_NAMES
+    if not explicit_timeout:
+        if not msg:
+            return ""
+        if _TIMEOUT_NON_EVENT_DIAGNOSTIC_RE.search(msg) and not _TIMEOUT_SIGNAL_RE.search(msg):
+            return ""
+        if not _TIMEOUT_SIGNAL_RE.search(msg):
+            return ""
+
+    if fam == "http_provider_timeout" or _HTTP_PROVIDER_TIMEOUT_RE.search(msg):
+        return "http_provider_timeout"
+    if fam == "cli_watchdog" or _CLI_WATCHDOG_RE.search(msg):
+        return "cli_watchdog"
+    if fam == "run_manager_deadline" or _RUN_MANAGER_DEADLINE_RE.search(msg):
+        return "run_manager_deadline"
+    if aid.startswith("custom_api_"):
+        return "http_provider_timeout"
+    if run_kind == "run" and st in ("timed_out", "timeout"):
+        return "run_manager_deadline"
+    return "other_timeout"
+
+
+def _normalize_run_error_family(
+    error_family: str | None,
+    error_message: str | None,
+    *,
+    execution_status: str | None = None,
+    adapter_id: str | None = None,
+    run_kind: str = "run",
+) -> str:
     fam = str(error_family or "").strip().lower()
     msg = str(error_message or "").strip().lower()
     if "permission" in msg and ("headless" in msg or "auto-denied" in msg):
@@ -487,8 +670,15 @@ def _normalize_run_error_family(error_family: str | None, error_message: str | N
         return "invalid_model_selection"
     if "conversation" in msg and "not found" in msg:
         return "session_resume_not_found"
-    if "timed out" in msg or "timeout" in msg or fam == "timeout":
-        return "cli_timeout"
+    timeout_src = _classify_timeout_source(
+        execution_status,
+        error_family,
+        error_message,
+        adapter_id=adapter_id,
+        run_kind=run_kind,
+    )
+    if timeout_src:
+        return timeout_src
     if "auth" in msg or "unauthorized" in msg or "401" in msg:
         return "adapter_auth_error"
     if fam:
@@ -516,6 +706,7 @@ def collect_factory_self_signals(
     sf_root: Path,
     *,
     lookback_days: int = 14,
+    kaizen_project_slug: str = "factory",
 ) -> dict[str, Any]:
     """Mine 0-token Factory self-optimization telemetry across sessions, feedback, errors & website missions."""
     root = Path(sf_root).resolve()
@@ -556,15 +747,26 @@ def collect_factory_self_signals(
     errors_info: dict[str, Any] = {
         "failed_runs_total": 0,
         "failed_runs_by_family": [],
+        "timeout_groups": [],
         "open_findings_total": 0,
         "noisy_findings": [],
         "findings_by_category": [],
     }
     kaizen_health: dict[str, Any] = {
+        "project_slug": kaizen_project_slug,
         "recent_cycles_total": 0,
+        "other_projects_cycles_total": 0,
+        "auto_merged_opportunities_count": 0,
+        "direct_fixed_opportunities_count": 0,
         "merged_count": 0,
         "exported_count": 0,
         "discarded_or_failed_count": 0,
+        "true_rejected_count": 0,
+        "needs_revision_count": 0,
+        "baseline_failed_count": 0,
+        "infra_error_count": 0,
+        "gateway_unavailable_count": 0,
+        "cancelled_count": 0,
         "rolled_back_count": 0,
         "astra_pre_veto_count": 0,
         "pareto_rejected_count": 0,
@@ -573,7 +775,9 @@ def collect_factory_self_signals(
         "mandatory_critic_failed_count": 0,
         "multi_round_revision_count": 0,
         "wasted_discard_tokens": 0,
+        "wasted_infra_tokens": 0,
         "success_rate_pct": 0.0,
+        "quality_success_rate_pct": 0.0,
         "failure_buckets": [],
         "recurring_critic_fixes": [],
         "sample_rejection_reasons": [],
@@ -591,6 +795,8 @@ def collect_factory_self_signals(
     }
 
     mentioned_files: list[str] = []
+    timeout_group_counts: Counter[tuple[str, str, str, str]] = Counter()
+    timeout_group_samples: dict[tuple[str, str, str, str], str] = {}
 
     with db.connection() as conn:
         # ── 1. Multi-Session Chat & Planning ──────────────────────────────────
@@ -707,9 +913,24 @@ def collect_factory_self_signals(
                     continue
                 item = {
                     "job_id": r["job_id"], "conversation_id": r["conversation_id"], "status": r["status"],
-                    "reason": str(r["interrupted_reason"] or "")[:180], "started_at": r["started_at"],
+                    "mode": str(r["mode"] or "standard"),
+                    "reason": _redact_sensitive_text(r["interrupted_reason"] or "", max_len=180),
+                    "started_at": r["started_at"],
                 }
                 job_counts[outcome] += 1
+                if outcome in ("failed", "interrupted"):
+                    job_tsrc = _classify_timeout_source(
+                        r["status"],
+                        "",
+                        r["interrupted_reason"],
+                        run_kind="chat_job",
+                    )
+                    if job_tsrc:
+                        item["timeout_source"] = job_tsrc
+                        tg_key = (job_tsrc, "chat_job", str(r["mode"] or "standard"), "chat_job_worker")
+                        timeout_group_counts[tg_key] += 1
+                        if tg_key not in timeout_group_samples:
+                            timeout_group_samples[tg_key] = item["reason"] or str(r["status"] or "")
                 (failed_or_interrupted_jobs if outcome in ("failed", "interrupted") else cancelled_buckets[outcome]).append(item)
             sessions_info["failed_or_interrupted_chat_jobs"] = failed_or_interrupted_jobs
             sessions_info["cancelled_by_user_chat_jobs"] = cancelled_buckets["cancelled_by_user"]
@@ -815,11 +1036,35 @@ def collect_factory_self_signals(
             fam_samples: dict[str, str] = {}
             fam_adapters: dict[str, set[str]] = {}
             for rr in run_rows:
-                nfam = _normalize_run_error_family(rr["error_family"], rr["error_message"])
+                exec_prof = str(rr["execution_profile"] or "unknown")
+                adapter_s = str(rr["adapter_id"] or "unknown")
+                tsrc = _classify_timeout_source(
+                    rr["execution_status"],
+                    rr["error_family"],
+                    rr["error_message"],
+                    adapter_id=adapter_s,
+                    run_kind="run",
+                )
+                nfam = _normalize_run_error_family(
+                    rr["error_family"],
+                    rr["error_message"],
+                    execution_status=rr["execution_status"],
+                    adapter_id=adapter_s,
+                    run_kind="run",
+                )
+                sample_clean = _redact_sensitive_text(
+                    rr["error_message"] or rr["execution_status"] or "",
+                    max_len=200,
+                )
+                if tsrc:
+                    tg_key = (tsrc, "run", exec_prof, adapter_s)
+                    timeout_group_counts[tg_key] += 1
+                    if tg_key not in timeout_group_samples:
+                        timeout_group_samples[tg_key] = sample_clean
                 fam_counts[nfam] += 1
                 if nfam not in fam_samples:
-                    fam_samples[nfam] = str(rr["error_message"] or rr["execution_status"] or "")[:200]
-                fam_adapters.setdefault(nfam, set()).add(str(rr["adapter_id"] or "unknown"))
+                    fam_samples[nfam] = sample_clean
+                fam_adapters.setdefault(nfam, set()).add(adapter_s)
             errors_info["failed_runs_by_family"] = [
                 {
                     "family": fam,
@@ -831,6 +1076,18 @@ def collect_factory_self_signals(
             ]
         except Exception:
             pass
+
+        errors_info["timeout_groups"] = [
+            {
+                "timeout_source": tsrc,
+                "run_kind": rkind,
+                "execution_profile": prof,
+                "adapter_id": aid,
+                "count": cnt,
+                "sample": timeout_group_samples.get((tsrc, rkind, prof, aid), ""),
+            }
+            for (tsrc, rkind, prof, aid), cnt in timeout_group_counts.most_common(8)
+        ]
 
         try:
             f_rows = conn.execute(
@@ -864,50 +1121,136 @@ def collect_factory_self_signals(
             pass
 
         try:
+            other_proj_cnt = conn.execute(
+                """
+                SELECT COUNT(*) FROM kaizen_cycles
+                 WHERE created_at >= ? AND project_slug != ?
+                """,
+                (cutoff_iso, kaizen_project_slug),
+            ).fetchone()[0]
+            kaizen_health["other_projects_cycles_total"] = int(other_proj_cnt or 0)
+            for rk_row in conn.execute(
+                """
+                SELECT resolution_kind, COUNT(*) AS cnt
+                  FROM kaizen_opportunities
+                 WHERE project_slug = ? AND resolution_kind IN ('auto_merged', 'direct_fixed')
+                 GROUP BY resolution_kind
+                """,
+                (kaizen_project_slug,),
+            ).fetchall():
+                if rk_row["resolution_kind"] == "auto_merged":
+                    kaizen_health["auto_merged_opportunities_count"] = int(rk_row["cnt"] or 0)
+                elif rk_row["resolution_kind"] == "direct_fixed":
+                    kaizen_health["direct_fixed_opportunities_count"] = int(rk_row["cnt"] or 0)
+
             kc_rows = conn.execute(
                 """
-                SELECT id, project_slug, axis, status, approval_status, tokens_used, summary, rollback_reason,
+                SELECT id, project_slug, axis, status, outcome_class, failure_reason,
+                       approval_status, tokens_used, summary, rollback_reason,
                        immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
                   FROM kaizen_cycles
-                 WHERE created_at >= ?
+                 WHERE created_at >= ? AND project_slug = ?
                  ORDER BY created_at DESC
                  LIMIT 50
                 """,
-                (cutoff_iso,),
+                (cutoff_iso, kaizen_project_slug),
             ).fetchall()
             kaizen_health["recent_cycles_total"] = len(kc_rows)
             samples: list[dict[str, Any]] = []
             failure_buckets: Counter[str] = Counter()
             fix_samples: list[str] = []
-            terminal_count = 0
+            quality_terminal_count = 0
             for kr in kc_rows:
                 st = str(kr["status"] or "")
+                oc = str(kr["outcome_class"] or "").strip().upper()
                 toks = max(0, int(kr["tokens_used"] or 0))
                 summ = str(kr["summary"] or kr["rollback_reason"] or "")
+                low_s = summ.lower()
                 ig = _safe_json(kr["immutable_guard_json"], {})
                 cv = _safe_json(kr["council_verdict_json"], {})
                 pv = _safe_json(kr["pareto_verdict_json"], {})
-                if st == "merged":
+                if not oc:
+                    if st == "merged":
+                        oc = "MERGED"
+                    elif st == "exported":
+                        oc = "VERIFIED"
+                    elif st == "rolled_back":
+                        oc = "ROLLED_BACK"
+                    elif st == "deferred" and "baseline verify preflight failed" in low_s:
+                        oc = "BASELINE_FAILED"
+                    elif st == "deferred":
+                        oc = "DEFERRED"
+                    elif st == "discarded" and "cancelled by operator" in low_s:
+                        oc = "CANCELLED"
+                    elif st == "discarded" and "shadow/dry-run" in low_s:
+                        oc = "DRY_RUN_PASSED"
+                    elif any(
+                        isinstance(v, dict) and v.get("code") in ("missing_worktree", "git_status_error")
+                        for v in (ig.get("violations") or [])
+                    ):
+                        oc = "INFRA_ERROR"
+                    elif (
+                        cv.get("astra_pre_failed")
+                        or any(isinstance(v, dict) and v.get("mandatory_critic_failed") for v in (cv.get("votes") or []))
+                    ):
+                        oc = "GATEWAY_UNAVAILABLE"
+                    elif st == "failed":
+                        oc = (
+                            "GATEWAY_UNAVAILABLE"
+                            if any(t in low_s for t in ("out of credits", "quota", "no valid json", "mandatory critic", "unavailable"))
+                            else "INFRA_ERROR"
+                        )
+                    elif st == "discarded":
+                        ext_votes = [
+                            str(v.get("vote") or "").lower()
+                            for v in (cv.get("votes") or [])
+                            if isinstance(v, dict) and v.get("external_cli_reviewed") and not v.get("deduped_duplicate_model")
+                        ]
+                        oc = "NEEDS_REVISION" if ("revise" in ext_votes and "reject" not in ext_votes) else "REJECTED"
+
+                if oc == "MERGED":
                     kaizen_health["merged_count"] += 1
-                    terminal_count += 1
-                elif st == "exported":
+                    quality_terminal_count += 1
+                elif oc == "VERIFIED":
                     kaizen_health["exported_count"] += 1
-                    terminal_count += 1
-                elif st == "rolled_back":
+                    quality_terminal_count += 1
+                elif oc == "ROLLED_BACK":
                     kaizen_health["rolled_back_count"] += 1
                     kaizen_health["wasted_discard_tokens"] += toks
-                    terminal_count += 1
+                    quality_terminal_count += 1
                     failure_buckets["post_merge_rollback"] += 1
-                elif st in ("discarded", "failed"):
+                elif oc == "REJECTED":
+                    kaizen_health["true_rejected_count"] += 1
                     kaizen_health["discarded_or_failed_count"] += 1
                     kaizen_health["wasted_discard_tokens"] += toks
-                    terminal_count += 1
+                    quality_terminal_count += 1
+                elif oc == "NEEDS_REVISION":
+                    kaizen_health["needs_revision_count"] += 1
+                    kaizen_health["discarded_or_failed_count"] += 1
+                    kaizen_health["wasted_discard_tokens"] += toks
+                    quality_terminal_count += 1
+                    failure_buckets["needs_revision_exhausted"] += 1
+                elif oc == "BASELINE_FAILED":
+                    kaizen_health["baseline_failed_count"] += 1
+                    failure_buckets["baseline_failed"] += 1
+                elif oc == "GATEWAY_UNAVAILABLE":
+                    kaizen_health["gateway_unavailable_count"] += 1
+                    kaizen_health["mandatory_critic_failed_count"] += 1
+                    kaizen_health["wasted_infra_tokens"] += toks
+                    failure_buckets["gateway_unavailable"] += 1
+                elif oc == "INFRA_ERROR":
+                    kaizen_health["infra_error_count"] += 1
+                    kaizen_health["wasted_infra_tokens"] += toks
+                    failure_buckets["infra_error"] += 1
+                elif oc == "CANCELLED":
+                    kaizen_health["cancelled_count"] += 1
+
                 if int(cv.get("rounds_completed") or 0) >= 2:
                     kaizen_health["multi_round_revision_count"] += 1
                 if cv.get("astra_pre_rejected"):
                     kaizen_health["astra_pre_veto_count"] += 1
                     failure_buckets["astra_pre_veto"] += 1
-                if pv and pv.get("accepted") is False:
+                if pv and pv.get("accepted") is False and oc not in ("INFRA_ERROR", "BASELINE_FAILED"):
                     kaizen_health["pareto_rejected_count"] += 1
                     failure_buckets["pareto_rejected"] += 1
                 if any(
@@ -916,15 +1259,9 @@ def collect_factory_self_signals(
                 ):
                     kaizen_health["missing_worktree_killed_count"] += 1
                     failure_buckets["missing_worktree_killed"] += 1
-                elif any(
-                    isinstance(v, dict) and v.get("mandatory_critic_failed")
-                    for v in (cv.get("votes") or [])
-                ) or "out of credits" in summ.lower():
-                    kaizen_health["mandatory_critic_failed_count"] += 1
-                    failure_buckets["critic_unavailable_or_quota"] += 1
-                elif st in ("discarded", "failed") and "consensus council rejected" in summ.lower():
+                elif oc == "REJECTED" and "consensus council rejected" in low_s:
                     failure_buckets["council_rejected"] += 1
-                elif st in ("discarded", "failed") and "immutable" in summ.lower():
+                elif oc == "REJECTED" and "immutable" in low_s:
                     failure_buckets["immutable_harness_violation"] += 1
                 # Collect concrete recurring critic required_fixes from debate transcripts
                 if len(fix_samples) < 8:
@@ -941,20 +1278,22 @@ def collect_factory_self_signals(
                             fix_samples.append(fxs)
                             if len(fix_samples) >= 8:
                                 break
-                low_s = summ.lower()
                 if "worktree" in low_s and ("không tồn tại" in low_s or "vắng mặt" in low_s or "gitignore" in low_s):
                     kaizen_health["missing_worktree_path_count"] += 1
-                if st in ("discarded", "failed", "rolled_back") and summ and len(samples) < 8:
+                if oc in ("REJECTED", "NEEDS_REVISION", "ROLLED_BACK") and summ and len(samples) < 8:
                     samples.append({
                         "cycle_id": kr["id"],
                         "project_slug": kr["project_slug"],
                         "axis": kr["axis"],
                         "status": st,
+                        "outcome_class": oc,
                         "tokens_used": toks,
                         "summary": summ[:220],
                     })
             succ = kaizen_health["merged_count"] + kaizen_health["exported_count"]
-            kaizen_health["success_rate_pct"] = round((succ / terminal_count) * 100.0, 1) if terminal_count > 0 else 0.0
+            q_rate = round((succ / quality_terminal_count) * 100.0, 1) if quality_terminal_count > 0 else 0.0
+            kaizen_health["success_rate_pct"] = q_rate
+            kaizen_health["quality_success_rate_pct"] = q_rate
             kaizen_health["failure_buckets"] = [
                 {"bucket": b, "count": cnt} for b, cnt in failure_buckets.most_common(6)
             ]
@@ -971,49 +1310,68 @@ def collect_factory_self_signals(
                        iteration_count, current_overall_parity, obligations_total, obligations_verified,
                        no_progress_streak, last_error, updated_at
                   FROM missions
-                 WHERE updated_at >= ?
+                 WHERE playbook_key = ?
+                   AND updated_at >= ?
                  ORDER BY updated_at DESC
                  LIMIT 10
                 """,
-                (cutoff_iso,),
+                (_WEBSITE_PLAYBOOK_KEY, cutoff_iso),
             ).fetchall()
             website_info["missions_count"] = len(m_rows)
-            website_info["missions"] = [dict(r) for r in m_rows]
+            sanitized_missions: list[dict[str, Any]] = []
+            for r in m_rows:
+                md = dict(r)
+                md["target_url"] = _sanitize_url_for_telemetry(md.get("target_url"))
+                md["last_error"] = _redact_sensitive_text(md.get("last_error"), max_len=200)
+                sanitized_missions.append(md)
+            website_info["missions"] = sanitized_missions
         except Exception:
             pass
 
         try:
             me_rows = conn.execute(
                 """
-                SELECT e.mission_id, m.project_slug, e.agent_role, e.event_type, e.message, e.created_at
+                SELECT e.mission_id, m.project_slug, e.agent_role, e.event_type, e.message,
+                       e.payload_json, e.created_at
                   FROM mission_events e
-                  LEFT JOIN missions m ON m.id = e.mission_id
-                 WHERE e.created_at >= ?
+                  JOIN missions m ON m.id = e.mission_id
+                 WHERE m.playbook_key = ?
+                   AND e.created_at >= ?
                    AND e.event_type IN ('model_failover', 'consensus_rejected', 'wall_cap_salvage', 'fast_gate_failed')
                  ORDER BY e.seq DESC
                  LIMIT 200
                 """,
-                (cutoff_iso,),
+                (_WEBSITE_PLAYBOOK_KEY, cutoff_iso),
             ).fetchall()
             failover_counter: Counter[tuple[str, str]] = Counter()
+            failover_reasons: dict[tuple[str, str], Counter[str]] = {}
             for mr in me_rows:
                 et = str(mr["event_type"] or "")
                 msg = str(mr["message"] or "")
                 if et == "model_failover":
                     website_info["model_failover_total"] += 1
-                    toks = _MODEL_FAILOVER_DETAIL_RE.findall(msg)
-                    failing_model = toks[1] if len(toks) >= 2 else (toks[0] if toks else "unknown_model")
-                    failover_counter[(str(mr["agent_role"] or "agent"), failing_model)] += 1
+                    role_s = str(mr["agent_role"] or "agent")
+                    failing_model, f_reason = _extract_failover_hotspot_model(
+                        mr["payload_json"], msg, role_s
+                    )
+                    key = (role_s, failing_model)
+                    failover_counter[key] += 1
+                    if f_reason:
+                        failover_reasons.setdefault(key, Counter())[f_reason] += 1
                 elif et == "consensus_rejected":
                     website_info["consensus_rejected_total"] += 1
                 elif et == "wall_cap_salvage":
                     website_info["wall_cap_salvage_total"] += 1
                 elif et == "fast_gate_failed":
                     website_info["fast_gate_failed_total"] += 1
-            website_info["model_failover_hotspots"] = [
-                {"agent_role": role, "failing_model": mdl, "count": cnt}
-                for (role, mdl), cnt in failover_counter.most_common(8)
-            ]
+            hotspots_out: list[dict[str, Any]] = []
+            for (role, mdl), cnt in failover_counter.most_common(8):
+                entry: dict[str, Any] = {"agent_role": role, "failing_model": mdl, "count": cnt}
+                rc = failover_reasons.get((role, mdl))
+                if rc:
+                    entry["top_reason"] = rc.most_common(1)[0][0]
+                hotspots_out.append(entry)
+            website_info["model_failover_hotspots"] = hotspots_out
         except Exception:
             pass
 
@@ -1022,18 +1380,19 @@ def collect_factory_self_signals(
                 """
                 SELECT mi.mission_id, m.project_slug, mi.gaps_json
                   FROM mission_iterations mi
-                  LEFT JOIN missions m ON m.id = mi.mission_id
-                 WHERE mi.started_at >= ? AND mi.gaps_json IS NOT NULL AND mi.gaps_json != '[]'
+                  JOIN missions m ON m.id = mi.mission_id
+                 WHERE m.playbook_key = ?
+                   AND mi.started_at >= ? AND mi.gaps_json IS NOT NULL AND mi.gaps_json != '[]'
                  ORDER BY mi.started_at DESC
                  LIMIT 30
                 """,
-                (cutoff_iso,),
+                (_WEBSITE_PLAYBOOK_KEY, cutoff_iso),
             ).fetchall()
             gap_counter: Counter[str] = Counter()
             for ir in iter_rows:
                 gaps = _safe_json(ir["gaps_json"], [])
                 for g in gaps:
-                    gt = re.sub(r"\s+", " ", str(g or "").strip())[:140]
+                    gt = _redact_sensitive_text(g, max_len=140)
                     if len(gt) >= 8:
                         gap_counter[gt] += 1
             website_info["recurring_gaps"] = [
@@ -1045,13 +1404,17 @@ def collect_factory_self_signals(
         try:
             ob_rows = conn.execute(
                 """
-                SELECT category, COUNT(*) AS cnt
-                  FROM mission_obligations
-                 WHERE status != 'verified'
-                 GROUP BY category
+                SELECT mo.category, COUNT(*) AS cnt
+                  FROM mission_obligations mo
+                  JOIN missions m ON m.id = mo.mission_id
+                 WHERE m.playbook_key = ?
+                   AND mo.status != 'verified'
+                   AND mo.updated_at >= ?
+                 GROUP BY mo.category
                  ORDER BY cnt DESC
                  LIMIT 8
-                """
+                """,
+                (_WEBSITE_PLAYBOOK_KEY, cutoff_iso),
             ).fetchall()
             website_info["unverified_obligations_by_category"] = [dict(r) for r in ob_rows]
         except Exception:
@@ -1091,7 +1454,9 @@ def collect_factory_self_signals(
         "failed_runs_count": errors_info["failed_runs_total"],
         "open_findings_count": errors_info["open_findings_total"],
         "noisy_findings_count": len(errors_info["noisy_findings"]),
-        "kaizen_discarded_count": kaizen_health["discarded_or_failed_count"] + kaizen_health["rolled_back_count"],
+        "kaizen_discarded_count": kaizen_health["true_rejected_count"] + kaizen_health["rolled_back_count"],
+        "kaizen_infra_error_count": kaizen_health["infra_error_count"] + kaizen_health["gateway_unavailable_count"] + kaizen_health["baseline_failed_count"],
+        "kaizen_needs_revision_count": kaizen_health["needs_revision_count"],
         "website_missions_count": website_info["missions_count"],
         "website_failover_count": website_info["model_failover_total"],
         "website_consensus_rejects": website_info["consensus_rejected_total"],
@@ -1203,6 +1568,7 @@ def synthesize_factory_opportunities(
                 "wall_cap_salvage_total": wall_salv,
                 "fast_gate_failed_total": fast_fail,
                 "recurring_gaps": (wm.get("recurring_gaps") or [])[:5],
+                "unverified_obligations_by_category": (wm.get("unverified_obligations_by_category") or [])[:5],
                 "missions": [
                     {
                         "id": m.get("id"),
@@ -1260,14 +1626,94 @@ def synthesize_factory_opportunities(
             priority_boost=1.95,
         )
 
-    # ── 3. Recurring CLI / Runs / Chat-Job Operational Error Hardening ────────
+    # ── 3a. Partitioned Timeout Hardening (by source / run_kind / profile / adapter) ─
+    timeout_groups = errs.get("timeout_groups") or []
+    emitted_run_timeout_counts: Counter[str] = Counter()
+    emitted_job_timeout_keys: set[tuple[str, str]] = set()
+    emitted_timeout_opps = 0
+    for tg in timeout_groups:
+        if emitted_timeout_opps >= 3:
+            break
+        cnt = int(tg.get("count") or 0)
+        if cnt < 2:
+            continue
+        tsrc = str(tg.get("timeout_source") or "other_timeout").strip()
+        rkind = str(tg.get("run_kind") or "run").strip()
+        prof = str(tg.get("execution_profile") or "unknown").strip()
+        adapter_s = str(tg.get("adapter_id") or "unknown").strip()
+        sample_s = _redact_sensitive_text(tg.get("sample") or "", max_len=160)
+        if rkind == "chat_job" and tsrc == "other_timeout":
+            t_paths = [
+                "dashboard/control_plane/chat_job_worker.py",
+                "dashboard/control_plane/chat_service.py",
+                "dashboard/cli_adapters.py",
+            ]
+        else:
+            t_paths = list(_TIMEOUT_TARGET_PATHS.get(tsrc, _TIMEOUT_TARGET_PATHS["other_timeout"]))
+            if rkind == "chat_job" and "dashboard/control_plane/chat_job_worker.py" not in t_paths:
+                t_paths.append("dashboard/control_plane/chat_job_worker.py")
+        _add(
+            axis="time",
+            category="factory_reliability_fix",
+            title=(
+                f"[Factory Timeout · {tsrc}] Tối ưu timeout cho {rkind}/{prof} "
+                f"trên {adapter_s} ({cnt}x)"
+            ),
+            description=(
+                f"Phân nhóm timeout độc lập theo nguồn `{tsrc}` (run_kind=`{rkind}`, profile=`{prof}`, "
+                f"adapter=`{adapter_s}`, {cnt} lần) để chỉnh đúng deadline/watchdog hoặc HTTP timeout "
+                f"tại module gốc thay vì gộp chung thành cli_timeout."
+            ),
+            candidate_paths=t_paths,
+            evidence={
+                "timeout_group": {
+                    "timeout_source": tsrc,
+                    "run_kind": rkind,
+                    "execution_profile": prof,
+                    "adapter_id": adapter_s,
+                    "count": cnt,
+                    "sample": sample_s,
+                },
+                "timeout_source": tsrc,
+                "run_kind": rkind,
+                "execution_profile": prof,
+                "adapter_id": adapter_s,
+            },
+            expected_gain_pct=20.0,
+            estimated_tokens=14000,
+            fp_key=f"timeout_group:{tsrc}:{rkind}:{prof}:{adapter_s}",
+            priority_boost=1.9,
+        )
+        emitted_timeout_opps += 1
+        if rkind == "run":
+            emitted_run_timeout_counts[tsrc] += cnt
+        elif rkind == "chat_job":
+            emitted_job_timeout_keys.add((tsrc, prof))
+
+    # ── 3b. Recurring CLI / Runs / Chat-Job Operational Error Hardening ───────
     failed_runs = int(errs.get("failed_runs_total") or 0)
+    covered_timeout_runs = sum(emitted_run_timeout_counts.values())
+    uncovered_failed_runs = max(0, failed_runs - covered_timeout_runs)
     failed_jobs = sess.get("failed_or_interrupted_chat_jobs") or []
     real_failed_jobs = list(
-        islice((j for j in failed_jobs if j.get("status") in ("failed", "interrupted")), 5)
+        islice(
+            (
+                j for j in failed_jobs
+                if j.get("status") in ("failed", "interrupted")
+                and (str(j.get("timeout_source") or ""), str(j.get("mode") or "standard"))
+                not in emitted_job_timeout_keys
+            ),
+            5,
+        )
     )
-    if failed_runs >= 2 or len(real_failed_jobs) >= 2:
-        top_fams = errs.get("failed_runs_by_family") or []
+    if uncovered_failed_runs >= 2 or len(real_failed_jobs) >= 2:
+        raw_top_fams = errs.get("failed_runs_by_family") or []
+        top_fams: list[dict[str, Any]] = []
+        for entry in raw_top_fams:
+            fam_name = str(entry.get("family") or "")
+            rem_cnt = int(entry.get("count") or 0) - int(emitted_run_timeout_counts.get(fam_name, 0))
+            if rem_cnt > 0:
+                top_fams.append({**entry, "count": rem_cnt})
         fam_label = ", ".join(f"{x['family']}({x['count']}x)" for x in top_fams[:3]) or "chat_job_failures"
         _add(
             axis="energy",
@@ -1275,7 +1721,7 @@ def synthesize_factory_opportunities(
             title=f"[Factory Reliability] Khắc phục lỗi vận hành lặp lại: {fam_label}",
             description=(
                 "Xử lý tận gốc các nhóm lỗi lặp lại trong runs & chat jobs (permission headless, "
-                "model selection fallback, resume session, timeout) để mọi session chat/planning và "
+                "model selection fallback, resume session, lỗi xác thực) để mọi session chat/planning và "
                 "worker nền chạy ổn định 24/7 không bị gián đoạn."
             ),
             candidate_paths=[
@@ -1286,7 +1732,7 @@ def synthesize_factory_opportunities(
                 "dashboard/control_plane/planning_chat.py",
             ],
             evidence={
-                "failed_runs_total": failed_runs,
+                "failed_runs_total": uncovered_failed_runs,
                 "failed_runs_by_family": top_fams[:5],
                 "failed_chat_jobs": real_failed_jobs,
             },
@@ -1336,11 +1782,12 @@ def synthesize_factory_opportunities(
         )
 
     # ── 5. Meta-Kaizen: Self-Improve the Improvement Process Itself ───────────
-    mk_disc = int(kh.get("discarded_or_failed_count") or 0)
+    # Trigger ONLY on genuine quality/revision friction — NEVER on transient infra/gateway/baseline/cancelled noise!
+    mk_disc = int(kh.get("true_rejected_count") or 0) + int(kh.get("needs_revision_count") or 0)
     mk_revs = int(kh.get("multi_round_revision_count") or 0)
     mk_wasted = int(kh.get("wasted_discard_tokens") or 0)
     mk_buckets = kh.get("failure_buckets") or []
-    mk_succ_pct = float(kh.get("success_rate_pct") or 0.0)
+    mk_succ_pct = float(kh.get("quality_success_rate_pct") or kh.get("success_rate_pct") or 0.0)
     if mk_disc >= 2 or mk_revs >= 2 or mk_wasted >= 500_000:
         top_b = ", ".join(f"{b['bucket']}({b['count']}x)" for b in mk_buckets[:3]) or "revision_friction"
         _add(
@@ -1454,6 +1901,7 @@ def run_factory_multi_agent_self_audit(
     cancel_event: threading.Event | None = None,
     invoke_fn: Callable[..., dict[str, Any]] | None = None,
     write_log: bool = True,
+    db: Any = None,
 ) -> dict[str, Any]:
     """Run a READ-ONLY multi-perspective Factory self-audit modeled on 3-agent Planning Group Consensus.
 
@@ -1564,32 +2012,81 @@ def run_factory_multi_agent_self_audit(
 
     p1_gw = critic_gw or synth_gw
     p1_model = critic_model or synth_model
-    r1 = _call_cli(gw=p1_gw, model=p1_model, role_tag="self_audit_critic", prompt=critic_prompt)
-    tokens_used += max(0, int(r1.get("tokens_used") or 0))
-    if p1_model or p1_gw:
-        models_used.append(f"{p1_gw}/{p1_model}" if p1_model else p1_gw)
-    p1_parsed = r1.get("parsed") if isinstance(r1.get("parsed"), dict) else {}
-    # Automatic quota/credit failover for Self-Audit Perspective 1 (e.g., Codex out of credits -> agy_local carbon critic)
-    if (
-        (not r1.get("ok") or not p1_parsed.get("proposals"))
-        and synth_gw
-        and synth_gw != p1_gw
-        and _classify_gateway_failure(str(r1.get("error") or ""), str(r1.get("raw") or "")) == "quota_exhausted"
-    ):
-        fb_critic_model = choose_diverse_model_for_role(synth_gw, "ux_parity_critic", "verification")
-        r1_fb = _call_cli(
-            gw=synth_gw,
-            model=fb_critic_model,
-            role_tag="self_audit_critic_fallback",
-            prompt=critic_prompt,
-        )
-        tokens_used += max(0, int(r1_fb.get("tokens_used") or 0))
-        models_used.append(f"{synth_gw}/{fb_critic_model}" if fb_critic_model else synth_gw)
-        fb_parsed = r1_fb.get("parsed") if isinstance(r1_fb.get("parsed"), dict) else {}
-        if r1_fb.get("ok") and fb_parsed:
-            p1_parsed = fb_parsed
-            p1_gw = synth_gw
-            p1_model = fb_critic_model
+    _failover_kinds = frozenset({
+        "quota_exhausted",
+        "auth_error",
+        "permission_denied",
+        "model_unsupported",
+        "binary_unavailable",
+    })
+
+    def _is_codex_proxy_gw(g: str) -> bool:
+        low = str(g or "").strip().lower()
+        if low == "custom_api_9router" or "9router" in low:
+            return True
+        try:
+            import cli_adapters  # noqa: E402
+
+            return bool(cli_adapters.is_codex_proxy_api_adapter(g))
+        except Exception:
+            return False
+
+    def _ordered_fallback_critics(primary_g: str) -> list[str]:
+        alt = [
+            g for g in (routing.get("critic_gateways") or [])
+            if g and g != primary_g and g != synth_gw
+        ]
+        if primary_g == "codex_local":
+            alt.sort(key=lambda g: (0 if _is_codex_proxy_gw(g) else (1 if g.startswith("custom_api_") else 2), g))
+        return [*alt, *([synth_gw] if (synth_gw and synth_gw != primary_g) else [])]
+
+    skip_p1_due_to_cooldown = bool(
+        invoke_fn is None
+        and p1_gw == "codex_local"
+        and read_gateway_cooldown(db, p1_gw) is not None
+        and bool(_ordered_fallback_critics(p1_gw))
+    )
+    if skip_p1_due_to_cooldown:
+        r1 = {"ok": False, "parsed": {}, "tokens_used": 0, "raw": "", "error": "codex_local gateway cooldown active"}
+        p1_parsed = {}
+        r1_fkind = "quota_exhausted"
+    else:
+        r1 = _call_cli(gw=p1_gw, model=p1_model, role_tag="self_audit_critic", prompt=critic_prompt)
+        tokens_used += max(0, int(r1.get("tokens_used") or 0))
+        if p1_model or p1_gw:
+            models_used.append(f"{p1_gw}/{p1_model}" if p1_model else p1_gw)
+        p1_parsed = r1.get("parsed") if isinstance(r1.get("parsed"), dict) else {}
+        r1_fkind = _classify_gateway_failure(str(r1.get("error") or ""), str(r1.get("raw") or ""))
+
+    # Automatic gateway failover for Self-Audit Perspective 1
+    # (e.g., Codex quota/credits/auth/permission/unsupported/binary error -> custom_api_9router/cx/gpt-6.3-astra first,
+    # then other external critics, then agy_local carbon critic)
+    if (not r1.get("ok") or not p1_parsed.get("proposals")) and r1_fkind in _failover_kinds:
+        if not skip_p1_due_to_cooldown and p1_gw == "codex_local" and r1_fkind in ("quota_exhausted", "auth_error", "binary_unavailable"):
+            save_gateway(
+                db, p1_gw, reason=str(r1.get("error") or r1_fkind), failure_kind=r1_fkind,
+                expires_at=(datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            )
+        fb_gateways = _ordered_fallback_critics(p1_gw)
+        for fb_gw in fb_gateways:
+            fb_critic_model = choose_diverse_model_for_role(fb_gw, "ux_parity_critic", "verification")
+            r1_fb = _call_cli(
+                gw=fb_gw,
+                model=fb_critic_model,
+                role_tag="self_audit_critic_fallback",
+                prompt=critic_prompt,
+            )
+            tokens_used += max(0, int(r1_fb.get("tokens_used") or 0))
+            models_used.append(f"{fb_gw}/{fb_critic_model}" if fb_critic_model else fb_gw)
+            fb_parsed = r1_fb.get("parsed") if isinstance(r1_fb.get("parsed"), dict) else {}
+            if r1_fb.get("ok") and fb_parsed:
+                p1_parsed = fb_parsed
+                p1_gw = fb_gw
+                p1_model = fb_critic_model
+                break
+            fb_fkind = _classify_gateway_failure(str(r1_fb.get("error") or ""), str(r1_fb.get("raw") or ""))
+            if fb_fkind not in _failover_kinds:
+                break
 
     final_parsed = p1_parsed
     # Perspective 2: Pragmatist & Architect consensus synthesis when a distinct second gateway exists

@@ -22,12 +22,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Python 3.14 compatibility shim for Pyrogram 2.x
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
-
 
 async def _do_start(payload: dict[str, Any]) -> dict[str, Any]:
     from pyrogram import Client  # type: ignore
@@ -184,9 +178,9 @@ def main() -> None:
         print(json.dumps({"ok": False, "error": f"Invalid JSON input: {exc}"}))
         sys.exit(1)
 
-    loop = asyncio.get_event_loop()
+    # Pyrogram is imported inside the coroutine with a running loop.
     try:
-        res = loop.run_until_complete(_do_start(payload) if mode == "start" else _do_verify(payload))
+        res = asyncio.run(_do_start(payload) if mode == "start" else _do_verify(payload))
     except Exception as exc:
         res = {"ok": False, "error": str(exc)}
     print(json.dumps(res, ensure_ascii=False))

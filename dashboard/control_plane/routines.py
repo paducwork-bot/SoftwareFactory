@@ -242,15 +242,32 @@ class RoutineRunner:
                 ]
 
         project_reports: list[dict[str, Any]] = []
+        manifest_projects = self.observer.manifest_projects() if len(targets) > 1 else None
         for proj in targets:
             slug = proj["slug"]
             pid = proj["project_id"]
-            policy = self.gov.get_or_create_project_policy(pid)
-            obs_res = self.observer.observe_project(slug, trigger_source="schedule")
+            try:
+                obs_res = self.observer.observe_project(
+                    slug, trigger_source="schedule", manifest_projects=manifest_projects
+                )
+            except FileNotFoundError:
+                # A missing checkout must not abort maintenance for the other projects.
+                # Keep explicit requests and errors inside an existing checkout visible.
+                if project_slug or Path(proj["canonical_path"]).is_dir():
+                    raise
+                project_reports.append({
+                    "project_slug": slug,
+                    "project_id": pid,
+                    "observe": {"ok": False, "skipped": True, "reason": "project_directory_missing"},
+                    "proactive_repair_gate": "skipped",
+                    "dispatched_repairs": [],
+                })
+                continue
 
             repair_gate_status = "not_requested"
             dispatched_repairs: list[str] = []
             if attempt_proactive_repair:
+                policy = self.gov.get_or_create_project_policy(pid)
                 try:
                     self.sandbox_gate.assert_unattended_repair_allowed(policy)
                     repair_gate_status = "sandbox_gate_open"

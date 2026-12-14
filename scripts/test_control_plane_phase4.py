@@ -149,6 +149,7 @@ class TestPhase4AutonomousOperations(unittest.TestCase):
         self.orch = DAGOrchestrator(self.db, self.governor)
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_dag_cycle_detection_and_topological_readiness(self) -> None:

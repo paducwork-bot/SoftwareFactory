@@ -43,12 +43,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-# Python 3.14 compatibility shim for Pyrogram 2.x (must run before importing pyrogram)
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
-
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
 CONFIG_PATH = Path(
     os.environ.get("SF_TOOL_CONNECTORS_CONFIG")
@@ -248,20 +242,6 @@ def _write_sf_config_unlocked(cfg: dict[str, Any]) -> None:
         os.chmod(CONFIG_PATH, 0o600)
     except OSError:
         pass
-
-
-def _save_sf_config(cfg: dict[str, Any]) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = CONFIG_PATH.with_suffix(".lock")
-    with open(lock_path, "a+") as lock_f:
-        try:
-            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
-            _write_sf_config_unlocked(cfg)
-        finally:
-            try:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
 
 
 def _locked_update_sf_config(mutator: Callable[[dict[str, Any]], Any]) -> Any:

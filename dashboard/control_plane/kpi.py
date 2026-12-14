@@ -35,6 +35,19 @@ class KPIEngine:
     def __init__(self, db: ControlPlaneDB) -> None:
         self.db = db
 
+    def run_totals(self) -> dict[str, int]:
+        """Dashboard counters only, without delivery joins or grouped breakdowns."""
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS all_runs_count,
+                       COALESCE(SUM(COALESCE(total_tokens,
+                           COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0) AS all_runs_tokens
+                  FROM runs
+                """
+            ).fetchone()
+        return dict(row)
+
     def compute_summary(
         self,
         *,
@@ -65,7 +78,7 @@ class KPIEngine:
                 dict(r)
                 for r in conn.execute(
                     f"""
-                    SELECT d.*, p.slug AS project_slug
+                    SELECT d.id, d.created_at, d.post_merge_verified_at
                       FROM feature_deliveries d
                       JOIN projects_ref p ON p.project_id = d.project_id
                      WHERE {deliv_where}

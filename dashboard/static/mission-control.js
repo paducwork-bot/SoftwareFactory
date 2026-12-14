@@ -3,7 +3,7 @@
 // 8-Phase Pipeline, 99% Parity Scorecard, Self-Generated AI Org Chart, >80% Consensus Council,
 // REA Obligation Ledger, and Loop Timeline.
 
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { apiJson as mcApi } from './api-json.js?v=1';
 
 function esc(s) {
   return String(s ?? '')
@@ -12,17 +12,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function mcApi(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function pill(label, colorVar = 'var(--muted)') {
@@ -75,11 +64,15 @@ const state = {
   obligationFilter: 'all',
   launcherCollapsed: false,
   pollTimer: null,
+  refresh: null,
   rootEl: null,
   onMutated: null,
 };
 
 export function stopMissionControlPolling() {
+  state.refresh?.abort();
+  state.refresh = null;
+  state.rootEl = null;
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
@@ -91,7 +84,7 @@ function isCpVisible() {
 }
 
 function scheduleMissionPoll() {
-  stopMissionControlPolling();
+  clearTimeout(state.pollTimer);
   if (!isCpVisible() || !state.rootEl || !state.rootEl.isConnected) return;
   const hasRunning = state.missions.some((m) =>
     ['preflight', 'org_provisioning', 'running', 'consensus_review'].includes(m.status) || m.worker_active
@@ -108,7 +101,7 @@ function scheduleMissionPoll() {
       scheduleMissionPoll();
       return;
     }
-    await refreshMissionData({ quiet: true });
+    if (!state.refresh) await refreshMissionData({ quiet: true });
     scheduleMissionPoll();
   }, delay);
 }
@@ -117,12 +110,18 @@ let _mcPlaybooksLoaded = false;
 let _mcLastRenderSig = '';
 
 async function refreshMissionData({ quiet = false, forcePlaybooks = false } = {}) {
+  if (!state.rootEl?.isConnected) return;
+  state.refresh?.abort();
+  const controller = new AbortController();
+  state.refresh = controller;
+  const { signal } = controller;
   try {
     const needPlaybooks = forcePlaybooks || !_mcPlaybooksLoaded || !state.playbooks.length;
     const [pbR, listR] = await Promise.all([
-      needPlaybooks ? mcApi('/api/missions/playbooks') : Promise.resolve({ data: null }),
-      mcApi('/api/missions?limit=30'),
+      needPlaybooks ? mcApi('/api/missions/playbooks', { signal }) : Promise.resolve({ data: null }),
+      mcApi('/api/missions?limit=30', { signal }),
     ]);
+    if (signal.aborted || !state.rootEl?.isConnected) return;
     if (pbR.data?.ok) {
       state.playbooks = pbR.data.playbooks || [];
       state.toolchain = pbR.data.toolchain || null;
@@ -137,7 +136,9 @@ async function refreshMissionData({ quiet = false, forcePlaybooks = false } = {}
       if (!stillExists) {
         state.selectedMissionId = state.missions[0].id;
       }
-      const detR = await mcApi(`/api/missions/${encodeURIComponent(state.selectedMissionId)}`);
+      const id = state.selectedMissionId;
+      const detR = await mcApi(`/api/missions/${encodeURIComponent(id)}`, { signal });
+      if (signal.aborted || !state.rootEl?.isConnected || state.selectedMissionId !== id) return;
       state.selectedDetail = detR.data?.ok ? detR.data : null;
     } else {
       state.selectedMissionId = null;
@@ -157,9 +158,11 @@ async function refreshMissionData({ quiet = false, forcePlaybooks = false } = {}
     _mcLastRenderSig = sig;
     render();
   } catch (err) {
-    if (!quiet && state.rootEl) {
+    if (!signal.aborted && !quiet && state.rootEl?.isConnected) {
       state.rootEl.innerHTML = `<div class="card" style="color:var(--red)">❌ Không tải được Mission Control: ${esc(err.message)}</div>`;
     }
+  } finally {
+    if (state.refresh === controller) state.refresh = null;
   }
 }
 
@@ -172,7 +175,7 @@ function renderToolchainBadges(tc, gateways) {
     return `<span class="mc-tool-pill ${ok ? 'is-ok' : 'is-warn'}" title="${esc(info?.path || '')}">${ok ? '✓' : '!'} ${esc(label)}${esc(ver)}</span>`;
   };
   const bbTitle = bb?.installed
-    ? `Blackbox Login (${bb.default_profile || 'web-qa'}${bb.default_email_base ? ' · ' + bb.default_email_base : ''}${bb.mail_ready ? ' · Gmail OTP/OAuth sẵn sàng' : ''})`
+    ? `Blackbox Login (${bb.default_profile || tc?.default_chrome_profile || 'shared'}${bb.default_email_base ? ' · ' + bb.default_email_base : ''}${bb.mail_ready ? ' · Gmail OTP/OAuth sẵn sàng' : ''})`
     : 'Blackbox Login chưa sẵn sàng';
   const gwCount = (gateways || []).length;
   return `
@@ -190,9 +193,10 @@ function renderLauncherHtml() {
   const profiles = state.toolchain?.chrome_profiles || [];
   const bbInfo = state.toolchain?.blackbox_login || state.toolchain?.tools?.blackbox_login || {};
   const defaultGmailPlaceholder = bbInfo.default_email_base || 'Tự dò Gmail (OAuth/OTP)';
+  const defaultProfileLabel = state.toolchain?.default_chrome_profile || bbInfo.default_profile || 'shared';
   const profileOpts = [
-    `<option value="auto">Chrome Profile: Tự chọn thông minh (web-qa / domain)</option>`,
-    ...profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (CDP :${esc(p.debug_port || 9220)})</option>`),
+    `<option value="auto">Chrome Profile: Mặc định dùng chung (${esc(defaultProfileLabel)})</option>`,
+    ...profiles.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (CDP :${esc(p.debug_port || 9222)})</option>`),
   ].join('');
   const collapsed = state.launcherCollapsed && state.missions.length > 0;
 
@@ -789,12 +793,12 @@ function renderSelectedMissionHtml() {
           </div>
         </div>
         <div class="mc-detail-actions">
-          ${!isTerminal && !isAwaiting ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-step" ${m.worker_active ? 'disabled' : ''}>⚡ Chạy 1 vòng ngay</button>` : ''}
+          ${!isTerminal && !isPaused && !isAwaiting ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-step" ${m.worker_active ? 'disabled' : ''}>⚡ Chạy 1 vòng ngay</button>` : ''}
           ${!isTerminal ? `<button type="button" class="btn btn-xs" id="mc-act-blackbox-login" ${m.worker_active ? 'disabled' : ''}>🔐 Blackbox Login</button>` : ''}
           ${m.status === 'completed' ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-reaudit-rerun">🔄 Kiểm toán thật &amp; Chạy lại 99%</button>` : ''}
           ${isPaused ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-resume">${Number(m.iteration_count || 0) >= Number(m.max_iterations || 120) ? '▶ Tiếp tục (+40 vòng)' : '▶ Tiếp tục'}</button>` : ''}
           ${!isTerminal && !isPaused ? `<button type="button" class="btn btn-xs" id="mc-act-pause">⏸ Tạm dừng</button>` : ''}
-          <button type="button" class="btn btn-xs" id="mc-act-preflight">🔍 Quét lại Preflight</button>
+          ${!isTerminal && !isPaused ? `<button type="button" class="btn btn-xs" id="mc-act-preflight" ${m.worker_active ? 'disabled' : ''}>🔍 Quét lại Preflight</button>` : ''}
           ${!isTerminal ? `<button type="button" class="btn btn-xs" style="color:var(--red);border-color:rgba(248,81,73,.4)" id="mc-act-cancel">⏹ Hủy</button>` : ''}
         </div>
       </div>
@@ -913,7 +917,7 @@ function bindEvents() {
     });
   });
 
-  const mid = state.selectedMissionId;
+  const mid = state.selectedDetail?.mission?.id;
   if (!mid) return;
 
   const runBlackboxLoginTrigger = async (btnEl, profileOverride = '') => {
@@ -994,7 +998,9 @@ function bindEvents() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sync: false }),
     });
-    window.toast?.(data?.ok ? '⚡ Đã kích hoạt 1 vòng lặp tự trị (xem trực tiếp ở mục Đang chạy bên dưới)' : `❌ ${data?.error}`);
+    if (!data?.ok) window.toast?.(`❌ ${data?.error || 'Không thể chạy mission'}`);
+    else if (data.dispatched) window.toast?.('⚡ Đã gửi yêu cầu chạy một vòng');
+    else window.toast?.('Chưa thể chạy thêm vòng mới. Kiểm tra trạng thái mission và lịch triển khai.');
     await refreshMissionData();
     state.onMutated?.();
   });
@@ -1177,6 +1183,7 @@ function bindEvents() {
 }
 
 export async function mountMissionControl(rootEl, { onMutated = null } = {}) {
+  stopMissionControlPolling();
   state.rootEl = rootEl;
   state.onMutated = onMutated;
   await refreshMissionData();

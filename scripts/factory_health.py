@@ -1077,7 +1077,7 @@ def inspect_engineering_signals(project_dir: Path) -> dict[str, Any]:
     has_tests = False
     has_linting = False
     has_deploy_config = False
-    has_local_pnpm_store = (project_dir / ".pnpm-store").is_dir()
+    has_local_pnpm_store = False
 
     if (project_dir / ".github" / "workflows").is_dir():
         has_deploy_config = True
@@ -1085,23 +1085,24 @@ def inspect_engineering_signals(project_dir: Path) -> dict[str, Any]:
     base_depth = len(project_dir.parts)
     for root, dnames, fnames in os.walk(project_dir):
         rel_depth = len(Path(root).parts) - base_depth
-        if rel_depth >= 4:
-            dnames[:] = []
-            continue
-
-        # Check for test dirs before pruning
+        # Check child names even at the boundary, without opening depth-four directories.
         for d in dnames:
             if d.lower() in TEST_DIR_NAMES:
                 has_tests = True
             if d == ".pnpm-store":
                 has_local_pnpm_store = True
 
-        dnames[:] = [
-            d for d in dnames
-            if d not in PRUNE_DIRS and not d.startswith((".git", ".venv", "venv-", ".chrome-", ".wrangler"))
-        ]
+        if rel_depth >= 3:
+            dnames.clear()
+        else:
+            dnames[:] = [
+                d for d in dnames
+                if d not in PRUNE_DIRS and not d.startswith((".git", ".venv", "venv-", ".chrome-", ".wrangler"))
+            ]
 
         for fname in fnames:
+            if has_tests and has_linting and has_deploy_config:
+                break  # Only directory names can reveal a remaining .pnpm-store.
             lower = fname.lower()
             if not has_tests:
                 if (
@@ -1116,7 +1117,7 @@ def inspect_engineering_signals(project_dir: Path) -> dict[str, Any]:
             if not has_linting:
                 if (
                     lower == "tsconfig.json"
-                    or any(lower.startswith(pref) for pref in LINT_CONFIG_PREFIXES)
+                    or lower.startswith(LINT_CONFIG_PREFIXES)
                 ):
                     has_linting = True
                 elif lower == "pyproject.toml":

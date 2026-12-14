@@ -5,12 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>SoftwareFactory</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234d9cff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z'/%3E%3Cpath d='M12 12 20 7.5'/%3E%3Cpath d='M12 12v9'/%3E%3Cpath d='M12 12 4 7.5'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/agent-chat.css?v=23">
+<link rel="stylesheet" href="/static/agent-chat.css?v=25">
 <link rel="stylesheet" href="/static/chat-visuals.css?v=1">
 <link rel="stylesheet" href="/static/vscode-workspace.css?v=10">
-<link rel="stylesheet" href="/static/tools-hub.css?v=6">
-<link rel="stylesheet" href="/static/ai-cli.css?v=2">
-<link rel="stylesheet" href="/static/mission-control.css?v=3">
+<link rel="stylesheet" href="/static/tools-hub.css?v=7">
+<link rel="stylesheet" href="/static/ai-cli.css?v=3">
+<link rel="stylesheet" href="/static/mission-control.css?v=4">
 <script>try{const t=localStorage.getItem('sf_theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;else if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)document.documentElement.dataset.theme='light';else document.documentElement.dataset.theme='dark';}catch(_){document.documentElement.dataset.theme='dark';}</script>
 <style>
 :root{color-scheme:dark;--bg:#0d1117;--bg2:#161b22;--bg3:#1c2129;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922;--red:#f85149;--purple:#bc8cff;--cyan:#39d2c0;--orange:#f0883e;--on-accent:#0d1117;--shadow:0 8px 24px rgba(0,0,0,.45);--shadow-sm:0 4px 14px rgba(0,0,0,.35);--overlay:rgba(0,0,0,.65);--surface-hover:rgba(255,255,255,.04);--surface-subtle:rgba(255,255,255,.045);--surface-subtle-border:rgba(255,255,255,.07);--glass-bg:rgba(22,27,34,.92);--code-bg:#090d13;--code-text:#c9d1d9;--stage-bg:#0b0f14;--stage-dot:rgba(139,148,158,.24);--composer-bar-bg:rgba(13,17,23,.4);--node-fill:#161b22;--node-fill-sel:#17273d;--node-port-fill:#0b0f14;--node-edge:#484f58;--node-sub:#6e7681;--radius:8px;--sidebar-w:240px}
@@ -1153,7 +1153,7 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
 <div class="wb-flow-backdrop" id="wb-flow-backdrop" onclick="toggleWbFlowFullscreen(false)"></div>
 <div class="toast" id="toast"></div>
 
-<script src="/static/sf-api.js?v=1"></script>
+<script src="/static/sf-api.js?v=3"></script>
 <script>
 // ── Global State ──────────────────────────────────────────
 let projects=[],healthData=null,kbData=null,currentKBFilter='all';
@@ -6662,9 +6662,9 @@ document.addEventListener('keydown',e=>{
   await loadDashboard();
 })();
 </script>
-<script type="module" src="/static/control-plane.js?v=5"></script>
-<script type="module" src="/static/control-plane-pages.js?v=44"></script>
-<script type="module" src="/static/vscode-workspace.js?v=22"></script>
+<script type="module" src="/static/control-plane.js?v=6"></script>
+<script type="module" src="/static/control-plane-pages.js?v=52"></script>
+<script type="module" src="/static/vscode-workspace.js?v=25"></script>
 <script type="module" src="/static/tools-hub.js?v=9"></script>
 <script type="module" src="/static/resource-intelligence.js?v=4"></script>
 <script type="module" src="/static/host-cleanup.js?v=2"></script>

@@ -41,6 +41,7 @@ from typing import Any
 
 from .context_compiler import ContextCompiler, estimate_tokens
 from .contracts import utc_now_iso
+from .kaizen_pareto import comparable_duplicate_baseline
 from .path_policy import is_sensitive_path, is_test_or_verification_path
 from .worktree_manager import get_git_bin, resolve_git_root, run_git
 
@@ -56,6 +57,7 @@ _SKIP_DIRS = frozenset({
     "__pycache__", ".venv", "venv", ".mission-artifacts", "project-os",
     "data", "public", ".cache", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".idea", ".vscode", ".worktrees", "out", "Backups", "chrome-profiles", "credentials",
+    "referral", "referrals", "referral-source-code",
 })
 
 _FACTORY_TOP_SKIP_DIRS = frozenset({
@@ -90,7 +92,7 @@ _SYNC_IO_RE = re.compile(
 )
 _SELECT_STAR_RE = re.compile(r"\bSELECT\s+\*\s+FROM\b", re.IGNORECASE)
 _HEAVY_LIB_IMPORT_RE = re.compile(
-    r"""^\s*import\b[^;\n]*\bfrom\s+['"](lightweight-charts|monaco-editor|recharts|chart\.js|echarts|three|xlsx|pdfjs-dist|lodash)['"]""",
+    r"""^\s*import\s+(?!type\b)[^;\n]*\bfrom\s+['"](lightweight-charts|monaco-editor|recharts|chart\.js|echarts|three|xlsx|pdfjs-dist|lodash)['"]""",
     re.MULTILINE,
 )
 _AWAIT_IN_LOOP_RE = re.compile(
@@ -354,7 +356,9 @@ def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
     m_pass = _TAP_PASS_RE.search(output)
     m_fail = _TAP_FAIL_RE.search(output)
     if m_pass or m_fail:
-        return int(m_pass.group(1)) if m_pass else 0, int(m_fail.group(1)) if m_fail else 0
+        passed = int(m_pass.group(1)) if m_pass else 0
+        failed = int(m_fail.group(1)) if m_fail else 0
+        return passed, max(failed, int(returncode != 0))
 
     m_py = _PY_RAN_RE.search(output)
     if m_py:
@@ -369,7 +373,7 @@ def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
     if m_pt_pass or m_pt_fail:
         return (
             int(m_pt_pass.group(1)) if m_pt_pass else 0,
-            int(m_pt_fail.group(1)) if m_pt_fail else 0,
+            max(int(m_pt_fail.group(1)) if m_pt_fail else 0, int(returncode != 0)),
         )
 
     return (1, 0) if returncode == 0 else (0, 1)
@@ -471,7 +475,7 @@ def compute_3d_scores(
         space_components = [
             (0.45, _ratio_gain(baseline.get("effective_loc"), metrics.get("effective_loc"))),
             (0.25, _ratio_gain(baseline.get("bundle_size_kb"), metrics.get("bundle_size_kb"))),
-            (0.15, _ratio_gain(baseline.get("duplicate_lines_est"), metrics.get("duplicate_lines_est"))),
+            (0.15, _ratio_gain(comparable_duplicate_baseline(baseline, metrics), metrics.get("duplicate_lines_est"))),
             (0.10, _ratio_gain(baseline.get("dead_export_candidates"), metrics.get("dead_export_candidates"))),
             (0.05, _ratio_gain(baseline.get("dependency_count"), metrics.get("dependency_count"))),
         ]
@@ -573,7 +577,8 @@ def run_3d_benchmark(
     symbol_index: dict[str, dict[str, Any]] = {}
     exported_symbols: list[tuple[str, str]] = []  # (rel_path, symbol_name)
     all_texts: dict[str, str] = {}
-    dup_windows: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
+    dup_windows: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    dup_lines_est = 0
     perf_hotspots: list[dict[str, Any]] = []
 
     for fp in source_files:
@@ -618,11 +623,18 @@ def run_3d_benchmark(
                 nl = _normalize_dup_line(raw_ln)
                 if nl:
                     norm_lines.append((idx, nl))
+            repeated_lines: set[int] = set()
             win = 6
             for i in range(0, max(0, len(norm_lines) - win + 1), 1):
                 chunk = norm_lines[i : i + win]
                 sig = hashlib.sha1("\n".join(x[1] for x in chunk).encode("utf-8")).hexdigest()[:16]
-                dup_windows[sig].append((rel, chunk[0][0], chunk[0][1][:100]))
+                # Keep the first occurrence as reference. Overlapping matches in
+                # this file only count each normalized source line once.
+                matches = dup_windows[sig]
+                if matches:
+                    repeated_lines.update(line_no for line_no, _ in chunk)
+                matches.append((rel, chunk[0][1][:100]))
+            dup_lines_est += len(repeated_lines)
 
         # Static Performance Hotspot detection (0-token)
         if fp.suffix.lower() in _CODE_EXTS:
@@ -703,18 +715,14 @@ def run_3d_benchmark(
 
     # Duplicate clusters
     dup_clusters: list[dict[str, Any]] = []
-    dup_lines_est = 0
     for sig, locs in dup_windows.items():
         if len(locs) >= 2:
-            distinct_locs = list({(r, ln): sample for r, ln, sample in locs}.items())
-            if len(distinct_locs) >= 2:
-                dup_lines_est += (len(distinct_locs) - 1) * 6
-                dup_clusters.append({
-                    "signature": sig,
-                    "occurrences": len(distinct_locs),
-                    "files": sorted({r for (r, _), _ in distinct_locs})[:5],
-                    "sample": distinct_locs[0][1],
-                })
+            dup_clusters.append({
+                "signature": sig,
+                "occurrences": len(locs),
+                "files": sorted({path for path, _ in locs})[:5],
+                "sample": locs[0][1],
+            })
     dup_clusters.sort(key=lambda c: c["occurrences"], reverse=True)
 
     symbol_index_ms = round((time.monotonic() - t_sym0) * 1000.0, 2)
@@ -749,7 +757,7 @@ def run_3d_benchmark(
             execution_profile="review",
             token_budget=12000,
         )
-        base_ctx_tokens = int(compiled.get("total_tokens") or 0)
+        base_ctx_tokens = int(compiled.get("context_tokens_est") or compiled.get("total_tokens") or 0)
     except Exception:
         base_ctx_tokens = 0
     # Add full source token drag so shrinking bloated files directly lowers context_tokens_est!
@@ -916,6 +924,7 @@ def run_3d_benchmark(
         "total_lines": total_lines,
         "effective_loc": effective_loc,
         "duplicate_lines_est": dup_lines_est,
+        "duplicate_lines_version": 2,
         "dead_export_candidates": len(dead_exports),
         "dependency_count": dep_info["dependency_count"],
         "dev_dependency_count": dep_info["dev_dependency_count"],
@@ -951,6 +960,7 @@ def run_3d_benchmark(
         "ok": True,
         "metrics": flat_metrics,
         "details": {
+            "duplicate_lines_version": flat_metrics["duplicate_lines_version"],
             "largest_files": file_stats[:10],
             "oversized_files": oversized_files[:10],
             "dead_exports": dead_exports[:25],

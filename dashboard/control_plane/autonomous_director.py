@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import argparse
 import glob
+import inspect
 import json
+import math
 import os
 import re
 import shutil
+import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -31,28 +35,38 @@ from typing import Any, Callable
 from .approval_service import _get_repo_merge_lock
 from .context_compiler import ContextCompiler
 from .contracts import ConcurrencyLimitError, DiskHeadroomMode, new_id, utc_now_iso
-from .db import ControlPlaneDB, ExecutionLeaseHeartbeat
+from .db import (
+    DIRECTOR_SINGLETON_LEASE_KEY,
+    DIRECTOR_SLOT_LEASE_PREFIX,
+    ControlPlaneDB,
+    ExecutionLeaseHeartbeat,
+)
 from .deploy_coordinator import DeployCoordinator
 from .factory_self_optimizer import (
     DEFAULT_FACTORY_MISSION_GOAL,
     VALID_FOCUS_MODES,
+    _pack_self_audit_digest_json,
     collect_factory_self_signals,
     is_factory_self_opt_opportunity,
     run_factory_multi_agent_self_audit,
     synthesize_factory_opportunities,
 )
+from .gateway_cooldowns import GatewayCooldown, clear_gateway, observe_gateway, read_gateway_cooldown, save_gateway
 from .kaizen_benchmark import (
     _fingerprint,
+    _parse_test_counts,
     _run_timed_cmd,
     _wd_black_env,
     discover_opportunities,
     run_3d_benchmark,
 )
 from .kaizen_pareto import DEFAULT_TOLERANCES, evaluate_pareto_ratchet
+from . import kaizen_proposals as proposals
 from .mission_engine import (
     ACTIVE_MISSION_STATUSES,
     _agy_model_family,
     _classify_gateway_failure,
+    _is_http_api_gateway,
     evaluate_consensus_votes,
 )
 from .mission_playbooks import (
@@ -64,7 +78,7 @@ from .mission_playbooks import (
     design_kaizen_org_chart,
     resolve_asymmetric_gateway_roles,
 )
-from .path_policy import is_sensitive_path, validate_kaizen_immutable_harness
+from .path_policy import is_sensitive_path, match_glob_or_prefix, validate_kaizen_immutable_harness
 from .resource_governor import ResourceGovernor
 from .routines import TelegramExceptionNotifier
 from .storage_guard import StorageGuard
@@ -73,6 +87,7 @@ from .worktree_manager import (
     _is_benign_build_path,
     compute_worktree_diff_manifest,
     get_git_bin,
+    get_worktree_tree_sha,
     parse_porcelain_z,
     resolve_git_root,
     run_git,
@@ -127,11 +142,64 @@ _FACTORY_OVERLAY_SKIP_PREFIXES = (
 )
 
 _MAX_OPPORTUNITY_ATTEMPTS = 4
+BASELINE_FIX_CATEGORY = "baseline_health_fix"
+MAX_CRITIC_SUGGESTIONS_PER_CYCLE = max(1, min(6, int(os.environ.get("SF_KAIZEN_MAX_SUGGESTIONS_PER_CYCLE", "2"))))
+MAX_OPEN_CRITIC_SUGGESTIONS = max(4, min(60, int(os.environ.get("SF_KAIZEN_MAX_OPEN_CRITIC_SUGGESTIONS", "12"))))
+MAX_OPEN_SUGGESTIONS_PER_FILE = max(1, min(12, int(os.environ.get("SF_KAIZEN_MAX_OPEN_PER_FILE", "3"))))
+
+OUTCOME_RUNNING = "RUNNING"
+OUTCOME_MERGED = "MERGED"
+OUTCOME_VERIFIED = "VERIFIED"
+OUTCOME_REJECTED = "REJECTED"
+OUTCOME_NEEDS_REVISION = "NEEDS_REVISION"
+OUTCOME_BASELINE_FAILED = "BASELINE_FAILED"
+OUTCOME_INFRA_ERROR = "INFRA_ERROR"
+OUTCOME_GATEWAY_UNAVAILABLE = "GATEWAY_UNAVAILABLE"
+OUTCOME_CANCELLED = "CANCELLED"
+OUTCOME_ROLLED_BACK = "ROLLED_BACK"
+OUTCOME_DEFERRED = "DEFERRED"
+OUTCOME_DRY_RUN_PASSED = "DRY_RUN_PASSED"
+
+ALL_OUTCOME_CLASSES: tuple[str, ...] = (
+    OUTCOME_MERGED,
+    OUTCOME_VERIFIED,
+    OUTCOME_REJECTED,
+    OUTCOME_NEEDS_REVISION,
+    OUTCOME_BASELINE_FAILED,
+    OUTCOME_INFRA_ERROR,
+    OUTCOME_GATEWAY_UNAVAILABLE,
+    OUTCOME_CANCELLED,
+    OUTCOME_ROLLED_BACK,
+    OUTCOME_DEFERRED,
+    OUTCOME_DRY_RUN_PASSED,
+    OUTCOME_RUNNING,
+)
+
+# Older critics stored the Meta-Kaizen tag in the title rather than the category.
+_FACTORY_META_SQL = """(o.category = 'factory_kaizen_meta_upgrade'
+    OR (o.category = 'critic_suggestion' AND o.title LIKE '%[Meta-Kaizen]%'))"""
+
+# Keep the dashboard preview and worker claim order aligned within each retry tier.
+_EVIDENCE_PRIORITY_SQL = """CASE
+    WHEN o.project_slug != 'factory' OR o.category != 'critic_suggestion' THEN 0
+    WHEN NOT json_valid(o.evidence_json) THEN 1
+    WHEN json_type(o.evidence_json, '$.raw_suggestion.acceptance_check') = 'text'
+     AND json_type(o.evidence_json, '$.raw_suggestion.symbol') = 'text'
+     AND json_type(o.evidence_json, '$.raw_suggestion.rationale') = 'text'
+     AND json_type(o.evidence_json, '$.raw_suggestion.source_path') = 'text' THEN 0
+    ELSE 1 END"""
+
+MAX_ARCHITECTURE_DIFF_LINES = 2500
 DEFAULT_MAX_REVISION_ROUNDS = max(0, min(3, int(os.environ.get("SF_KAIZEN_MAX_REVISION_ROUNDS", "2"))))
 DEFAULT_MIN_FREE_RAM_MB = max(1024, int(os.environ.get("SF_KAIZEN_MIN_FREE_RAM_MB", "4096")))
 DEFAULT_MAX_PARALLEL_CYCLES = max(1, min(6, int(os.environ.get("SF_KAIZEN_MAX_PARALLEL_CYCLES", "4"))))
 MAX_PARALLEL_CYCLES_LIMIT = 6
 CRITIC_QUOTA_COOLDOWN_SECONDS = max(60, int(os.environ.get("SF_KAIZEN_CRITIC_QUOTA_COOLDOWN_SECONDS", "1800")))
+DEFAULT_CRITIC_CLI_DIFF_CHARS = max(4000, min(60000, int(os.environ.get("SF_KAIZEN_CRITIC_CLI_DIFF_CHARS", "16000"))))
+DEFAULT_CRITIC_HTTP_DIFF_CHARS = max(8000, min(120000, int(os.environ.get("SF_KAIZEN_CRITIC_HTTP_DIFF_CHARS", "36000"))))
+DEFAULT_BUILDER_MAX_WALL_SECONDS = max(180, min(3600, int(os.environ.get("SF_KAIZEN_BUILDER_MAX_WALL_SECONDS", "720"))))
+DEFAULT_BASELINE_PREFLIGHT_TTL_SECONDS = max(30, min(3600, int(os.environ.get("SF_KAIZEN_BASELINE_PREFLIGHT_TTL_SECONDS", "300"))))
+_UNIFIED_HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _AGY_CRITIC_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-4-carbon-high",
     "gemini-4-hydrogen-high",
@@ -139,8 +207,7 @@ _AGY_CRITIC_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-4-neon-xhigh",
     "gemini-4-neon-high",
 )
-DIRECTOR_SINGLETON_LEASE_KEY = "singleton:kaizen_director"
-DIRECTOR_SLOT_LEASE_PREFIX = "kaizen_director:slot:"
+FACTORY_AUDIT_LEASE_KEY = "singleton:factory_self_audit"
 KAIZEN_SYNC_BRANCH = (os.environ.get("SF_KAIZEN_SYNC_BRANCH") or "kaizen/live").strip() or "kaizen/live"
 _NOISY_STATIC_CATEGORIES_FOR_FACTORY: frozenset[str] = frozenset({
     "modularize_oversized_files",
@@ -150,6 +217,311 @@ _NOISY_STATIC_CATEGORIES_FOR_FACTORY: frozenset[str] = frozenset({
     "eliminate_blocking_io_waterfalls",
     "sql_projection_and_indexing",
 })
+
+_EXCLUDED_SUGGESTION_PATH_SEGMENTS: frozenset[str] = frozenset({
+    "referral",
+    "referrals",
+    "referral-source-code",
+    ".tmp",
+    ".plasmo",
+    "node_modules",
+    "__pycache__",
+    ".git",
+    ".venv",
+    "venv",
+})
+
+_SEMANTIC_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "only",
+    "using", "used", "instead", "without", "before", "after", "under", "over",
+    "each", "every", "all", "not", "are", "was", "were", "has", "have", "had",
+    "meta", "kaizen", "critique", "factory", "dashboard", "control", "plane",
+    "của", "cho", "khi", "với", "các", "trong", "không", "trước", "sau", "thay",
+    "bằng", "theo", "từng", "toàn", "được", "để", "nên", "tại", "trên", "một",
+})
+
+
+_MODEL_PROXY_PREFIXES: tuple[str, ...] = (
+    "9router/", "cx/", "openai/", "anthropic/", "google/", "openrouter/",
+    "deepseek/", "xai/", "groq/", "litellm/", "vertex/", "bedrock/",
+    "azure/", "together/", "fireworks/",
+)
+_MODEL_DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
+_MODEL_TIER_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|mini|flash|turbo|preview|latest)$")
+
+
+def _canonical_critic_model_id(model_name: str) -> str:
+    """Normalize nested proxy/provider prefixes & tags (e.g. `9router/cx/gpt-6.3-astra:free` == `gpt-6.3-astra`)."""
+    raw = str(model_name or "").strip().lower()
+    if not raw or raw in ("0-token deterministic", "deterministic_local", "local"):
+        return ""
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _MODEL_PROXY_PREFIXES:
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):].strip()
+                changed = True
+                break
+    if ":" in raw:
+        raw = raw.split(":", 1)[0].strip()
+    return raw
+
+
+def _critic_model_family(model_name: str) -> str:
+    """Map concrete model variants to their underlying model family for independent cross-family critique."""
+    canon = _canonical_critic_model_id(model_name)
+    if not canon:
+        return ""
+    if "astra" in canon:
+        return "gpt-astra"
+    if "claude" in canon:
+        return "claude"
+    if "deepseek" in canon:
+        return "deepseek"
+    if "gemini" in canon:
+        return f"gemini-{_agy_model_family(canon)}"
+    if "grok" in canon:
+        return "grok"
+    if "llama" in canon:
+        return "llama"
+    if "qwen" in canon:
+        return "qwen"
+    if canon.startswith("gpt-"):
+        return "openai-gpt"
+    if re.match(r"^o\d+(?:-|$)", canon):
+        return "openai-o"
+    stripped = _MODEL_DATE_SUFFIX_RE.sub("", canon)
+    stripped = _MODEL_TIER_SUFFIX_RE.sub("", stripped)
+    return stripped or canon
+
+
+_ROOT_CAUSE_CLUSTERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "required_fixes_handoff",
+        ("required_fixes", "vòng phản biện", "moving_goalpost", "moving-goalpost", "pinned_fixes", "scope_lock"),
+        ("revision_round", "goalpost", "checklist", "phản biện", "vòng sửa"),
+    ),
+    (
+        "infra_vs_code_classification",
+        ("outcome_class", "gateway_unavailable", "lỗi hạ tầng", "phân biệt lỗi hạ tầng", "misclassified rejected"),
+        ("infra_error", "hạ tầng", "rejected", "quota", "credit", "timeout"),
+    ),
+    (
+        "baseline_test_preflight",
+        ("baseline preflight", "baseline verify", "test_33", "lỗi nền", "module kiểm thử mới", "immutable_harness"),
+        ("preflight", "baseline", "verify_command", "unittest", "kiểm thử"),
+    ),
+    (
+        "review_diff_context_budget",
+        ("diff_pack", "prefix-truncated", "truncated review diff", "đóng gói git diff", "phân bổ context", "context_budget"),
+        ("truncat", "unified_diff", "review diff", "context", "budget", "prompt"),
+    ),
+    (
+        "critic_model_dedup",
+        ("trùng model", "same_model", "same-model", "same-brain", "canonical_critic", "duplicate critic"),
+        ("9router", "failover", "duplicate", "quorum", "consensus", "astra"),
+    ),
+    (
+        "worktree_checkpoint_resume",
+        ("worktree checkpoint", "dọn workspace", "lưu bản sửa", "git patch", "orphan worktree"),
+        ("worktree", "checkpoint", "patch", "resume", "cleanup", "overlay"),
+    ),
+    (
+        "proposal_queue_dedup",
+        ("hàng đợi chồng chéo", "meta-kaizen spam", "critic_suggestion", "queue spam", "estimated_tokens"),
+        ("dedup", "chồng chéo", "spam", "backlog", "roi_score", "meta-kaizen"),
+    ),
+)
+
+
+def _is_meta_kaizen_item(title: str = "", category: str = "") -> bool:
+    cat = str(category or "").strip().lower()
+    if cat == "factory_kaizen_meta_upgrade":
+        return True
+    return "[meta-kaizen]" in str(title or "").lower()
+
+
+def _extract_root_cause_key(
+    title: str,
+    description: str = "",
+    target_paths: list[str] | None = None,
+    category: str = "",
+) -> str:
+    """Compute a stable root-cause cluster key combining primary target file + normalized technical theme."""
+    norm_paths = _norm_rel_paths(target_paths or [])
+    primary_file = Path(norm_paths[0]).name.lower() if norm_paths else (str(category or "global").strip().lower() or "global")
+    blob = f"{title or ''} {description or ''}".lower()
+    matched_clusters: list[str] = []
+    for cluster_name, strong_phrases, weak_tokens in _ROOT_CAUSE_CLUSTERS:
+        if any(p in blob for p in strong_phrases):
+            matched_clusters.append(cluster_name)
+        elif sum(1 for t in weak_tokens if t in blob) >= 2:
+            matched_clusters.append(cluster_name)
+    if matched_clusters:
+        return f"{primary_file}::{matched_clusters[0]}"
+    toks = sorted(_extract_semantic_tokens(title))[:4]
+    if not toks:
+        toks = sorted(_extract_semantic_tokens(description))[:4]
+    return f"{primary_file}::{'_'.join(toks)}" if toks else ""
+
+
+def _extract_semantic_tokens(text: str) -> set[str]:
+    """Extract normalized technical keywords from a suggestion title/description for semantic deduplication."""
+    cleaned = re.sub(r"^\[[^\]]+\]\s*", "", str(text or "").strip())
+    cleaned = re.sub(r"\[(?:meta-kaizen|self-audit[^\]]*)\]", " ", cleaned, flags=re.I)
+    tokens: set[str] = set()
+    for raw in re.findall(r"[A-Za-z0-9_À-ỹ]{3,}", cleaned.lower()):
+        if raw in _SEMANTIC_STOPWORDS or raw.isdigit():
+            continue
+        tokens.add(raw)
+    return tokens
+
+
+def _is_semantic_duplicate_suggestion(
+    cand_title: str,
+    cand_paths: list[str],
+    existing_title: str,
+    existing_paths: list[str],
+    *,
+    cand_desc: str = "",
+    existing_desc: str = "",
+    cand_root_cause: str = "",
+    existing_root_cause: str = "",
+) -> bool:
+    """Return True when two suggestions target overlapping files with matching root cause or close technical intent."""
+    c_norm = _norm_rel_paths(cand_paths)
+    e_norm = _norm_rel_paths(existing_paths)
+    paths_overlap = (not c_norm and not e_norm) or bool(_paths_conflict(c_norm, e_norm))
+    if not paths_overlap:
+        return False
+    c_rc = cand_root_cause or _extract_root_cause_key(cand_title, cand_desc, c_norm)
+    e_rc = existing_root_cause or _extract_root_cause_key(existing_title, existing_desc, e_norm)
+    # Match on canonical root-cause cluster (named cluster from _ROOT_CAUSE_CLUSTERS) on overlapping files
+    if c_rc and e_rc and c_rc == e_rc and any(c_rc.endswith(f"::{cn}") for cn, _, _ in _ROOT_CAUSE_CLUSTERS):
+        return True
+    c_toks = _extract_semantic_tokens(cand_title)
+    e_toks = _extract_semantic_tokens(existing_title)
+    if c_toks and e_toks:
+        inter = c_toks & e_toks
+        union = c_toks | e_toks
+        jaccard = len(inter) / max(1, len(union))
+        overlap = len(inter) / max(1, min(len(c_toks), len(e_toks)))
+        if jaccard >= 0.45 or (len(inter) >= 4 and overlap >= 0.60):
+            return True
+    if cand_desc or existing_desc:
+        cb_toks = _extract_semantic_tokens(f"{cand_title} {cand_desc}")
+        eb_toks = _extract_semantic_tokens(f"{existing_title} {existing_desc}")
+        if cb_toks and eb_toks:
+            inter_b = cb_toks & eb_toks
+            union_b = cb_toks | eb_toks
+            jac_b = len(inter_b) / max(1, len(union_b))
+            ov_b = len(inter_b) / max(1, min(len(cb_toks), len(eb_toks)))
+            if jac_b >= 0.42 or (len(inter_b) >= 5 and ov_b >= 0.62):
+                return True
+    return False
+
+
+def _extract_baseline_failure_signature(output_tail: str, rc: int = 1) -> str:
+    """Derive a stable failure signature from test output so parallel workers recognize the exact same baseline bug."""
+    txt = str(output_tail or "").strip()
+    matches = re.findall(r"(?:FAIL|ERROR):\s+([A-Za-z0-9_.\-/]+)", txt)
+    if not matches:
+        matches = re.findall(r"(test_[A-Za-z0-9_]+)", txt)
+    if matches:
+        uniq = sorted(set(matches))[:3]
+        return "|".join(uniq)[:140]
+    err_lines = [
+        ln.strip()
+        for ln in txt.splitlines()
+        if any(tok in ln for tok in ("AssertionError", "SyntaxError", "ImportError", "ModuleNotFoundError", "TypeError", "Error:"))
+    ]
+    if err_lines:
+        return re.sub(r"\s+", " ", err_lines[-1])[:120]
+    return f"rc={rc}:{_fingerprint('baseline', str(rc), txt[-240:])[:12]}"
+
+
+def _infer_outcome_class(
+    status: str,
+    *,
+    reason: str = "",
+    council_verdict: dict[str, Any] | None = None,
+    immutable_guard: dict[str, Any] | None = None,
+) -> str:
+    """Map raw cycle status + evidence into one canonical outcome_class without lumping infra errors into REJECTED."""
+    st = str(status or "").strip().lower()
+    low = str(reason or "").strip().lower()
+    cv = council_verdict if isinstance(council_verdict, dict) else {}
+    ig = immutable_guard if isinstance(immutable_guard, dict) else {}
+    if st == "running":
+        return OUTCOME_RUNNING
+    if st == "merged":
+        return OUTCOME_MERGED
+    if st == "exported":
+        return OUTCOME_VERIFIED
+    if st == "rolled_back":
+        return OUTCOME_ROLLED_BACK
+    if st == "deferred":
+        if "baseline verify preflight failed" in low or "baseline_failed" in low:
+            return OUTCOME_BASELINE_FAILED
+        return OUTCOME_DEFERRED
+    if st == "discarded":
+        if "cancelled by operator" in low or "operator_cancelled" in low:
+            return OUTCOME_CANCELLED
+        if "shadow/dry-run" in low or "dry-run" in low:
+            return OUTCOME_DRY_RUN_PASSED
+        return OUTCOME_REJECTED
+    if st == "failed":
+        if cv.get("needs_revision") or "needs_revision" in low or "revision rounds exhausted" in low:
+            return OUTCOME_NEEDS_REVISION
+        if (
+            cv.get("astra_pre_failed")
+            or any(isinstance(v, dict) and v.get("mandatory_critic_failed") for v in (cv.get("votes") or []))
+            or _classify_gateway_failure(reason, "") in ("quota_exhausted", "auth_error", "permission_denied", "model_unsupported")
+            or any(
+                tok in low
+                for tok in (
+                    "out of credits",
+                    "quota",
+                    "rate limit",
+                    "rate_limit",
+                    "mandatory critic",
+                    "pre-execution analysis failed",
+                    "no valid json",
+                    "unauthorized",
+                    "permission denied",
+                    "unavailable",
+                )
+            )
+        ):
+            return OUTCOME_GATEWAY_UNAVAILABLE
+        if any(
+            isinstance(v, dict) and str(v.get("code") or "") in ("missing_worktree", "git_status_error")
+            for v in (ig.get("violations") or [])
+        ):
+            return OUTCOME_INFRA_ERROR
+        return OUTCOME_INFRA_ERROR
+    return OUTCOME_REJECTED
+
+
+def _filter_valid_suggestion_paths(paths: list[str], project_dir: Path | None) -> tuple[list[str], bool]:
+    """Filter out excluded/referral/gitignored paths; return `(cleaned_paths, all_supplied_dropped)`."""
+    raw_norm = _norm_rel_paths(paths)
+    if not raw_norm:
+        return [], False
+    kept: list[str] = []
+    for p in raw_norm:
+        parts = set(Path(p).parts)
+        if parts & _EXCLUDED_SUGGESTION_PATH_SEGMENTS:
+            continue
+        if is_sensitive_path(p):
+            continue
+        if project_dir is not None and project_dir.is_dir():
+            fp = project_dir / p
+            if not fp.exists() and not fp.parent.exists():
+                continue
+        kept.append(p)
+    return kept, (len(kept) == 0)
 
 
 def _utc_today_str() -> str:
@@ -173,19 +545,854 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
         return default
 
 
+def _split_unified_diff_sections(raw_diff: str) -> list[tuple[str, str]]:
+    """Split a unified diff into `(path_label, section_text)` entries without breaking inside hunk bodies."""
+    if not raw_diff or not raw_diff.strip():
+        return []
+    lines = raw_diff.splitlines(keepends=True)
+    sections: list[tuple[str, str]] = []
+    cur_label = ""
+    cur_lines: list[str] = []
+    in_file_header = False
+    is_synthetic_untracked = False
+    old_rem = 0
+    new_rem = 0
+
+    def _extract_plus_label(hdr_line: str) -> str:
+        raw = hdr_line[4:].strip()
+        if raw.startswith("b/"):
+            return raw[2:]
+        return raw
+
+    def _extract_git_hdr_label(hdr_line: str) -> str:
+        idx = hdr_line.rfind(" b/")
+        if idx != -1:
+            return hdr_line[idx + 3 :].strip()
+        return hdr_line[11:].strip()
+
+    for i, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        in_hunk = old_rem > 0 or new_rem > 0
+        # Unified diff hunk lines always start with ' ', '+', '-', or '\\', never 'diff --git '.
+        is_git_hdr = stripped.startswith("diff --git ")
+        next_stripped = lines[i + 1].rstrip("\r\n") if (i + 1) < len(lines) else ""
+        is_untracked_hdr = (
+            not in_hunk
+            and not in_file_header
+            and stripped == "--- /dev/null"
+            and next_stripped.startswith("+++ ")
+        )
+        if is_git_hdr or is_untracked_hdr:
+            if cur_lines:
+                sections.append((cur_label or "diff", "".join(cur_lines)))
+            cur_lines = [line]
+            cur_label = _extract_git_hdr_label(stripped) if is_git_hdr else ""
+            in_file_header = True
+            is_synthetic_untracked = is_untracked_hdr
+            old_rem = 0
+            new_rem = 0
+            continue
+
+        cur_lines.append(line)
+        if not in_hunk:
+            if in_file_header and stripped.startswith("+++ "):
+                lbl = _extract_plus_label(stripped)
+                if lbl and lbl != "/dev/null":
+                    cur_label = lbl
+                if is_synthetic_untracked:
+                    in_file_header = False
+            else:
+                hm = _UNIFIED_HUNK_HDR_RE.match(stripped)
+                if hm:
+                    in_file_header = False
+                    old_rem = int(hm.group(2)) if hm.group(2) is not None else 1
+                    new_rem = int(hm.group(4)) if hm.group(4) is not None else 1
+        else:
+            if line.startswith(" ") or stripped == "":
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("-"):
+                old_rem = max(0, old_rem - 1)
+            elif line.startswith("+"):
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("\\"):
+                pass
+            else:
+                old_rem = 0
+                new_rem = 0
+
+    if cur_lines:
+        sections.append((cur_label or "diff", "".join(cur_lines)))
+    return sections
+
+
+_DIFF_FILE_LINE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"(?:\./)?((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?::(\d+)(?:\s*[-–]\s*(\d+))?|#L(\d+)(?:-L?(\d+))?|\s*\(?\s*lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?\s*\)?)",
+    re.IGNORECASE,
+)
+_HUNK_NEAR_LINE_TOLERANCE = 8
+
+
+def _norm_diff_path(raw_path: str) -> str:
+    """Normalize a repository-relative path without stripping real `a/` or `b/` directories."""
+    p = str(raw_path or "").strip().strip("`'\"()[]")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _extract_reliable_diff_line_refs(
+    priority_refs: list[dict[str, Any]] | None,
+    sections: list[tuple[str, str]],
+) -> dict[int, list[tuple[int, int]]]:
+    """Extract unambiguous `(section_idx -> [(start_line, end_line), ...])` refs from open pinned fixes.
+
+    Preserves real repository paths already unprefixed by `_split_unified_diff_sections` (never
+    stripping `a/` or `b/` a second time), refuses ambiguous basename/suffix collisions across ALL
+    involved old/new paths BEFORE excluding renamed sections, refuses keyword-only/line-less refs,
+    and refuses old-path-only rename refs.
+    """
+    if not priority_refs or not sections:
+        return {}
+    norm_labels = [_norm_diff_path(lbl) for lbl, _ in sections]
+    old_paths: list[str] = [""] * len(sections)
+    renamed_indices: set[int] = set()
+    for idx, (lbl, sec) in enumerate(sections):
+        nl = norm_labels[idx]
+        old_p = ""
+        sec_lines = sec.splitlines()[:12]
+        has_git_hdr = bool(sec_lines and sec_lines[0].startswith("diff --git "))
+        for hline in sec_lines:
+            if hline.startswith("@@ "):
+                break
+            if hline.startswith("rename from "):
+                old_p = _norm_diff_path(hline[len("rename from "):])
+                renamed_indices.add(idx)
+                break
+            if hline.startswith("--- "):
+                raw_minus = hline[4:].split("\t", 1)[0].strip()
+                if raw_minus == "/dev/null":
+                    continue
+                if has_git_hdr and raw_minus.startswith("a/"):
+                    cand_old = _norm_diff_path(raw_minus[2:])
+                elif raw_minus.startswith("a/") and not nl.startswith("a/"):
+                    cand_old = _norm_diff_path(raw_minus[2:])
+                else:
+                    cand_old = _norm_diff_path(raw_minus)
+                if cand_old and nl and cand_old != nl:
+                    old_p = cand_old
+                    renamed_indices.add(idx)
+                    break
+        if old_p and nl and old_p != nl:
+            renamed_indices.add(idx)
+        old_paths[idx] = old_p
+
+    section_all_paths: list[set[str]] = []
+    exact_new_map: dict[str, list[int]] = {}
+    all_exact_map: dict[str, set[int]] = {}
+    all_basename_map: dict[str, set[int]] = {}
+    has_ab_repo_prefix = False
+    for idx, nl in enumerate(norm_labels):
+        paths_here: set[str] = set()
+        if nl:
+            paths_here.add(nl)
+            exact_new_map.setdefault(nl, []).append(idx)
+        if old_paths[idx]:
+            paths_here.add(old_paths[idx])
+        section_all_paths.append(paths_here)
+        for p in paths_here:
+            if p.startswith(("a/", "b/")):
+                has_ab_repo_prefix = True
+            all_exact_map.setdefault(p, set()).add(idx)
+            base = p.rsplit("/", 1)[-1]
+            if base:
+                all_basename_map.setdefault(base, set()).add(idx)
+
+    refs_by_section: dict[int, list[tuple[int, int]]] = {}
+    seen_pairs: set[tuple[int, int, int]] = set()
+    for item in priority_refs:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("status") or "open").strip().lower() == "fixed":
+            continue
+        for field in ("evidence", "text"):
+            limit = _FINDING_EVIDENCE_MAX_CHARS if field == "evidence" else _REQUIRED_FIX_TEXT_MAX_CHARS + 5
+            raw = str(item.get(field) or "")[:limit]
+            if not raw:
+                continue
+            for m in _DIFF_FILE_LINE_REF_RE.finditer(raw):
+                ref_path = _norm_diff_path(m.group(1))
+                if not ref_path:
+                    continue
+                s_str = m.group(2) or m.group(4) or m.group(6)
+                e_str = m.group(3) or m.group(5) or m.group(7) or s_str
+                try:
+                    start_ln = int(s_str)
+                    end_ln = int(e_str)
+                except (TypeError, ValueError):
+                    continue
+                if start_ln < 1:
+                    continue
+                if end_ln < start_ln:
+                    end_ln = start_ln
+                # Resolve section strictly unambiguously against real repo `new_path`, checking
+                # uniqueness across ALL involved paths (old & new, including renamed sections) FIRST.
+                matched_idx: int | None = None
+                if ref_path in exact_new_map:
+                    exact_cands = exact_new_map[ref_path]
+                    all_exact_cands = all_exact_map.get(ref_path) or set()
+                    if len(exact_cands) == 1 and all_exact_cands == {exact_cands[0]}:
+                        matched_idx = exact_cands[0]
+                elif "/" in ref_path:
+                    if not has_ab_repo_prefix and ref_path.startswith("b/"):
+                        git_stripped = ref_path[2:]
+                        if git_stripped in exact_new_map:
+                            exact_cands = exact_new_map[git_stripped]
+                            all_exact_cands = all_exact_map.get(git_stripped) or set()
+                            if len(exact_cands) == 1 and all_exact_cands == {exact_cands[0]}:
+                                matched_idx = exact_cands[0]
+                    if matched_idx is None:
+                        suffix = "/" + ref_path
+                        all_cands = {
+                            i
+                            for i, paths_here in enumerate(section_all_paths)
+                            if any(p == ref_path or p.endswith(suffix) for p in paths_here)
+                        }
+                        if len(all_cands) == 1:
+                            cand = next(iter(all_cands))
+                            if cand not in renamed_indices and norm_labels[cand].endswith(suffix):
+                                matched_idx = cand
+                else:
+                    all_cands = all_basename_map.get(ref_path) or set()
+                    if len(all_cands) == 1:
+                        cand = next(iter(all_cands))
+                        if cand not in renamed_indices and norm_labels[cand].rsplit("/", 1)[-1] == ref_path:
+                            matched_idx = cand
+                if matched_idx is None:
+                    continue
+                key = (matched_idx, start_ln, end_ln)
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    refs_by_section.setdefault(matched_idx, []).append((start_ln, end_ln))
+    return refs_by_section
+
+
+def _parse_section_hunks(sec: str) -> tuple[int, list[dict[str, int]]]:
+    """Parse a single file diff section into `(header_end_offset, hunks)` using unified-diff hunk accounting."""
+    lines = sec.splitlines(keepends=True)
+    hunks: list[dict[str, int]] = []
+    pos = 0
+    old_rem = 0
+    new_rem = 0
+    cur_hunk: dict[str, int] | None = None
+    header_end: int | None = None
+
+    for line in lines:
+        line_len = len(line)
+        stripped = line.rstrip("\r\n")
+        in_hunk = old_rem > 0 or new_rem > 0
+        if not in_hunk:
+            hm = _UNIFIED_HUNK_HDR_RE.match(stripped)
+            if hm:
+                if cur_hunk is not None:
+                    cur_hunk["end"] = pos
+                    hunks.append(cur_hunk)
+                if header_end is None:
+                    header_end = pos
+                old_start = int(hm.group(1))
+                old_cnt = int(hm.group(2)) if hm.group(2) is not None else 1
+                new_start = int(hm.group(3))
+                new_cnt = int(hm.group(4)) if hm.group(4) is not None else 1
+                old_rem = old_cnt
+                new_rem = new_cnt
+                cur_hunk = {
+                    "start": pos,
+                    "hdr_end": pos + line_len,
+                    "end": pos + line_len,
+                    "old_start": old_start,
+                    "old_cnt": old_cnt,
+                    "old_end": old_start + max(1, old_cnt) - 1,
+                    "new_start": new_start,
+                    "new_cnt": new_cnt,
+                    "new_end": new_start + max(1, new_cnt) - 1,
+                }
+                pos += line_len
+                continue
+        else:
+            if line.startswith(" ") or stripped == "":
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("-"):
+                old_rem = max(0, old_rem - 1)
+            elif line.startswith("+"):
+                new_rem = max(0, new_rem - 1)
+            elif line.startswith("\\"):
+                pass
+            else:
+                old_rem = 0
+                new_rem = 0
+        pos += line_len
+        if cur_hunk is not None:
+            cur_hunk["end"] = pos
+
+    if cur_hunk is not None:
+        cur_hunk["end"] = len(sec)
+        hunks.append(cur_hunk)
+    return (header_end if header_end is not None else len(sec)), hunks
+
+
+def _locate_ref_offset_in_hunk(sec: str, hunk: dict[str, int], refs: list[tuple[int, int]]) -> int:
+    """Find the character offset inside `sec` for the first cited line in `hunk`.
+
+    Strictly prioritizes new-side (`+` / context) coordinates over old-side (`-`) coordinates,
+    and ONLY checks a line against the coordinate(s) that line actually consumes.
+    """
+    old_ln = hunk["old_start"]
+    new_ln = hunk["new_start"]
+    pos = hunk["hdr_end"]
+    old_match_pos: int | None = None
+    body = sec[hunk["hdr_end"] : hunk["end"]]
+    for line in body.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if line.startswith(" ") or stripped == "":
+            consumes_old = True
+            consumes_new = True
+        elif line.startswith("-"):
+            consumes_old = True
+            consumes_new = False
+        elif line.startswith("+"):
+            consumes_old = False
+            consumes_new = True
+        else:
+            consumes_old = False
+            consumes_new = False
+
+        if consumes_new and any(r_s <= new_ln <= r_e for r_s, r_e in refs):
+            return pos
+        if consumes_old and old_match_pos is None and any(r_s <= old_ln <= r_e for r_s, r_e in refs):
+            old_match_pos = pos
+
+        if consumes_old:
+            old_ln += 1
+        if consumes_new:
+            new_ln += 1
+        pos += len(line)
+    return old_match_pos if old_match_pos is not None else hunk["hdr_end"]
+
+
+def _compact_section_with_priority_hunks(
+    label: str,
+    sec: str,
+    alloc: int,
+    line_refs: list[tuple[int, int]],
+) -> tuple[str, int] | None:
+    """Compact one oversized file section within `alloc`, preserving matched priority hunks plus head & tail.
+
+    Returns `(chunk, matched_hunks_count)` or `None` when no reliable hunk matches (so caller runs the
+    existing head+tail algorithm identically).
+    """
+    header_end, hunks = _parse_section_hunks(sec)
+    if not hunks:
+        return None
+    probe_marker = f"\n... [{len(sec)} chars omitted in {label}] ...\n"
+    if header_end > int(alloc * 0.25) or alloc <= header_end + len(probe_marker) + 80:
+        return None
+
+    def _range_distance(r_s: int, r_e: int, h_s: int, h_e: int) -> int:
+        if r_e < h_s:
+            return h_s - r_e
+        if r_s > h_e:
+            return r_s - h_e
+        return 0
+
+    matched_indices: set[int] = set()
+    unmatched_refs: list[tuple[int, int]] = []
+    for r_s, r_e in line_refs:
+        new_hits = [
+            hi
+            for hi, h in enumerate(hunks)
+            if h.get("new_cnt", 1) > 0 and _range_distance(r_s, r_e, h["new_start"], h["new_end"]) == 0
+        ]
+        if new_hits:
+            matched_indices.update(new_hits)
+            continue
+        old_hits = [
+            hi
+            for hi, h in enumerate(hunks)
+            if h.get("old_cnt", 1) > 0 and _range_distance(r_s, r_e, h["old_start"], h["old_end"]) == 0
+        ]
+        if old_hits:
+            matched_indices.update(old_hits)
+            continue
+        unmatched_refs.append((r_s, r_e))
+
+    # Bounded proximity fallback for minor line shifts when exact overlap missed
+    def _hunk_coord_distance(r_s: int, r_e: int, h: dict[str, int]) -> int:
+        dists: list[int] = []
+        if h.get("new_cnt", 1) > 0:
+            dists.append(_range_distance(r_s, r_e, h["new_start"], h["new_end"]))
+        if h.get("old_cnt", 1) > 0:
+            dists.append(_range_distance(r_s, r_e, h["old_start"], h["old_end"]))
+        return min(dists) if dists else 10**9
+
+    for r_s, r_e in unmatched_refs:
+        scored = [(_hunk_coord_distance(r_s, r_e, h), hi) for hi, h in enumerate(hunks)]
+        scored.sort(key=lambda t: t[0])
+        if scored and scored[0][0] <= _HUNK_NEAR_LINE_TOLERANCE:
+            if len(scored) == 1 or scored[0][0] < scored[1][0]:
+                matched_indices.add(scored[0][1])
+
+    if not matched_indices:
+        return None
+
+    sorted_h_idxs = sorted(matched_indices)
+    # Cap matched hunk count if marker overhead alone would crowd out head/tail under very tight budgets
+    max_hunks_fit = max(0, (alloc - header_end - 80) // (len(probe_marker) + 80))
+    if max_hunks_fit <= 0:
+        return None
+    if len(sorted_h_idxs) > max_hunks_fit:
+        sorted_h_idxs = sorted_h_idxs[:max_hunks_fit]
+    # Cap total priority-hunk share at 55% of post-header budget (and reserve gap markers + head/tail room)
+    est_hunk_markers = (len(sorted_h_idxs) + 1) * len(probe_marker)
+    max_prio_budget = min(
+        int((alloc - header_end) * 0.55),
+        max(0, alloc - header_end - est_hunk_markers - 60),
+    )
+    if max_prio_budget < 80:
+        return None
+    h_lens = [hunks[hi]["end"] - hunks[hi]["start"] for hi in sorted_h_idxs]
+    h_caps = [0] * len(sorted_h_idxs)
+    rem_p = max_prio_budget
+    for pos, idx_k in enumerate(sorted(range(len(sorted_h_idxs)), key=lambda k: h_lens[k])):
+        share = rem_p // (len(sorted_h_idxs) - pos)
+        take = h_lens[idx_k] if h_lens[idx_k] <= share else share
+        h_caps[idx_k] = take
+        rem_p = max(0, rem_p - take)
+
+    prio_spans: list[tuple[int, int]] = []
+    for idx_k, hi in enumerate(sorted_h_idxs):
+        h = hunks[hi]
+        cap = h_caps[idx_k]
+        h_len = h["end"] - h["start"]
+        if h_len <= cap:
+            prio_spans.append((h["start"], h["end"]))
+        else:
+            hdr_len = h["hdr_end"] - h["start"]
+            if cap <= hdr_len + 40:
+                prio_spans.append((h["start"], min(h["end"], h["start"] + max(40, cap))))
+            else:
+                focus = _locate_ref_offset_in_hunk(sec, h, line_refs)
+                body_cap = cap - hdr_len
+                half = body_cap // 2
+                win_s = max(h["hdr_end"], focus - half)
+                win_e = min(h["end"], win_s + body_cap)
+                win_s = max(h["hdr_end"], win_e - body_cap)
+                if win_s <= h["hdr_end"] + len(probe_marker):
+                    prio_spans.append((h["start"], min(h["end"], h["start"] + cap)))
+                else:
+                    # Keep hunk header + centered window around cited line within cap
+                    win_cap = max(20, body_cap - len(probe_marker))
+                    win_s2 = max(h["hdr_end"], focus - (win_cap // 2))
+                    win_e2 = min(h["end"], win_s2 + win_cap)
+                    win_s2 = max(h["hdr_end"], win_e2 - win_cap)
+                    prio_spans.append((h["start"], h["hdr_end"]))
+                    prio_spans.append((win_s2, win_e2))
+
+    prio_spans.sort()
+    first_prio_s = prio_spans[0][0]
+    last_prio_e = prio_spans[-1][1]
+    prio_chars = sum(e - s for s, e in prio_spans)
+    # Reserve worst-case markers between head, each priority span, and tail
+    est_markers = (len(prio_spans) + 1) * len(probe_marker)
+    rem_ht = max(0, alloc - header_end - prio_chars - est_markers)
+
+    head_avail = max(0, first_prio_s - header_end)
+    tail_avail = max(0, len(sec) - last_prio_e)
+    head_want = min(head_avail, int(rem_ht * 0.62))
+    tail_want = min(tail_avail, rem_ht - head_want)
+    # Reallocate unused tail budget back to head (or vice versa)
+    leftover = rem_ht - head_want - tail_want
+    if leftover > 0:
+        extra_h = min(head_avail - head_want, leftover)
+        head_want += extra_h
+        leftover -= extra_h
+    if leftover > 0:
+        extra_t = min(tail_avail - tail_want, leftover)
+        tail_want += extra_t
+
+    raw_spans: list[tuple[int, int]] = [(0, header_end + head_want)]
+    raw_spans.extend(prio_spans)
+    if tail_want > 0:
+        raw_spans.append((len(sec) - tail_want, len(sec)))
+    raw_spans.sort()
+
+    # Merge overlapping or tiny gaps (smaller than marker length) so we never emit a marker bigger than the gap
+    merged: list[list[int]] = []
+    for s, e in raw_spans:
+        if e <= s:
+            continue
+        if not merged:
+            merged.append([s, e])
+        elif s <= merged[-1][1] + len(probe_marker):
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+
+    parts: list[str] = []
+    for i, (s, e) in enumerate(merged):
+        if i > 0:
+            gap = s - merged[i - 1][1]
+            parts.append(f"\n... [{gap} chars omitted in {label}] ...\n")
+        parts.append(sec[s:e])
+    chunk = "".join(parts)
+    if len(chunk) > alloc:
+        chunk = chunk[:alloc]
+    return chunk, len(matched_indices)
+
+
+def _format_critic_diff_pack(
+    diff_manifest: dict[str, Any],
+    *,
+    max_chars: int = DEFAULT_CRITIC_CLI_DIFF_CHARS,
+    priority_refs: list[dict[str, Any]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a bounded unified diff pack that preserves every changed file fairly.
+
+    When `priority_refs` contains reliable open `(path, line)` references for a truncated file,
+    preserves matched priority hunk(s) within that file's own fair budget while keeping head & tail
+    context and marking all omitted regions.
+    """
+    raw_diff = str((diff_manifest or {}).get("unified_diff") or "")
+    upstream_truncated = bool((diff_manifest or {}).get("diff_truncated"))
+    limit = max(1000, int(max_chars))
+    sections = _split_unified_diff_sections(raw_diff)
+    total_chars = len(raw_diff)
+    if total_chars <= limit:
+        return raw_diff, {
+            "truncated": upstream_truncated,
+            "upstream_truncated": upstream_truncated,
+            "shown_chars": total_chars,
+            "total_chars": total_chars,
+            "files_in_diff": len(sections),
+            "truncated_files": [],
+            "prioritized_files": [],
+            "prioritized_hunks_count": 0,
+        }
+
+    if not sections:
+        marker = f"\n... [{max(0, total_chars - limit)} chars omitted] ...\n"
+        keep = max(40, limit - len(marker))
+        head = int(keep * 0.65)
+        tail = keep - head
+        out = raw_diff[:head] + marker + (raw_diff[-tail:] if tail > 0 else "")
+        out = out[:limit]
+        return out, {
+            "truncated": True,
+            "upstream_truncated": upstream_truncated,
+            "shown_chars": len(out),
+            "total_chars": total_chars,
+            "files_in_diff": 0,
+            "truncated_files": ["diff"],
+            "prioritized_files": [],
+            "prioritized_hunks_count": 0,
+        }
+
+    n = len(sections)
+    sep = "\n"
+    sep_total = len(sep) * max(0, n - 1)
+    avail = max(n, limit - sep_total)
+    budgets = [0] * n
+    rem = avail
+    for pos, idx in enumerate(sorted(range(n), key=lambda k: len(sections[k][1]))):
+        share = rem // (n - pos)
+        sec_len = len(sections[idx][1])
+        alloc = sec_len if sec_len <= share else share
+        budgets[idx] = alloc
+        rem -= alloc
+
+    reliable_refs = _extract_reliable_diff_line_refs(priority_refs, sections) if priority_refs else {}
+    rendered: list[str] = []
+    truncated_files: list[str] = []
+    prioritized_files: list[str] = []
+    prioritized_hunks_count = 0
+    for idx, (label, sec) in enumerate(sections):
+        alloc = budgets[idx]
+        if len(sec) <= alloc:
+            rendered.append(sec)
+            continue
+        truncated_files.append(label)
+        sec_refs = reliable_refs.get(idx)
+        if sec_refs:
+            prio_res = _compact_section_with_priority_hunks(label, sec, alloc, sec_refs)
+            if prio_res is not None:
+                chunk_p, h_cnt = prio_res
+                rendered.append(chunk_p)
+                prioritized_files.append(label)
+                prioritized_hunks_count += h_cnt
+                continue
+        probe_marker = f"\n... [{len(sec)} chars omitted in {label}] ...\n"
+        if alloc <= len(probe_marker) + 40:
+            rendered.append(sec[:alloc])
+            continue
+        keep = alloc - len(probe_marker)
+        head = max(20, int(keep * 0.62))
+        tail = max(0, keep - head)
+        omitted = max(1, len(sec) - (head + tail))
+        marker = f"\n... [{omitted} chars omitted in {label}] ...\n"
+        chunk = sec[:head] + marker + (sec[-tail:] if tail > 0 else "")
+        if len(chunk) > alloc:
+            excess = len(chunk) - alloc
+            if tail >= excess:
+                tail -= excess
+            else:
+                head = max(0, head - (excess - tail))
+                tail = 0
+            omitted = max(1, len(sec) - (head + tail))
+            marker = f"\n... [{omitted} chars omitted in {label}] ...\n"
+            chunk = (sec[:head] + marker + (sec[-tail:] if tail > 0 else ""))[:alloc]
+        rendered.append(chunk)
+
+    out = sep.join(rendered)
+    if len(out) > limit:
+        out = out[:limit]
+    return out, {
+        "truncated": True,
+        "upstream_truncated": upstream_truncated,
+        "shown_chars": len(out),
+        "total_chars": total_chars,
+        "files_in_diff": n,
+        "truncated_files": truncated_files,
+        "prioritized_files": prioritized_files,
+        "prioritized_hunks_count": prioritized_hunks_count,
+    }
+
+
+def _format_critic_guardrails(
+    pre_critique: dict[str, Any] | None,
+    *,
+    fallback_model: str = "",
+    max_chars: int = 2400,
+) -> str:
+    """Render pre-execution guardrails item-by-item without slicing mid-JSON."""
+    if not isinstance(pre_critique, dict) or not pre_critique:
+        return ""
+    raw_items = pre_critique.get("guardrails") or []
+    items = [str(g).strip() for g in raw_items if str(g).strip()]
+    if not items:
+        return ""
+    header = f"Pre-Execution Guardrails ({pre_critique.get('model') or fallback_model}):\n"
+    lines: list[str] = []
+    used = len(header)
+    omitted = 0
+    for idx, item in enumerate(items):
+        bullet = f"  - {item}\n"
+        if used + len(bullet) <= max_chars:
+            lines.append(bullet)
+            used += len(bullet)
+        elif not lines:
+            avail = max(40, max_chars - used - 10)
+            lines.append(f"  - {item[:avail]}…\n")
+            omitted = len(items) - idx - 1
+            break
+        else:
+            omitted = len(items) - idx
+            break
+    if omitted > 0:
+        lines.append(f"  - (+{omitted} more guardrails)\n")
+    return header + "".join(lines)
+
+
+def _format_verification_receipt(
+    verification_receipt: dict[str, Any] | None,
+    pareto_verdict: dict[str, Any],
+) -> str:
+    """Format machine-verified test & invariant evidence so stateless HTTP critics can verify zero regressions."""
+    if isinstance(verification_receipt, dict) and verification_receipt:
+        lines = ["VERIFICATION & INVARIANT RECEIPT (machine-verified on candidate worktree):"]
+        lines.append(
+            f"- Immutable Harness: ok={bool(verification_receipt.get('immutable_harness_ok'))}, "
+            f"intact={bool(verification_receipt.get('immutable_harness_intact'))}, "
+            f"h3_source_integrity={bool(verification_receipt.get('h3_source_integrity'))}, "
+            f"violations={json.dumps(verification_receipt.get('violations') or [], ensure_ascii=False)}"
+        )
+        vcmd = str(verification_receipt.get("verify_command") or "").strip()
+        if vcmd:
+            lines.append(f"- Verify Command: `{vcmd}`")
+        lines.append(
+            f"- Test Results: passed={int(verification_receipt.get('test_passed') or 0)}, "
+            f"failed={int(verification_receipt.get('test_failed') or 0)}, "
+            f"status={verification_receipt.get('test_status') or 'unknown'}, "
+            f"type_errors={verification_receipt.get('type_errors')}, "
+            f"lint_errors={verification_receipt.get('lint_errors')}"
+        )
+        reasons = verification_receipt.get("pareto_reasons") or pareto_verdict.get("reasons") or []
+        if reasons:
+            lines.append(f"- Pareto Reasons: {'; '.join(str(r) for r in reasons)[:600]}")
+        added_tests = verification_receipt.get("added_regression_tests")
+        if isinstance(added_tests, dict) and added_tests.get("files"):
+            lines.append(
+                f"- Added Standalone Regression Tests: ok={bool(added_tests.get('ok'))}, "
+                f"files={json.dumps(list(added_tests.get('files') or []), ensure_ascii=False)}, "
+                f"passed={int(added_tests.get('passed') or 0)}, "
+                f"failed={int(added_tests.get('failed') or 0)}"
+            )
+        tail = str(verification_receipt.get("verify_output_tail") or "").strip()
+        if tail:
+            lines.append(f"- Verify Output Tail:\n```\n{tail[-1200:]}\n```")
+        return "\n".join(lines) + "\n"
+
+    reasons = pareto_verdict.get("reasons") or []
+    if reasons:
+        return f"Pareto Verification Summary: {'; '.join(str(r) for r in reasons)[:600]}\n"
+    return ""
+
+
+def _discover_new_standalone_python_tests(
+    wt_path: Path,
+    *,
+    base_sha: str,
+    touched_paths: list[str],
+    verify_command: str = "",
+) -> list[str]:
+    """Return newly added standalone Python unittest files in `touched_paths` not already run by `verify_command`."""
+    vcmd = str(verify_command or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (touched_paths or []):
+        rel = str(raw or "").strip().replace("\\", "/").lstrip("./")
+        if not rel or rel in seen or not rel.endswith(".py"):
+            continue
+        name = Path(rel).name
+        if not (name.startswith("test_") or name.endswith("_test.py")):
+            continue
+        if rel in vcmd or name in vcmd:
+            continue
+        fpath = wt_path / rel
+        if not fpath.is_file():
+            continue
+        if base_sha:
+            existed = run_git(wt_path, ["cat-file", "-e", f"{base_sha}:{rel}"])
+            if existed.returncode == 0:
+                continue
+        seen.add(rel)
+        out.append(rel)
+    return out
+
+
+def _run_added_standalone_python_tests(
+    wt_path: Path,
+    new_test_files: list[str],
+    *,
+    timeout_seconds: int = 180,
+) -> dict[str, Any]:
+    """Execute newly added standalone Python regression tests via `python3 -m unittest` and return structured evidence."""
+    files = [str(f).strip() for f in (new_test_files or []) if str(f).strip()]
+    if not files:
+        return {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "files": [], "passed": 0, "failed": 0, "output_tail": ""}
+    res = _run_timed_cmd(
+        [sys.executable, "-m", "unittest", *files],
+        wt_path,
+        timeout=max(30, int(timeout_seconds)),
+    )
+    tp, tf = _parse_test_counts(res.get("output") or "", int(res.get("returncode") or 0))
+    ok = bool(res.get("ok")) and tf == 0 and tp > 0
+    if not ok and tf == 0:
+        # Non-zero exit or 0 executed tests (anti-Goodhart empty test file) must count as a failure
+        tf = 1
+    out_raw = str(res.get("output") or "")
+    return {
+        "ok": ok,
+        "returncode": int(res.get("returncode") or 0),
+        "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
+        "files": files,
+        "passed": int(tp),
+        "failed": int(tf),
+        "output_tail": out_raw[-2400:] if not ok else out_raw[-600:],
+    }
+
+
 def _norm_rel_paths(paths: Any) -> list[str]:
     """Normalize repo-relative file/dir target paths for deterministic overlap detection."""
     out: list[str] = []
     seen: set[str] = set()
     for p in (paths or []):
-        s = str(p or "").strip().replace("\\", "/")
+        raw = str(p or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/"):
+            continue
+        s = raw
         while s.startswith("./"):
             s = s[2:]
         s = s.strip("/")
-        if s and s not in seen:
+        if not s or s in (".", "..") or ".." in s.split("/"):
+            continue
+        if s not in seen:
             seen.add(s)
             out.append(s)
     return out
+
+
+def _norm_scope_paths(paths: Any) -> list[str]:
+    """Normalize scope target paths while rejecting root wildcards/empty/dot/traversal escapes."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in _norm_rel_paths(paths):
+        first_seg = p.split("/", 1)[0]
+        if not first_seg or any(ch in first_seg for ch in ("*", "?", "[")):
+            continue
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _is_narrowed_path_within_base(candidate: str, base_paths: list[str]) -> bool:
+    """Return True ONLY when `candidate` stays strictly within `base_paths` (never widens or replaces scope)."""
+    cand = str(candidate or "").strip()
+    if not cand or not base_paths:
+        return False
+    if any(ch in cand for ch in ("*", "?", "[")):
+        if cand in base_paths:
+            return True
+        prefix_parts: list[str] = []
+        for part in cand.split("/"):
+            if any(ch in part for ch in ("*", "?", "[")):
+                break
+            prefix_parts.append(part)
+        prefix = "/".join(prefix_parts)
+        if not prefix:
+            return False
+        return any(
+            (not any(ch in bp for ch in ("*", "?", "[")))
+            and (prefix == bp or prefix.startswith(bp + "/"))
+            for bp in base_paths
+        )
+    return any(match_glob_or_prefix(cand, bp) for bp in base_paths)
+
+
+def _resolve_approved_scope_paths(
+    base_target_paths: Any,
+    narrowed_target_paths: Any = None,
+) -> tuple[list[str], list[str]]:
+    """Compute effective approved scope paths, guaranteeing `narrowed_target_paths` can ONLY narrow `base_target_paths`.
+
+    Returns `(approved_scope_paths, rejected_narrowed_paths)`:
+      - Normalizes both inputs first (stripping empty, `.`, `./`, `/`, `..`, and root wildcards like `*`/`**`).
+      - If normalized `narrowed_target_paths` is empty, falls back to normalized `base_target_paths`.
+      - Drops any narrowed path outside `base_target_paths` (scope expansion MUST go through `scope_expansion_approved`);
+        if no valid narrowed path remains, falls back to `base_target_paths`.
+    """
+    base = _norm_scope_paths(base_target_paths)
+    narrowed = _norm_scope_paths(narrowed_target_paths)
+    if not base:
+        return narrowed, []
+    if not narrowed:
+        return base, []
+    valid = [p for p in narrowed if _is_narrowed_path_within_base(p, base)]
+    rejected = [p for p in narrowed if p not in valid]
+    return (valid if valid else base), rejected
 
 
 def _paths_conflict(paths_a: Any, paths_b: Any) -> list[str]:
@@ -294,25 +1501,226 @@ def _is_critic_quota_or_credit_error(error_text: str, raw_text: str = "") -> boo
     return False
 
 
+def _is_critic_gateway_failover_error(error_text: str, raw_text: str = "") -> tuple[bool, str]:
+    """Return `(should_failover, failure_kind)` for quota, auth, permission, unsupported-model, or missing-binary gateway failures.
+
+    Timeouts, crashes, and malformed JSON remain strictly fail-closed (`should_failover=False`).
+    """
+    err = str(error_text or "").strip()
+    raw = str(raw_text or "").strip()
+    kind = _classify_gateway_failure(err, "") if err else (_classify_gateway_failure(raw, "") if raw else "other")
+    if kind in ("quota_exhausted", "auth_error", "permission_denied", "model_unsupported", "binary_unavailable"):
+        return True, kind
+    return False, kind
+
+
+def _extract_usage_breakdown(res: Any) -> dict[str, int]:
+    """Extract normalized `(total, input, output, cached_input, billable)` token counts across all adapters."""
+    empty = {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_input_tokens": 0,
+        "billable_tokens": 0,
+    }
+    if not isinstance(res, dict):
+        return empty
+    usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+    if not usage and isinstance(res.get("usage_breakdown"), dict):
+        ub = res["usage_breakdown"]
+        return {k: max(0, int(ub.get(k) or 0)) for k in empty}
+
+    def _int_val(*vals: Any) -> int:
+        for v in vals:
+            if v is not None and not isinstance(v, bool):
+                try:
+                    return max(0, int(v))
+                except (TypeError, ValueError):
+                    continue
+        return 0
+
+    inp = _int_val(usage.get("input_tokens"), usage.get("prompt_tokens"), res.get("input_tokens"))
+    out = _int_val(usage.get("output_tokens"), usage.get("completion_tokens"), res.get("output_tokens"))
+    ptd = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+    cached = _int_val(
+        usage.get("cached_input_tokens"),
+        usage.get("cache_read_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+        ptd.get("cached_tokens"),
+        res.get("cached_input_tokens"),
+    )
+    cache_create = _int_val(usage.get("cache_creation_input_tokens"), usage.get("cache_write_tokens"))
+    raw_tot = _int_val(usage.get("total_tokens"), res.get("total_tokens"), res.get("tokens_used"))
+
+    semantics = str(usage.get("usage_semantics") or "").strip().lower()
+    is_anthropic = semantics == "anthropic" or "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+
+    if inp == 0 and out == 0 and cached == 0:
+        return {
+            "total_tokens": raw_tot,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "billable_tokens": raw_tot,
+        }
+
+    if is_anthropic:
+        uncached_inp = inp
+        total_inp = inp + cached + cache_create
+        billable = uncached_inp + cache_create + out
+        total = max(raw_tot, total_inp + out)
+    else:
+        eff_cached = min(inp, cached) if inp > 0 else cached
+        uncached_inp = max(0, inp - eff_cached)
+        total_inp = max(inp, eff_cached)
+        billable = uncached_inp + out
+        total = max(raw_tot, total_inp + out)
+        cached = eff_cached
+
+    return {
+        "total_tokens": total,
+        "input_tokens": total_inp,
+        "output_tokens": out,
+        "cached_input_tokens": cached,
+        "billable_tokens": billable,
+    }
+
+
+def _add_usage_breakdowns(acc: dict[str, int], delta: dict[str, int] | None) -> dict[str, int]:
+    if not isinstance(delta, dict):
+        return acc
+    for k in ("total_tokens", "input_tokens", "output_tokens", "cached_input_tokens", "billable_tokens"):
+        acc[k] = max(0, int(acc.get(k) or 0)) + max(0, int(delta.get(k) or 0))
+    return acc
+
+
 def _extract_usage_total_tokens(res: Any) -> int:
     """Extract total token count across all CLI adapters (handles Codex/Claude shapes where total_tokens is omitted)."""
-    if not isinstance(res, dict):
-        return 0
-    usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-    raw_tot = usage.get("total_tokens") or res.get("total_tokens")
-    if raw_tot is not None:
+    return _extract_usage_breakdown(res)["total_tokens"]
+
+
+def estimate_opportunity_tokens(
+    db: ControlPlaneDB | None,
+    *,
+    project_slug: str,
+    category: str,
+    target_paths: list[str] | None = None,
+    title: str = "",
+    expected_rounds: float | None = None,
+    model_name: str = "",
+) -> dict[str, Any]:
+    """Estimate realistic cycle token cost calibrated from historical `kaizen_cycles`, file count, rounds, and model."""
+    cat = str(category or "").strip().lower()
+    paths = _norm_rel_paths(target_paths or [])
+    file_count = max(1, len(paths))
+    is_meta = _is_meta_kaizen_item(title, cat)
+    is_heavy = is_meta or cat in (
+        "factory_kaizen_meta_upgrade",
+        "factory_website_flow_hardening",
+        "factory_error_and_qa_hardening",
+        "factory_reliability_fix",
+        "factory_director_self_audit",
+        "modularize_oversized_files",
+        "architecture_refactor",
+        "eliminate_blocking_io_waterfalls",
+    )
+
+    hist_billable: list[int] = []
+    hist_total: list[int] = []
+    hist_rounds: list[int] = []
+    source = "calibrated_prior"
+    if db is not None:
         try:
-            v = int(raw_tot)
-            if v > 0:
-                return v
-        except (TypeError, ValueError):
+            with db.connection() as conn:
+                queries = [
+                    (
+                        "history_project_category",
+                        """
+                        SELECT c.tokens_used, c.billable_tokens, c.rounds_completed
+                          FROM kaizen_cycles c
+                          JOIN kaizen_opportunities o ON o.id = c.opportunity_id
+                         WHERE c.project_slug = ? AND o.category = ?
+                           AND c.status != 'running' AND c.tokens_used > 0
+                           AND COALESCE(c.outcome_class, '') NOT IN ('BASELINE_FAILED', 'CANCELLED')
+                         ORDER BY c.created_at DESC LIMIT 30
+                        """,
+                        (project_slug, cat),
+                    ),
+                    (
+                        "history_category",
+                        """
+                        SELECT c.tokens_used, c.billable_tokens, c.rounds_completed
+                          FROM kaizen_cycles c
+                          JOIN kaizen_opportunities o ON o.id = c.opportunity_id
+                         WHERE o.category = ?
+                           AND c.status != 'running' AND c.tokens_used > 0
+                           AND COALESCE(c.outcome_class, '') NOT IN ('BASELINE_FAILED', 'CANCELLED')
+                         ORDER BY c.created_at DESC LIMIT 30
+                        """,
+                        (cat,),
+                    ),
+                    (
+                        "history_project",
+                        """
+                        SELECT c.tokens_used, c.billable_tokens, c.rounds_completed
+                          FROM kaizen_cycles c
+                         WHERE c.project_slug = ?
+                           AND c.status != 'running' AND c.tokens_used > 0
+                           AND COALESCE(c.outcome_class, '') NOT IN ('BASELINE_FAILED', 'CANCELLED')
+                         ORDER BY c.created_at DESC LIMIT 40
+                        """,
+                        (project_slug,),
+                    ),
+                ]
+                for src_label, sql, params in queries:
+                    rows = conn.execute(sql, params).fetchall()
+                    if len(rows) >= 3:
+                        source = src_label
+                        for r in rows:
+                            tot = max(0, int(r["tokens_used"] or 0))
+                            bill = max(0, int(r["billable_tokens"] or 0)) or tot
+                            rnd = max(1, int(r["rounds_completed"] or 1))
+                            if tot > 0:
+                                hist_total.append(tot)
+                                hist_billable.append(bill)
+                                hist_rounds.append(rnd)
+                        break
+        except Exception:
             pass
-    in_tok = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
-    out_tok = usage.get("output_tokens") or usage.get("completion_tokens") or 0
-    try:
-        return max(0, int(in_tok) + int(out_tok))
-    except (TypeError, ValueError):
-        return 0
+
+    file_scale = 1.0 + 0.16 * max(0, min(8, file_count - 1))
+    low_m = str(model_name or "").lower()
+    if any(t in low_m for t in ("xhigh", "astra", "opus")):
+        model_scale = 1.15
+    elif any(t in low_m for t in ("flash", "mini", "lite")):
+        model_scale = 0.78
+    else:
+        model_scale = 1.0
+
+    if len(hist_total) >= 3:
+        base_total = float(statistics.median(hist_total))
+        base_billable = float(statistics.median(hist_billable))
+        avg_rounds = float(statistics.median(hist_rounds)) if hist_rounds else 1.5
+        round_ratio = (float(expected_rounds) / max(1.0, avg_rounds)) if expected_rounds else 1.0
+        est_total = int(round(base_total * min(1.8, max(0.75, file_scale / 1.16)) * round_ratio * model_scale))
+        est_billable = int(round(base_billable * min(1.8, max(0.75, file_scale / 1.16)) * round_ratio * model_scale))
+    else:
+        eff_rounds = float(expected_rounds) if expected_rounds else (1.8 if is_heavy else 1.25)
+        base_per_round = 110_000.0 if is_meta else (85_000.0 if is_heavy else 45_000.0)
+        est_total = int(round(base_per_round * eff_rounds * file_scale * model_scale))
+        # Typical prompt-cache savings ~35% on multi-turn worktrees
+        est_billable = int(round(est_total * 0.65))
+
+    est_total = max(15_000, min(3_000_000, est_total))
+    est_billable = max(10_000, min(est_total, est_billable))
+    return {
+        "estimated_tokens": est_total,
+        "estimated_billable_tokens": est_billable,
+        "source": source,
+        "samples": len(hist_total),
+        "file_count": file_count,
+    }
 
 
 def _extract_json_block(text: str) -> dict[str, Any]:
@@ -338,6 +1746,844 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
     return {}
+
+
+_MD_CODE_RE = re.compile(r"`+([^`\n]+)`+")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(
+    r"(?<!\w)__(?!(?:init|new|del|repr|str|eq|ne|lt|le|gt|ge|hash|bool|len|iter|next|enter|exit|call|getattr|setattr|getitem|setitem|contains|dict|class|name|main|file|all|doc|slots|post_init)__)([^_\n]+?)__(?!\w)"
+)
+_MD_STRIKE_RE = re.compile(r"~~([^~\n]+)~~")
+_MD_ITALIC_STAR_RE = re.compile(r"(?<!\w)\*([^*\n]+?)\*(?!\w)")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+?)_(?!\w)")
+_MD_STRAY_DECOR_RE = re.compile(r"\*+|`+|~~")
+_MD_LEAD_MARKER_RE = re.compile(r"^\s*(?:[#>*+-]+\s+)+")
+_PIN_ID_PREFIX_RE = re.compile(r"^(?:\[F\d+\]\s*)+", re.IGNORECASE)
+_SEVERITY_TOKEN_RE = re.compile(r"(?:^|[\[\s(:/-])(P[0-3])(?:[\]\s):,.-]|$)", re.IGNORECASE)
+_LEAD_SEVERITY_WORD_RE = re.compile(
+    r"^\s*(?:severity\s*[:=-]\s*)?(?:\[|\()?\s*(P[0-3]|critical|blocker|severe|high|medium|low|minor|nit|style)\s*(?:\]|\))?\s*(?:[:\-–—]|\s+)",
+    re.IGNORECASE,
+)
+_SEVERITY_WORD_MAP: dict[str, str] = {
+    "p0": "P0",
+    "p1": "P1",
+    "p2": "P2",
+    "p3": "P3",
+    "critical": "P0",
+    "blocker": "P0",
+    "severe": "P0",
+    "high": "P1",
+    "medium": "P2",
+    "low": "P3",
+    "minor": "P3",
+    "nit": "P3",
+    "style": "P3",
+}
+_PROMPT_PINNED_DISPLAY_LIMIT = 10
+_REQUIRED_FIX_TEXT_MAX_CHARS = 800
+_PINNED_NOTE_MAX_CHARS = 450
+_FINDING_EVIDENCE_MAX_CHARS = 400
+_PROMPT_PINNED_CHECKLIST_MAX_CHARS = 8000
+_PROMPT_BUILDER_RATIONALE_WITH_PINNED_MAX_CHARS = 360
+_PROMPT_CRITIC_RATIONALE_WITH_PINNED_MAX_CHARS = 280
+
+
+def _strip_markdown_inline(text: str) -> str:
+    """Strip inline Markdown emphasis/code/bullet formatting without corrupting Python identifiers like `_foo_bar` or `__init__`."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = _MD_LEAD_MARKER_RE.sub("", s)
+    s = _MD_CODE_RE.sub(r"\1", s)
+    s = _MD_BOLD_STAR_RE.sub(r"\1", s)
+    s = _MD_BOLD_UNDER_RE.sub(r"\1", s)
+    s = _MD_STRIKE_RE.sub(r"\1", s)
+    s = _MD_ITALIC_STAR_RE.sub(r"\1", s)
+    s = _MD_ITALIC_UNDER_RE.sub(r"\1", s)
+    s = _MD_STRAY_DECOR_RE.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_finding_severity(text: str, *, explicit_severity: str = "") -> str:
+    """Return canonical severity (`P0`..`P3` or `""`) after stripping Markdown formatting."""
+    if explicit_severity:
+        clean_exp = _strip_markdown_inline(explicit_severity).strip("[]():- ")
+        m_exp = _SEVERITY_TOKEN_RE.search(clean_exp)
+        if m_exp:
+            return m_exp.group(1).upper()
+        mapped = _SEVERITY_WORD_MAP.get(clean_exp.lower())
+        if mapped:
+            return mapped
+    clean_txt = _strip_markdown_inline(text)
+    if not clean_txt:
+        return ""
+    clean_txt = _PIN_ID_PREFIX_RE.sub("", clean_txt).strip()
+    m_tok = _SEVERITY_TOKEN_RE.search(clean_txt)
+    if m_tok:
+        return m_tok.group(1).upper()
+    m_word = _LEAD_SEVERITY_WORD_RE.match(clean_txt)
+    if m_word:
+        return _SEVERITY_WORD_MAP.get(m_word.group(1).lower(), "")
+    return ""
+
+
+def _canonicalize_critic_finding(
+    text: str,
+    *,
+    severity: str = "",
+    evidence: str = "",
+) -> dict[str, str]:
+    """Normalize a critic finding from `required_fixes` or `verified_regressions` into one canonical shape.
+
+    Strips Markdown, severity tags, and inline evidence parentheticals to compute a deterministic
+    `dedup_key` while keeping `evidence` separate so identical findings reported in both fields never
+    duplicate into separate pinned IDs (e.g. F2 + F3).
+    """
+    raw_txt = _PIN_ID_PREFIX_RE.sub("", str(text or "").strip()).strip()
+    clean_ev = _strip_markdown_inline(evidence) if evidence else ""
+    sev = _extract_finding_severity(raw_txt, explicit_severity=severity)
+    plain = _strip_markdown_inline(raw_txt)
+    # Remove leading severity decorator (e.g. "[P0]", "P0:", "**P0**:", "Critical -")
+    body = _LEAD_SEVERITY_WORD_RE.sub("", plain).strip()
+    if not body:
+        body = plain
+    # Strip trailing parenthetical evidence if it matches `clean_ev` or looks like a file/line citation
+    m_paren = re.search(r"\s*\(([^()]{2,160})\)\s*$", body)
+    if m_paren:
+        paren_inner = _strip_markdown_inline(m_paren.group(1))
+        if (
+            (clean_ev and paren_inner.lower() == clean_ev.lower())
+            or re.search(r"(?:\.[a-z0-9]{1,5}(?::\d+)?|line\s+\d+|:\d+)", paren_inner, re.IGNORECASE)
+        ):
+            if not clean_ev:
+                clean_ev = paren_inner[:_FINDING_EVIDENCE_MAX_CHARS]
+            body = body[: m_paren.start()].strip()
+    body_clean = body.strip(" \t\r\n-:;.")
+    body_key = re.sub(r"[^a-z0-9\u00c0-\u1ef9]+", " ", body_clean.lower()).strip()
+    if not body_key:
+        body_key = re.sub(r"\s+", " ", plain.lower()).strip()
+    display_body = body_clean or plain or clean_ev or (f"Resolve reported {sev} blocker" if sev else "")
+    # The ledger is lossless. Only the prompt formatter may shorten criteria,
+    # since it also tells the validator which IDs were not fully visible.
+    display_text = f"[{sev}] {display_body}" if sev else display_body
+    dedup_key = f"{sev or 'UNSPEC'}::{body_key}" if body_key else ""
+    return {
+        "severity": sev,
+        "text": display_text,
+        "evidence": clean_ev,
+        "body_key": body_key,
+        "dedup_key": dedup_key,
+    }
+
+
+def _select_pinned_fixes_for_prompt(
+    pinned_required_fixes: list[dict[str, Any]] | None,
+    *,
+    max_items: int = _PROMPT_PINNED_DISPLAY_LIMIT,
+) -> tuple[list[dict[str, Any]], int]:
+    """Select pinned fixes for prompt display, ALWAYS retaining every open blocker first."""
+    items = [p for p in (pinned_required_fixes or []) if isinstance(p, dict) and str(p.get("text") or "").strip()]
+    open_items = [p for p in items if str(p.get("status") or "open").strip().lower() != "fixed"]
+    fixed_items = [p for p in items if str(p.get("status") or "open").strip().lower() == "fixed"]
+    limit = max(1, int(max_items))
+    fixed_slots = max(0, limit - len(open_items))
+    chosen = open_items + fixed_items[:fixed_slots]
+    return chosen, 0
+
+
+def _restore_pinned_fixes_from_checkpoint(ck_meta: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Restore full criteria and evidence before applying any display limits.
+
+    Maintains full backward compatibility with legacy checkpoints storing only `remaining_required_fixes`
+    or shorter/partial entries without `severity`, `evidence`, or `fixed_in_round`.
+    """
+    if not isinstance(ck_meta, dict):
+        return []
+    ck_pinned = ck_meta.get("pinned_required_fixes") or []
+    if isinstance(ck_pinned, list) and ck_pinned:
+        restored: list[dict[str, Any]] = []
+        for i, x in enumerate(ck_pinned, start=1):
+            if not isinstance(x, dict):
+                continue
+            txt = str(x.get("text") or "").strip()
+            if not txt:
+                continue
+            entry: dict[str, Any] = {
+                "id": str(x.get("id") or f"F{i}").strip() or f"F{i}",
+                "text": txt,
+                "status": str(x.get("status") or "open").strip().lower() or "open",
+                "round_added": int(x.get("round_added") or 1),
+            }
+            if x.get("severity"):
+                entry["severity"] = str(x["severity"]).strip().upper()
+            if x.get("evidence"):
+                ev = str(x["evidence"]).strip()
+                if ev:
+                    entry["evidence"] = ev
+            if x.get("fixed_in_round") is not None:
+                try:
+                    entry["fixed_in_round"] = int(x["fixed_in_round"])
+                except (TypeError, ValueError):
+                    pass
+            restored.append(entry)
+        if restored:
+            return restored
+
+    rem = ck_meta.get("remaining_required_fixes")
+    if isinstance(rem, list) and rem:
+        return _canonicalize_fallback_required_fixes(rem, round_added=1)
+    return []
+
+
+def _canonicalize_fallback_required_fixes(
+    raw_fixes: list[Any] | None,
+    *,
+    round_added: int = 1,
+) -> list[dict[str, Any]]:
+    return _append_pinned_findings([], [{"required_fixes": raw_fixes or []}], round_added)
+
+
+def _extract_fallback_pinned_fixes_from_debate(last_rev: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Rebuild a missing ledger without modifying the recorded votes."""
+    if not isinstance(last_rev, dict):
+        return []
+    votes = [
+        v for v in (last_rev.get("votes") or [])
+        if isinstance(v, dict) and not v.get("deduped_duplicate_model")
+    ]
+    return _append_pinned_findings([], votes, int(last_rev.get("round") or 1))
+
+
+def _format_pinned_fixes_checklist(
+    pinned_required_fixes: list[dict[str, Any]] | None,
+    *,
+    header: str = "PINNED REQUIRED FIXES CHECKLIST (LOCKED — CHECK ALL OPEN ITEMS FIRST):",
+    include_fixed: bool = True,
+    max_chars: int = _PROMPT_PINNED_CHECKLIST_MAX_CHARS,
+    max_fixed_items: int = _PROMPT_PINNED_DISPLAY_LIMIT,
+) -> tuple[str, dict[str, Any]]:
+    """Shared checklist renderer for Builder & Critic prompts.
+
+    Guarantees:
+      - Prioritizes budget strictly for OPEN blockers before fixed items.
+      - Displays every open blocker ID with full canonical `text` (up to 800 chars) and separate
+        `Evidence:` line (up to 400 chars) whenever within budget — never dropping past 10 items.
+      - Under tight budgets, compacts open entries proportionally (keeping both ID, criteria, and
+        evidence) and drops verbose fixed entries to a 1-line summary.
+      - If even compact entries cannot fit all open IDs, explicitly names omitted/trimmed IDs and
+        instructs fail-closed `unfixed`/unverified handling.
+    """
+    budget = max(200, int(max_chars))
+    raw_items = [
+        p for p in (pinned_required_fixes or [])
+        if isinstance(p, dict) and str(p.get("text") or "").strip()
+    ]
+    open_items: list[dict[str, Any]] = []
+    fixed_items: list[dict[str, Any]] = []
+    for idx, p in enumerate(raw_items, start=1):
+        pid = str(p.get("id") or f"F{idx}").strip() or f"F{idx}"
+        status = str(p.get("status") or "open").strip().lower() or "open"
+        raw_txt = str(p.get("text") or "").strip()
+        raw_ev = str(p.get("evidence") or "").strip()
+        # A normalized "[P1] " may be longer than the original "P1: ".
+        # Charge the 800-character limit to the criterion alone.
+        sev = str(p.get("severity") or "").strip().upper()
+        tag = re.match(r"^\[(P[0-3])\]\s+", raw_txt, re.IGNORECASE)
+        if tag and (not sev or tag.group(1).upper() == sev):
+            sev = tag.group(1).upper()
+            raw_txt = raw_txt[tag.end():]
+        sev_prefix = f"[{sev}] " if sev and not re.match(
+            rf"^\[?{re.escape(sev)}\]?(?:[:\s-]|$)", raw_txt, re.IGNORECASE
+        ) else ""
+        txt = raw_txt[:_REQUIRED_FIX_TEXT_MAX_CHARS]
+        ev = raw_ev[:_FINDING_EVIDENCE_MAX_CHARS]
+        pre_truncated = txt != raw_txt or ev != raw_ev
+        rec: dict[str, Any] = {
+            "id": pid,
+            "status": status,
+            "sev_prefix": sev_prefix,
+            "text": txt,
+            "evidence": ev,
+            "pre_truncated": pre_truncated,
+        }
+        if status == "fixed":
+            fixed_items.append(rec)
+        else:
+            open_items.append(rec)
+
+    meta: dict[str, Any] = {
+        "open_total": len(open_items),
+        "open_shown": 0,
+        "open_truncated_ids": [],
+        "open_omitted_ids": [],
+        "fixed_total": len(fixed_items),
+        "fixed_shown": 0,
+        "budget_exhausted": False,
+        "chars_used": 0,
+    }
+    if not open_items and not (include_fixed and fixed_items):
+        return "", meta
+
+    def _render_open_full(rec: dict[str, Any]) -> str:
+        base = f"  * [{rec['id']}] ({rec['status']}) {rec['sev_prefix']}{rec['text']}"
+        if rec["evidence"]:
+            return f"{base}\n    Evidence: {rec['evidence']}"
+        return base
+
+    def _render_open_bounded(rec: dict[str, Any], cap: int) -> tuple[str, bool]:
+        full = _render_open_full(rec)
+        if len(full) <= cap:
+            return full, bool(rec["pre_truncated"])
+        prefix = f"  * [{rec['id']}] ({rec['status']}) {rec['sev_prefix']}"
+        ev_prefix = "\n    Evidence: "
+        avail = cap - len(prefix)
+        if avail <= 12:
+            return f"{prefix}{rec['text'][:max(1, avail - 1)]}…", True
+        if rec["evidence"]:
+            ev_need = len(ev_prefix) + len(rec["evidence"])
+            # Guarantee evidence gets a fair share so long text never wipes it out
+            max_ev_alloc = min(ev_need, max(len(ev_prefix) + 32, int(avail * 0.42)))
+            if avail >= len(ev_prefix) + 44:
+                ev_text_cap = max(16, max_ev_alloc - len(ev_prefix))
+                if len(rec["evidence"]) <= ev_text_cap:
+                    ev_part = f"{ev_prefix}{rec['evidence']}"
+                else:
+                    ev_part = f"{ev_prefix}{rec['evidence'][:ev_text_cap - 1]}…"
+                txt_cap = avail - len(ev_part)
+                if len(rec["text"]) <= txt_cap:
+                    txt_part = rec["text"]
+                else:
+                    txt_part = f"{rec['text'][:txt_cap - 1]}…"
+                return f"{prefix}{txt_part}{ev_part}", True
+        txt_cap = max(8, avail)
+        txt_part = rec["text"] if len(rec["text"]) <= txt_cap else f"{rec['text'][:txt_cap - 1]}…"
+        return f"{prefix}{txt_part}", True
+
+    header_line = f"{header}\n"
+    full_open_lines = [_render_open_full(r) for r in open_items]
+    full_open_block = ("\n".join(full_open_lines) + "\n") if full_open_lines else ""
+
+    lines_out: list[str] = []
+    # Tier 1: All open items fit at full canonical length
+    if len(header_line) + len(full_open_block) <= budget:
+        lines_out.extend(full_open_lines)
+        meta["open_shown"] = len(open_items)
+        pre_truncated_ids = [r["id"] for r in open_items if r["pre_truncated"]]
+        meta["open_truncated_ids"] = pre_truncated_ids
+        used = len(header_line) + len(full_open_block)
+        if pre_truncated_ids:
+            t_ids_str = ", ".join(pre_truncated_ids[:20])
+            if len(pre_truncated_ids) > 20:
+                t_ids_str += f" (+{len(pre_truncated_ids) - 20} more)"
+            notice = (
+                f"  ! BUDGET NOTICE: Details trimmed for open blocker(s): {t_ids_str} — "
+                "if verification criteria are incomplete, keep status='unfixed' (do NOT assume fixed)."
+            )
+            if used + len(notice) + 1 <= budget:
+                lines_out.append(notice)
+                used += len(notice) + 1
+            elif budget - used - 1 >= 40:
+                short_notice = f"  ! BUDGET NOTICE: Trimmed {t_ids_str}; keep unverified items 'unfixed'."
+                short_line = short_notice[: budget - used - 1]
+                lines_out.append(short_line)
+                used += len(short_line) + 1
+        if include_fixed and fixed_items:
+            fixed_slots = max(0, max(1, int(max_fixed_items)) - len(open_items))
+            shown_fixed: list[str] = []
+            for rec in fixed_items[:fixed_slots]:
+                f_line = f"  * [{rec['id']}] (fixed) {rec['sev_prefix']}{rec['text'][:140]}"
+                if used + len(f_line) + 1 <= budget:
+                    lines_out.append(f_line)
+                    shown_fixed.append(rec["id"])
+                    used += len(f_line) + 1
+                else:
+                    break
+            meta["fixed_shown"] = len(shown_fixed)
+            remaining_fixed = [r["id"] for r in fixed_items[len(shown_fixed):]]
+            if remaining_fixed:
+                rem_ids_str = ", ".join(remaining_fixed[:24])
+                if len(remaining_fixed) > 24:
+                    rem_ids_str += f" (+{len(remaining_fixed) - 24} more)"
+                summary_line = f"  * Already closed (fixed): {rem_ids_str} ({len(remaining_fixed)} item(s))"
+                if used + len(summary_line) + 1 <= budget:
+                    lines_out.append(summary_line)
+                    used += len(summary_line) + 1
+        rendered = header_line + "\n".join(lines_out) + "\n"
+        meta["chars_used"] = len(rendered)
+        return rendered, meta
+
+    # Tier 2 / Tier 3: Open items exceed budget -> drop verbose fixed items, prioritize ALL open IDs
+    notice_reserve = 220
+    avail_for_open = budget - len(header_line) - notice_reserve
+    min_readable_per_item = 52
+    if open_items and avail_for_open >= len(open_items) * (min_readable_per_item + 1):
+        # Water-filling character allocation across all open items so short items stay full
+        n_open = len(open_items)
+        full_lens = [len(s) for s in full_open_lines]
+        item_caps = [0] * n_open
+        rem_chars = max(n_open * min_readable_per_item, avail_for_open - n_open)
+        for pos, idx in enumerate(sorted(range(n_open), key=lambda k: full_lens[k])):
+            share = rem_chars // (n_open - pos)
+            alloc = full_lens[idx] if full_lens[idx] <= share else max(min_readable_per_item, share)
+            item_caps[idx] = alloc
+            rem_chars = max(0, rem_chars - alloc)
+
+        truncated_ids: list[str] = []
+        for idx, rec in enumerate(open_items):
+            line_s, was_trunc = _render_open_bounded(rec, item_caps[idx])
+            lines_out.append(line_s)
+            if was_trunc:
+                truncated_ids.append(rec["id"])
+        meta["open_shown"] = len(open_items)
+        meta["open_truncated_ids"] = truncated_ids
+        if truncated_ids:
+            t_ids_str = ", ".join(truncated_ids[:20])
+            if len(truncated_ids) > 20:
+                t_ids_str += f" (+{len(truncated_ids) - 20} more)"
+            notice = (
+                f"  ! BUDGET NOTICE: Details trimmed for open blocker(s): {t_ids_str} — "
+                "if verification criteria are incomplete, keep status='unfixed' (do NOT assume fixed)."
+            )
+            used_now = len(header_line) + sum(len(x) + 1 for x in lines_out)
+            if used_now + len(notice) + 1 <= budget:
+                lines_out.append(notice)
+            else:
+                short_notice = f"  ! BUDGET NOTICE: Trimmed {t_ids_str}; keep unverified items 'unfixed'."
+                lines_out.append(short_notice[: max(0, budget - used_now - 1)])
+        rendered = header_line + "\n".join(lines_out) + "\n"
+        meta["chars_used"] = len(rendered)
+        return rendered, meta
+
+    # Tier 3: Extreme budget exhaustion — render as many open items as fit, explicitly list ALL omitted IDs
+    meta["budget_exhausted"] = True
+
+    def _build_t3_warning(omitted_ids: list[str], max_warn_len: int) -> str:
+        prefix = "  ! INCOMPLETE CHECKLIST (BUDGET EXHAUSTED): Omitted open ID(s): "
+        suffix = " — keep status='unfixed'/unverified (do NOT approve)."
+        ids_room = max(16, max_warn_len - len(prefix) - len(suffix))
+        chosen_ids: list[str] = []
+        used_ids = 0
+        for oid in omitted_ids:
+            add_len = len(oid) + (2 if chosen_ids else 0)
+            if used_ids + add_len <= ids_room - 12 or not chosen_ids:
+                chosen_ids.append(oid)
+                used_ids += add_len
+            else:
+                break
+        rem_cnt = len(omitted_ids) - len(chosen_ids)
+        omitted_str = ", ".join(chosen_ids) if chosen_ids else "none"
+        if rem_cnt > 0:
+            omitted_str += f" (+{rem_cnt} more)"
+        line = f"{prefix}{omitted_str}{suffix}"
+        if len(line) > max_warn_len:
+            short_prefix = "  ! BUDGET EXHAUSTED — Omitted: "
+            short_suffix = " (keep 'unfixed')"
+            room2 = max(8, max_warn_len - len(short_prefix) - len(short_suffix))
+            line = f"{short_prefix}{omitted_str[:room2]}{short_suffix}"
+        return line[:max_warn_len]
+
+    warning_reserve = min(220, max(96, budget - len(header_line) - 1))
+    used = len(header_line)
+    shown_open = 0
+    truncated_ids_t3: list[str] = []
+    omitted_ids_t3: list[str] = []
+    for rec in open_items:
+        room = budget - used - warning_reserve - 2
+        if room >= min_readable_per_item:
+            cap = min(len(_render_open_full(rec)), max(min_readable_per_item, min(140, room)))
+            line_s, was_trunc = _render_open_bounded(rec, cap)
+            if used + len(line_s) + 1 + warning_reserve + 1 <= budget:
+                lines_out.append(line_s)
+                used += len(line_s) + 1
+                shown_open += 1
+                if was_trunc:
+                    truncated_ids_t3.append(rec["id"])
+                continue
+        omitted_ids_t3.append(rec["id"])
+
+    meta["open_shown"] = shown_open
+    meta["open_truncated_ids"] = truncated_ids_t3
+    meta["open_omitted_ids"] = omitted_ids_t3
+    avail_warn = max(48, budget - used - 1)
+    lines_out.append(_build_t3_warning(omitted_ids_t3, avail_warn))
+    rendered = header_line + "\n".join(lines_out) + "\n"
+    meta["chars_used"] = len(rendered)
+    return rendered, meta
+
+
+def _sync_pinned_required_fixes(
+    pinned_ledger: list[dict[str, Any]],
+    *,
+    votes: list[dict[str, Any]],
+    round_num: int,
+    include_new_findings: bool = False,
+) -> list[dict[str, Any]]:
+    """Single source of truth for updating pinned-fix statuses and deduplicating/appending blockers.
+
+    - Never drops blockers beyond a fixed 10-item cap: stores the complete ledger internally.
+    - Updates status (`fixed`/`open`) fail-closed across all non-deduped external critic votes.
+    - When `include_new_findings=True`:
+        * If the ledger is empty (first revision round), pins all unique dissenting findings.
+        * If the ledger already exists (later rounds), pins every new P0/P1 (or unlabelled
+          `verified_regressions`) blocker from BOTH `verified_regressions` and `required_fixes`,
+          deduplicating by canonical severity + body while merging evidence separately.
+    """
+    ext_votes = [
+        vt for vt in (votes or [])
+        if isinstance(vt, dict)
+        and vt.get("external_cli_reviewed")
+        and not vt.get("deduped_duplicate_model")
+    ]
+
+    # 1) Update statuses on existing pinned items from all external critic votes (fail-closed)
+    if pinned_ledger and ext_votes:
+        vote_statuses_by_pid: dict[str, list[str]] = {}
+        for vt in ext_votes:
+            seen_in_vote: dict[str, list[str]] = {}
+            for ps in (vt.get("pinned_fixes_status") or []):
+                if isinstance(ps, dict) and ps.get("id"):
+                    pid_s = str(ps["id"]).strip()
+                    st_s = str(ps.get("status") or "").strip().lower()
+                    seen_in_vote.setdefault(pid_s, []).append(st_s)
+            for item_p in pinned_ledger:
+                pid_p = str(item_p.get("id") or "").strip()
+                if not pid_p:
+                    continue
+                was_fixed = str(item_p.get("status") or "open").strip().lower() == "fixed"
+                sts_here = seen_in_vote.get(pid_p) or []
+                if len(sts_here) == 1 and sts_here[0] == "fixed":
+                    if not vt.get("contradictory_approval_blocked") or was_fixed:
+                        vote_statuses_by_pid.setdefault(pid_p, []).append("fixed")
+                    else:
+                        # Contradictory vote cannot close a still-open item!
+                        vote_statuses_by_pid.setdefault(pid_p, []).append("unfixed")
+                elif sts_here:
+                    # Explicit `unfixed`, duplicate/conflicting, or invalid status -> re-open!
+                    vote_statuses_by_pid.setdefault(pid_p, []).append("unfixed")
+                elif not was_fixed:
+                    # Missing confirmation for an OPEN pinned fix -> keep open!
+                    vote_statuses_by_pid.setdefault(pid_p, []).append("missing")
+        for item_p in pinned_ledger:
+            pid_p = str(item_p.get("id") or "").strip()
+            st_list = vote_statuses_by_pid.get(pid_p) or []
+            if any(s in ("unfixed", "missing") for s in st_list):
+                item_p["status"] = "open"
+            elif st_list and all(s == "fixed" for s in st_list):
+                item_p["status"] = "fixed"
+                item_p.setdefault("fixed_in_round", round_num)
+
+    if not include_new_findings:
+        return pinned_ledger
+
+    # 2) Collect & deduplicate newly reported blockers from dissenting external votes
+    dissent_votes = [
+        vt for vt in ext_votes
+        if str(vt.get("vote") or "") in ("revise", "reject")
+        or vt.get("contradictory_approval_blocked")
+        or vt.get("has_p0_p1_blocker")
+    ]
+    if not dissent_votes:
+        return pinned_ledger
+
+    return _append_pinned_findings(pinned_ledger, dissent_votes, round_num)
+
+
+def _append_pinned_findings(
+    pinned_ledger: list[dict[str, Any]], dissent_votes: list[dict[str, Any]], round_num: int,
+) -> list[dict[str, Any]]:
+    """Canonicalize, filter and deduplicate findings for both live and restored ledgers."""
+    ledger_was_empty = not pinned_ledger
+    existing_by_body: dict[str, dict[str, Any]] = {}
+    existing_by_dedup: dict[str, dict[str, Any]] = {}
+    existing_id_set: set[str] = set()
+    for item_p in pinned_ledger:
+        pid_u = str(item_p.get("id") or "").strip().upper()
+        if pid_u:
+            existing_id_set.add(pid_u)
+        cf = _canonicalize_critic_finding(
+            str(item_p.get("text") or ""),
+            severity=str(item_p.get("severity") or ""),
+            evidence=str(item_p.get("evidence") or ""),
+        )
+        if cf["body_key"]:
+            existing_by_body[cf["body_key"]] = item_p
+        if cf["dedup_key"]:
+            existing_by_dedup[cf["dedup_key"]] = item_p
+
+    def _upsert_finding(finding: dict[str, str]) -> None:
+        if not finding["text"] or not finding["body_key"]:
+            return
+        match = existing_by_dedup.get(finding["dedup_key"]) or existing_by_body.get(finding["body_key"])
+        if match is not None:
+            if finding["evidence"] and not str(match.get("evidence") or "").strip():
+                match["evidence"] = finding["evidence"]
+            if finding["severity"] in ("P0", "P1") and str(match.get("severity") or "") not in ("P0", "P1"):
+                match["severity"] = finding["severity"]
+            return
+        next_id = len(pinned_ledger) + 1
+        while f"F{next_id}" in existing_id_set:
+            next_id += 1
+        new_id_lbl = f"F{next_id}"
+        entry: dict[str, Any] = {
+            "id": new_id_lbl,
+            "text": finding["text"],
+            "status": "open",
+            "round_added": round_num,
+            **({"severity": finding["severity"]} if finding["severity"] else {}),
+            **({"evidence": finding["evidence"]} if finding["evidence"] else {}),
+        }
+        pinned_ledger.append(entry)
+        existing_id_set.add(new_id_lbl.upper())
+        existing_by_body[finding["body_key"]] = entry
+        if finding["dedup_key"]:
+            existing_by_dedup[finding["dedup_key"]] = entry
+
+    for vt in dissent_votes:
+        # Process `verified_regressions` first so rich separate `evidence` attaches cleanly to the canonical finding
+        for vr in (vt.get("verified_regressions") or []):
+            if not isinstance(vr, dict):
+                continue
+            raw_fix = str(vr.get("fix") or vr.get("summary") or vr.get("description") or vr.get("evidence") or "").strip()
+            raw_ev = str(vr.get("evidence") or "").strip()
+            raw_sev = str(vr.get("severity") or "").strip()
+            cf = _canonicalize_critic_finding(raw_fix, severity=raw_sev, evidence=raw_ev)
+            if cf["severity"] in ("P2", "P3"):
+                continue
+            if not cf["severity"]:
+                cf = _canonicalize_critic_finding(raw_fix, severity="P1", evidence=raw_ev)
+            _upsert_finding(cf)
+
+        for fx in (vt.get("required_fixes") or []):
+            fxs = str(fx or "").strip()
+            if not fxs:
+                continue
+            # Skip synthetic echoes referencing an already-pinned ID (e.g. "[F1] ...")
+            m_fid = re.match(r"^\[(F\d+)\]\s*", fxs, re.IGNORECASE)
+            if not ledger_was_empty and m_fid and m_fid.group(1).upper() in existing_id_set:
+                continue
+            cf = _canonicalize_critic_finding(fxs)
+            if ledger_was_empty:
+                if cf["severity"] in ("P2", "P3"):
+                    continue
+                _upsert_finding(cf)
+            elif cf["severity"] in ("P0", "P1"):
+                _upsert_finding(cf)
+
+    return pinned_ledger
+
+
+def _inspect_critic_vote_consistency(
+    parsed: dict[str, Any],
+    *,
+    revision_round: int,
+    pinned_ids: dict[str, str],
+    open_pinned_ids: dict[str, str] | None = None,
+    acceptance_review: dict[str, Any] | None = None,
+    unverified_pinned_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Validate structured critic vote against P0/P1 blockers, required_fixes, and pinned_fixes_status.
+
+    Guarantees:
+      - Markdown formatting (`**P0**:`, `**P1**:`, `` `P0` ``, `*P1*`, etc.) is normalized BEFORE
+        severity extraction across BOTH `verified_regressions` and `required_fixes`.
+      - Only explicitly tagged `P2`/`P3` items in `verified_regressions` are moved to `deferred_improvements`;
+        any P0/P1 or unlabelled regression stays a blocker regardless of text length.
+      - Identical findings reported in both `verified_regressions` and `required_fixes` are deduplicated
+        with separate `evidence` preservation.
+      - Whenever open pinned fixes exist (ANY round, including Round 1 resumed from a checkpoint, and
+        even beyond 10 total items!), EVERY open pinned fix must have a single unambiguous `status == 'fixed'`.
+      - Any open pinned ID whose verification criteria were truncated or omitted from the critic checklist
+        (`unverified_pinned_ids`) is forced to remain unverified (`unfixed`) and CANNOT be closed or approved.
+      - Duplicate, conflicting (`fixed` + `unfixed`), or invalid statuses for ANY pinned ID fail closed.
+    """
+    raw_vote = str(parsed.get("vote") or "").strip().lower()
+    raw_req_fixes = [
+        str(x).strip()
+        for x in (parsed.get("required_fixes") or [])
+        if str(x).strip()
+    ]
+    req_findings = [_canonicalize_critic_finding(fx) for fx in raw_req_fixes]
+    p01_req_findings = [f for f in req_findings if f["severity"] in ("P0", "P1")]
+    has_p0_p1_in_req_fixes = bool(p01_req_findings)
+
+    required_open_map = open_pinned_ids if open_pinned_ids is not None else pinned_ids
+    unverified_set = {
+        str(pid).strip()
+        for pid in (unverified_pinned_ids or ())
+        if str(pid).strip() in required_open_map
+    }
+
+    pinned_status_out: list[dict[str, str]] = []
+    statuses_by_pid: dict[str, list[str]] = {}
+    notes_by_pid: dict[str, str] = {}
+    duplicate_pinned_ids: list[str] = []
+    conflicting_pinned_ids: list[str] = []
+    invalid_status_pinned_ids: list[str] = []
+    pinned_status_raw = parsed.get("pinned_fixes_status")
+    if pinned_ids and isinstance(pinned_status_raw, list):
+        for ps in pinned_status_raw:
+            if not isinstance(ps, dict):
+                continue
+            pid = str(ps.get("id") or "").strip()
+            if pid not in pinned_ids:
+                continue
+            pst = str(ps.get("status") or "").strip().lower()
+            note = str(ps.get("note") or "")[:_PINNED_NOTE_MAX_CHARS]
+            if pid not in statuses_by_pid:
+                statuses_by_pid[pid] = []
+                notes_by_pid[pid] = note
+            elif note and not notes_by_pid[pid]:
+                notes_by_pid[pid] = note
+            statuses_by_pid[pid].append(pst)
+            if pst not in ("fixed", "unfixed") and pid not in invalid_status_pinned_ids:
+                invalid_status_pinned_ids.append(pid)
+
+        for pid in pinned_ids:
+            seen_list = statuses_by_pid.get(pid) or []
+            if not seen_list:
+                continue
+            if len(seen_list) > 1:
+                duplicate_pinned_ids.append(pid)
+                if len(set(seen_list)) > 1:
+                    conflicting_pinned_ids.append(pid)
+            # Fail-closed resolution: ONLY `fixed` if there is a single unambiguous 'fixed' entry
+            # AND the critic checklist presented the item's full verification criteria!
+            if pid in unverified_set:
+                eff_st = "unfixed"
+                base_note = notes_by_pid.get(pid, "")
+                note_out = (
+                    f"[unverified: checklist criteria truncated/omitted] {base_note}".strip()[:_PINNED_NOTE_MAX_CHARS]
+                    if base_note
+                    else "Unverified: checklist criteria truncated or omitted from critic prompt"
+                )
+            else:
+                eff_st = "fixed" if (len(seen_list) == 1 and seen_list[0] == "fixed") else "unfixed"
+                note_out = notes_by_pid.get(pid, "")
+            pinned_status_out.append({
+                "id": pid,
+                "status": eff_st,
+                "note": note_out,
+            })
+
+    proven_regressions_out: list[dict[str, str]] = []
+    seen_reg_keys: set[str] = set()
+    nonblocking_deferred: list[str] = []
+    deferred_impr_raw = parsed.get("deferred_improvements")
+    if isinstance(deferred_impr_raw, list):
+        for di in deferred_impr_raw:
+            sdi = str(di or "").strip()[:240]
+            if sdi and sdi not in nonblocking_deferred:
+                nonblocking_deferred.append(sdi)
+
+    verified_regs_raw = parsed.get("verified_regressions")
+    if isinstance(verified_regs_raw, list):
+        for vr in verified_regs_raw:
+            if not isinstance(vr, dict):
+                continue
+            raw_sev = str(vr.get("severity") or "").strip()
+            evid = str(vr.get("evidence") or "").strip()
+            fix_txt = str(vr.get("fix") or "").strip()
+            desc_txt = str(vr.get("summary") or vr.get("description") or vr.get("issue") or "").strip()
+            cf = _canonicalize_critic_finding(
+                fix_txt or desc_txt or evid,
+                severity=raw_sev,
+                evidence=evid,
+            )
+            if cf["severity"] in ("P2", "P3"):
+                # Only explicitly identified P2/P3 improvements are auto-deferred!
+                cand_def = (fix_txt or desc_txt or evid)[:240]
+                if cand_def and cand_def not in nonblocking_deferred:
+                    nonblocking_deferred.append(cand_def)
+            else:
+                eff_sev = cf["severity"] if cf["severity"] in ("P0", "P1") else "P1"
+                rk = f"{eff_sev}::{cf['body_key']}" if cf["body_key"] else f"{eff_sev}::{len(proven_regressions_out)}"
+                if rk in seen_reg_keys:
+                    continue
+                seen_reg_keys.add(rk)
+                proven_regressions_out.append({
+                    "severity": eff_sev,
+                    "evidence": cf["evidence"] or desc_txt or fix_txt or f"{eff_sev} regression reported by critic",
+                    "fix": fix_txt or desc_txt or evid or f"Resolve reported {eff_sev} regression",
+                })
+
+    reported_map = {ps["id"]: ps["status"] for ps in pinned_status_out}
+    unverified_open_ids = [pid for pid in required_open_map if pid in unverified_set]
+    unfixed_pinned_ids = [pid for pid in pinned_ids if reported_map.get(pid) == "unfixed"]
+    missing_pinned_ids = [pid for pid in required_open_map if pid not in reported_map] if required_open_map else []
+    has_malformed_pinned = bool(duplicate_pinned_ids or conflicting_pinned_ids or invalid_status_pinned_ids)
+    all_pinned_closed = (
+        bool(pinned_ids)
+        and not has_malformed_pinned
+        and not unverified_open_ids
+        and not unfixed_pinned_ids
+        and all(reported_map.get(pid) == "fixed" for pid in required_open_map)
+    )
+
+    contradiction_reasons: list[str] = []
+    if raw_vote == "approve":
+        if acceptance_review is not None and not proposals.acceptance_confirmed(parsed, acceptance_review):
+            contradiction_reasons.append("Approval requires acceptance_passed=true and acceptance_evidence naming the agreed symbol and observed result")
+        if proven_regressions_out:
+            sevs = ", ".join(sorted({r["severity"] for r in proven_regressions_out}))
+            contradiction_reasons.append(
+                f"Voted 'approve' while reporting {len(proven_regressions_out)} open {sevs} verified_regressions"
+            )
+        if raw_req_fixes:
+            contradiction_reasons.append(
+                f"Voted 'approve' while returning {len(raw_req_fixes)} non-empty required_fixes"
+            )
+        if pinned_ids:
+            if unverified_open_ids:
+                contradiction_reasons.append(
+                    f"Voted 'approve' while pinned fix(es) had truncated/omitted checklist criteria and must remain unverified: {', '.join(unverified_open_ids)}"
+                )
+            if conflicting_pinned_ids:
+                contradiction_reasons.append(
+                    f"Voted 'approve' with conflicting pinned_fixes_status entries for: {', '.join(conflicting_pinned_ids)}"
+                )
+            elif duplicate_pinned_ids:
+                contradiction_reasons.append(
+                    f"Voted 'approve' with duplicate pinned_fixes_status entries for: {', '.join(duplicate_pinned_ids)}"
+                )
+            if invalid_status_pinned_ids:
+                contradiction_reasons.append(
+                    f"Voted 'approve' with invalid pinned_fixes_status value for: {', '.join(invalid_status_pinned_ids)}"
+                )
+            pure_unfixed = [
+                pid for pid in unfixed_pinned_ids
+                if pid not in duplicate_pinned_ids and pid not in invalid_status_pinned_ids and pid not in unverified_set
+            ]
+            if pure_unfixed:
+                contradiction_reasons.append(
+                    f"Voted 'approve' while pinned fix(es) remain unfixed: {', '.join(pure_unfixed)}"
+                )
+            pure_missing = [pid for pid in missing_pinned_ids if pid not in unverified_set]
+            if pure_missing:
+                contradiction_reasons.append(
+                    f"Voted 'approve' without explicit 'fixed' confirmation in pinned_fixes_status for: {', '.join(pure_missing)}"
+                )
+
+    has_open_pinned = bool(pinned_ids and (unfixed_pinned_ids or missing_pinned_ids or unverified_open_ids or has_malformed_pinned))
+    has_p0_p1_blocker = bool(proven_regressions_out or has_p0_p1_in_req_fixes or has_open_pinned)
+    return {
+        "raw_vote": raw_vote,
+        "req_fixes": raw_req_fixes,
+        "p01_req_findings": p01_req_findings,
+        "has_p0_p1_in_req_fixes": has_p0_p1_in_req_fixes,
+        "pinned_status_out": pinned_status_out,
+        "proven_regressions_out": proven_regressions_out,
+        "nonblocking_deferred": nonblocking_deferred,
+        "reported_map": reported_map,
+        "unverified_pinned_ids": unverified_open_ids,
+        "unfixed_pinned_ids": unfixed_pinned_ids,
+        "missing_pinned_ids": missing_pinned_ids,
+        "duplicate_pinned_ids": duplicate_pinned_ids,
+        "conflicting_pinned_ids": conflicting_pinned_ids,
+        "invalid_status_pinned_ids": invalid_status_pinned_ids,
+        "all_pinned_closed": all_pinned_closed,
+        "contradiction_reasons": contradiction_reasons,
+        "has_p0_p1_blocker": has_p0_p1_blocker,
+    }
 
 
 def _is_snapshot_stale(snapshot: dict[str, Any] | None, *, max_age_hours: float = 6.0) -> bool:
@@ -554,12 +2800,17 @@ class FactoryMetaDirector:
 
         self._lock = threading.Lock()
         self._distill_lock = threading.Lock()
+        self._suggestion_ingest_lock = threading.Lock()
         self._baseline_refresh_locks: dict[str, threading.Lock] = {}
+        self._baseline_preflight_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._live_cycles: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_cycle_slots: dict[str, str] = {}
-        self._pending_worker_spawns: int = 0
+        self._pending_workers: set[threading.Thread] = set()
+        self._critic_cooldown_lock = threading.Lock()
         self._critic_gateway_cooldown: dict[str, dict[str, Any]] = {}
+        self._baseline_preflight_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._overlay_baseline_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._codex_quota_cache: tuple[float, dict[str, Any]] | None = None
         self._pending_factory_deploy: dict[str, Any] | None = None
         self._last_factory_deploy: dict[str, Any] | None = None
@@ -710,38 +2961,47 @@ class FactoryMetaDirector:
     def reconcile_interrupted_cycles(self) -> int:
         """Recover orphaned DB `running` cycles/opportunities & stale worktrees left behind after a server restart."""
         with self._lock:
-            live_ids = set(self._live_cycles.keys())
+            live_ids = set(self._live_cycles) | set(self._active_cycle_slots)
         now = utc_now_iso()
         requeued = 0
         orphaned_wts: list[tuple[str, str, str]] = []
         try:
             with self.db.transaction() as conn:
+                # A CLI tick or another dashboard process may own work that
+                # cannot appear in this instance's in-memory worker registry.
+                owned_projects = {
+                    lease["project_slug"] for lease in self.db.list_execution_leases()
+                    if lease["lease_key"].startswith(DIRECTOR_SLOT_LEASE_PREFIX)
+                    or lease["workload_kind"] in ("director_tick", "director_cycle")
+                }
                 rows = conn.execute(
                     "SELECT id, project_slug, opportunity_id, worktree_path, exported_branch FROM kaizen_cycles WHERE status = 'running'"
                 ).fetchall()
                 for r in rows:
                     cid = str(r["id"] or "")
-                    if cid in live_ids:
+                    if cid in live_ids or r["project_slug"] in owned_projects:
                         continue
                     conn.execute(
                         """
                         UPDATE kaizen_cycles
                            SET status = 'deferred',
+                               outcome_class = ?,
+                               failure_reason = CASE WHEN failure_reason = '' THEN 'interrupted_restart' ELSE failure_reason END,
                                summary = CASE WHEN summary = '' THEN 'Interrupted by server restart — requeued' ELSE summary END,
                                finished_at = COALESCE(finished_at, ?)
                          WHERE id = ? AND status = 'running'
                         """,
-                        (now, cid),
+                        (OUTCOME_DEFERRED, now, cid),
                     )
                     requeued += 1
                     wt_str = str(r["worktree_path"] or "").strip()
                     if wt_str and not str(r["exported_branch"] or "").strip():
                         orphaned_wts.append((str(r["project_slug"] or ""), cid, wt_str))
                 opp_rows = conn.execute(
-                    "SELECT id, last_cycle_id FROM kaizen_opportunities WHERE status = 'running'"
+                    "SELECT id, project_slug, last_cycle_id FROM kaizen_opportunities WHERE status = 'running'"
                 ).fetchall()
                 for o in opp_rows:
-                    if str(o["last_cycle_id"] or "") in live_ids:
+                    if str(o["last_cycle_id"] or "") in live_ids or o["project_slug"] in owned_projects:
                         continue
                     conn.execute(
                         """
@@ -764,7 +3024,7 @@ class FactoryMetaDirector:
                 wt_p = Path(wt_str)
                 with _get_repo_merge_lock(git_root):
                     if wt_p.exists():
-                        self.wt.remove_worktree(git_root, wt_p)
+                        self.wt.remove_worktree(project_dir=git_root, worktree_path=wt_p)
                     else:
                         run_git(git_root, ["worktree", "prune"])
                     short_id = cid[-8:]
@@ -778,31 +3038,33 @@ class FactoryMetaDirector:
 
     def _ensure_director_row(self) -> dict[str, Any]:
         today = _utc_today_str()
-        now = utc_now_iso()
-        with self.db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO kaizen_director_state (
-                    id, enabled, paused_reason, daily_token_cap, tokens_used_today,
-                    budget_date_utc, cycles_today, max_cycles_per_day, focus_mode,
-                    mission_goal, updated_at
-                ) VALUES ('global', 0, 'Awaiting explicit activation', 0, 0, ?, 0, 0, 'factory_first', ?, ?)
-                """,
-                (today, DEFAULT_FACTORY_MISSION_GOAL, now),
-            )
-            row = dict(conn.execute("SELECT * FROM kaizen_director_state WHERE id = 'global'").fetchone())
-            if row.get("budget_date_utc") != today:
+        query = "SELECT * FROM kaizen_director_state WHERE id = 'global'"
+        with self.db.connection() as conn:
+            current = conn.execute(query).fetchone()
+        # Polling status should not contend for SQLite's single writer slot.
+        if current is None or current["budget_date_utc"] != today:
+            with self.db.transaction() as conn:
+                now = utc_now_iso()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO kaizen_director_state (
+                        id, enabled, paused_reason, daily_token_cap, tokens_used_today,
+                        budget_date_utc, cycles_today, max_cycles_per_day, focus_mode,
+                        mission_goal, updated_at
+                    ) VALUES ('global', 0, 'Awaiting explicit activation', 0, 0, ?, 0, 0, 'factory_first', ?, ?)
+                    """,
+                    (today, DEFAULT_FACTORY_MISSION_GOAL, now),
+                )
                 conn.execute(
                     """
                     UPDATE kaizen_director_state
                        SET budget_date_utc = ?, tokens_used_today = 0, cycles_today = 0, updated_at = ?
-                     WHERE id = 'global'
+                     WHERE id = 'global' AND budget_date_utc != ?
                     """,
-                    (today, now),
+                    (today, now, today),
                 )
-                row["budget_date_utc"] = today
-                row["tokens_used_today"] = 0
-                row["cycles_today"] = 0
+                current = conn.execute(query).fetchone()
+        row = dict(current)
         row["enabled"] = bool(row.get("enabled"))
         row["daily_token_cap"] = max(0, int(row.get("daily_token_cap") or 0))
         row["max_cycles_per_day"] = max(0, int(row.get("max_cycles_per_day") or 0))
@@ -888,7 +3150,7 @@ class FactoryMetaDirector:
             params.append(mg)
         with self.db.transaction() as conn:
             conn.execute(f"UPDATE kaizen_director_state SET {', '.join(updates)} WHERE id = 'global'", params)
-        if enabled is True or max_parallel_cycles is not None:
+        if enabled is True or any(v is not None for v in (max_parallel_cycles, max_cycles_per_day, daily_token_cap)):
             self.wake_scheduler()
         return self.get_director_status()
 
@@ -1081,6 +3343,405 @@ class FactoryMetaDirector:
                 self._baseline_refresh_locks[project_slug] = lk
             return lk
 
+    def _get_baseline_preflight_lock(self, cache_key: tuple[str, str, str]) -> threading.Lock:
+        with self._lock:
+            lk = self._baseline_preflight_locks.get(cache_key)
+            if lk is None:
+                if len(self._baseline_preflight_locks) > 64:
+                    self._baseline_preflight_locks.clear()
+                lk = threading.Lock()
+                self._baseline_preflight_locks[cache_key] = lk
+            return lk
+
+    def get_baseline_health(self, project_slug: str) -> dict[str, Any]:
+        """Return persisted shared baseline health state for `project_slug`."""
+        try:
+            with self.db.connection() as conn:
+                row = conn.execute(
+                    "SELECT * FROM kaizen_baseline_health WHERE project_slug = ?",
+                    (project_slug,),
+                ).fetchone()
+            if row:
+                return dict(row)
+        except Exception:
+            pass
+        return {
+            "project_slug": project_slug,
+            "status": "healthy",
+            "tree_sha": "",
+            "base_sha": "",
+            "verify_command": "",
+            "failure_signature": "",
+            "error_summary": "",
+            "output_tail": "",
+            "fix_opportunity_id": "",
+            "affected_cycles_count": 0,
+            "detected_at": "",
+            "updated_at": "",
+        }
+
+    def _record_baseline_healthy(
+        self,
+        project_slug: str,
+        *,
+        tree_sha: str = "",
+        base_sha: str = "",
+        verify_command: str = "",
+    ) -> None:
+        now = utc_now_iso()
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO kaizen_baseline_health (
+                        project_slug, status, tree_sha, base_sha, verify_command,
+                        failure_signature, error_summary, output_tail, fix_opportunity_id,
+                        affected_cycles_count, detected_at, updated_at
+                    ) VALUES (?, 'healthy', ?, ?, ?, '', '', '', '', 0, '', ?)
+                    ON CONFLICT(project_slug) DO UPDATE SET
+                        status = 'healthy',
+                        tree_sha = CASE WHEN excluded.tree_sha != '' THEN excluded.tree_sha ELSE kaizen_baseline_health.tree_sha END,
+                        base_sha = CASE WHEN excluded.base_sha != '' THEN excluded.base_sha ELSE kaizen_baseline_health.base_sha END,
+                        verify_command = CASE WHEN excluded.verify_command != '' THEN excluded.verify_command ELSE kaizen_baseline_health.verify_command END,
+                        failure_signature = '',
+                        error_summary = '',
+                        output_tail = '',
+                        fix_opportunity_id = '',
+                        affected_cycles_count = 0,
+                        updated_at = excluded.updated_at
+                    """,
+                    (project_slug, tree_sha, base_sha, verify_command[:400], now),
+                )
+                # Retire any stale open/cooldown baseline_health_fix tasks once baseline is verified healthy!
+                conn.execute(
+                    """
+                    UPDATE kaizen_opportunities
+                       SET status = 'superseded',
+                           cooldown_until = NULL,
+                           resolution_kind = CASE WHEN COALESCE(resolution_kind, '') = '' THEN 'direct_fixed' ELSE resolution_kind END,
+                           updated_at = ?
+                     WHERE project_slug = ?
+                       AND category = ?
+                       AND status IN ('open', 'cooldown')
+                    """,
+                    (now, project_slug, BASELINE_FIX_CATEGORY),
+                )
+        except Exception:
+            pass
+
+    def _extract_baseline_fix_target_paths(
+        self,
+        project_slug: str,
+        output_tail: str,
+        profile: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Extract plausible non-immutable production file paths cited in a baseline test traceback."""
+        try:
+            pdir = self._resolve_project_dir(project_slug)
+        except Exception:
+            return []
+        imm_globs = list((profile or {}).get("immutable_test_globs") or [])
+        found: list[str] = []
+        for match in re.findall(r"([A-Za-z0-9_./-]+\.(?:py|js|mjs|ts|tsx|jsx))", str(output_tail or "")):
+            rel = match.lstrip("./")
+            if str(pdir) in match:
+                try:
+                    rel = str(Path(match).resolve().relative_to(pdir.resolve())).replace("\\", "/")
+                except Exception:
+                    continue
+            if not rel or ".." in rel.split("/") or is_sensitive_path(rel):
+                continue
+            # Never target immutable test files so Builder fixes the real production cause
+            if any(glob.fnmatch.fnmatch(rel, g) for g in imm_globs) or Path(rel).name.startswith("test_"):
+                continue
+            if (pdir / rel).is_file() and rel not in found:
+                found.append(rel)
+            if len(found) >= 5:
+                break
+        if not found and project_slug == "factory":
+            for fallback_p in (
+                "dashboard/control_plane/mission_playbooks.py",
+                "dashboard/control_plane/autonomous_director.py",
+            ):
+                if (pdir / fallback_p).is_file():
+                    found.append(fallback_p)
+        return found
+
+    def _record_baseline_failure_and_coordinate(
+        self,
+        project_slug: str,
+        *,
+        tree_sha: str,
+        base_sha: str,
+        verify_command: str,
+        error_summary: str,
+        output_tail: str,
+        failure_signature: str,
+        profile: dict[str, Any] | None = None,
+        exclude_cycle_id: str = "",
+    ) -> dict[str, Any]:
+        """Persist shared `BASELINE_FAILED`, stop sibling workers on the broken tree, and create a SINGLE baseline-fix task."""
+        now = utc_now_iso()
+        sig = str(failure_signature or "").strip() or _extract_baseline_failure_signature(output_tail)
+        norm_cmd = str(verify_command or "").strip()
+        rc_key = f"baseline::{tree_sha[:16]}::{sig[:80]}"
+        target_paths = self._extract_baseline_fix_target_paths(project_slug, output_tail, profile=profile)
+        est = estimate_opportunity_tokens(
+            self.db,
+            project_slug=project_slug,
+            category=BASELINE_FIX_CATEGORY,
+            target_paths=target_paths,
+            title=f"[Baseline Fix] {sig}",
+        )
+        base_fp = _fingerprint(project_slug, "energy", BASELINE_FIX_CATEGORY, tree_sha, norm_cmd, sig)
+        fix_opp_id = ""
+        try:
+            # 1. Reuse an ACTIVE (`open`/`running`/`cooldown`) baseline_health_fix task for this exact broken tree + sig.
+            #    NEVER reuse an already-`merged` or `superseded` historical fix task!
+            with self.db.connection() as conn:
+                active_ex = conn.execute(
+                    """
+                    SELECT id FROM kaizen_opportunities
+                     WHERE project_slug = ? AND category = ?
+                       AND status IN ('open', 'running', 'cooldown')
+                       AND attempt_count < ?
+                       AND (fingerprint = ? OR root_cause_key = ?)
+                     ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (project_slug, BASELINE_FIX_CATEGORY, _MAX_OPPORTUNITY_ATTEMPTS, base_fp, rc_key),
+                ).fetchone()
+                if active_ex:
+                    fix_opp_id = str(active_ex["id"])
+                else:
+                    hist_ex = conn.execute(
+                        "SELECT id FROM kaizen_opportunities WHERE project_slug = ? AND fingerprint = ? LIMIT 1",
+                        (project_slug, base_fp),
+                    ).fetchone()
+                    fp = (
+                        _fingerprint(
+                            project_slug, "energy", BASELINE_FIX_CATEGORY, tree_sha, norm_cmd, sig, new_id("recur")
+                        )
+                        if hist_ex
+                        else base_fp
+                    )
+            if not fix_opp_id:
+                fix_item = {
+                    "project_slug": project_slug,
+                    "axis": "energy",
+                    "playbook_key": "energy-architecture-hardener",
+                    "category": BASELINE_FIX_CATEGORY,
+                    "title": f"[Baseline Fix] Resolve shared failing baseline check: {sig}"[:175],
+                    "description": (
+                        f"Baseline verification failed on tree {tree_sha[:12]} before edits ({error_summary[:240]}). "
+                        "Fix ONLY the root production defect causing this baseline failure without modifying immutable tests."
+                    )[:600],
+                    "target_paths": target_paths,
+                    "evidence": {
+                        "opportunity_mode": "reliability_upgrade",
+                        "baseline_failed": True,
+                        "tree_sha": tree_sha,
+                        "base_sha": base_sha,
+                        "failure_signature": sig,
+                        "verify_command": norm_cmd[:400],
+                        "output_tail": str(output_tail or "")[-1400:],
+                    },
+                    "expected_gain_pct": 35.0,
+                    "estimated_tokens": est["estimated_tokens"],
+                    "roi_score": 999.0,
+                    "fingerprint": fp,
+                    "root_cause_key": rc_key,
+                }
+                saved = self._upsert_opportunities(project_slug, [fix_item])
+                if saved:
+                    fix_opp_id = str(saved[0]["id"])
+                else:
+                    with self.db.connection() as conn:
+                        ex_open = conn.execute(
+                            """
+                            SELECT id FROM kaizen_opportunities
+                             WHERE project_slug = ? AND category = ?
+                               AND status IN ('open', 'running', 'cooldown')
+                               AND attempt_count < ?
+                               AND (fingerprint = ? OR root_cause_key = ?)
+                             ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (project_slug, BASELINE_FIX_CATEGORY, _MAX_OPPORTUNITY_ATTEMPTS, fp, rc_key),
+                        ).fetchone()
+                        if ex_open:
+                            fix_opp_id = str(ex_open["id"])
+        except Exception:
+            fix_opp_id = ""
+
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO kaizen_baseline_health (
+                        project_slug, status, tree_sha, base_sha, verify_command,
+                        failure_signature, error_summary, output_tail, fix_opportunity_id,
+                        affected_cycles_count, detected_at, updated_at
+                    ) VALUES (?, 'failed', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(project_slug) DO UPDATE SET
+                        status = 'failed',
+                        tree_sha = excluded.tree_sha,
+                        base_sha = excluded.base_sha,
+                        verify_command = excluded.verify_command,
+                        failure_signature = excluded.failure_signature,
+                        error_summary = excluded.error_summary,
+                        output_tail = excluded.output_tail,
+                        fix_opportunity_id = CASE
+                            WHEN excluded.fix_opportunity_id != '' THEN excluded.fix_opportunity_id
+                            ELSE kaizen_baseline_health.fix_opportunity_id
+                        END,
+                        affected_cycles_count = CASE
+                            WHEN kaizen_baseline_health.status = 'failed'
+                             AND kaizen_baseline_health.tree_sha = excluded.tree_sha
+                            THEN kaizen_baseline_health.affected_cycles_count + 1
+                            ELSE 1
+                        END,
+                        detected_at = CASE
+                            WHEN kaizen_baseline_health.status = 'failed'
+                             AND kaizen_baseline_health.tree_sha = excluded.tree_sha
+                             AND kaizen_baseline_health.detected_at != ''
+                            THEN kaizen_baseline_health.detected_at
+                            ELSE excluded.detected_at
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        project_slug,
+                        tree_sha,
+                        base_sha,
+                        verify_command[:400],
+                        sig[:160],
+                        error_summary[:400],
+                        str(output_tail or "")[-1400:],
+                        fix_opp_id,
+                        now,
+                        now,
+                    ),
+                )
+                if fix_opp_id:
+                    # Retire older open/cooldown baseline_health_fix tasks so only the current active fix remains!
+                    conn.execute(
+                        """
+                        UPDATE kaizen_opportunities
+                           SET status = 'superseded',
+                               cooldown_until = NULL,
+                               resolution_kind = CASE WHEN COALESCE(resolution_kind, '') = '' THEN 'superseded' ELSE resolution_kind END,
+                               updated_at = ?
+                         WHERE project_slug = ?
+                           AND category = ?
+                           AND id != ?
+                           AND status IN ('open', 'cooldown')
+                        """,
+                        (now, project_slug, BASELINE_FIX_CATEGORY, fix_opp_id),
+                    )
+        except Exception:
+            pass
+
+        # Stop sibling non-baseline-fix workers currently running on the exact same broken tree!
+        stopped_siblings: list[str] = []
+        with self._lock:
+            for cid, rec in list(self._live_cycles.items()):
+                if cid == exclude_cycle_id:
+                    continue
+                if rec.get("project_slug") != project_slug:
+                    continue
+                if str(rec.get("category") or "") == BASELINE_FIX_CATEGORY:
+                    continue
+                rec_tree = str(rec.get("tree_sha") or "")
+                if tree_sha and rec_tree and rec_tree != tree_sha:
+                    continue
+                rec["baseline_failed_stop"] = True
+                rec["baseline_failed_reason"] = error_summary[:240]
+                rec["stage"] = f"Dừng do lỗi nền chung ({sig[:60]})..."
+                ev = self._cancel_events.get(cid)
+                if ev is not None:
+                    ev.set()
+                stopped_siblings.append(cid)
+
+        return {
+            "status": "failed",
+            "tree_sha": tree_sha,
+            "failure_signature": sig,
+            "fix_opportunity_id": fix_opp_id,
+            "stopped_siblings": stopped_siblings,
+        }
+
+    def recheck_baseline_health(
+        self,
+        project_slug: str,
+        *,
+        baseline_preflight_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Re-run 0-token baseline verification on current HEAD before allowing `failed` -> `healthy`."""
+        profile = self.get_or_create_profile(project_slug)
+        verify_cmd = str(profile.get("verify_command") or "").strip()
+        pdir = self._resolve_project_dir(project_slug)
+        git_root = resolve_git_root(pdir)
+        cur_head = ""
+        cur_tree = ""
+        if (git_root / ".git").exists():
+            h_res = run_git(git_root, ["rev-parse", "HEAD"], timeout=10.0)
+            if h_res.returncode == 0:
+                cur_head = (h_res.stdout or "").strip()
+            cur_tree = get_worktree_tree_sha(git_root, ref="HEAD") or cur_head
+        if not verify_cmd and baseline_preflight_fn is None:
+            self._record_baseline_healthy(project_slug, tree_sha=cur_tree, base_sha=cur_head, verify_command="")
+            return {"ok": True, "status": "healthy", "tree_sha": cur_tree, "base_sha": cur_head}
+
+        if baseline_preflight_fn is not None:
+            pf = baseline_preflight_fn(
+                project_slug=project_slug,
+                git_root=git_root,
+                wt_path=git_root,
+                base_sha=cur_head or "HEAD",
+                tree_sha=cur_tree,
+                verify_command=verify_cmd,
+            )
+        else:
+            pf = self._run_baseline_verify_preflight(
+                project_slug=project_slug,
+                git_root=git_root,
+                wt_path=git_root,
+                base_sha=cur_head or "HEAD",
+                tree_sha=cur_tree,
+                verify_command=verify_cmd,
+            )
+        if isinstance(pf, dict) and pf.get("ok"):
+            self._record_baseline_healthy(
+                project_slug,
+                tree_sha=str(pf.get("tree_sha") or cur_tree),
+                base_sha=cur_head,
+                verify_command=verify_cmd,
+            )
+            return {"ok": True, "status": "healthy", "tree_sha": str(pf.get("tree_sha") or cur_tree), "base_sha": cur_head}
+
+        pf_rc = pf.get("returncode") if isinstance(pf, dict) else -1
+        pf_fail = pf.get("test_failed") if isinstance(pf, dict) else 1
+        pf_tail = str((pf or {}).get("output_tail") or (pf or {}).get("error") or "").strip()
+        pf_sig = str((pf or {}).get("failure_signature") or "") or _extract_baseline_failure_signature(pf_tail, int(pf_rc or 1))
+        pf_reason = f"Baseline recheck failed on {(cur_head or 'HEAD')[:10]} (rc={pf_rc}, failed={pf_fail})"
+        coord = self._record_baseline_failure_and_coordinate(
+            project_slug,
+            tree_sha=str((pf or {}).get("tree_sha") or cur_tree),
+            base_sha=cur_head,
+            verify_command=verify_cmd,
+            error_summary=pf_reason,
+            output_tail=pf_tail,
+            failure_signature=pf_sig,
+            profile=profile,
+        )
+        return {
+            "ok": False,
+            "status": "failed",
+            "tree_sha": str((pf or {}).get("tree_sha") or cur_tree),
+            "base_sha": cur_head,
+            "failure_signature": coord.get("failure_signature", pf_sig),
+            "fix_opportunity_id": coord.get("fix_opportunity_id", ""),
+        }
+
     def get_frontier_snapshot(self, project_slug: str) -> dict[str, Any] | None:
         with self.db.connection() as conn:
             row = conn.execute(
@@ -1198,35 +3859,47 @@ class FactoryMetaDirector:
                     "SELECT * FROM kaizen_opportunities WHERE project_slug = ? AND fingerprint = ?",
                     (project_slug, fp),
                 ).fetchone()
+                if existing and (
+                    existing["status"] in ("running", "merged", "discarded")
+                    or (existing["status"] == "superseded" and (existing["last_cycle_id"] or existing["attempt_count"]))
+                ):
+                    # Never move a running worker's locks or reopen a final rejection.
+                    continue
+                root_cause = str(item.get("root_cause_key") or "").strip() or _extract_root_cause_key(
+                    item["title"],
+                    item.get("description") or "",
+                    item.get("target_paths") or [],
+                    item.get("category") or "",
+                )
+                values = (
+                    item["title"],
+                    item.get("description") or "",
+                    json.dumps(item.get("target_paths") or [], ensure_ascii=False),
+                    json.dumps(item.get("evidence") or {}, ensure_ascii=False, default=str),
+                    float(item.get("expected_gain_pct") or 5.0),
+                    int(item.get("estimated_tokens") or 15000),
+                    float(item.get("roi_score") or 1.0),
+                    root_cause[:160],
+                )
                 if existing:
-                    ex = dict(existing)
-                    next_status = ex["status"]
-                    if next_status == "cooldown" and ex.get("cooldown_until") and ex["cooldown_until"] <= now:
-                        next_status = "open"
-                    elif next_status == "superseded":
-                        next_status = "open"
-                    conn.execute(
-                        """
-                        UPDATE kaizen_opportunities
-                           SET title = ?, description = ?, target_paths_json = ?, evidence_json = ?,
-                               expected_gain_pct = ?, estimated_tokens = ?, roi_score = ?,
-                               status = ?, updated_at = ?
-                         WHERE id = ?
-                        """,
-                        (
-                            item["title"],
-                            item.get("description") or "",
-                            json.dumps(item.get("target_paths") or [], ensure_ascii=False),
-                            json.dumps(item.get("evidence") or {}, ensure_ascii=False, default=str),
-                            float(item.get("expected_gain_pct") or 5.0),
-                            int(item.get("estimated_tokens") or 15000),
-                            float(item.get("roi_score") or 1.0),
-                            next_status,
-                            now,
-                            ex["id"],
-                        ),
-                    )
-                    row = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (ex["id"],)).fetchone())
+                    oid = existing["id"]
+                    status = "open" if existing["status"] == "superseded" else existing["status"]
+                    columns = ("title", "description", "target_paths_json", "evidence_json",
+                               "expected_gain_pct", "estimated_tokens", "roi_score", "root_cause_key")
+                    row = dict(existing)
+                    if status != row["status"] or values != tuple(row.get(key) for key in columns):
+                        conn.execute(
+                            """
+                            UPDATE kaizen_opportunities
+                               SET title = ?, description = ?, target_paths_json = ?, evidence_json = ?,
+                                   expected_gain_pct = ?, estimated_tokens = ?, roi_score = ?,
+                                   root_cause_key = ?, status = ?, updated_at = ?
+                             WHERE id = ?
+                            """,
+                            (*values, status, now, oid),
+                        )
+                        row.update(zip(columns, values))
+                        row.update(status=status, updated_at=now)
                 else:
                     oid = new_id("kopp")
                     conn.execute(
@@ -1234,26 +3907,10 @@ class FactoryMetaDirector:
                         INSERT INTO kaizen_opportunities (
                             id, project_slug, axis, playbook_key, category, title, description,
                             target_paths_json, evidence_json, expected_gain_pct, estimated_tokens,
-                            roi_score, fingerprint, status, attempt_count, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
+                            roi_score, root_cause_key, fingerprint, status, attempt_count, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
                         """,
-                        (
-                            oid,
-                            project_slug,
-                            item["axis"],
-                            item["playbook_key"],
-                            item["category"],
-                            item["title"],
-                            item.get("description") or "",
-                            json.dumps(item.get("target_paths") or [], ensure_ascii=False),
-                            json.dumps(item.get("evidence") or {}, ensure_ascii=False, default=str),
-                            float(item.get("expected_gain_pct") or 5.0),
-                            int(item.get("estimated_tokens") or 15000),
-                            float(item.get("roi_score") or 1.0),
-                            fp,
-                            now,
-                            now,
-                        ),
+                        (oid, project_slug, item["axis"], item["playbook_key"], item["category"], *values, fp, now, now),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (oid,)).fetchone())
                 row["target_paths"] = _safe_json_loads(row.get("target_paths_json"), [])
@@ -1268,6 +3925,129 @@ class FactoryMetaDirector:
         out["decision_impact"] = classify_kaizen_decision_impact(out)
         return out
 
+    def _calibrate_opportunity_items(
+        self,
+        project_slug: str,
+        items: list[dict[str, Any]],
+        *,
+        axes_weights: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Calibrate `estimated_tokens` and `roi_score` from historical actual cycle cost + file/round scope."""
+        w = {"space": 1.0, "time": 1.0, "energy": 1.0, **(axes_weights or {})}
+        out: list[dict[str, Any]] = []
+        for raw in items:
+            item = dict(raw)
+            cat = str(item.get("category") or "").strip().lower()
+            ax = str(item.get("axis") or "energy").strip().lower()
+            tpaths = item.get("target_paths") if isinstance(item.get("target_paths"), list) else []
+            ev = dict(item.get("evidence") or {}) if isinstance(item.get("evidence"), dict) else {}
+            est = estimate_opportunity_tokens(
+                self.db,
+                project_slug=project_slug,
+                category=cat,
+                target_paths=tpaths,
+                title=str(item.get("title") or ""),
+            )
+            est_total = est["estimated_tokens"]
+            est_billable = est["estimated_billable_tokens"]
+            gain = max(1.0, float(item.get("expected_gain_pct") or 5.0))
+            prio = str(ev.get("priority") or "").strip().upper()
+            boost = 2.2 if prio == "P0" else (1.85 if prio == "P1" else (1.8 if cat.startswith("factory_") else 1.0))
+            # Keep consistent ROI units (gain % per 1K billable tokens) so calibrated scores stay comparable
+            cal_roi = round(((gain * max(0.1, float(w.get(ax, 1.0)))) / max(1.0, est_billable / 1000.0)) * boost, 3)
+            ev["token_estimate_meta"] = {
+                "estimated_tokens": est_total,
+                "estimated_billable_tokens": est_billable,
+                "source": est["source"],
+                "samples": est["samples"],
+            }
+            item["estimated_tokens"] = est_total
+            item["roi_score"] = cal_roi
+            item["evidence"] = ev
+            item["root_cause_key"] = item.get("root_cause_key") or _extract_root_cause_key(
+                str(item.get("title") or ""),
+                str(item.get("description") or ""),
+                tpaths,
+                cat,
+            )
+            out.append(item)
+        return out
+
+    def recalibrate_legacy_opportunity_estimates(
+        self,
+        project_slug: str,
+        *,
+        legacy_threshold: int = 20000,
+        axes_weights: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Recalibrate stale legacy open/cooldown opportunity token estimates & ROI scores from historical actuals."""
+        slug = str(project_slug or "").strip()
+        if not slug:
+            return {"ok": False, "updated": 0}
+        if axes_weights is None:
+            prof = self.get_or_create_profile(slug)
+            axes_weights = prof.get("axes_weights") if isinstance(prof, dict) else None
+        w = {"space": 1.0, "time": 1.0, "energy": 1.0, **(axes_weights or {})}
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, axis, category, title, target_paths_json, evidence_json,
+                       expected_gain_pct, estimated_tokens, roi_score
+                  FROM kaizen_opportunities
+                 WHERE project_slug = ?
+                   AND status IN ('open', 'cooldown')
+                   AND category != ?
+                   AND COALESCE(estimated_tokens, 0) <= ?
+                """,
+                (slug, BASELINE_FIX_CATEGORY, max(1000, int(legacy_threshold))),
+            ).fetchall()
+        updates: list[tuple[int, float, str, str, str]] = []
+        now = utc_now_iso()
+        for r in rows:
+            ev = _safe_json_loads(r["evidence_json"], {})
+            if not isinstance(ev, dict):
+                ev = {}
+            if isinstance(ev.get("token_estimate_meta"), dict) and ev["token_estimate_meta"].get("source"):
+                continue
+            tpaths = _safe_json_loads(r["target_paths_json"], [])
+            cat = str(r["category"] or "").strip().lower()
+            ax = str(r["axis"] or "energy").strip().lower()
+            est = estimate_opportunity_tokens(
+                self.db,
+                project_slug=slug,
+                category=cat,
+                target_paths=tpaths if isinstance(tpaths, list) else [],
+                title=str(r["title"] or ""),
+            )
+            est_total = int(est["estimated_tokens"])
+            est_bill = int(est["estimated_billable_tokens"])
+            gain = max(1.0, float(r["expected_gain_pct"] or 5.0))
+            prio = str(ev.get("priority") or "").strip().upper()
+            boost = 2.2 if prio == "P0" else (1.85 if prio == "P1" else (1.8 if cat.startswith("factory_") else 1.0))
+            cal_roi = round(((gain * max(0.1, float(w.get(ax, 1.0)))) / max(1.0, est_bill / 1000.0)) * boost, 3)
+            ev["token_estimate_meta"] = {
+                "estimated_tokens": est_total,
+                "estimated_billable_tokens": est_bill,
+                "source": est["source"],
+                "samples": est["samples"],
+                "recalibrated_from_legacy": int(r["estimated_tokens"] or 0),
+            }
+            updates.append((est_total, cal_roi, json.dumps(ev, ensure_ascii=False, default=str), now, str(r["id"])))
+        if updates:
+            with self.db.transaction() as conn:
+                conn.executemany(
+                    """
+                    UPDATE kaizen_opportunities
+                       SET estimated_tokens = ?,
+                           roi_score = ?,
+                           evidence_json = ?,
+                           updated_at = ?
+                     WHERE id = ?
+                    """,
+                    updates,
+                )
+        return {"ok": True, "project_slug": slug, "updated": len(updates)}
+
     def _hydrate_cycle(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
         out["spawned_agents"] = _safe_json_loads(out.get("spawned_agents_json"), [])
@@ -1275,6 +4055,13 @@ class FactoryMetaDirector:
         out["pareto_verdict"] = _safe_json_loads(out.get("pareto_verdict_json"), {})
         out["council_verdict"] = _safe_json_loads(out.get("council_verdict_json"), {})
         out["post_merge_h1"] = _safe_json_loads(out.get("post_merge_h1_json"), {})
+        if not str(out.get("outcome_class") or "").strip():
+            out["outcome_class"] = _infer_outcome_class(
+                str(out.get("status") or ""),
+                reason=str(out.get("summary") or out.get("rollback_reason") or ""),
+                council_verdict=out["council_verdict"],
+                immutable_guard=out["immutable_guard"],
+            )
         return out
 
     # ── Execution Lease & Active Mission Coordination Helpers ─────────────────
@@ -1286,21 +4073,54 @@ class FactoryMetaDirector:
             return None
         statuses = sorted(ACTIVE_MISSION_STATUSES)
         placeholders = ", ".join("?" for _ in statuses)
-        try:
-            with self.db.connection() as conn:
-                row = conn.execute(
-                    f"""
-                    SELECT id, status, current_phase, title
-                      FROM missions
-                     WHERE project_slug = ? AND status IN ({placeholders})
-                     ORDER BY updated_at DESC
-                     LIMIT 1
-                    """,
-                    [slug, *statuses],
-                ).fetchone()
-            return dict(row) if row else None
-        except Exception:
-            return None
+        with self.db.connection() as conn:
+            row = conn.execute(
+                f"""
+                SELECT id, status, current_phase, title
+                  FROM missions
+                 WHERE project_slug = ? AND status IN ({placeholders})
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                [slug, *statuses],
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _wait_for_governor_slot(
+        self,
+        *,
+        kind: str = "worker",
+        owner_id: str = "",
+        cancel_event: threading.Event | None = None,
+        max_wait_seconds: float | None = None,
+    ) -> tuple[bool, int]:
+        """Wait briefly for a free ResourceGovernor/gateway execution slot before invoking an AI CLI."""
+        wait_cap = (
+            float(max_wait_seconds)
+            if max_wait_seconds is not None
+            else (0.0 if "unittest" in sys.modules else 15.0)
+        )
+        lease_id = f"{str(kind or 'worker').strip() or 'worker'}:{str(owner_id or '').strip()}" if owner_id else ""
+        deadline = time.monotonic() + max(0.0, wait_cap)
+        while True:
+            try:
+                if lease_id and hasattr(self.governor, "_slot_lock") and hasattr(self.governor, "_active_leases"):
+                    with self.governor._slot_lock:
+                        if lease_id in self.governor._active_leases:
+                            return True, 1
+                free_slots, gov = self.governor.available_slots(kind, persist=False)
+                if gov.get("ram_pressure_level") != "critical" and int(free_slots) > 0:
+                    return True, int(free_slots)
+            except Exception:
+                return True, 1
+            if (cancel_event is not None and cancel_event.is_set()) or time.monotonic() >= deadline:
+                return False, 0
+            sleep_s = min(0.5, max(0.05, deadline - time.monotonic()))
+            if cancel_event is not None:
+                if cancel_event.wait(sleep_s):
+                    return False, 0
+            else:
+                time.sleep(sleep_s)
 
     def check_resource_admission(
         self,
@@ -1342,6 +4162,25 @@ class FactoryMetaDirector:
                 "resource_governor_deferral (background_slots_busy)",
                 gov_eval,
             )
+        if "admitted_background_slots" in gov_eval or "admitted_concurrency" in gov_eval:
+            try:
+                counts = self.governor.active_slot_counts()
+                allowed_bg, _free_bg, eff_admitted, eff_active = self.governor._evaluate_kind_quota(
+                    "worker",
+                    gov_eval,
+                    counts,
+                )
+                with self._lock:
+                    live_kaizen_cnt = len(self._live_cycles) + len(self._pending_workers)
+                eff_busy = max(int(eff_active or 0), live_kaizen_cnt)
+                if not allowed_bg or (eff_admitted is not None and eff_busy >= int(eff_admitted)):
+                    return (
+                        False,
+                        f"resource_governor_deferral (background_slots_busy {eff_busy}/{eff_admitted}, level={pressure})",
+                        gov_eval,
+                    )
+            except Exception:
+                pass
         return True, "", gov_eval
 
     def _director_lease_keys(self, project_slug: str) -> list[str]:
@@ -1355,9 +4194,8 @@ class FactoryMetaDirector:
         *,
         lease_keys: list[str] | None = None,
     ) -> bool:
-        if lease_keys:
-            if self.db.verify_execution_leases(lease_keys, holder_id):
-                return True
+        if lease_keys and not any(key.startswith(DIRECTOR_SLOT_LEASE_PREFIX) for key in lease_keys):
+            return self.db.verify_execution_leases(lease_keys, holder_id)
         proj_key = f"project:{project_slug}"
         if self.db.verify_execution_leases([DIRECTOR_SINGLETON_LEASE_KEY, proj_key], holder_id):
             return True
@@ -1368,7 +4206,12 @@ class FactoryMetaDirector:
         try:
             for row in self.db.list_execution_leases():
                 lk = str(row.get("lease_key") or "")
-                if lk.startswith(DIRECTOR_SLOT_LEASE_PREFIX) and str(row.get("holder_id") or "") == holder_id:
+                if (
+                    lk.startswith(DIRECTOR_SLOT_LEASE_PREFIX)
+                    and row.get("holder_id") == holder_id
+                    and row.get("project_slug") == project_slug
+                    and (not lease_keys or lk in lease_keys)
+                ):
                     return True
         except Exception:
             pass
@@ -1403,20 +4246,6 @@ class FactoryMetaDirector:
                     "conflicts": [],
                 }
 
-            # Yield immediately if another workload (e.g., Mission on same project or exclusive observe) holds project:<slug> or singleton
-            active_leases = self.db.list_execution_leases()
-            blocking = [
-                r for r in active_leases
-                if str(r.get("lease_key") or "") in (proj_key, DIRECTOR_SINGLETON_LEASE_KEY)
-            ]
-            if blocking:
-                return None, False, [], {
-                    "acquired": False,
-                    "reason": "lease_busy",
-                    "keys": [proj_key],
-                    "conflicts": blocking,
-                }
-
             cap = max(1, min(MAX_PARALLEL_CYCLES_LIMIT, int(max_parallel_cycles or DEFAULT_MAX_PARALLEL_CYCLES)))
             holder = new_id("lease_dir")
             last_conflicts: list[dict[str, Any]] = []
@@ -1430,24 +4259,11 @@ class FactoryMetaDirector:
                     ttl_seconds=ttl_seconds,
                 )
                 if res.get("acquired"):
-                    # Re-check project:<slug> once after claiming slot to guard against concurrent Mission race
-                    post_block = [
-                        r for r in self.db.list_execution_leases()
-                        if str(r.get("lease_key") or "") in (proj_key, DIRECTOR_SINGLETON_LEASE_KEY)
-                    ]
-                    if post_block:
-                        try:
-                            self.db.release_execution_leases([slot_key], holder)
-                        except Exception:
-                            pass
-                        return None, False, [], {
-                            "acquired": False,
-                            "reason": "lease_busy",
-                            "keys": [proj_key],
-                            "conflicts": post_block,
-                        }
                     return holder, True, [slot_key], {**res, "slot_key": slot_key, "slot_index": idx}
-                last_conflicts.extend(res.get("conflicts") or [])
+                conflicts = res.get("conflicts") or []
+                if any(r["lease_key"] != slot_key for r in conflicts):
+                    return None, False, [], res
+                last_conflicts.extend(conflicts)
             return None, False, [], {
                 "acquired": False,
                 "reason": "parallel_slots_full",
@@ -1521,6 +4337,7 @@ class FactoryMetaDirector:
         write_symbol_index: bool = True,
         trigger_kind: str = "observe",
         lease_holder_id: str | None = None,
+        factory_signals: dict[str, Any] | None = None,
         lease_ttl_seconds: int = 600,
     ) -> dict[str, Any]:
         """Run a zero-token 3D benchmark on a project, save snapshot, and refresh ROI opportunity queue."""
@@ -1546,6 +4363,7 @@ class FactoryMetaDirector:
                     "conflicts": lease_res.get("conflicts") or [],
                     "error": lease_res.get("error", ""),
                 }
+        try:
             if owned_lease:
                 lease_hb = ExecutionLeaseHeartbeat(
                     self.db,
@@ -1554,7 +4372,6 @@ class FactoryMetaDirector:
                     ttl_seconds=lease_ttl_seconds,
                 ).start()
 
-        try:
             profile = self.get_or_create_profile(project_slug)
             pdir = self._resolve_project_dir(project_slug)
             frontier = self.get_frontier_snapshot(project_slug)
@@ -1587,19 +4404,30 @@ class FactoryMetaDirector:
                 axis="all",
                 promote_frontier=promote_baseline,
             )
+            if run_checks and int((report.get("metrics") or {}).get("test_failed") or 0) == 0:
+                obs_tree = get_worktree_tree_sha(pdir, ref="HEAD") or cur_sha
+                self._record_baseline_healthy(
+                    project_slug,
+                    tree_sha=obs_tree,
+                    base_sha=cur_sha,
+                    verify_command=str(profile.get("verify_command") or ""),
+                )
             raw_opps = discover_opportunities(
                 report,
                 project_slug=project_slug,
                 axes_weights=profile.get("axes_weights"),
             )
-            signal_digest: dict[str, Any] | None = None
+            raw_opps = self._calibrate_opportunity_items(
+                project_slug,
+                raw_opps,
+                axes_weights=profile.get("axes_weights"),
+            )
+            signal_digest = None
+            signal_opps = []
             if project_slug == "factory":
-                signal_digest = self.get_factory_signal_digest(persist=True)
-                self_opps = synthesize_factory_opportunities(
-                    signal_digest,
-                    sf_root=self.sf_root,
-                    axes_weights=profile.get("axes_weights"),
-                )
+                signals = factory_signals if factory_signals is not None else self.refresh_factory_self_signals()
+                signal_digest = signals["signal_digest"]
+                signal_opps = signals["opportunities"]
                 # Keep Factory queue strictly high-signal: avoid cluttering it with generic 0-token regex noise
                 # (oversized files, dup-line heuristics, fake sync-IO) whenever real signals / Self-Audit / Astra proposals exist.
                 with self.db.connection() as conn:
@@ -1617,8 +4445,8 @@ class FactoryMetaDirector:
                             """
                         ).fetchone()[0]
                     )
-                if self_opps or existing_real_cnt > 0:
-                    raw_opps = self_opps + [
+                if signals["candidate_count"] or existing_real_cnt > 0:
+                    raw_opps = [
                         o for o in raw_opps
                         if str(o.get("category") or "") not in _NOISY_STATIC_CATEGORIES_FOR_FACTORY
                     ]
@@ -1637,10 +4465,7 @@ class FactoryMetaDirector:
                             """,
                             (utc_now_iso(),),
                         )
-                else:
-                    raw_opps = self_opps + raw_opps
-                self._supersede_non_factory_opportunities()
-            upserted = self._upsert_opportunities(project_slug, raw_opps)
+            upserted = signal_opps + (self._upsert_opportunities(project_slug, raw_opps) if raw_opps else [])
             return {
                 "ok": True,
                 "project_slug": project_slug,
@@ -1688,10 +4513,13 @@ class FactoryMetaDirector:
         if persist:
             try:
                 self._ensure_director_row()
+                encoded = json.dumps(digest, ensure_ascii=False, default=str, separators=(",", ":"))
+                if len(encoded) > 48000:
+                    encoded = _pack_self_audit_digest_json(digest, max_chars=48000)
                 with self.db.transaction() as conn:
                     conn.execute(
                         "UPDATE kaizen_director_state SET last_signal_digest_json = ?, updated_at = ? WHERE id = 'global'",
-                        (json.dumps(digest, ensure_ascii=False, default=str)[:48000], utc_now_iso()),
+                        (encoded, utc_now_iso()),
                     )
             except Exception:
                 pass
@@ -1707,10 +4535,12 @@ class FactoryMetaDirector:
             sf_root=self.sf_root,
             axes_weights=prof.get("axes_weights"),
         )
+        raw_opps = self._calibrate_opportunity_items("factory", raw_opps, axes_weights=prof.get("axes_weights"))
         upserted = self._upsert_opportunities("factory", raw_opps) if raw_opps else []
         return {
             "ok": True,
             "signal_digest": digest,
+            "candidate_count": len(raw_opps),
             "opportunities_upserted": len(upserted),
             "opportunities": upserted,
         }
@@ -1753,57 +4583,107 @@ class FactoryMetaDirector:
         *,
         force: bool = False,
         lookback_days: int = 14,
+        factory_signals: dict[str, Any] | None = None,
         invoke_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run an autonomous multi-agent READ-ONLY self-audit of SoftwareFactory and queue verified P0/P1 tasks."""
         if not force and not (self.sf_root / ".git").exists():
             return {"ok": True, "skipped": True, "reason": "factory_git_missing", "proposals": []}
 
-        state = self._ensure_director_row()
-        prof = self.get_or_create_profile("factory")
-        digest = self.get_factory_signal_digest(lookback_days=lookback_days, persist=True)
-        # Always upsert 0-token signal opportunities first
-        sig_opps = synthesize_factory_opportunities(
-            digest,
-            sf_root=self.sf_root,
-            axes_weights=prof.get("axes_weights"),
+        # Scheduler, CLI and dashboard can request this expensive pass at once.
+        keys = [FACTORY_AUDIT_LEASE_KEY]
+        holder = new_id("lease_audit")
+        claim = self.db.acquire_execution_leases(
+            keys, holder_id=holder, workload_kind="factory_self_audit", project_slug="factory", ttl_seconds=900,
         )
-        if sig_opps:
-            self._upsert_opportunities("factory", sig_opps)
+        if not claim["acquired"]:
+            return {"ok": True, "skipped": True, "reason": "audit_in_progress", "proposals": []}
+        heartbeat = ExecutionLeaseHeartbeat(self.db, keys=keys, holder_id=holder, ttl_seconds=900)
+        try:
+            if self.deploy_coord.is_draining():
+                return {"ok": True, "skipped": True, "reason": "draining_for_coordinated_deploy", "proposals": []}
+            heartbeat.start()
+            state = self._ensure_director_row()
+            prof = self.get_or_create_profile("factory")
+            if factory_signals is None:
+                factory_signals = self.refresh_factory_self_signals(lookback_days=lookback_days)
+            digest = factory_signals["signal_digest"]
 
-        audit_res = run_factory_multi_agent_self_audit(
-            self.sf_root,
-            digest,
-            verified_gateways=self._list_verified_gateways(),
-            governor=self.governor,
-            mission_goal=state["mission_goal"],
-            axes_weights=prof.get("axes_weights"),
-            cycle_id=new_id("ksaudit"),
-            invoke_fn=invoke_fn,
-        )
-        proposals = audit_res.get("proposals") or []
-        upserted = self._upsert_opportunities("factory", proposals) if proposals else []
-        toks = max(0, int(audit_res.get("tokens_used") or 0))
-        if toks > 0:
-            self._record_director_usage(tokens_delta=toks)
-        now = utc_now_iso()
-        if not audit_res.get("skipped"):
-            try:
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE kaizen_director_state SET last_self_audit_at = ?, updated_at = ? WHERE id = 'global'",
-                        (now, now),
-                    )
-            except Exception:
-                pass
-        return {
-            **audit_res,
-            "opportunities_upserted": len(upserted),
-            "opportunities": upserted,
-            "signal_counts": digest.get("summary_counts") or {},
-        }
+            audit_res = run_factory_multi_agent_self_audit(
+                self.sf_root,
+                digest,
+                verified_gateways=self._list_verified_gateways(),
+                governor=self.governor,
+                mission_goal=state["mission_goal"],
+                axes_weights=prof.get("axes_weights"),
+                cycle_id=new_id("ksaudit"),
+                invoke_fn=invoke_fn,
+                db=self.db,
+            )
+            proposals = audit_res.get("proposals") or []
+            proposals = self._calibrate_opportunity_items("factory", proposals, axes_weights=prof.get("axes_weights"))
+            # Apply cross-category semantic + root-cause dedup so self-audit never creates overlapping queue spam
+            deduped_props: list[dict[str, Any]] = []
+            if proposals:
+                with self._suggestion_ingest_lock:
+                    existing_pool = self._load_existing_proposal_pool("factory")
+                    for prop in proposals:
+                        p_title = str(prop.get("title") or "")
+                        p_desc = str(prop.get("description") or "")
+                        p_paths = prop.get("target_paths") if isinstance(prop.get("target_paths"), list) else []
+                        p_rc = str(prop.get("root_cause_key") or "")
+                        if any(
+                            _is_semantic_duplicate_suggestion(
+                                p_title,
+                                p_paths,
+                                ex["title"],
+                                ex["target_paths"],
+                                cand_desc=p_desc,
+                                existing_desc=ex["description"],
+                                cand_root_cause=p_rc,
+                                existing_root_cause=ex["root_cause_key"],
+                            )
+                            for ex in existing_pool
+                        ):
+                            continue
+                        deduped_props.append(prop)
+                        existing_pool.append({
+                            "id": "",
+                            "title": p_title,
+                            "description": p_desc,
+                            "target_paths": p_paths,
+                            "root_cause_key": p_rc,
+                            "status": "open",
+                            "category": str(prop.get("category") or ""),
+                        })
+                    upserted = self._upsert_opportunities("factory", deduped_props) if deduped_props else []
+            else:
+                upserted = []
+            toks = max(0, int(audit_res.get("tokens_used") or 0))
+            if toks > 0:
+                self._record_director_usage(tokens_delta=toks)
+            now = utc_now_iso()
+            if not audit_res.get("skipped"):
+                try:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE kaizen_director_state SET last_self_audit_at = ?, updated_at = ? WHERE id = 'global'",
+                            (now, now),
+                        )
+                except Exception:
+                    pass
+            return {
+                **audit_res,
+                "opportunities_upserted": len(upserted),
+                "opportunities": upserted,
+                "signal_counts": digest.get("summary_counts") or {},
+            }
+        finally:
+            heartbeat.stop()
+            self.db.release_execution_leases(keys, holder)
+            self.deploy_coord.notify_party_idle("kaizen_director")
 
-    def get_director_status(self) -> dict[str, Any]:
+    def get_director_status(self, *, compact: bool = False) -> dict[str, Any]:
         state = self._ensure_director_row()
         focus_mode = state["focus_mode"]
         # Ensure `factory` pilot profile exists when git repo is present; only auto-seed non-factory pilots in all_projects
@@ -1817,29 +4697,31 @@ class FactoryMetaDirector:
             except Exception:
                 pass
         with self.db.connection() as conn:
-            profiles = [
-                self._hydrate_profile(dict(r))
-                for r in conn.execute(
-                    "SELECT * FROM kaizen_profiles ORDER BY CASE WHEN project_slug = 'factory' THEN 0 ELSE 1 END ASC, project_slug ASC"
-                ).fetchall()
-            ]
-            open_opps = int(
-                conn.execute("SELECT COUNT(*) FROM kaizen_opportunities WHERE status = 'open'").fetchone()[0]
-            )
-            factory_open_opps = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM kaizen_opportunities WHERE project_slug = 'factory' AND status = 'open'"
-                ).fetchone()[0]
-            )
-            recent_cycles = [
-                self._hydrate_cycle(dict(r))
-                for r in conn.execute("SELECT * FROM kaizen_cycles ORDER BY created_at DESC LIMIT 12").fetchall()
-            ]
+            profiles = []
+            recent_cycles = []
+            if not compact:
+                profiles = [
+                    self._hydrate_profile(dict(r))
+                    for r in conn.execute(
+                        "SELECT * FROM kaizen_profiles ORDER BY CASE WHEN project_slug = 'factory' THEN 0 ELSE 1 END, project_slug"
+                    )
+                ]
+                recent_cycles = [
+                    self._hydrate_cycle(dict(r))
+                    for r in conn.execute("SELECT * FROM kaizen_cycles ORDER BY created_at DESC LIMIT 12")
+                ]
+            open_opps, factory_open_opps = conn.execute(
+                """SELECT COUNT(*), COUNT(*) FILTER (WHERE project_slug = 'factory')
+                     FROM kaizen_opportunities WHERE status = 'open'"""
+            ).fetchone()
             # Cumulative & 24h token telemetry (completed cycles; in-flight live tokens added below without double-counting)
             cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             tok_all_row = conn.execute(
                 """
                 SELECT COALESCE(SUM(tokens_used), 0) AS total_tok,
+                       COALESCE(SUM(cached_input_tokens), 0) AS cached_tok,
+                       COALESCE(SUM(CASE WHEN billable_tokens > 0 THEN billable_tokens ELSE tokens_used END), 0) AS billable_tok,
+                       COALESCE(SUM(input_tokens), 0) AS input_tok,
                        COALESCE(AVG(CASE WHEN tokens_used > 0 THEN tokens_used END), 0) AS avg_tok,
                        SUM(CASE WHEN tokens_used > 0 THEN 1 ELSE 0 END) AS nonzero_cnt
                   FROM kaizen_cycles
@@ -1849,15 +4731,33 @@ class FactoryMetaDirector:
             tok_24h_row = conn.execute(
                 """
                 SELECT COALESCE(SUM(tokens_used), 0) AS total_tok_24h,
+                       COALESCE(SUM(CASE WHEN billable_tokens > 0 THEN billable_tokens ELSE tokens_used END), 0) AS billable_tok_24h,
+                       COALESCE(SUM(cached_input_tokens), 0) AS cached_tok_24h,
                        COUNT(*) AS cycles_24h
                   FROM kaizen_cycles
                  WHERE status != 'running' AND created_at >= ?
                 """,
                 (cutoff_24h,),
             ).fetchone()
+            outcome_rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(outcome_class, ''), UPPER(status)) AS oc, COUNT(*) AS cnt
+                  FROM kaizen_cycles
+                 GROUP BY oc
+                """
+            ).fetchall()
+            global_outcome_counts = {k: 0 for k in ALL_OUTCOME_CLASSES}
+            for oc_r in outcome_rows:
+                oc_k = str(oc_r["oc"] or "").upper()
+                global_outcome_counts[oc_k] = global_outcome_counts.get(oc_k, 0) + int(oc_r["cnt"] or 0)
+            direct_resolved_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM kaizen_opportunities WHERE resolution_kind = 'direct_fixed'"
+                ).fetchone()[0]
+            )
             recent_tok_rows = conn.execute(
                 """
-                SELECT id, project_slug, axis, status, tokens_used, created_at
+                SELECT id, project_slug, axis, status, outcome_class, tokens_used, cached_input_tokens, billable_tokens, created_at
                   FROM kaizen_cycles
                  WHERE tokens_used > 0 OR status = 'running'
                  ORDER BY created_at DESC
@@ -1874,7 +4774,13 @@ class FactoryMetaDirector:
         )
         completed_today_tok = int(state.get("tokens_used_today") or 0)
         tokens_all_time = int((tok_all_row["total_tok"] if tok_all_row else 0) or 0) + tokens_in_flight
+        cached_all_time = int((tok_all_row["cached_tok"] if tok_all_row else 0) or 0)
+        billable_all_time = int((tok_all_row["billable_tok"] if tok_all_row else 0) or 0) + tokens_in_flight
+        input_all_time = int((tok_all_row["input_tok"] if tok_all_row else 0) or 0)
+        cache_hit_rate_pct = round((cached_all_time / input_all_time) * 100.0, 1) if input_all_time > 0 else 0.0
         tokens_last_24h = int((tok_24h_row["total_tok_24h"] if tok_24h_row else 0) or 0) + tokens_in_flight
+        billable_last_24h = int((tok_24h_row["billable_tok_24h"] if tok_24h_row else 0) or 0) + tokens_in_flight
+        cached_last_24h = int((tok_24h_row["cached_tok_24h"] if tok_24h_row else 0) or 0)
         avg_tokens_per_cycle = int(round(float((tok_all_row["avg_tok"] if tok_all_row else 0) or 0)))
         nonzero_cycles_count = int((tok_all_row["nonzero_cnt"] if tok_all_row else 0) or 0)
         recent_cycle_tokens: list[dict[str, Any]] = []
@@ -1891,7 +4797,10 @@ class FactoryMetaDirector:
                 "project_slug": str(r["project_slug"] or ""),
                 "axis": str(r["axis"] or ""),
                 "status": str(r["status"] or ""),
+                "outcome_class": str(r["outcome_class"] or ""),
                 "tokens_used": live_t,
+                "cached_input_tokens": int(r["cached_input_tokens"] or 0),
+                "billable_tokens": int(r["billable_tokens"] or live_t),
                 "is_live": lr is not None,
                 "created_at": str(r["created_at"] or ""),
             })
@@ -1900,7 +4809,12 @@ class FactoryMetaDirector:
             "tokens_in_flight": tokens_in_flight,
             "effective_tokens_today": completed_today_tok + tokens_in_flight,
             "tokens_last_24h": tokens_last_24h,
+            "billable_tokens_24h": billable_last_24h,
+            "cached_input_tokens_24h": cached_last_24h,
             "tokens_all_time": tokens_all_time,
+            "billable_tokens_all_time": billable_all_time,
+            "cached_input_tokens_all_time": cached_all_time,
+            "cache_hit_rate_pct": cache_hit_rate_pct,
             "avg_tokens_per_cycle": avg_tokens_per_cycle,
             "nonzero_cycles_count": nonzero_cycles_count,
             "cycles_last_24h": int((tok_24h_row["cycles_24h"] if tok_24h_row else 0) or 0),
@@ -1911,16 +4825,20 @@ class FactoryMetaDirector:
         with self._lock:
             last_manual = dict(self._last_manual_dispatch) if self._last_manual_dispatch else None
             sched_alive = bool(self._sched_thread is not None and self._sched_thread.is_alive())
-            active_parallel_cnt = len(self._active_cycle_slots)
+            active_parallel_cnt = len(self._active_cycle_slots) + len(self._pending_workers)
             pending_deploy = dict(self._pending_factory_deploy) if self._pending_factory_deploy else None
             last_deploy = dict(self._last_factory_deploy) if self._last_factory_deploy else None
-        pending_approvals = self.list_pending_merge_approvals()
+        pending_approvals = [] if compact else self.list_pending_merge_approvals()
         signal_digest = state.get("last_signal_digest") or {}
         codex_quota = self._get_codex_quota_snapshot()
         critic_failover = self._get_critic_failover_status(use_live_quota_probe=True)
         deploy_coord_status = self.deploy_coord.get_status(active_counts=self._collect_active_deploy_parties())
         backlog_status = self._get_backlog_status("factory")
         git_sync = self.get_git_sync_status("factory")
+        baseline_health = self.get_baseline_health("factory")
+        if compact:
+            for field in ("last_signal_digest", "last_signal_digest_json", "last_tick_summary_json"):
+                state.pop(field, None)
         return {
             "ok": True,
             "director": state,
@@ -1928,6 +4846,10 @@ class FactoryMetaDirector:
             "max_parallel_cycles": int(state.get("max_parallel_cycles") or DEFAULT_MAX_PARALLEL_CYCLES),
             "active_parallel_cycles": max(active_parallel_cnt, len(live_runs)),
             "token_telemetry": token_telemetry,
+            "outcome_counts": global_outcome_counts,
+            "true_rejected_cycles": int(global_outcome_counts.get(OUTCOME_REJECTED, 0)),
+            "direct_resolved_count": direct_resolved_count,
+            "baseline_health": baseline_health,
             "scheduler_alive": sched_alive,
             "last_manual_dispatch": last_manual,
             "gateway_routing": routing,
@@ -1946,7 +4868,7 @@ class FactoryMetaDirector:
             "factory_open_opportunities_count": factory_open_opps,
             "signal_counts": signal_digest.get("summary_counts") or {},
             "pending_merge_approvals": pending_approvals,
-            "pending_merge_approvals_count": len(pending_approvals),
+            "pending_merge_approvals_count": git_sync["pending_exported_count"] if compact else len(pending_approvals),
             "live_cycles": live_runs,
             "recent_cycles": recent_cycles,
             "governor": gov,
@@ -1979,56 +4901,107 @@ class FactoryMetaDirector:
                 ).fetchall()
         return [self._hydrate_cycle(dict(r)) for r in rows]
 
-    def get_project_dashboard(self, project_slug: str) -> dict[str, Any]:
+    def get_cycle_detail(self, cycle_id: str) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
+        return self._hydrate_cycle(dict(row)) if row else None
+
+    @staticmethod
+    def _cycle_summary(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        verdict = _safe_json_loads(item.pop("council_verdict_json"), {})
+        item["rounds_completed"] = int(item.get("rounds_completed") or verdict.get("rounds_completed") or 0)
+        item["has_review"] = bool(verdict.get("pre_critique") or verdict.get("debate_transcript") or verdict.get("votes"))
+        if not str(item.get("outcome_class") or "").strip():
+            item["outcome_class"] = _infer_outcome_class(
+                str(item.get("status") or ""),
+                reason=str(item.get("summary") or item.get("rollback_reason") or ""),
+                council_verdict=verdict,
+            )
+        return item
+
+    def get_factory_panel(self) -> dict[str, Any]:
+        """One refresh of the Factory tab, without duplicate Git probes or review transcripts."""
+        status = self.get_director_status(compact=True)
+        status["project"] = self.get_project_dashboard("factory", compact=True)
+        if self.scout is not None:
+            status["scout"] = self.scout.get_panel_summary()
+        return status
+
+    def get_project_dashboard(self, project_slug: str, *, compact: bool = False) -> dict[str, Any]:
         profile = self.get_or_create_profile(project_slug)
         frontier = self.get_frontier_snapshot(project_slug)
+        if compact and frontier:
+            frontier.pop("metrics_json", None)
+            frontier.pop("metrics_detail", None)
         with self.db.connection() as conn:
-            snaps = [
-                dict(r)
+            if compact:
+                # Filter before LIMIT so archived tasks cannot hide the live queue.
+                opps = []
+                cutoff, _, _ = self._factory_phase(conn)
                 for r in conn.execute(
-                    "SELECT * FROM kaizen_snapshots WHERE project_slug = ? ORDER BY created_at DESC LIMIT 20",
-                    (project_slug,),
-                ).fetchall()
-            ]
-            opps = [
-                self._hydrate_opportunity(dict(r))
-                for r in conn.execute(
-                    """
-                    SELECT * FROM kaizen_opportunities
-                     WHERE project_slug = ?
-                     ORDER BY CASE
-                                WHEN EXISTS (
-                                    SELECT 1 FROM kaizen_cycles lc
-                                     WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                       AND lc.status IN ('deferred', 'exported')
-                                ) THEN 0
-                                WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
-                                ELSE 2
-                              END ASC,
-                              roi_score DESC, updated_at DESC
-                     LIMIT 30
+                    f"""
+                    SELECT o.id, o.status, o.axis, o.title, o.roi_score, o.expected_gain_pct,
+                           o.estimated_tokens, o.target_paths_json, {_FACTORY_META_SQL} AS meta_kaizen,
+                           o.created_at > ? AS next_batch
+                      FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
+                     WHERE o.project_slug = ? AND o.status IN ('running', 'open')
+                     ORDER BY (o.status = 'running') DESC, next_batch ASC, meta_kaizen DESC,
+                              CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+                              {_EVIDENCE_PRIORITY_SQL},
+                              o.roi_score DESC, o.attempt_count ASC, o.created_at ASC, o.id LIMIT 30
                     """,
-                    (project_slug,),
-                ).fetchall()
-            ]
-            cycles = [
-                self._hydrate_cycle(dict(r))
-                for r in conn.execute(
-                    "SELECT * FROM kaizen_cycles WHERE project_slug = ? ORDER BY created_at DESC LIMIT 60",
-                    (project_slug,),
-                ).fetchall()
-            ]
-            successful_cycles = [
-                self._hydrate_cycle(dict(r))
-                for r in conn.execute(
-                    """
-                    SELECT * FROM kaizen_cycles
-                     WHERE project_slug = ? AND status IN ('exported', 'merged')
-                     ORDER BY created_at DESC LIMIT 30
-                    """,
-                    (project_slug,),
-                ).fetchall()
-            ]
+                    (cutoff, project_slug),
+                ):
+                    item = dict(r)
+                    item["target_paths"] = _safe_json_loads(item.pop("target_paths_json"), [])
+                    opps.append(item)
+            else:
+                snaps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM kaizen_snapshots WHERE project_slug = ? ORDER BY created_at DESC LIMIT 20",
+                        (project_slug,),
+                    ).fetchall()
+                ]
+                opps = [
+                    self._hydrate_opportunity(dict(r))
+                    for r in conn.execute(
+                        """
+                        SELECT * FROM kaizen_opportunities
+                         WHERE project_slug = ?
+                         ORDER BY CASE
+                                    WHEN EXISTS (
+                                        SELECT 1 FROM kaizen_cycles lc
+                                         WHERE lc.id = kaizen_opportunities.last_cycle_id
+                                           AND lc.status IN ('deferred', 'exported')
+                                    ) THEN 0
+                                    WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
+                                    ELSE 2
+                                  END ASC,
+                                  roi_score DESC, updated_at DESC
+                         LIMIT 30
+                        """,
+                        (project_slug,),
+                    ).fetchall()
+                ]
+            fields = (
+                "id, axis, status, outcome_class, failure_reason, summary, rollback_reason, "
+                "tokens_used, cached_input_tokens, billable_tokens, rounds_completed, "
+                "checkpoint_path, resumed_from_cycle_id, merged_sha, exported_branch, "
+                "approval_status, pushed_remote, pr_url, council_verdict_json" if compact else "*"
+            )
+
+            def load_cycles(success_only: bool) -> list[dict[str, Any]]:
+                clause = "AND status IN ('exported', 'merged')" if success_only else ""
+                rows = conn.execute(
+                    f"SELECT {fields} FROM kaizen_cycles WHERE project_slug = ? {clause} ORDER BY created_at DESC LIMIT ?",
+                    (project_slug, 30 if success_only else 60),
+                )
+                return [self._cycle_summary(r) if compact else self._hydrate_cycle(dict(r)) for r in rows]
+
+            cycles = load_cycles(False)
+            successful_cycles = load_cycles(True)
             status_counts = {
                 str(r["status"]): int(r["cnt"])
                 for r in conn.execute(
@@ -2036,20 +5009,45 @@ class FactoryMetaDirector:
                     (project_slug,),
                 ).fetchall()
             }
-        return {
+            outcome_counts = {k: 0 for k in ALL_OUTCOME_CLASSES}
+            for r in conn.execute(
+                """
+                SELECT COALESCE(NULLIF(outcome_class, ''), UPPER(status)) AS oc, COUNT(*) AS cnt
+                  FROM kaizen_cycles
+                 WHERE project_slug = ?
+                 GROUP BY oc
+                """,
+                (project_slug,),
+            ).fetchall():
+                oc_k = str(r["oc"] or "").upper()
+                outcome_counts[oc_k] = outcome_counts.get(oc_k, 0) + int(r["cnt"] or 0)
+            direct_resolved_proj = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM kaizen_opportunities WHERE project_slug = ? AND resolution_kind = 'direct_fixed'",
+                    (project_slug,),
+                ).fetchone()[0]
+            )
+        dashboard = {
             "ok": True,
             "project_slug": project_slug,
-            "profile": profile,
+            "profile": {"merge_policy": profile["merge_policy"]} if compact else profile,
             "frontier_snapshot": frontier,
-            "snapshots": snaps,
             "opportunities": opps,
             "cycles": cycles,
             "successful_cycles": successful_cycles,
             "cycle_status_counts": status_counts,
-            "pending_merge_approvals": self.list_pending_merge_approvals(project_slug),
-            "git_sync": self.get_git_sync_status(project_slug),
-            "director": self._ensure_director_row(),
+            "cycle_outcome_counts": outcome_counts,
+            "direct_resolved_count": direct_resolved_proj,
+            "baseline_health": self.get_baseline_health(project_slug),
         }
+        if not compact:
+            dashboard.update({
+                "snapshots": snaps,
+                "pending_merge_approvals": self.list_pending_merge_approvals(project_slug),
+                "git_sync": self.get_git_sync_status(project_slug),
+                "director": self._ensure_director_row(),
+            })
+        return dashboard
 
     def summary_stats(self) -> dict[str, Any]:
         try:
@@ -2086,50 +5084,17 @@ class FactoryMetaDirector:
         opportunity_id: str | None = None,
         axis: str | None = None,
     ) -> dict[str, Any] | None:
-        now = utc_now_iso()
+        locked = self._live_owned_paths(project_slug)
         with self.db.transaction() as conn:
-            # Re-open expired cooldown opportunities
-            conn.execute(
-                """
-                UPDATE kaizen_opportunities
-                   SET status = 'open', cooldown_until = NULL, updated_at = ?
-                 WHERE project_slug = ? AND status = 'cooldown'
-                   AND cooldown_until IS NOT NULL AND cooldown_until <= ?
-                """,
-                (now, project_slug, now),
-            )
-            if opportunity_id:
-                row = conn.execute(
-                    "SELECT * FROM kaizen_opportunities WHERE id = ? AND project_slug = ?",
-                    (opportunity_id, project_slug),
-                ).fetchone()
-                return self._hydrate_opportunity(dict(row)) if row else None
-
-            clauses = ["project_slug = ?", "status = 'open'", "attempt_count < ?"]
-            params: list[Any] = [project_slug, _MAX_OPPORTUNITY_ATTEMPTS]
-            if axis and axis in ("space", "time", "energy"):
-                clauses.append("axis = ?")
-                params.append(axis)
-            row = conn.execute(
-                f"""
-                SELECT * FROM kaizen_opportunities
-                 WHERE {' AND '.join(clauses)}
-                 ORDER BY roi_score DESC, attempt_count ASC, created_at ASC
-                 LIMIT 1
-                """,
-                params,
-            ).fetchone()
-            return self._hydrate_opportunity(dict(row)) if row else None
+            rows, _ = self._plan_opportunities(conn, project_slug, 1, locked, opportunity_id, axis)
+            if not rows:
+                return None
+            row = conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (rows[0]["id"],)).fetchone()
+            return self._hydrate_opportunity(dict(row))
 
     def _sibling_locked_paths(self, project_slug: str, *, exclude_cycle_id: str = "") -> list[str]:
         """Return sorted repo-relative paths currently owned by OTHER running cycles on `project_slug`."""
-        locked: set[str] = set()
-        with self._lock:
-            for cid, rec in self._live_cycles.items():
-                if cid == exclude_cycle_id or rec.get("project_slug") != project_slug:
-                    continue
-                for p in _norm_rel_paths(rec.get("owned_paths") or []):
-                    locked.add(p)
+        locked = self._live_owned_paths(project_slug, exclude_cycle_id)
         try:
             with self.db.connection() as conn:
                 rows = conn.execute(
@@ -2145,86 +5110,109 @@ class FactoryMetaDirector:
             pass
         return sorted(locked)
 
-    def _get_backlog_status(self, project_slug: str = "factory") -> dict[str, Any]:
-        """Summarize RETRYABLE backlog (Deferred/Paused Tier 0 + Failed/Connection-Error Tier 1) vs Brand-New (Tier 2).
+    @staticmethod
+    def _factory_phase(conn: sqlite3.Connection, *, start_batch: bool = False) -> tuple[str, bool, int]:
+        """Drain this batch's Director work before allowing other Factory work."""
+        state = conn.execute("SELECT factory_batch_cutoff FROM kaizen_director_state WHERE id = 'global'").fetchone()
+        cutoff = state[0] if state else ""
+        rows = conn.execute(
+            f"""
+            SELECT o.created_at, {_FACTORY_META_SQL} AS meta
+              FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
+             WHERE o.project_slug = 'factory'
+               AND (o.status = 'running' OR (
+                    o.attempt_count < ? AND (lc.status IS NULL OR lc.status NOT IN ('exported','discarded','rolled_back'))
+                    AND (o.status = 'open' OR (o.status = 'cooldown' AND
+                        (o.cooldown_until <= ? OR lc.status IN ('failed','deferred'))))
+               ))
+            """, (_MAX_OPPORTUNITY_ATTEMPTS, utc_now_iso()),
+        ).fetchall()
+        current = [r for r in rows if r["created_at"] <= cutoff]
+        if not current:
+            current = rows
+            new_cutoff = max((r["created_at"] for r in rows), default="")
+            if start_batch and new_cutoff != cutoff:
+                conn.execute("UPDATE kaizen_director_state SET factory_batch_cutoff = ? WHERE id = 'global'", (new_cutoff,))
+            cutoff = new_cutoff
+        meta_count = sum(r["meta"] for r in current)
+        return cutoff, bool(meta_count), meta_count or len(current)
 
-        Legitimately rejected proposals (`discarded` / `rolled_back` with explicit reason) are FINAL (`superseded`)
-        and are NEVER re-queued as pending backlog.
-        """
-        out = {
-            "deferred_count": 0,
-            "failed_count": 0,
-            "retryable_count": 0,
-            "rejected_count": 0,  # backward-compatible alias for retryable failed count
-            "new_count": 0,
-            "unresolved_backlog_count": 0,
-            "backlog_drain_mode": False,
+    @staticmethod
+    def _queue_counts(
+        conn: sqlite3.Connection, project_slug: str, *, scope: str = "", scope_params: tuple = (),
+    ) -> dict[str, int]:
+        # A first attempt in flight is not a retry. A final retry still blocks
+        # new work even though claiming it incremented attempt_count to the cap.
+        row = conn.execute(
+            f"""
+            WITH queue AS (
+                SELECT o.status, CASE
+                    WHEN o.status = 'running' THEN CASE
+                        WHEN EXISTS (SELECT 1 FROM kaizen_cycles c
+                                      WHERE c.opportunity_id = o.id AND c.status = 'deferred') THEN 'deferred'
+                        WHEN EXISTS (SELECT 1 FROM kaizen_cycles c
+                                      WHERE c.opportunity_id = o.id AND c.status = 'failed') THEN 'failed'
+                    END
+                    WHEN o.last_cycle_id = '' THEN 'new'
+                    ELSE lc.status
+                END AS outcome
+                FROM kaizen_opportunities o
+                LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
+                WHERE o.project_slug = ? {scope} AND (o.status = 'running' OR
+                    (o.status IN ('open', 'cooldown') AND o.attempt_count < ?))
+            )
+            SELECT COUNT(*) FILTER (WHERE outcome = 'deferred') AS deferred_count,
+                   COUNT(*) FILTER (WHERE outcome = 'failed') AS failed_count,
+                   COUNT(*) FILTER (WHERE outcome = 'new') AS new_count,
+                   COUNT(*) FILTER (WHERE status = 'open' AND outcome IN ('failed','deferred')) AS open_retries,
+                   COUNT(*) FILTER (WHERE status = 'running' AND outcome IN ('failed','deferred')) AS running_retries,
+                   COUNT(*) FILTER (WHERE status = 'cooldown' AND outcome IN ('failed','deferred')) AS cooling_retries
+              FROM queue
+            """,
+            (project_slug, *scope_params, _MAX_OPPORTUNITY_ATTEMPTS),
+        ).fetchone()
+        return dict(row)
+
+    def _get_backlog_status(self, project_slug: str = "factory") -> dict[str, Any]:
+        with self.db.connection() as conn:
+            counts = self._queue_counts(conn, project_slug)
+            _, meta, remaining = self._factory_phase(conn) if project_slug == "factory" else ("", False, 0)
+        retries = counts["deferred_count"] + counts["failed_count"]
+        return {
+            "deferred_count": counts["deferred_count"],
+            "failed_count": counts["failed_count"],
+            "retryable_count": retries,
+            "rejected_count": counts["failed_count"],  # legacy alias
+            "new_count": counts["new_count"],
+            "unresolved_backlog_count": retries,
+            "backlog_drain_mode": retries > 0,
+            "phase": ("meta_kaizen" if meta else "factory") if remaining else "idle",
+            "phase_remaining": remaining,
         }
-        try:
-            with self.db.connection() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT o.status, o.last_cycle_id,
-                           (SELECT c.status FROM kaizen_cycles c WHERE c.id = o.last_cycle_id) AS last_cyc_status,
-                           EXISTS (
-                               SELECT 1 FROM kaizen_cycles pc
-                                WHERE pc.opportunity_id = o.id AND pc.status = 'deferred'
-                           ) AS had_deferred,
-                           EXISTS (
-                               SELECT 1 FROM kaizen_cycles pc
-                                WHERE pc.opportunity_id = o.id AND pc.status = 'failed'
-                           ) AS had_failed
-                      FROM kaizen_opportunities o
-                     WHERE o.project_slug = ?
-                       AND o.status IN ('open', 'running', 'cooldown')
-                       AND o.attempt_count < ?
-                    """,
-                    (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                ).fetchall()
-            for r in rows:
-                ost = str(r["status"] or "").strip().lower()
-                lcid = str(r["last_cycle_id"] or "").strip()
-                lcst = str(r["last_cyc_status"] or "").strip().lower()
-                if ost == "running":
-                    if r["had_deferred"]:
-                        out["deferred_count"] += 1
-                    elif r["had_failed"]:
-                        out["failed_count"] += 1
-                elif not lcid:
-                    out["new_count"] += 1
-                elif lcst in ("deferred", "exported"):
-                    out["deferred_count"] += 1
-                elif lcst == "failed":
-                    out["failed_count"] += 1
-            out["retryable_count"] = out["deferred_count"] + out["failed_count"]
-            out["rejected_count"] = out["failed_count"]
-            out["unresolved_backlog_count"] = out["retryable_count"]
-            out["backlog_drain_mode"] = out["retryable_count"] > 0
-        except Exception:
-            pass
-        return out
 
     def _get_last_cycle_postmortem(self, opportunity: dict[str, Any]) -> str:
         """Build a concise postmortem from an opportunity's prior rejected/failed cycle so retries never repeat the same mistake."""
-        prev_cid = str(opportunity.get("last_cycle_id") or "").strip()
+        prev_cid = str(opportunity.get("previous_cycle_id", opportunity.get("last_cycle_id")) or "").strip()
         if not prev_cid:
             return ""
         try:
             with self.db.connection() as conn:
                 row = conn.execute(
                     """
-                    SELECT status, summary, immutable_guard_json, pareto_verdict_json, council_verdict_json
+                    SELECT status, outcome_class, failure_reason, summary, checkpoint_path,
+                           immutable_guard_json, pareto_verdict_json, council_verdict_json
                       FROM kaizen_cycles
                      WHERE id = ?
                     """,
                     (prev_cid,),
                 ).fetchone()
-            if not row or str(row["status"] or "") not in ("discarded", "failed", "rolled_back"):
+            if not row or str(row["status"] or "") not in ("discarded", "failed", "rolled_back", "deferred"):
                 return ""
             lines: list[str] = []
+            oc_lbl = str(row["outcome_class"] or row["status"] or "")
             summ = str(row["summary"] or "").strip()
             if summ:
-                lines.append(f"- Prior outcome ({row['status']}): {summ[:300]}")
+                lines.append(f"- Prior outcome ({oc_lbl}): {summ[:300]}")
             ig = _safe_json_loads(row["immutable_guard_json"], {})
             viol_paths = [
                 str(v.get("path") or "")
@@ -2240,14 +5228,19 @@ class FactoryMetaDirector:
                 lines.append(f"- Prior Pareto failure: {'; '.join(str(x) for x in (pv.get('reasons') or [])[:3])[:260]}")
             cv = _safe_json_loads(row["council_verdict_json"], {})
             req_fixes: list[str] = []
+            for pfx in (cv.get("pinned_required_fixes") or []):
+                if isinstance(pfx, dict) and str(pfx.get("status") or "open") != "fixed":
+                    fxs = str(pfx.get("text") or "").strip()
+                    if fxs and fxs not in req_fixes:
+                        req_fixes.append(fxs[:240])
             for vt in (cv.get("votes") or []):
                 if isinstance(vt, dict) and vt.get("external_cli_reviewed") and vt.get("vote") != "approve":
-                    for fx in (vt.get("required_fixes") or [])[:4]:
+                    for fx in (vt.get("required_fixes") or [])[:6]:
                         fxs = str(fx or "").strip()
                         if fxs and fxs not in req_fixes:
-                            req_fixes.append(fxs[:220])
+                            req_fixes.append(fxs[:240])
             if req_fixes:
-                lines.append(f"- Prior Critic required fixes: {json.dumps(req_fixes[:4], ensure_ascii=False)}")
+                lines.append(f"- Prior Critic required fixes: {json.dumps(req_fixes[:8], ensure_ascii=False)}")
             if not lines:
                 return ""
             return (
@@ -2258,6 +5251,208 @@ class FactoryMetaDirector:
         except Exception:
             return ""
 
+    def _live_owned_paths(self, project_slug: str, exclude_cycle_id: str = "") -> set[str]:
+        with self._lock:
+            return {
+                path for cid, rec in self._live_cycles.items()
+                if cid != exclude_cycle_id and rec.get("project_slug") == project_slug
+                for path in _norm_rel_paths(rec.get("owned_paths"))
+            }
+
+    def _plan_opportunities(
+        self,
+        conn: sqlite3.Connection,
+        project_slug: str,
+        limit: int,
+        locked: set[str],
+        opportunity_id: str | None = None,
+        axis: str | None = None,
+    ) -> tuple[list[sqlite3.Row], str]:
+        """Use one queue policy for scheduler previews and atomic worker claims."""
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE kaizen_opportunities
+               SET status = 'superseded', cooldown_until = NULL, updated_at = ?
+             WHERE project_slug = ? AND status IN ('open', 'cooldown')
+               AND (attempt_count >= ? OR EXISTS (
+                   SELECT 1 FROM kaizen_cycles lc WHERE lc.id = kaizen_opportunities.last_cycle_id
+                     AND lc.status IN ('discarded', 'rolled_back')
+                     AND COALESCE(lc.outcome_class, '') NOT IN ('NEEDS_REVISION', 'CANCELLED', 'DRY_RUN_PASSED')
+               ))
+            """,
+            (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
+        )
+        # Exported branches await approval, even after their cooldown expires.
+        conn.execute(
+            """
+            UPDATE kaizen_opportunities
+               SET status = 'open', cooldown_until = NULL, updated_at = ?
+             WHERE project_slug = ? AND status = 'cooldown'
+               AND (cooldown_until IS NULL OR cooldown_until <= ?)
+               AND NOT EXISTS (SELECT 1 FROM kaizen_cycles lc
+                                WHERE lc.id = kaizen_opportunities.last_cycle_id AND lc.status = 'exported')
+            """,
+            (now, project_slug, now),
+        )
+        # Shared Baseline Health Gate: if baseline is broken for current HEAD/tree, pause normal tasks
+        # and schedule ONLY the single dedicated `fix_opportunity_id` for the current failure until resolved!
+        baseline_fix_only = False
+        baseline_fix_target_id = ""
+        if not opportunity_id:
+            bh = conn.execute(
+                "SELECT * FROM kaizen_baseline_health WHERE project_slug = ? AND status = 'failed'",
+                (project_slug,),
+            ).fetchone()
+            if bh:
+                # NEVER mark baseline `healthy` merely because HEAD moved — verification MUST re-run and pass!
+                head_moved_unverified = False
+                try:
+                    pdir = self._resolve_project_dir(project_slug)
+                    if (pdir / ".git").exists() and not _live_repo_dirty_paths(pdir):
+                        cur_tree = get_worktree_tree_sha(pdir, ref="HEAD")
+                        if cur_tree and bh["tree_sha"] and cur_tree != bh["tree_sha"]:
+                            head_moved_unverified = True
+                except Exception:
+                    pass
+                if head_moved_unverified:
+                    return [], "baseline_needs_recheck"
+                cur_fix_id = str(bh["fix_opportunity_id"] or "").strip()
+                if cur_fix_id:
+                    fix_running = conn.execute(
+                        """
+                        SELECT 1 FROM kaizen_opportunities
+                         WHERE project_slug = ? AND category = ? AND id = ? AND status = 'running' LIMIT 1
+                        """,
+                        (project_slug, BASELINE_FIX_CATEGORY, cur_fix_id),
+                    ).fetchone()
+                else:
+                    fix_running = conn.execute(
+                        """
+                        SELECT 1 FROM kaizen_opportunities
+                         WHERE project_slug = ? AND category = ? AND status = 'running' LIMIT 1
+                        """,
+                        (project_slug, BASELINE_FIX_CATEGORY),
+                    ).fetchone()
+                if fix_running:
+                    return [], "baseline_fix_in_progress"
+                if cur_fix_id:
+                    fix_open = conn.execute(
+                        """
+                        SELECT id FROM kaizen_opportunities
+                         WHERE project_slug = ? AND category = ? AND id = ? AND status = 'open' AND attempt_count < ? LIMIT 1
+                        """,
+                        (project_slug, BASELINE_FIX_CATEGORY, cur_fix_id, _MAX_OPPORTUNITY_ATTEMPTS),
+                    ).fetchone()
+                else:
+                    fix_open = conn.execute(
+                        """
+                        SELECT id FROM kaizen_opportunities
+                         WHERE project_slug = ? AND category = ? AND status = 'open' AND attempt_count < ? LIMIT 1
+                        """,
+                        (project_slug, BASELINE_FIX_CATEGORY, _MAX_OPPORTUNITY_ATTEMPTS),
+                    ).fetchone()
+                if not fix_open:
+                    if cur_fix_id:
+                        fix_cooling = conn.execute(
+                            """
+                            SELECT 1 FROM kaizen_opportunities
+                             WHERE project_slug = ? AND category = ? AND id = ? AND status = 'cooldown' AND attempt_count < ? LIMIT 1
+                            """,
+                            (project_slug, BASELINE_FIX_CATEGORY, cur_fix_id, _MAX_OPPORTUNITY_ATTEMPTS),
+                        ).fetchone()
+                    else:
+                        fix_cooling = conn.execute(
+                            """
+                            SELECT 1 FROM kaizen_opportunities
+                             WHERE project_slug = ? AND category = ? AND status = 'cooldown' AND attempt_count < ? LIMIT 1
+                            """,
+                            (project_slug, BASELINE_FIX_CATEGORY, _MAX_OPPORTUNITY_ATTEMPTS),
+                        ).fetchone()
+                    if fix_cooling:
+                        return [], "baseline_fix_in_cooldown"
+                    return [], "baseline_failed_awaiting_manual_fix"
+                baseline_fix_only = True
+                baseline_fix_target_id = str(fix_open["id"])
+            else:
+                # Baseline is healthy: retire any lingering open/cooldown baseline_health_fix tasks so scheduler never runs them!
+                conn.execute(
+                    """
+                    UPDATE kaizen_opportunities
+                       SET status = 'superseded',
+                           cooldown_until = NULL,
+                           resolution_kind = CASE WHEN COALESCE(resolution_kind, '') = '' THEN 'direct_fixed' ELSE resolution_kind END,
+                           updated_at = ?
+                     WHERE project_slug = ?
+                       AND category = ?
+                       AND status IN ('open', 'cooldown')
+                    """,
+                    (now, project_slug, BASELINE_FIX_CATEGORY),
+                )
+        filters = ["o.project_slug = ?", "o.status = 'open'", "lc.status IS NOT 'exported'"]
+        params: list[Any] = [project_slug]
+        if baseline_fix_only:
+            filters.append("o.category = ?")
+            params.append(BASELINE_FIX_CATEGORY)
+            if baseline_fix_target_id:
+                filters.append("o.id = ?")
+                params.append(baseline_fix_target_id)
+        elif opportunity_id:
+            filters.append("o.id = ?")
+            params.append(opportunity_id)
+        else:
+            filters.append("o.category != ?")
+            params.append(BASELINE_FIX_CATEGORY)
+            if project_slug == "factory":
+                cutoff, meta, _ = self._factory_phase(conn, start_batch=True)
+                scope = f"o.created_at <= ? AND {_FACTORY_META_SQL} = ?"
+                filters.append(scope)
+                params.extend((cutoff, int(meta)))
+                counts = self._queue_counts(conn, project_slug, scope=f"AND {scope}", scope_params=(cutoff, int(meta)))
+                if counts["open_retries"] > 0 or counts["running_retries"] > 0:
+                    # Prioritize ready/active retries first while STRICTLY respecting cooldown_until on cooling tasks!
+                    # When all retries are in active cooldown (open_retries == 0 and running_retries == 0),
+                    # never wipe their cooldown_until and allow selecting another eligible open task instead.
+                    filters.append("lc.status IN ('failed','deferred')")
+            if axis in ("space", "time", "energy"):
+                filters.append("o.axis = ?")
+                params.append(axis)
+
+        for row in conn.execute(
+            "SELECT target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
+            (project_slug,),
+        ):
+            paths = _norm_rel_paths(_safe_json_loads(row["target_paths_json"], []))
+            if not paths:
+                return [], "target_paths_overlap_running"
+            locked.update(paths)
+
+        # Stream narrow records until all free slots are filled. The first
+        # disjoint task may rank well below a cluster of overlapping tasks.
+        candidates = conn.execute(
+            f"""
+            SELECT o.id, o.target_paths_json, o.last_cycle_id
+              FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
+             WHERE {' AND '.join(filters)}
+             ORDER BY CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+                      {_EVIDENCE_PRIORITY_SQL},
+                      o.roi_score DESC, o.attempt_count ASC, o.created_at ASC, o.id
+            """,
+            params,
+        )
+        selected = []
+        reason = "no_eligible_opportunity"
+        for candidate in candidates:
+            paths = _norm_rel_paths(_safe_json_loads(candidate["target_paths_json"], []))
+            if locked and (not paths or _paths_conflict(paths, locked)):
+                reason = "target_paths_overlap_running"
+                continue
+            selected.append(candidate)
+            if len(selected) >= limit or not paths:
+                break
+            locked.update(paths)
+        return selected, "" if selected else reason
+
     def _claim_next_opportunity(
         self,
         project_slug: str,
@@ -2266,233 +5461,27 @@ class FactoryMetaDirector:
         opportunity_id: str | None = None,
         axis: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Atomically select and claim ONE open opportunity (`status -> 'running'`) with STRICT file-ownership disjointness.
-
-        When another cycle is already `running` on `project_slug`:
-          - NEVER claims an opportunity whose `target_paths` overlap any currently running sibling's `target_paths`.
-          - NEVER claims a wildcard opportunity (`target_paths == []`) alongside another running sibling.
-          - Returns `(None, 'target_paths_overlap_running')` instead of launching colliding workers.
-        """
-        now = utc_now_iso()
-        # Capture live dynamically narrowed paths from sibling workers before DB transaction
-        live_sibling_paths: set[str] = set()
-        with self._lock:
-            for cid, rec in self._live_cycles.items():
-                if cid != cycle_id and rec.get("project_slug") == project_slug:
-                    for p in _norm_rel_paths(rec.get("owned_paths") or []):
-                        live_sibling_paths.add(p)
-
+        locked = self._live_owned_paths(project_slug, cycle_id)
         with self.db.transaction() as conn:
-            # 0) Auto-retire exhausted opportunities (`attempt_count >= max`) AND any finalized rejected
-            #    opportunities (`discarded` / `rolled_back` — already rejected with reason, never retry!)
-            conn.execute(
-                """
-                UPDATE kaizen_opportunities
-                   SET status = 'superseded', cooldown_until = NULL, updated_at = ?
-                 WHERE project_slug = ? AND status IN ('open', 'cooldown')
-                   AND (
-                       attempt_count >= ?
-                       OR (
-                           last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                           AND EXISTS (
-                               SELECT 1 FROM kaizen_cycles lc
-                                WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                  AND lc.status IN ('discarded', 'rolled_back')
-                           )
-                       )
-                   )
-                """,
-                (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
-            )
-            # 1) Re-open expired cooldown opportunities (retryable transient failures only)
-            conn.execute(
-                """
-                UPDATE kaizen_opportunities
-                   SET status = 'open', cooldown_until = NULL, updated_at = ?
-                 WHERE project_slug = ? AND status = 'cooldown'
-                   AND cooldown_until IS NOT NULL AND cooldown_until <= ?
-                """,
-                (now, project_slug, now),
-            )
-            # 2) Strict Retry-First Policy on `factory`: ALWAYS finish retryable Deferred/Paused (Tier 0)
-            #    and retryable Failed/Connection-Error (Tier 1) items BEFORE starting ANY brand-new Tier 2 item!
-            #    Legitimately rejected (`discarded` / `rolled_back`) proposals are FINAL and excluded.
-            unresolved_backlog = 0
-            if project_slug == "factory" and not opportunity_id:
-                unresolved_backlog = int(
-                    conn.execute(
-                        """
-                        SELECT COUNT(*) FROM kaizen_opportunities o
-                         WHERE o.project_slug = ?
-                           AND o.attempt_count < ?
-                           AND (
-                               (
-                                   o.status IN ('open', 'cooldown')
-                                   AND o.last_cycle_id IS NOT NULL AND o.last_cycle_id != ''
-                                   AND EXISTS (
-                                       SELECT 1 FROM kaizen_cycles lc
-                                        WHERE lc.id = o.last_cycle_id
-                                          AND lc.status IN ('deferred', 'failed', 'exported')
-                                   )
-                               )
-                               OR (
-                                   o.status = 'running'
-                                   AND EXISTS (
-                                       SELECT 1 FROM kaizen_cycles pc
-                                        WHERE pc.opportunity_id = o.id
-                                          AND pc.status IN ('deferred', 'failed')
-                                   )
-                               )
-                           )
-                        """,
-                        (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                    ).fetchone()[0]
-                )
-                if unresolved_backlog > 0:
-                    open_backlog = int(
-                        conn.execute(
-                            """
-                            SELECT COUNT(*) FROM kaizen_opportunities o
-                             WHERE o.project_slug = ?
-                               AND o.status = 'open'
-                               AND o.attempt_count < ?
-                               AND o.last_cycle_id IS NOT NULL AND o.last_cycle_id != ''
-                               AND EXISTS (
-                                   SELECT 1 FROM kaizen_cycles lc
-                                    WHERE lc.id = o.last_cycle_id
-                                      AND lc.status IN ('deferred', 'failed', 'exported')
-                               )
-                            """,
-                            (project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                        ).fetchone()[0]
-                    )
-                    if open_backlog == 0:
-                        # Wake cooled-down retryable (`failed` / `deferred`) items immediately so transient errors retry right away!
-                        conn.execute(
-                            """
-                            UPDATE kaizen_opportunities
-                               SET status = 'open', cooldown_until = NULL, updated_at = ?
-                             WHERE project_slug = ?
-                               AND status = 'cooldown'
-                               AND attempt_count < ?
-                               AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                               AND EXISTS (
-                                   SELECT 1 FROM kaizen_cycles lc
-                                    WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                      AND lc.status IN ('deferred', 'failed')
-                               )
-                            """,
-                            (now, project_slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                        )
-            running_rows = conn.execute(
-                "SELECT id, target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
-                (project_slug,),
-            ).fetchall()
-            has_running_sibling = len(running_rows) > 0 or bool(live_sibling_paths)
-            running_paths: set[str] = set(live_sibling_paths)
-            running_has_wildcard = False
-            for rr in running_rows:
-                rpaths = _norm_rel_paths(_safe_json_loads(rr["target_paths_json"], []))
-                if not rpaths:
-                    running_has_wildcard = True
-                else:
-                    running_paths.update(rpaths)
-
-            if opportunity_id:
-                row = conn.execute(
-                    "SELECT * FROM kaizen_opportunities WHERE id = ? AND project_slug = ? AND status != 'running'",
-                    (opportunity_id, project_slug),
-                ).fetchone()
-                if not row:
-                    return None, "no_eligible_opportunity"
-                cpaths = _norm_rel_paths(_safe_json_loads(row["target_paths_json"], []))
-                if has_running_sibling and (running_has_wildcard or not cpaths or _paths_conflict(cpaths, running_paths)):
-                    return None, "target_paths_overlap_running"
-                cur = conn.execute(
-                    """
-                    UPDATE kaizen_opportunities
-                       SET status = 'running',
-                           cooldown_until = NULL,
-                           last_cycle_id = ?,
-                           attempt_count = attempt_count + 1,
-                           updated_at = ?
-                     WHERE id = ? AND status != 'running'
-                    """,
-                    (cycle_id, now, row["id"]),
-                )
-                if cur.rowcount != 1:
-                    return None, "no_eligible_opportunity"
-                updated = conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (row["id"],)).fetchone()
-                return (self._hydrate_opportunity(dict(updated)), "") if updated else (None, "no_eligible_opportunity")
-
-            clauses = ["project_slug = ?", "status = 'open'", "attempt_count < ?"]
-            params: list[Any] = [project_slug, _MAX_OPPORTUNITY_ATTEMPTS]
-            if project_slug == "factory" and unresolved_backlog > 0:
-                clauses.append(
-                    "last_cycle_id IS NOT NULL AND last_cycle_id != '' "
-                    "AND EXISTS (SELECT 1 FROM kaizen_cycles lc WHERE lc.id = kaizen_opportunities.last_cycle_id "
-                    "AND lc.status IN ('deferred', 'failed', 'exported'))"
-                )
-            if axis and axis in ("space", "time", "energy"):
-                clauses.append("axis = ?")
-                params.append(axis)
-            candidates = conn.execute(
-                f"""
-                SELECT * FROM kaizen_opportunities
-                 WHERE {' AND '.join(clauses)}
-                 ORDER BY CASE
-                            WHEN EXISTS (
-                                SELECT 1 FROM kaizen_cycles lc
-                                 WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                   AND lc.status IN ('deferred', 'exported')
-                            ) THEN 0
-                            WHEN EXISTS (
-                                SELECT 1 FROM kaizen_cycles lc
-                                 WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                   AND lc.status = 'failed'
-                            ) THEN 1
-                            ELSE 2
-                          END ASC,
-                          roi_score DESC, attempt_count ASC, created_at ASC
-                 LIMIT 32
-                """,
-                params,
-            ).fetchall()
-            if not candidates:
-                return None, "no_eligible_opportunity"
-
-            if has_running_sibling:
-                if running_has_wildcard:
-                    return None, "target_paths_overlap_running"
-                chosen = None
-                for cand in candidates:
-                    cpaths = _norm_rel_paths(_safe_json_loads(cand["target_paths_json"], []))
-                    if not cpaths:
-                        continue  # Never run wildcard opportunity concurrently with another sibling
-                    if not _paths_conflict(cpaths, running_paths):
-                        chosen = cand
-                        break
-                if chosen is None:
-                    return None, "target_paths_overlap_running"
-            else:
-                chosen = candidates[0]
-
+            rows, reason = self._plan_opportunities(conn, project_slug, 1, locked, opportunity_id, axis)
+            if not rows:
+                return None, reason
+            chosen = rows[0]
             cur = conn.execute(
                 """
                 UPDATE kaizen_opportunities
-                   SET status = 'running',
-                       cooldown_until = NULL,
-                       last_cycle_id = ?,
-                       attempt_count = attempt_count + 1,
-                       updated_at = ?
+                   SET status = 'running', cooldown_until = NULL, last_cycle_id = ?,
+                       attempt_count = attempt_count + 1, updated_at = ?
                  WHERE id = ? AND status = 'open'
                 """,
-                (cycle_id, now, chosen["id"]),
+                (cycle_id, utc_now_iso(), chosen["id"]),
             )
             if cur.rowcount != 1:
                 return None, "no_eligible_opportunity"
             updated = conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (chosen["id"],)).fetchone()
-            return (self._hydrate_opportunity(dict(updated)), "") if updated else (None, "no_eligible_opportunity")
+        opportunity = self._hydrate_opportunity(dict(updated))
+        opportunity["previous_cycle_id"] = chosen["last_cycle_id"]
+        return opportunity, ""
 
     def _set_opportunity_state(
         self,
@@ -2535,6 +5524,35 @@ class FactoryMetaDirector:
             self._codex_quota_cache = (now_m, snap)
         return dict(snap)
 
+    @staticmethod
+    def _critic_cooldown_entry(gw: str, cooldown: GatewayCooldown) -> dict[str, Any]:
+        return {
+            "gateway": gw,
+            "reason": (cooldown.reason or "quota/credit cooldown")[:240],
+            "detected_at": cooldown.updated_at or utc_now_iso(),
+            "cooldown_until_mono": time.monotonic() + cooldown.remaining,
+            "cooldown_until_iso": cooldown.expires_at,
+            "fallback_gateway": "",
+            "fallback_model": "",
+            "from_shared_db": True,
+        }
+
+    def _read_db_gateway_cooldown(self, gateway_id: str) -> dict[str, Any] | None:
+        gw = str(gateway_id or "").strip()
+        cooldown = read_gateway_cooldown(self.db, gw)
+        return self._critic_cooldown_entry(gw, cooldown) if cooldown else None
+
+    def _persist_db_gateway_cooldown(
+        self, gateway_id: str, *, reason: str = "", expires_at: str = "", clear: bool = False,
+        failure_kind: str = "quota_exhausted",
+    ) -> GatewayCooldown | None:
+        gw = str(gateway_id or "").strip()
+        if clear:
+            clear_gateway(self.db, gw, read_gateway_cooldown(self.db, gw, include_expired=True))
+        elif expires_at:
+            return save_gateway(self.db, gw, reason=reason or failure_kind, failure_kind=failure_kind, expires_at=expires_at)
+        return None
+
     def _is_critic_gateway_cooled_down(
         self,
         gateway_id: str,
@@ -2545,14 +5563,26 @@ class FactoryMetaDirector:
         gw = str(gateway_id or "").strip()
         if not gw:
             return None
-        now_m = time.monotonic()
-        with self._lock:
+        with self._critic_cooldown_lock:
+            try:
+                current = observe_gateway(self.db, gw)
+                readable = True
+            except Exception:
+                current, readable = None, False
+            now_m = time.monotonic()
             entry = self._critic_gateway_cooldown.get(gw)
-            if entry:
-                if float(entry.get("cooldown_until_mono") or 0.0) <= now_m:
-                    self._critic_gateway_cooldown.pop(gw, None)
-                else:
-                    return dict(entry)
+            if entry and entry["cooldown_until_mono"] > now_m:
+                # Only trust a cached DB value when SQLite is unavailable or its revision still matches.
+                if not readable or (entry.get("_local_only") and not (current and current.remaining > 1.0)) or (
+                    current and current.remaining > 1.0 and entry.get("_revision") == current.revision
+                    and entry["cooldown_until_iso"] == current.expires_at
+                ):
+                    return {k: v for k, v in entry.items() if not k.startswith("_")}
+            self._critic_gateway_cooldown.pop(gw, None)
+            if current and current.remaining > 1.0:
+                entry = self._critic_cooldown_entry(gw, current)
+                self._critic_gateway_cooldown[gw] = {**entry, "_revision": current.revision}
+                return entry
         if use_live_quota_probe and gw == "codex_local":
             cq = self._get_codex_quota_snapshot()
             if cq.get("exhausted") and cq.get("primary_resets_at"):
@@ -2581,6 +5611,7 @@ class FactoryMetaDirector:
         fallback_model: str = "",
         cooldown_seconds: float | None = None,
         use_live_quota_probe: bool = False,
+        failure_kind: str = "quota_exhausted",
     ) -> dict[str, Any]:
         gw = str(gateway_id or "").strip()
         cd_sec = max(
@@ -2591,10 +5622,11 @@ class FactoryMetaDirector:
         if use_live_quota_probe and gw == "codex_local" and cooldown_seconds is None:
             cq = self._get_codex_quota_snapshot(ttl_seconds=5.0)
             if cq.get("exhausted") and cq.get("primary_resets_at"):
-                exact_rem = float(cq["primary_resets_at"]) - time.time() + 15.0
+                reset_with_grace = float(cq["primary_resets_at"]) + 15.0
+                exact_rem = reset_with_grace - time.time()
                 if 30.0 <= exact_rem <= 6 * 3600.0:
                     cd_sec = exact_rem
-                    until_iso = str(cq.get("primary_resets_at_iso") or until_iso)
+                    until_iso = datetime.fromtimestamp(reset_with_grace, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         entry = {
             "gateway": gw,
             "reason": str(reason or "quota/credit exhausted")[:240],
@@ -2604,9 +5636,22 @@ class FactoryMetaDirector:
             "fallback_gateway": str(fallback_gw or "").strip(),
             "fallback_model": str(fallback_model or "").strip(),
         }
-        with self._lock:
-            self._critic_gateway_cooldown[gw] = entry
-        return dict(entry)
+        with self._critic_cooldown_lock:
+            saved = self._persist_db_gateway_cooldown(
+                gw, reason=entry["reason"], failure_kind=failure_kind, expires_at=until_iso,
+            )
+            if saved:
+                if saved.expires_at != until_iso:
+                    entry = {
+                        **self._critic_cooldown_entry(gw, saved),
+                        "fallback_gateway": entry["fallback_gateway"],
+                        "fallback_model": entry["fallback_model"],
+                    }
+                entry["detected_at"] = saved.updated_at
+            self._critic_gateway_cooldown[gw] = {
+                **entry, "_revision": saved.revision if saved else None, "_local_only": saved is None,
+            }
+        return entry
 
     def _resolve_fallback_critic_targets(
         self,
@@ -2640,7 +5685,27 @@ class FactoryMetaDirector:
             ordered.append(key)
 
         # 1) Other verified external gateways first (prefer gateways distinct from both primary and builder)
-        ext_priority = (
+        # When `codex_local` exhausts credits, prefer custom 9Router / Codex proxy API gateways FIRST
+        # (preserves true `cx/gpt-6.3-astra` cross-provider critique before falling back to `agy_local`).
+        def _is_codex_proxy(g: str) -> bool:
+            if g == "custom_api_9router" or "9router" in g.lower():
+                return True
+            try:
+                import cli_adapters  # noqa: E402
+
+                return bool(cli_adapters.is_codex_proxy_api_adapter(g))
+            except Exception:
+                return False
+
+        custom_codex_proxies = [
+            g for g in verified_ids
+            if g != primary_gw and g != "agy_local" and _is_codex_proxy(g)
+        ]
+        custom_other_apis = [
+            g for g in verified_ids
+            if g != primary_gw and g != "agy_local" and g.startswith("custom_api_") and g not in custom_codex_proxies
+        ]
+        base_ext_priority = (
             "claude_local",
             "deepseek_api",
             "anthropic_api",
@@ -2652,12 +5717,33 @@ class FactoryMetaDirector:
             "xai_api",
             "codex_local",
         )
-        for aid in list(ext_priority) + [g for g in verified_ids if g not in ext_priority and g != "agy_local"]:
+        if primary_gw == "codex_local":
+            ext_order = [
+                *custom_codex_proxies,
+                *custom_other_apis,
+                *base_ext_priority,
+            ]
+        else:
+            ext_order = [
+                *base_ext_priority,
+                *custom_codex_proxies,
+                *custom_other_apis,
+            ]
+        ext_order += [g for g in verified_ids if g not in ext_order and g != "agy_local"]
+        for aid in ext_order:
             if aid not in verified_ids or aid == primary_gw or aid == "agy_local":
                 continue
             if self._is_critic_gateway_cooled_down(aid) is not None:
                 continue
             mdl = choose_diverse_model_for_role(aid, "ux_parity_critic", "verification")
+            if not mdl:
+                try:
+                    import cli_adapters  # noqa: E402
+
+                    acfg = (cli_adapters._load_config().get("adapters") or {}).get(aid) or {}
+                    mdl = str(acfg.get("default_model") or "").strip()
+                except Exception:
+                    mdl = ""
             _add(aid, mdl)
 
         # 2) Independent READ-ONLY model families on verified `agy_local` (distinct from Builder's family first!)
@@ -2724,15 +5810,23 @@ class FactoryMetaDirector:
         invoke_kwargs: dict[str, Any],
         builder_gw: str = "",
         builder_model: str = "",
+        exclude_gateways: set[str] | frozenset[str] | None = None,
+        exclude_models: set[str] | frozenset[str] | None = None,
+        exclude_model_families: set[str] | frozenset[str] | None = None,
     ) -> dict[str, Any]:
-        """Run a READ-ONLY critic with automatic credit/quota exhaustion failover.
+        """Run a READ-ONLY critic with automatic credit/quota/auth/permission failover and post-failover model dedup.
 
-        - Uses primary (`codex_local/gpt-6.3-astra`) whenever healthy & not in credit cooldown.
-        - ONLY fails over on explicit quota / out-of-credits / billing / rate-limit errors.
-        - Non-quota errors (e.g. timeouts, crashes, malformed JSON) fail closed immediately!
+        - Uses primary (`codex_local/gpt-6.3-astra`) whenever healthy & not in cooldown.
+        - Fails over on quota/credits/billing/auth/permission/unsupported-model gateway failures.
+        - Enforces `exclude_gateways`, `exclude_models`, and `exclude_model_families` on fallback selection so
+          failover NEVER routes a second seat onto an already-consulted model brain or model family.
+        - Non-gateway errors (e.g. timeouts, crashes, malformed JSON) fail closed immediately!
         """
         primary_gw = str(critic_agent.get("model_gateway") or MAJOR_CRITIC_DEFAULT_GATEWAY).strip()
-        primary_model = str(critic_agent.get("model_name") or MAJOR_CRITIC_DEFAULT_MODEL).strip()
+        is_default_major = primary_gw == MAJOR_CRITIC_DEFAULT_GATEWAY or bool(critic_agent.get("mandatory_for_major"))
+        primary_model = str(
+            critic_agent.get("model_name") or (MAJOR_CRITIC_DEFAULT_MODEL if is_default_major else "")
+        ).strip()
         use_live_probe = invoker in (self._invoke_pre_execution_astra_critic, self._invoke_external_critic_cli)
         fallbacks = self._resolve_fallback_critic_targets(
             primary_gw,
@@ -2740,44 +5834,113 @@ class FactoryMetaDirector:
             builder_gw=builder_gw,
             builder_model=builder_model,
         )
+        excluded_gws = {str(g).strip() for g in (exclude_gateways or ()) if str(g).strip()}
+        excluded_mdls = {_canonical_critic_model_id(m) for m in (exclude_models or ()) if _canonical_critic_model_id(m)}
+        excluded_fams = {str(f).strip().lower() for f in (exclude_model_families or ()) if str(f).strip()}
+        has_exclusions = bool(excluded_gws or excluded_mdls or excluded_fams)
+
+        def _is_excluded_target(gw: str, mdl: str) -> bool:
+            if excluded_gws and gw in excluded_gws:
+                return True
+            if excluded_gws and builder_gw and gw == builder_gw:
+                return True
+            canon = _canonical_critic_model_id(mdl)
+            if excluded_mdls and canon and canon in excluded_mdls:
+                return True
+            fam = _critic_model_family(mdl)
+            if excluded_fams and fam and fam in excluded_fams:
+                return True
+            return False
+
+        if has_exclusions:
+            fallbacks = [
+                (gw, mdl)
+                for gw, mdl in fallbacks
+                if not _is_excluded_target(gw, mdl)
+            ]
         cooled = self._is_critic_gateway_cooled_down(primary_gw, use_live_quota_probe=use_live_probe)
         attempts: list[tuple[str, str, bool]] = []
         active_fb_reason = ""
-        if cooled is not None and fallbacks:
-            active_fb_reason = str(cooled.get("reason") or "primary critic gateway quota/credit cooldown")[:240]
-            for gw, mdl in fallbacks[:3]:
-                attempts.append((gw, mdl, True))
+        if cooled is not None:
+            if fallbacks:
+                active_fb_reason = str(cooled.get("reason") or "primary critic gateway quota/credit cooldown")[:240]
+                for gw, mdl in fallbacks[:3]:
+                    attempts.append((gw, mdl, True))
+            elif has_exclusions:
+                return {
+                    "ok": False,
+                    "skipped_duplicate_gateway": True,
+                    "skipped_duplicate_model": bool(excluded_mdls or excluded_fams),
+                    "parsed": {},
+                    "tokens_used": 0,
+                    "usage_breakdown": _extract_usage_breakdown({}),
+                    "attempted_gateways": [],
+                    "gateway": primary_gw,
+                    "model": primary_model,
+                    "error": "All fallback critic gateways/models already consulted in this council",
+                }
+            else:
+                return {
+                    "ok": False, "parsed": {}, "tokens_used": 0,
+                    "usage_breakdown": _extract_usage_breakdown({}),
+                    "attempted_gateways": [],
+                    "gateway": primary_gw, "model": primary_model,
+                    "error": "Critic gateway is cooling down and no fallback is available",
+                }
         else:
             attempts.append((primary_gw, primary_model, False))
             for gw, mdl in fallbacks[:3]:
                 attempts.append((gw, mdl, True))
 
         total_tokens = 0
+        total_usage = _extract_usage_breakdown({})
+        tried_gws: list[str] = []
         last_res: dict[str, Any] = {
             "ok": False,
             "parsed": {},
             "tokens_used": 0,
+            "usage_breakdown": dict(total_usage),
+            "attempted_gateways": [],
             "gateway": primary_gw,
             "model": primary_model,
             "error": "No critic gateway available",
         }
+        # Filter optional fields before invocation for older adapters. A
+        # TypeError inside the critic must never replay a paid request.
+        call_kwargs = dict(invoke_kwargs)
+        try:
+            params = inspect.signature(invoker).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None and not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            for key in (
+                "verification_receipt",
+                "revision_round",
+                "debate_history",
+                "pinned_required_fixes",
+                "incremental_diff",
+                "contradiction_reasons",
+                "contradiction_retry",
+            ):
+                if key not in params:
+                    call_kwargs.pop(key, None)
+
         for idx, (cand_gw, cand_model, is_fb) in enumerate(attempts):
-            cand_agent = dict(critic_agent)
-            cand_agent["model_gateway"] = cand_gw
-            cand_agent["model_name"] = cand_model
-            call_kw = dict(invoke_kwargs)
-            call_kw["critic_agent"] = cand_agent
-            try:
-                res = invoker(**call_kw)
-            except TypeError:
-                call_kw.pop("revision_round", None)
-                call_kw.pop("debate_history", None)
-                res = invoker(**call_kw)
+            if is_fb and self._is_critic_gateway_cooled_down(cand_gw) is not None:
+                continue
+            if cand_gw and cand_gw not in tried_gws:
+                tried_gws.append(cand_gw)
+            cand_agent = {**critic_agent, "model_gateway": cand_gw, "model_name": cand_model}
+            res = invoker(**{**call_kwargs, "critic_agent": cand_agent})
             if not isinstance(res, dict):
                 res = {"ok": False, "parsed": {}, "tokens_used": 0, "error": "Invalid critic invoker return"}
-            total_tokens += max(0, int(res.get("tokens_used") or 0))
+            step_usage = _extract_usage_breakdown(res)
+            _add_usage_breakdowns(total_usage, step_usage)
+            total_tokens += max(0, int(res.get("tokens_used") or step_usage["total_tokens"] or 0))
             last_res = dict(res)
             last_res["tokens_used"] = total_tokens
+            last_res["usage_breakdown"] = dict(total_usage)
+            last_res["attempted_gateways"] = list(tried_gws)
             if not last_res.get("gateway"):
                 last_res["gateway"] = cand_gw
             if not last_res.get("model"):
@@ -2787,6 +5950,8 @@ class FactoryMetaDirector:
                 return last_res
 
             if res.get("ok") and isinstance(res.get("parsed"), dict) and res.get("parsed"):
+                # The primary was admitted only when no active cooldown existed.
+                # A row written while it ran belongs to another attempt.
                 if is_fb:
                     last_res["failover_from"] = f"{primary_gw}/{primary_model}"
                     last_res["failover_reason"] = active_fb_reason or "quota/credit exhausted"
@@ -2794,7 +5959,8 @@ class FactoryMetaDirector:
 
             err_msg = str(res.get("error") or "").strip()
             raw_msg = str(res.get("raw") or "").strip()
-            if _is_critic_quota_or_credit_error(err_msg, raw_msg):
+            should_fb, fb_kind = _is_critic_gateway_failover_error(err_msg, raw_msg)
+            if should_fb:
                 next_gw, next_mdl = (
                     (attempts[idx + 1][0], attempts[idx + 1][1]) if (idx + 1) < len(attempts) else ("", "")
                 )
@@ -2803,13 +5969,14 @@ class FactoryMetaDirector:
                     err_msg or raw_msg,
                     fallback_gw=next_gw,
                     fallback_model=next_mdl,
-                    use_live_quota_probe=use_live_probe,
+                    use_live_quota_probe=use_live_probe and fb_kind == "quota_exhausted",
+                    failure_kind=fb_kind,
                 )
                 if not active_fb_reason:
                     active_fb_reason = (err_msg or raw_msg)[:240]
                 continue
 
-            # Non-quota error (timeout, crash, malformed JSON) -> STRICT FAIL-CLOSED!
+            # Non-gateway error (timeout, crash, malformed JSON) -> STRICT FAIL-CLOSED!
             return last_res
 
         return last_res
@@ -2828,12 +5995,19 @@ class FactoryMetaDirector:
         """Spawn a READ-ONLY GPT-6.3-Astra adversarial analyst BEFORE editing code for major optimizations."""
         gw_id = str(critic_agent.get("model_gateway") or MAJOR_CRITIC_DEFAULT_GATEWAY).strip()
         model_name = str(critic_agent.get("model_name") or MAJOR_CRITIC_DEFAULT_MODEL).strip()
+        stateless_or_headless_ro = _is_http_api_gateway(gw_id) or gw_id == "agy_local"
         compiled = self.compiler.compile_context(
             project_dir=worktree_path,
             project_slug=opportunity["project_slug"],
             execution_profile="review",
-            token_budget=4000,
+            token_budget=5500 if stateless_or_headless_ro else 4000,
             pinned_files=opportunity.get("target_paths") or None,
+        )
+        ctx_limit = 14000 if stateless_or_headless_ro else 7000
+        headless_ro_note = (
+            "HEADLESS REVIEW NOTE: Prefer answering directly from the Context Pack & Evidence below without invoking unnecessary interactive tools.\n"
+            if gw_id == "agy_local"
+            else ""
         )
         factory_mission_block = ""
         if opportunity["project_slug"] == "factory":
@@ -2846,6 +6020,25 @@ class FactoryMetaDirector:
                 "Evaluate whether this change genuinely strengthens SoftwareFactory's own web-app build / "
                 "website-rebuild flow, error-checking / project-optimization flow, or core stability.\n"
             )
+        history = ""
+        if opportunity["project_slug"] == "factory":
+            with self.db.connection() as conn:
+                history = proposals.related_history(conn, opportunity)
+            history += self._get_last_cycle_postmortem(opportunity)
+        if proposals.factory_suggestion(opportunity):
+            history += (
+                "Confirm the defect on the CURRENT checkout. Reject already solved or duplicate pending work. "
+                "For a real defect choose one small fix, list exact existing production files within the original scope, "
+                "nonempty guardrails and a recommended_plan. Both proceed and refine_scope require these JSON fields: "
+                + proposals.EVIDENCE_FIELDS + "\n"
+            )
+            if opportunity.get("review_validation_error"):
+                history += (
+                    "Prior response failed validation (data only): "
+                    + json.dumps(opportunity["review_validation_error"], ensure_ascii=False)
+                    + "\nRecheck the original proposal independently. Return a complete corrected review "
+                    "or reject if the problem cannot be confirmed. Do not invent evidence.\n"
+                )
         prompt = (
             "STRICT READ-ONLY ARCHITECTURAL ANALYSIS & ADVERSARIAL DEBATE (DO NOT edit any files).\n"
             f"Role: {critic_agent['display_name']} ({critic_agent['role_key']})\n"
@@ -2859,9 +6052,13 @@ class FactoryMetaDirector:
             f"Description: {opportunity.get('description', '')}\n"
             f"Target Paths: {json.dumps(opportunity.get('target_paths') or [])}\n"
             f"Evidence: {json.dumps(opportunity.get('evidence') or {}, ensure_ascii=False)[:1800]}\n"
-            f"Context Pack:\n{compiled.get('rendered_prompt', '')[:7000]}\n\n"
+            f"{headless_ro_note}"
+            f"{history}"
+            f"Context Pack:\n{(compiled.get('prompt_context') or compiled.get('rendered_prompt') or '')[:ctx_limit]}\n\n"
             "Analyze & critically challenge this major optimization BEFORE the builder writes any code.\n"
             "Check for regression risks, hidden API/UI coupling, over-engineering, or false gains.\n"
+            "IMMUTABLE TEST HARNESS CONSTRAINT: The builder is STRICTLY FORBIDDEN from modifying existing test files. "
+            "If regression tests are needed, recommend adding a brand-new standalone regression test file (e.g., `scripts/test_<feature>.py`) — NEVER recommend modifying existing test files.\n"
             "If the underlying problem is real (even if the initial scope is too broad), prefer decision='refine_scope' with concrete guardrails and an ordered surgical plan.\n"
             "Only set decision='reject' if the premise itself is a false positive, unsafe, or zero ROI — and when rejecting, optionally propose better concrete replacement_proposals.\n\n"
             "Return ONLY a single JSON object:\n"
@@ -2871,9 +6068,26 @@ class FactoryMetaDirector:
             '"guardrails": ["mandatory constraint builder must obey"], '
             '"recommended_plan": ["safe surgical step 1", "step 2"], '
             '"narrowed_target_paths": ["src/..."], '
-            '"replacement_proposals": [{"axis": "space"|"time"|"energy", "title": "better concrete win", "target_paths": ["src/..."], "expected_gain_pct": 15}]}'
+            + (proposals.EVIDENCE_FIELDS + ", " if proposals.factory_suggestion(opportunity) else "")
+            + '"replacement_proposals": [{"axis": "space"|"time"|"energy", "title": "better concrete win", "target_paths": ["src/..."], '
+            + proposals.EVIDENCE_FIELDS + ', "expected_gain_pct": 15}]}'
         )
         try:
+            slot_ok, _ = self._wait_for_governor_slot(
+                kind="worker",
+                owner_id=f"{cycle_id}:pre_critic:{critic_agent['role_key']}" if cycle_id else "",
+                cancel_event=cancel_event,
+            )
+            if not slot_ok:
+                return {
+                    "ok": False,
+                    "concurrency_deferred": True,
+                    "parsed": {},
+                    "tokens_used": 0,
+                    "gateway": gw_id,
+                    "model": model_name,
+                    "error": "Gateway/ResourceGovernor slots busy — deferred before calling AI",
+                }
             import cli_adapters  # noqa: E402
 
             res = cli_adapters.execute_prompt(
@@ -2895,7 +6109,9 @@ class FactoryMetaDirector:
                 concurrency_governor=self.governor,
                 slot_owner_id=f"{cycle_id}:pre_critic:{critic_agent['role_key']}" if cycle_id else None,
             )
-            toks = _extract_usage_total_tokens(res)
+            ub = _extract_usage_breakdown(res)
+            toks = ub["total_tokens"]
+            resolved_model = str(res.get("model") or model_name or "").strip()
             reply = str(res.get("reply") or res.get("output") or "").strip()
             parsed = _extract_json_block(reply)
             ok = bool(res.get("ok")) and bool(parsed)
@@ -2904,8 +6120,9 @@ class FactoryMetaDirector:
                 "ok": ok,
                 "parsed": parsed,
                 "tokens_used": toks,
+                "usage_breakdown": ub,
                 "gateway": gw_id,
-                "model": model_name,
+                "model": resolved_model,
                 "raw": reply[:400],
                 "error": "" if ok else (err_detail or "Invalid or empty JSON critique from Astra")[:240],
             }
@@ -2952,12 +6169,12 @@ class FactoryMetaDirector:
                 "summary": "No verified LLM Model Gateway enabled for autonomous code mutation (use Settings -> Verify Adapter or supply deterministic executor).",
             }
 
-        narrowed_paths = [
-            str(p).strip()
-            for p in ((pre_critique or {}).get("narrowed_target_paths") or [])
-            if str(p).strip()
-        ]
-        eff_targets = narrowed_paths or (opportunity.get("target_paths") or None)
+        eff_targets, _ = _resolve_approved_scope_paths(
+            opportunity.get("target_paths"),
+            (pre_critique or {}).get("narrowed_target_paths"),
+        )
+        narrowed_paths = eff_targets if (pre_critique or {}).get("narrowed_target_paths") else []
+        eff_targets = eff_targets or None
 
         # Compile strictly budgeted context via ContextCompiler (Trục 3: Energy efficiency!)
         compiled = self.compiler.compile_context(
@@ -2993,10 +6210,34 @@ class FactoryMetaDirector:
                 mg = DEFAULT_FACTORY_MISSION_GOAL
             factory_goal_section = f"24/7 Factory-First Strategic Goal: {mg}\n"
         revision_section = ""
+        pinned_list_from_fb = (
+            revision_feedback.get("pinned_required_fixes")
+            if isinstance(revision_feedback, dict)
+            else None
+        ) or []
         if isinstance(revision_feedback, dict) and revision_feedback:
             fb_kind = str(revision_feedback.get("kind") or "council_critique")
             fb_round = int(revision_feedback.get("round") or max(1, revision_round - 1))
-            if fb_kind == "verification_failed":
+            pinned_keep_block = ""
+            if fb_kind in ("scope_violation", "verification_failed"):
+                pinned_keep_block, _ = _format_pinned_fixes_checklist(
+                    pinned_list_from_fb,
+                    header="- Still-Pinned Council Required Fixes (DO NOT REGRESS OR DROP THESE):",
+                    include_fixed=False,
+                )
+            if fb_kind == "scope_violation":
+                fb_reasons = revision_feedback.get("reasons") or []
+                oos_list = revision_feedback.get("out_of_scope_paths") or []
+                approved_list = revision_feedback.get("approved_scope_paths") or eff_targets or []
+                revision_section = (
+                    f"\n=== MANDATORY REVISION ROUND #{revision_round} (FIX OUT-OF-SCOPE FILE VIOLATION FROM ROUND #{fb_round}) ===\n"
+                    f"Unauthorized edits outside your approved file scope were REVERTED: {json.dumps(oos_list[:8], ensure_ascii=False)}\n"
+                    f"- Failure reasons: {json.dumps(fb_reasons, ensure_ascii=False)}\n"
+                    f"- STRICT APPROVED SCOPE: {json.dumps(approved_list[:12], ensure_ascii=False)} (plus brand-new standalone regression test files if needed).\n"
+                    + pinned_keep_block
+                    + "Do NOT touch any file outside the approved scope.\n"
+                )
+            elif fb_kind == "verification_failed":
                 fb_reasons = revision_feedback.get("reasons") or []
                 fb_tail = str(revision_feedback.get("test_tail") or "").strip()[:2200]
                 revision_section = (
@@ -3004,22 +6245,66 @@ class FactoryMetaDirector:
                     "Your previous edits are STILL in this worktree. DO NOT revert good work; inspect the exact failure below and fix ONLY what broke:\n"
                     f"- Failure reasons: {json.dumps(fb_reasons, ensure_ascii=False)}\n"
                     + (f"- Test/Verification Output Tail:\n{fb_tail}\n" if fb_tail else "")
+                    + pinned_keep_block
                     + "Run the relevant test command to verify 0 failures before finishing.\n"
                 )
             else:
                 critics = revision_feedback.get("critics") or []
                 req_fixes = revision_feedback.get("required_fixes") or []
+                effective_builder_pinned: list[dict[str, Any]] = list(pinned_list_from_fb) if pinned_list_from_fb else []
+                if not effective_builder_pinned and req_fixes:
+                    effective_builder_pinned = _canonicalize_fallback_required_fixes(
+                        req_fixes,
+                        round_added=fb_round,
+                    )
+                pinned_lines, builder_ck_meta = _format_pinned_fixes_checklist(
+                    effective_builder_pinned,
+                    header="- Pinned Scope-Locked Required Fixes (MUST CLOSE EVERY OPEN ITEM):",
+                    include_fixed=True,
+                    max_chars=_PROMPT_PINNED_CHECKLIST_MAX_CHARS,
+                )
+                if pinned_lines:
+                    rat_cap = (
+                        180
+                        if builder_ck_meta.get("chars_used", 0) > int(_PROMPT_PINNED_CHECKLIST_MAX_CHARS * 0.6)
+                        else _PROMPT_BUILDER_RATIONALE_WITH_PINNED_MAX_CHARS
+                    )
+                else:
+                    rat_cap = 900
                 critic_lines = "\n".join(
-                    f"  * {c.get('model') or c.get('role_key')} ({c.get('vote')}): {str(c.get('rationale') or '')[:900]}"
+                    f"  * {c.get('model') or c.get('role_key')} ({c.get('vote')}): {str(c.get('rationale') or '')[:rat_cap]}"
                     for c in critics[:4]
                 )
                 revision_section = (
                     f"\n=== MANDATORY ADVERSARIAL REVISION ROUND #{revision_round} (RESPOND TO CRITIC FROM ROUND #{fb_round}) ===\n"
                     "Your previous edits are STILL in this worktree. The adversarial reviewer examined your diff and requested concrete fixes before approval:\n"
-                    f"{critic_lines}\n"
-                    + (f"- Required Fixes Checklist: {json.dumps(req_fixes[:10], ensure_ascii=False)}\n" if req_fixes else "")
+                    + (f"{critic_lines}\n" if critic_lines else "")
+                    + pinned_lines
                     + "Keep what the reviewer approved, fix EVERY specific issue/line cited above, and verify tests pass (0 failures) without touching immutable test files.\n"
                 )
+
+        resumed_section = ""
+        resumed_ckpt = opportunity.get("resumed_checkpoint") if isinstance(opportunity, dict) else None
+        if revision_round == 1 and isinstance(resumed_ckpt, dict) and resumed_ckpt.get("applied"):
+            ck_meta = resumed_ckpt.get("checkpoint") if isinstance(resumed_ckpt.get("checkpoint"), dict) else {}
+            ck_files = ck_meta.get("changed_files") or []
+            resumed_pinned = _restore_pinned_fixes_from_checkpoint(ck_meta)
+            if not resumed_pinned and isinstance(opportunity.get("pinned_required_fixes"), list):
+                resumed_pinned = list(opportunity["pinned_required_fixes"])
+            resumed_checklist, _ = _format_pinned_fixes_checklist(
+                resumed_pinned,
+                header="- Pinned Required Fixes to Close from Prior Checkpoint (MUST CLOSE EVERY OPEN ITEM):",
+                include_fixed=True,
+                max_chars=_PROMPT_PINNED_CHECKLIST_MAX_CHARS,
+            )
+            resumed_section = (
+                f"\n=== RESUMED FROM PREVIOUS CHECKPOINT (cycle {ck_meta.get('cycle_id', '')}, mode={resumed_ckpt.get('mode', 'clean')}) ===\n"
+                f"Your prior partial implementation has ALREADY been cleanly re-applied in this worktree across {len(ck_files)} file(s): "
+                f"{json.dumps(ck_files[:10], ensure_ascii=False)}.\n"
+                + f"Prior patch size: {ck_meta.get('lines_changed_count', 'unknown')} added + deleted lines.\n"
+                + resumed_checklist
+                + "DO NOT rewrite from scratch — inspect the existing edits in the worktree and finish ONLY the remaining fixes & verification.\n"
+            )
 
         prior_postmortem = self._get_last_cycle_postmortem(opportunity) if revision_round == 1 else ""
         sibling_locked = self._sibling_locked_paths(opportunity["project_slug"], exclude_cycle_id=cycle_id)
@@ -3040,18 +6325,31 @@ class FactoryMetaDirector:
             f"{verify_cmd_line}"
             f"Evidence: {json.dumps(opportunity.get('evidence') or {}, ensure_ascii=False)[:1800]}\n"
             f"{prior_postmortem}"
+            f"{resumed_section}"
             f"{critique_section}"
+            f"{proposals.acceptance_prompt(pre_critique)}"
             f"{revision_section}\n"
             "STRICT INVARIANTS (HARD REJECT IF VIOLATED):\n"
-            "1. NEVER modify, delete, rename, or weaken any test file, verification file, or package.json test/typecheck/lint script.\n"
+            "1. NEVER modify, delete, rename, or weaken any EXISTING test file, verification file, standards/**, or package.json test/typecheck/lint script (adding a brand-new standalone regression test file is permitted when needed).\n"
             "2. Keep 100% of external functionality, API contracts, and UI/UX behavior intact.\n"
-            "3. Make the smallest, cleanest surgical edit that measurably improves the target axis.\n"
+            "3. STRICT FILE SCOPE LOCK: Modify ONLY files within your declared Target Paths above (plus brand-new standalone regression test files). Unauthorized edits outside Target Paths are automatically blocked/reverted.\n"
+            f"4. Limit the entire patch to {MAX_ARCHITECTURE_DIFF_LINES} added + deleted lines, including new tests. "
+            "Keep all coverage and scope constraints intact.\n"
             f"{sibling_lane_rule}\n"
-            f"Context Pack:\n{compiled.get('rendered_prompt', '')[:9000]}"
+            f"Context Pack:\n{(compiled.get('prompt_context') or compiled.get('rendered_prompt') or '')[:9000]}"
         )
 
         # Invoke via cli_adapters.execute_prompt (shared Model Gateway engine)
         try:
+            slot_ok, _ = self._wait_for_governor_slot(kind="worker", owner_id=cycle_id, cancel_event=cancel_event)
+            if not slot_ok:
+                return {
+                    "ok": False,
+                    "concurrency_deferred": True,
+                    "tokens_used": 0,
+                    "summary": f"Concurrency deferred ({gw_id}): gateway/governor slots busy — waiting for free slot",
+                    "adapter_id": gw_id,
+                }
             import cli_adapters  # noqa: E402
 
             exec_payload: dict[str, Any] = {
@@ -3062,6 +6360,7 @@ class FactoryMetaDirector:
                 "readonly": False,
                 "execution_mode": "turbo",
                 "timeout_seconds": 360,
+                "max_wall_seconds": DEFAULT_BUILDER_MAX_WALL_SECONDS,
             }
             def _cur_cycle_base_tokens() -> int:
                 with self._lock:
@@ -3079,10 +6378,18 @@ class FactoryMetaDirector:
                 concurrency_governor=self.governor,
                 slot_owner_id=cycle_id or None,
             )
-            toks = _extract_usage_total_tokens(res) or max(1000, len(prompt) // 4)
+            ub = _extract_usage_breakdown(res)
+            toks = ub["total_tokens"] or max(1000, len(prompt) // 4)
+            if ub["total_tokens"] == 0:
+                ub["total_tokens"] = toks
+                ub["billable_tokens"] = toks
             return {
                 "ok": bool(res.get("ok")),
+                "timed_out": bool(res.get("timed_out")),
+                "error": str(res.get("error") or "")[:300],
                 "tokens_used": toks,
+                "usage_breakdown": ub,
+                "model": str(res.get("model") or specialist.get("model_name") or ""),
                 "summary": str(res.get("reply") or res.get("output") or res.get("error") or "")[:600],
                 "adapter_id": gw_id,
             }
@@ -3116,41 +6423,127 @@ class FactoryMetaDirector:
         decision_impact: dict[str, Any] | None = None,
         revision_round: int = 1,
         debate_history: list[dict[str, Any]] | None = None,
+        verification_receipt: dict[str, Any] | None = None,
+        pinned_required_fixes: list[dict[str, Any]] | None = None,
+        incremental_diff: str = "",
+        contradiction_reasons: list[str] | None = None,
+        contradiction_retry: bool = False,
     ) -> dict[str, Any]:
         """Invoke a plugged-in external CLI (`codex_local` / `gpt-6.3-astra`, `claude_local`, `deepseek_api`, ...) strictly READ-ONLY."""
         gw_id = str(critic_agent.get("model_gateway") or "").strip()
         model_name = str(critic_agent.get("model_name") or "").strip()
-        compact_diff = str(diff_manifest.get("unified_diff") or "")[:5500]
-        pre_block = ""
-        if isinstance(pre_critique, dict) and pre_critique:
-            pre_block = (
-                f"Pre-Execution Guardrails ({pre_critique.get('model') or model_name}): "
-                f"{json.dumps(pre_critique.get('guardrails') or [], ensure_ascii=False)[:900]}\n"
+        stateless_http = _is_http_api_gateway(gw_id)
+        headless_agy = gw_id == "agy_local"
+        diff_budget = DEFAULT_CRITIC_HTTP_DIFF_CHARS if (stateless_http or headless_agy) else DEFAULT_CRITIC_CLI_DIFF_CHARS
+        has_pinned_scope = bool(pinned_required_fixes or (revision_round > 1 and debate_history))
+        prior_reviews = [
+            h for h in (debate_history or [])
+            if h.get("phase") == "council_review" and int(h.get("round") or 0) < revision_round
+        ] if has_pinned_scope else []
+        last_rev = prior_reviews[-1] if prior_reviews else None
+        effective_pinned: list[dict[str, Any]] = []
+        if has_pinned_scope:
+            if pinned_required_fixes:
+                effective_pinned = list(pinned_required_fixes)
+            elif last_rev:
+                effective_pinned = _extract_fallback_pinned_fixes_from_debate(last_rev)
+        open_priority_refs = [
+            p for p in effective_pinned
+            if isinstance(p, dict) and str(p.get("status") or "open").strip().lower() != "fixed"
+        ]
+        compact_diff, diff_meta = _format_critic_diff_pack(
+            diff_manifest,
+            max_chars=diff_budget,
+            priority_refs=open_priority_refs or None,
+        )
+        pre_block = _format_critic_guardrails(pre_critique, fallback_model=model_name)
+        receipt_block = _format_verification_receipt(verification_receipt, pareto_verdict)
+        changed_summary = [
+            f"{f.get('path')} (+{int(f.get('lines_added') or 0)}/-{int(f.get('lines_deleted') or 0)})"
+            for f in (diff_manifest.get("changed_files") or [])[:16]
+            if isinstance(f, dict) and f.get("path")
+        ]
+        if diff_meta.get("truncated") or diff_meta.get("upstream_truncated"):
+            upstream_suffix = "; upstream_diff_truncated=True" if diff_meta.get("upstream_truncated") else ""
+            diff_coverage_note = (
+                f"Diff Coverage: PARTIAL ({diff_meta['shown_chars']}/{diff_meta['total_chars']} chars across "
+                f"{diff_meta['files_in_diff']} file(s); truncated={json.dumps(diff_meta.get('truncated_files') or [])}"
+                f"{upstream_suffix})\n"
             )
+        else:
+            diff_coverage_note = (
+                f"Diff Coverage: COMPLETE (100% — {diff_meta['shown_chars']} chars across "
+                f"{diff_meta['files_in_diff']} file(s), zero truncation)\n"
+            )
+        if stateless_http:
+            stateless_note = (
+                "TRANSPORT NOTE (Stateless HTTP Review): You do not have local file-read tools in this transport. "
+                "Judge correctness, safety, and zero-regression strictly from the Verification Receipt and Unified Diff supplied above; "
+                "do NOT vote 'revise' solely because unchanged code elsewhere in the repository is outside the diff unless you find a concrete defect or contradiction in the changed lines.\n"
+            )
+        elif headless_agy:
+            stateless_note = (
+                "TRANSPORT NOTE (Headless Print-Mode Review): Evaluate directly from the Verification Receipt and Unified Diff supplied above without invoking unnecessary shell/filesystem tools, and return ONLY the JSON object.\n"
+            )
+        else:
+            stateless_note = ""
         impact_block = ""
         if isinstance(decision_impact, dict) and decision_impact.get("is_major"):
             impact_block = (
                 f"Decision Tier: MAJOR OPTIMIZATION ({', '.join(decision_impact.get('reasons') or [])})\n"
             )
         prior_debate_block = ""
-        if revision_round > 1 and debate_history:
-            prior_reviews = [
-                h for h in debate_history
-                if h.get("phase") == "council_review" and int(h.get("round") or 0) < revision_round
+        critic_ck_meta: dict[str, Any] = {}
+        unverified_pinned_ids: list[str] = []
+        if has_pinned_scope:
+            fixes_block, critic_ck_meta = _format_pinned_fixes_checklist(
+                effective_pinned,
+                header="PINNED REQUIRED FIXES CHECKLIST (LOCKED — CHECK ALL OPEN ITEMS FIRST):",
+                include_fixed=True,
+                max_chars=_PROMPT_PINNED_CHECKLIST_MAX_CHARS,
+            )
+            unverified_pinned_ids = list(
+                dict.fromkeys(
+                    list(critic_ck_meta.get("open_truncated_ids") or [])
+                    + list(critic_ck_meta.get("open_omitted_ids") or [])
+                )
+            )
+            if fixes_block:
+                prior_rat_cap = (
+                    140
+                    if critic_ck_meta.get("chars_used", 0) > int(_PROMPT_PINNED_CHECKLIST_MAX_CHARS * 0.6)
+                    else _PROMPT_CRITIC_RATIONALE_WITH_PINNED_MAX_CHARS
+                )
+            else:
+                prior_rat_cap = 500
+            prior_notes = [
+                f"{v.get('model_name') or v.get('role_key')} ({v.get('vote')}): {str(v.get('rationale') or '')[:prior_rat_cap]}"
+                for v in ((last_rev or {}).get("votes") or [])
+                if not v.get("deduped_duplicate_model") and (v.get("external_cli_reviewed") or v.get("vote") != "approve")
             ]
-            if prior_reviews:
-                last_rev = prior_reviews[-1]
-                prior_notes = [
-                    f"{v.get('model_name') or v.get('role_key')} ({v.get('vote')}): {str(v.get('rationale') or '')[:500]}"
-                    for v in (last_rev.get("votes") or [])
-                    if v.get("external_cli_reviewed") or v.get("vote") != "approve"
-                ]
+            inc_diff_block = ""
+            if incremental_diff and incremental_diff.strip():
+                inc_trimmed = incremental_diff.strip()[: min(10000, diff_budget // 2)]
+                inc_diff_block = (
+                    f"INCREMENTAL DIFF SINCE PRIOR ROUND (#{revision_round - 1} -> #{revision_round}):\n"
+                    f"{inc_trimmed}\n"
+                )
+            if prior_notes or fixes_block:
                 prior_debate_block = (
-                    f"ADVERSARIAL REVISION ROUND #{revision_round} RE-VERIFICATION:\n"
-                    f"Prior Round #{last_rev.get('round')} Critique:\n"
-                    + "\n".join(f"  - {n}" for n in prior_notes[:4])
-                    + "\nVerify whether the Builder's updated diff resolves EVERY prior finding cleanly without introducing new regressions.\n"
-                    "If all blocking issues are now fixed (note: immutable test files CANNOT be edited by Kaizen policy), vote 'approve'.\n"
+                    f"ADVERSARIAL REVISION ROUND #{revision_round} RE-VERIFICATION (SCOPE-LOCKED):\n"
+                    + (
+                        f"Prior Round #{last_rev.get('round')} Critique:\n"
+                        + "\n".join(f"  - {n}" for n in prior_notes[:4])
+                        + "\n"
+                        if prior_notes and last_rev
+                        else ""
+                    )
+                    + fixes_block
+                    + inc_diff_block
+                    + "ANTI-MOVING-GOALPOST POLICY (MANDATORY):\n"
+                    "1. Focus STRICTLY on verifying every PINNED required fix above (`pinned_fixes_status`: fixed/unfixed).\n"
+                    "2. ONLY add a new blocking item in `verified_regressions` if you have concrete evidence in the diff/receipt of a NEW P0/P1 regression introduced by the revision.\n"
+                    "3. NEVER expand scope with secondary P2/P3 improvements; place any follow-up ideas in `deferred_improvements` (or `next_optimization_suggestions`) and vote 'approve' once all pinned blockers are fixed and Verification Receipt tests pass.\n"
                 )
         pareto_mode = str(pareto_verdict.get("opportunity_mode") or ("reliability_upgrade" if is_factory_self_opt_opportunity(opportunity) else "metric_3d"))
         pareto_note = (
@@ -3164,14 +6557,34 @@ class FactoryMetaDirector:
                 else ""
             )
         )
+        is_curr_meta = _is_meta_kaizen_item(
+            str(opportunity.get("title") or ""),
+            str(opportunity.get("category") or ""),
+        )
         meta_kaizen_hint = (
-            "META-KAIZEN DIRECTIVE: In `next_optimization_suggestions`, ALSO inspect whether the Kaizen improvement process itself "
-            "(prompts, context pack, verification harness, Pareto rules, debate loop, retention/worktree lifecycle, quota failover, or token efficiency) "
-            "caused unnecessary rounds or friction; if so, include a concrete Meta-Kaizen suggestion upgrading the improvement engine itself "
-            "(targeting `dashboard/control_plane/autonomous_director.py`, `factory_self_optimizer.py`, `kaizen_benchmark.py`, `kaizen_pareto.py`, `retention.py`, or `worktree_manager.py`).\n"
-            if opportunity.get("project_slug") == "factory"
+            "META-KAIZEN DIRECTIVE: Only if the Kaizen engine itself caused a clear P0/P1 bottleneck in this cycle, "
+            "you may include AT MOST 1 concrete `[Meta-Kaizen]` item in `next_optimization_suggestions` with exact existing `target_paths`.\n"
+            if opportunity.get("project_slug") == "factory" and not is_curr_meta
             else ""
         )
+        round2_schema_extra = (
+            ', "pinned_fixes_status": [{"id": "F1", "status": "fixed"|"unfixed", "note": "brief evidence"}], '
+            '"verified_regressions": [{"severity": "P0"|"P1", "evidence": "exact file:line or failing test", "fix": "concrete fix"}], '
+            '"deferred_improvements": ["non-blocking P2/P3 idea for later"]'
+            if has_pinned_scope
+            else ""
+        )
+        contradiction_block = ""
+        if contradiction_retry or contradiction_reasons:
+            c_lines = "\n".join(f"  - {str(r)[:240]}" for r in (contradiction_reasons or [])[:6])
+            contradiction_block = (
+                "MANDATORY CONTRADICTION RE-EVALUATION (YOUR PREVIOUS VOTE WAS INCONSISTENT):\n"
+                f"{c_lines}\n"
+                "Rules for this re-evaluation:\n"
+                "- You MUST NOT return vote='approve' if ANY P0/P1 regression, required_fixes item, or unfixed/unverified pinned fix (F1..Fn) remains.\n"
+                "- For every pinned fix F1..Fn listed above, you MUST return an explicit entry in `pinned_fixes_status` with status 'fixed' or 'unfixed'.\n"
+                "- If any blocker or unfixed pinned item remains, return vote='revise' with clear `required_fixes`.\n\n"
+            )
         prompt = (
             "STRICT READ-ONLY ADVERSARIAL CODE REVIEW (DO NOT edit any files).\n"
             f"Role: {critic_agent['display_name']} ({critic_agent['role_key']})\n"
@@ -3180,22 +6593,48 @@ class FactoryMetaDirector:
             f"Project: {opportunity['project_slug']} · Axis: {opportunity['axis'].upper()} · Review Round: #{revision_round}\n"
             f"{impact_block}"
             f"Goal: {opportunity['title']}\n"
+            f"{contradiction_block}"
             f"{pre_block}"
+            f"{proposals.acceptance_prompt(pre_critique)}"
             f"{prior_debate_block}"
             f"{pareto_note}"
+            f"{receipt_block}"
             f"Files changed ({diff_manifest.get('files_changed_count', 0)}): "
-            f"{json.dumps([f.get('path') for f in (diff_manifest.get('changed_files') or [])[:12]])}\n"
+            f"{json.dumps(changed_summary or [f.get('path') for f in (diff_manifest.get('changed_files') or [])[:16]], ensure_ascii=False)}\n"
+            f"{diff_coverage_note}"
             "NOTE: Kaizen Immutable Harness Policy FORBIDS the Builder from modifying existing test files; do NOT reject solely for not editing locked test files if production logic is sound and existing tests pass.\n"
+            f"{stateless_note}"
             f"{meta_kaizen_hint}\n"
-            f"Compact Unified Diff:\n{compact_diff}\n\n"
-            "Use vote='revise' (with concrete 'required_fixes') if the direction is right but specific lines/edge-cases need fixing so the Builder can revise in-place.\n"
+            "Suggest only observed, unresolved problems on existing production files. Return [] if no such evidence.\n"
+            f"Unified Diff:\n{compact_diff}\n\n"
+            "SEVERITY & VOTING DISCIPLINE:\n"
+            "- Reserve vote='revise' or 'reject' STRICTLY for concrete P0/P1 production blockers (real functional bugs, data corruption/loss, security leaks on realistic inputs, real race conditions, or broken contracts).\n"
+            "- Do NOT vote 'revise' for speculative P2/P3 corner cases, stylistic nitpicks, or nice-to-have hardening outside the stated scope — approve the verified fix and record P2/P3 ideas in `next_optimization_suggestions`.\n"
             "Return ONLY a single JSON object:\n"
             '{"vote": "approve"|"revise"|"reject", "confidence": 0.9, "rationale": "detailed technical reason", '
             '"required_fixes": ["file.py:line concrete fix required if vote is revise/reject"], '
-            '"next_optimization_suggestions": [{"axis": "space"|"time"|"energy", "title": "concrete next win (or [Meta-Kaizen] process upgrade)", '
-            '"target_paths": ["src/..."], "expected_gain_pct": 10}]}'
+            '"next_optimization_suggestions": [{"axis": "space"|"time"|"energy", "title": "concrete next win", '
+            '"target_paths": ["src/..."], ' + proposals.EVIDENCE_FIELDS + ', "expected_gain_pct": 10}]'
+            + (', "acceptance_passed": true|false, "acceptance_evidence": "specific test or measurement and actual result"'
+               if proposals.factory_suggestion(opportunity) else "")
+            + f"{round2_schema_extra}}}"
         )
         try:
+            slot_ok, _ = self._wait_for_governor_slot(
+                kind="worker",
+                owner_id=f"{cycle_id}:critic:{critic_agent['role_key']}" if cycle_id else "",
+                cancel_event=cancel_event,
+            )
+            if not slot_ok:
+                return {
+                    "ok": False,
+                    "concurrency_deferred": True,
+                    "parsed": {},
+                    "tokens_used": 0,
+                    "model": model_name,
+                    "gateway": gw_id,
+                    "error": "Gateway/ResourceGovernor slots busy — deferred before calling critic AI",
+                }
             import cli_adapters  # noqa: E402
 
             def _cur_council_base_tokens() -> int:
@@ -3223,7 +6662,9 @@ class FactoryMetaDirector:
                 concurrency_governor=self.governor,
                 slot_owner_id=f"{cycle_id}:critic:{critic_agent['role_key']}" if cycle_id else None,
             )
-            toks = _extract_usage_total_tokens(res)
+            ub = _extract_usage_breakdown(res)
+            toks = ub["total_tokens"]
+            resolved_model = str(res.get("model") or model_name or "").strip()
             reply = str(res.get("reply") or res.get("output") or "").strip()
             parsed = _extract_json_block(reply)
             ok = bool(res.get("ok")) and bool(parsed)
@@ -3232,10 +6673,13 @@ class FactoryMetaDirector:
                 "ok": ok,
                 "parsed": parsed,
                 "tokens_used": toks,
-                "model": model_name,
+                "usage_breakdown": ub,
+                "model": resolved_model,
                 "gateway": gw_id,
                 "raw": reply[:400],
                 "error": "" if ok else (err_detail or "no valid JSON")[:240],
+                "unverified_pinned_ids": unverified_pinned_ids,
+                "checklist_meta": critic_ck_meta,
             }
         except ConcurrencyLimitError as exc:
             return {
@@ -3250,6 +6694,93 @@ class FactoryMetaDirector:
         except Exception as exc:
             return {"ok": False, "parsed": {}, "tokens_used": 0, "model": model_name, "gateway": gw_id, "error": str(exc)[:240]}
 
+    def _load_existing_proposal_pool(self, project_slug: str, *, rejected_lookback_days: int = 14) -> list[dict[str, Any]]:
+        """Load active + recently rejected proposals across ALL categories for cross-category root-cause dedup."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(rejected_lookback_days)))).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        pool: list[dict[str, Any]] = []
+        try:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, category, title, description, target_paths_json, root_cause_key, status, evidence_json
+                      FROM kaizen_opportunities
+                     WHERE project_slug = ?
+                       AND (
+                           status IN ('open', 'running', 'cooldown', 'merged')
+                           OR (status IN ('discarded', 'superseded') AND updated_at >= ?)
+                       )
+                    """,
+                    (project_slug, cutoff),
+                ).fetchall()
+            for r in rows:
+                tpaths = _safe_json_loads(r["target_paths_json"], [])
+                title = str(r["title"] or "")
+                desc = str(r["description"] or "")
+                rc = str(r["root_cause_key"] or "").strip() or _extract_root_cause_key(title, desc, tpaths, str(r["category"] or ""))
+                pool.append({
+                    "id": str(r["id"] or ""),
+                    "category": str(r["category"] or ""),
+                    "title": title,
+                    "description": desc,
+                    "target_paths": tpaths,
+                    "root_cause_key": rc,
+                    "status": str(r["status"] or ""),
+                    "evidence": _safe_json_loads(r["evidence_json"], {}),
+                })
+        except Exception:
+            pool = []
+        return pool
+
+    def _consolidate_evidence_into_existing_proposal(
+        self,
+        opp_id: str,
+        *,
+        source_gateway: str,
+        suggestion: dict[str, Any],
+    ) -> None:
+        """Merge supporting evidence from a duplicate/grouped suggestion into an existing open proposal."""
+        if not opp_id:
+            return
+        try:
+            now = utc_now_iso()
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT project_slug, category, axis, target_paths_json, evidence_json, status "
+                    "FROM kaizen_opportunities WHERE id = ?",
+                    (opp_id,),
+                ).fetchone()
+                if not row or str(row["status"] or "") not in ("open", "cooldown"):
+                    return
+                ev = _safe_json_loads(row["evidence_json"], {})
+                if not isinstance(ev, dict):
+                    ev = {}
+                if row["project_slug"] == "factory":
+                    # A coarse cluster match can suppress duplicates, but cannot prove the same defect.
+                    # Only refresh a matching open legacy item using already validated intake data.
+                    raw = ev.get("raw_suggestion")
+                    if (row["status"] != "open" or row["category"] != "critic_suggestion"
+                            or not isinstance(raw, dict)
+                            or row["axis"] != str(suggestion.get("axis") or "").strip().lower()
+                            or str(raw.get("title") or "").strip().casefold() != suggestion["title"].strip().casefold()
+                            or set(_safe_json_loads(row["target_paths_json"], [])) != set(suggestion["target_paths"])
+                            or any(raw.get(k) and raw[k] != suggestion[k] for k in ("source_path", "symbol"))):
+                        return
+                    if not raw.get("acceptance_check"):
+                        ev["raw_suggestion"] = {**raw, **suggestion}
+                ev["supporting_critiques"] = int(ev.get("supporting_critiques") or 1) + 1
+                notes = list(ev.get("consolidated_titles") or [])
+                cand_t = str(suggestion.get("title") or "").strip()[:140]
+                if cand_t and cand_t not in notes:
+                    notes.append(cand_t)
+                ev["consolidated_titles"] = notes[-5:]
+                ev["last_supporting_gateway"] = source_gateway
+                conn.execute(
+                    "UPDATE kaizen_opportunities SET evidence_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(ev, ensure_ascii=False, default=str), now, opp_id),
+                )
+        except Exception:
+            pass
+
     def _ingest_critic_suggestions(
         self,
         *,
@@ -3257,44 +6788,172 @@ class FactoryMetaDirector:
         source_gateway: str,
         suggestions: list[dict[str, Any]],
         axes_weights: dict[str, float] | None = None,
+        max_suggestions: int | None = None,
+        source_is_meta_kaizen: bool = False,
+        max_meta_kaizen: int | None = None,
     ) -> int:
-        """Feed actionable optimization critiques from external CLIs (Claude/DeepSeek/etc.) back into the opportunity queue."""
+        """Feed actionable optimization critiques into the queue with root-cause consolidation, dedup & hard caps."""
         playbook_by_axis = {
             "space": "subtractive-code-surgeon",
             "time": "turbo-speed-optimizer",
             "energy": "energy-architecture-hardener",
         }
         w = {"space": 1.0, "time": 1.0, "energy": 1.0, **(axes_weights or {})}
-        to_upsert: list[dict[str, Any]] = []
-        for s in (suggestions or [])[:3]:
-            if not isinstance(s, dict):
-                continue
-            ax = str(s.get("axis") or "").strip().lower()
-            title = str(s.get("title") or "").strip()[:160]
-            if ax not in playbook_by_axis or len(title) < 8:
-                continue
-            tpaths = [str(p).strip() for p in (s.get("target_paths") or []) if str(p).strip()][:8]
-            gain = max(3.0, min(40.0, float(s.get("expected_gain_pct") or 10.0)))
-            est_tok = 14000
-            roi = round((gain * max(0.1, float(w.get(ax, 1.0)))) / (est_tok / 1000.0), 3)
-            to_upsert.append({
-                "project_slug": project_slug,
-                "axis": ax,
-                "playbook_key": playbook_by_axis[ax],
-                "category": "critic_suggestion",
-                "title": f"[{source_gateway} critique] {title}",
-                "description": str(s.get("rationale") or s.get("description") or f"Suggested by independent critic {source_gateway}")[:300],
-                "target_paths": tpaths,
-                "evidence": {"source_critic_gateway": source_gateway, "raw_suggestion": s},
-                "expected_gain_pct": gain,
-                "estimated_tokens": est_tok,
-                "roi_score": roi,
-                "fingerprint": _fingerprint(project_slug, ax, "critic_suggestion", title.lower()),
-            })
-        if not to_upsert:
+        try:
+            proj_dir: Path | None = self._resolve_project_dir(project_slug)
+        except Exception:
+            proj_dir = None
+
+        eff_max_new = max(0, int(max_suggestions if max_suggestions is not None else 3))
+        eff_max_meta = (
+            0
+            if source_is_meta_kaizen
+            else max(0, int(max_meta_kaizen if max_meta_kaizen is not None else 1))
+        )
+        if eff_max_new == 0 or not suggestions:
             return 0
-        self._upsert_opportunities(project_slug, to_upsert)
-        return len(to_upsert)
+
+        with self._suggestion_ingest_lock:
+            existing_pool = self._load_existing_proposal_pool(project_slug)
+            open_critic_rows = [
+                ex for ex in existing_pool
+                if ex["category"] == "critic_suggestion" and ex["status"] in ("open", "running", "cooldown")
+            ]
+            open_critic_count = len(open_critic_rows)
+            open_per_file: dict[str, int] = {}
+            for ex in open_critic_rows:
+                for p in _norm_rel_paths(ex.get("target_paths") or []):
+                    open_per_file[p] = open_per_file.get(p, 0) + 1
+
+            to_upsert: list[dict[str, Any]] = []
+            meta_added = 0
+            for s in (suggestions or []):
+                if len(to_upsert) >= eff_max_new:
+                    break
+                if not isinstance(s, dict):
+                    continue
+                ax = str(s.get("axis") or "").strip().lower()
+                if not isinstance(s.get("title"), str):
+                    continue
+                title = s["title"].strip()[:360]
+                if ax not in playbook_by_axis or len(title) < 8:
+                    continue
+                desc = str(s.get("rationale") or s.get("description") or f"Suggested by independent critic {source_gateway}")[:300]
+                is_meta = _is_meta_kaizen_item(title, "critic_suggestion")
+                if is_meta and meta_added >= eff_max_meta:
+                    continue
+                supplied = s.get("target_paths")
+                if not isinstance(supplied, list) or not all(isinstance(p, str) for p in supplied):
+                    continue
+                if any("\x00" in path for path in supplied):
+                    continue
+                raw_tpaths = [p.strip() for p in supplied if p.strip()][:8]
+                # Require concrete valid target paths so critic suggestions never create full-repo serial locks
+                if not raw_tpaths:
+                    continue
+                tpaths, all_dropped = _filter_valid_suggestion_paths(raw_tpaths, proj_dir)
+                if all_dropped or not tpaths:
+                    continue
+                if project_slug == "factory" and (
+                    len(tpaths) != len(supplied) or proposals.evidence_error(s, tpaths, proj_dir)
+                ):
+                    continue
+                try:
+                    gain = float(s.get("expected_gain_pct", 10.0))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if isinstance(s.get("expected_gain_pct"), bool) or not math.isfinite(gain) or gain <= 0:
+                    continue
+                gain = max(3.0, min(40.0, gain))
+                cand_rc = _extract_root_cause_key(title, desc, tpaths, "critic_suggestion")
+
+                matched_existing = next(
+                    (
+                        ex for ex in existing_pool
+                        if _is_semantic_duplicate_suggestion(
+                            title,
+                            tpaths,
+                            ex["title"],
+                            ex["target_paths"],
+                            cand_desc=desc,
+                            existing_desc=ex["description"],
+                            cand_root_cause=cand_rc,
+                            existing_root_cause=ex["root_cause_key"],
+                        )
+                    ),
+                    None,
+                )
+                if matched_existing is not None:
+                    if matched_existing.get("status") in ("open", "cooldown") and matched_existing.get("id"):
+                        self._consolidate_evidence_into_existing_proposal(
+                            matched_existing["id"],
+                            source_gateway=source_gateway,
+                            suggestion=s,
+                        )
+                    continue
+
+                # Sharing a file alone is not evidence for another proposal.
+                saturated_file = next(
+                    (p for p in tpaths if open_per_file.get(p, 0) >= MAX_OPEN_SUGGESTIONS_PER_FILE),
+                    "",
+                )
+                if open_critic_count >= MAX_OPEN_CRITIC_SUGGESTIONS or saturated_file:
+                    continue
+
+                est = estimate_opportunity_tokens(
+                    self.db,
+                    project_slug=project_slug,
+                    category="factory_kaizen_meta_upgrade" if is_meta else "critic_suggestion",
+                    target_paths=tpaths,
+                    title=title,
+                )
+                est_tok = est["estimated_tokens"]
+                est_bill = est["estimated_billable_tokens"]
+                roi = round((gain * max(0.1, float(w.get(ax, 1.0)))) / max(1.0, est_bill / 1000.0), 3)
+                full_title = f"[{source_gateway} critique] {title}"
+                to_upsert.append({
+                    "project_slug": project_slug,
+                    "axis": ax,
+                    "playbook_key": playbook_by_axis[ax],
+                    "category": "critic_suggestion",
+                    "title": full_title,
+                    "description": desc,
+                    "target_paths": tpaths,
+                    "evidence": {
+                        "source_critic_gateway": source_gateway,
+                        "raw_suggestion": s,
+                        "supporting_critiques": 1,
+                        "token_estimate_meta": {
+                            "estimated_tokens": est_tok,
+                            "estimated_billable_tokens": est_bill,
+                            "source": est["source"],
+                            "samples": est["samples"],
+                        },
+                    },
+                    "expected_gain_pct": gain,
+                    "estimated_tokens": est_tok,
+                    "roi_score": roi,
+                    "root_cause_key": cand_rc,
+                    "fingerprint": _fingerprint(project_slug, ax, "critic_suggestion", cand_rc, title.lower(), *sorted(tpaths)),
+                })
+                open_critic_count += 1
+                if is_meta:
+                    meta_added += 1
+                for p in tpaths:
+                    open_per_file[p] = open_per_file.get(p, 0) + 1
+                existing_pool.append({
+                    "id": "",
+                    "category": "critic_suggestion",
+                    "title": full_title,
+                    "description": desc,
+                    "target_paths": tpaths,
+                    "root_cause_key": cand_rc,
+                    "status": "open",
+                    "evidence": {},
+                })
+            if not to_upsert:
+                return 0
+            return len(self._upsert_opportunities(project_slug, to_upsert))
 
     def _default_council_vote(
         self,
@@ -3313,18 +6972,24 @@ class FactoryMetaDirector:
         decision_impact: dict[str, Any] | None = None,
         revision_round: int = 1,
         debate_history: list[dict[str, Any]] | None = None,
+        verification_receipt: dict[str, Any] | None = None,
+        pinned_required_fixes: list[dict[str, Any]] | None = None,
+        incremental_diff: str = "",
+        defer_suggestion_ingestion: bool = False,
     ) -> dict[str, Any]:
         """Hybrid 0-Token Evidence + External-CLI Adversarial Critique Council (>80% quorum).
 
         Token-saving & major-decision governance rules:
           - External CLIs (`codex_local`/`gpt-6.3-astra`, `claude_local`, `deepseek_api`, ...) are ONLY called
-            AFTER 0-token Immutable Harness + 3D Pareto Ratchet pass, with a tiny compressed diff pack.
+            AFTER 0-token Immutable Harness + 3D Pareto Ratchet pass, with a compressed diff pack.
           - For MAJOR optimization decisions, the dedicated `astra_adversarial_analyst` (`gpt-6.3-astra`) is
             consulted FIRST with weight 2.0 (veto power) and fails closed if unavailable/failing.
-          - Each distinct external gateway is called at most once per council (no duplicate Codex calls).
-          - Any optimization suggestions returned by external critics are automatically queued
-            back into `kaizen_opportunities` for `agy_local` to execute in future cycles!
+          - Each real underlying model / model family casts AT MOST ONE vote per round — checked BOTH
+            before invocation AND after failover/runtime model resolution!
+          - Round 2+ enforces scope-locking against `pinned_required_fixes`, moving secondary P2/P3 ideas
+            to `deferred_improvements` rather than expanding blocking scope.
         """
+        acceptance_review = (pre_critique or {}) if proposals.factory_suggestion(opportunity) else None
         raw_voters = [a for a in spawned_agents if a.get("can_vote")]
         # Always prioritize mandatory major-decision critic (GPT-6.3-Astra) first
         voters = sorted(raw_voters, key=lambda a: 0 if a.get("mandatory_for_major") else 1)
@@ -3340,16 +7005,35 @@ class FactoryMetaDirector:
         lines_cnt = int(diff_manifest.get("lines_changed_count") or 0)
 
         critic_tokens_used = 0
+        critic_usage_breakdown = _extract_usage_breakdown({})
         ingested_suggestions = 0
+        collected_suggestions: list[tuple[str, list[dict[str, Any]]]] = []
+        deferred_improvements_all: list[str] = []
         external_critics_consulted: list[str] = []
         attempted_external_gateways: set[str] = set()
+        consulted_canonical_models: set[str] = set()
+        consulted_model_families: set[str] = set()
         models_consulted: list[str] = []
         concurrency_deferred_reason = ""
+        pinned_ids = {
+            str(p.get("id") or "").strip(): str(p.get("text") or "").strip()
+            for p in (pinned_required_fixes or [])
+            if isinstance(p, dict) and str(p.get("id") or "").strip()
+        }
+        open_pinned_ids = {
+            str(p.get("id") or "").strip(): str(p.get("text") or "").strip()
+            for p in (pinned_required_fixes or [])
+            if isinstance(p, dict)
+            and str(p.get("id") or "").strip()
+            and str(p.get("status") or "open").strip().lower() != "fixed"
+        }
 
         for v in voters:
             rk = v["role_key"]
             v_gw = str(v.get("model_gateway") or "")
             v_model = str(v.get("model_name") or "")
+            v_canon_model = _canonical_critic_model_id(v_model)
+            v_model_family = _critic_model_family(v_model)
             is_mandatory_major = bool(v.get("mandatory_for_major") and is_major)
             is_external_critic = bool(
                 v_gw
@@ -3361,13 +7045,25 @@ class FactoryMetaDirector:
                 and opportunity is not None
             )
 
-            # Call real plugged-in external CLI critic (GPT-6.3-Astra / Claude / DeepSeek) strictly READ-ONLY!
+            # Avoid invoking the same underlying model OR model family twice across gateways within one round.
+            same_model_already_voted = bool(
+                not is_mandatory_major
+                and (
+                    (v_canon_model and v_canon_model in consulted_canonical_models)
+                    or (v_model_family and v_model_family in consulted_model_families)
+                )
+            )
             can_invoke_ext = (
                 is_external_critic
                 and v_gw not in attempted_external_gateways
+                and not same_model_already_voted
                 and (is_mandatory_major or len(external_critics_consulted) < 2)
             )
+            c_res: dict[str, Any] = {}
             if can_invoke_ext:
+                prior_gateways = frozenset(attempted_external_gateways)
+                prior_models = frozenset(consulted_canonical_models)
+                prior_families = frozenset(consulted_model_families)
                 attempted_external_gateways.add(v_gw)
                 invoker = critic_invoke_fn or self._invoke_external_critic_cli
                 invoke_kwargs: dict[str, Any] = {
@@ -3381,6 +7077,9 @@ class FactoryMetaDirector:
                     "decision_impact": decision_impact,
                     "revision_round": revision_round,
                     "debate_history": debate_history,
+                    "verification_receipt": verification_receipt,
+                    "pinned_required_fixes": pinned_required_fixes,
+                    "incremental_diff": incremental_diff,
                 }
                 c_res = self._invoke_critic_with_quota_failover(
                     invoker=invoker,
@@ -3388,70 +7087,340 @@ class FactoryMetaDirector:
                     invoke_kwargs=invoke_kwargs,
                     builder_gw=builder_gw,
                     builder_model=builder_model,
+                    exclude_gateways=None if is_mandatory_major else prior_gateways,
+                    exclude_models=None if is_mandatory_major else prior_models,
+                    exclude_model_families=None if is_mandatory_major else prior_families,
                 )
-                critic_tokens_used += max(0, int(c_res.get("tokens_used") or 0))
-                if c_res.get("ok") and isinstance(c_res.get("parsed"), dict):
-                    parsed = c_res["parsed"]
-                    raw_vote = str(parsed.get("vote") or "approve").strip().lower()
-                    if raw_vote not in ("approve", "revise", "reject", "abstain"):
-                        raw_vote = "approve"
+                step_ub = _extract_usage_breakdown(c_res)
+                _add_usage_breakdowns(critic_usage_breakdown, step_ub)
+                critic_tokens_used += max(0, int(c_res.get("tokens_used") or step_ub["total_tokens"] or 0))
+                for tried_gw in (c_res.get("attempted_gateways") or []):
+                    if str(tried_gw or "").strip():
+                        attempted_external_gateways.add(str(tried_gw).strip())
+                actual_gw_res = str(c_res.get("gateway") or "").strip()
+                if actual_gw_res and not c_res.get("skipped_duplicate_gateway"):
+                    attempted_external_gateways.add(actual_gw_res)
+                parsed = c_res["parsed"] if isinstance(c_res.get("parsed"), dict) else {}
+                raw_vote = str(parsed.get("vote") or "").strip().lower()
+                if c_res.get("ok") and raw_vote in ("approve", "revise", "reject", "abstain"):
                     actual_gw = str(c_res.get("gateway") or v_gw)
                     actual_model = str(c_res.get("model") or v_model)
+                    actual_canon = _canonical_critic_model_id(actual_model)
+                    actual_family = _critic_model_family(actual_model)
+                    # POST-FAILOVER / POST-RESOLUTION DUPLICATE GUARD:
+                    # Even if a runtime proxy or fallback resolved onto an already-consulted model/family,
+                    # NEVER count a second weighted vote from the same real model or model family!
+                    post_dup = bool(
+                        not is_mandatory_major
+                        and (
+                            (actual_canon and actual_canon in consulted_canonical_models)
+                            or (actual_family and actual_family in consulted_model_families)
+                        )
+                    )
+                    if post_dup:
+                        votes.append({
+                            "role_key": rk,
+                            "display_name": v["display_name"],
+                            "model_gateway": actual_gw,
+                            "model_name": actual_model,
+                            "canonical_model": actual_canon,
+                            "model_family": actual_family,
+                            "weight": 0.0,
+                            "voting_weight": 0.0,
+                            "vote": "abstain",
+                            "confidence": 0.0,
+                            "rationale": f"Deduplicated post-failover vote: model/family `{actual_model}` already voted in this round.",
+                            "required_fixes": [],
+                            "external_cli_reviewed": True,
+                            "deduped_duplicate_model": True,
+                        })
+                        continue
+
                     failover_from = str(c_res.get("failover_from") or "")
                     failover_reason = str(c_res.get("failover_reason") or "")
                     external_critics_consulted.append(actual_gw)
                     if actual_model:
                         models_consulted.append(actual_model)
+                    if actual_canon:
+                        consulted_canonical_models.add(actual_canon)
+                    if actual_family:
+                        consulted_model_families.add(actual_family)
+
+                    # STRICT BLOCKER & CONTRADICTION VALIDATION (ALL ROUNDS):
+                    #   - P0/P1 regressions are NEVER dropped or moved into deferred_improvements regardless of text length.
+                    #   - Round 2+ requires explicit `status == 'fixed'` for EVERY pinned fix F1..Fn before approving.
+                    #   - Any open pinned ID whose checklist criteria were truncated/omitted stays unverified (`unfixed`).
+                    #   - Contradictory `approve` votes trigger ONE targeted re-evaluation; if still contradictory,
+                    #     merge is hard-blocked (`revise` + `contradictory_approval_blocked` + `critical_veto`).
+                    def _extract_unverified_ids(res_dict: dict[str, Any]) -> set[str]:
+                        raw_u = res_dict.get("unverified_pinned_ids")
+                        if not raw_u and isinstance(res_dict.get("checklist_meta"), dict):
+                            cm = res_dict["checklist_meta"]
+                            raw_u = list(cm.get("open_truncated_ids") or []) + list(cm.get("open_omitted_ids") or [])
+                        return {
+                            str(pid).strip()
+                            for pid in (raw_u or [])
+                            if str(pid).strip() in open_pinned_ids
+                        }
+
+                    unverified_ids = _extract_unverified_ids(c_res)
+                    insp = _inspect_critic_vote_consistency(
+                        parsed,
+                        revision_round=revision_round,
+                        pinned_ids=pinned_ids,
+                        acceptance_review=acceptance_review,
+                        open_pinned_ids=open_pinned_ids,
+                        unverified_pinned_ids=unverified_ids,
+                    )
+                    contradiction_retried = False
+                    contradictory_approval_blocked = False
+                    contradiction_reasons_final: list[str] = list(insp["contradiction_reasons"])
+
+                    if raw_vote == "approve" and contradiction_reasons_final:
+                        contradiction_retried = True
+                        retry_agent = {**v, "model_gateway": actual_gw, "model_name": actual_model}
+                        retry_invoke_kwargs = {
+                            **invoke_kwargs,
+                            "contradiction_reasons": list(contradiction_reasons_final),
+                            "contradiction_retry": True,
+                        }
+                        try:
+                            re_res = self._invoke_critic_with_quota_failover(
+                                invoker=invoker,
+                                critic_agent=retry_agent,
+                                invoke_kwargs=retry_invoke_kwargs,
+                                builder_gw=builder_gw,
+                                builder_model=builder_model,
+                                exclude_gateways=None if is_mandatory_major else prior_gateways,
+                                exclude_models=None if is_mandatory_major else prior_models,
+                                exclude_model_families=None if is_mandatory_major else prior_families,
+                            )
+                        except Exception as exc_re:
+                            re_res = {"ok": False, "parsed": {}, "tokens_used": 0, "error": str(exc_re)[:240]}
+                        if not isinstance(re_res, dict):
+                            re_res = {"ok": False, "parsed": {}, "tokens_used": 0}
+                        re_ub = _extract_usage_breakdown(re_res)
+                        _add_usage_breakdowns(critic_usage_breakdown, re_ub)
+                        critic_tokens_used += max(0, int(re_res.get("tokens_used") or re_ub["total_tokens"] or 0))
+                        re_parsed = re_res.get("parsed") if isinstance(re_res.get("parsed"), dict) else {}
+                        re_vote = str(re_parsed.get("vote") or "").strip().lower()
+                        if re_res.get("ok") and re_vote in ("approve", "revise", "reject", "abstain"):
+                            if re_res.get("gateway"):
+                                actual_gw = str(re_res["gateway"])
+                            if re_res.get("model"):
+                                actual_model = str(re_res["model"])
+                                actual_canon = _canonical_critic_model_id(actual_model)
+                                actual_family = _critic_model_family(actual_model)
+                            if re_res.get("failover_from") and not failover_from:
+                                failover_from = str(re_res.get("failover_from") or "")
+                                failover_reason = str(re_res.get("failover_reason") or "")
+                            re_unverified_ids = _extract_unverified_ids(re_res)
+                            if not re_unverified_ids and unverified_ids and "unverified_pinned_ids" not in re_res and "checklist_meta" not in re_res:
+                                re_unverified_ids = set(unverified_ids)
+                            re_insp = _inspect_critic_vote_consistency(
+                                re_parsed,
+                                revision_round=revision_round,
+                                pinned_ids=pinned_ids,
+                                acceptance_review=acceptance_review,
+                                open_pinned_ids=open_pinned_ids,
+                                unverified_pinned_ids=re_unverified_ids,
+                            )
+                            if re_vote != "approve" or not re_insp["contradiction_reasons"]:
+                                # Critic resolved the contradiction cleanly!
+                                parsed = re_parsed
+                                raw_vote = re_vote
+                                insp = re_insp
+                                contradiction_reasons_final = []
+                            else:
+                                # Still contradictory after re-evaluation -> merge findings and block approval!
+                                parsed = re_parsed
+                                insp = re_insp
+                                contradiction_reasons_final = list(re_insp["contradiction_reasons"])
+                                contradictory_approval_blocked = True
+                        else:
+                            contradictory_approval_blocked = True
+                            contradiction_reasons_final.append("Re-evaluation failed to return a valid consistent JSON vote")
+
+                    for di in insp["nonblocking_deferred"]:
+                        if di not in deferred_improvements_all:
+                            deferred_improvements_all.append(di)
+
+                    scope_creep_clamped = False
+                    eff_vote = raw_vote
+                    eff_rationale = str(parsed.get("rationale") or f"Reviewed by external CLI {actual_gw}")[:1800]
+                    req_fixes = list(insp["req_fixes"])
+                    pinned_status_out = list(insp["pinned_status_out"])
+                    proven_regressions_out = list(insp["proven_regressions_out"])
+                    has_p0_p1_blocker = bool(insp["has_p0_p1_blocker"])
+
+                    if contradictory_approval_blocked:
+                        eff_vote = "revise"
+                        has_p0_p1_blocker = True
+                        synth_fixes: list[str] = []
+                        seen_synth_keys: set[str] = set()
+                        for pid in dict.fromkeys(
+                            insp["unfixed_pinned_ids"] + insp["missing_pinned_ids"] + insp["unverified_pinned_ids"]
+                        ):
+                            ptxt = f"[{pid}] {pinned_ids.get(pid, 'Verify pinned fix')}"
+                            if ptxt not in synth_fixes:
+                                synth_fixes.append(ptxt)
+                        for reg in proven_regressions_out:
+                            cf_r = _canonicalize_critic_finding(reg["fix"], severity=reg["severity"], evidence=reg["evidence"])
+                            if cf_r["body_key"] not in seen_synth_keys:
+                                seen_synth_keys.add(cf_r["body_key"])
+                                synth_fixes.append(cf_r["text"])
+                        for fx in req_fixes:
+                            cf_f = _canonicalize_critic_finding(fx)
+                            if cf_f["body_key"] not in seen_synth_keys:
+                                seen_synth_keys.add(cf_f["body_key"])
+                                synth_fixes.append(fx)
+                        if not synth_fixes:
+                            synth_fixes.append("; ".join(contradiction_reasons_final))
+                        req_fixes = synth_fixes
+                        eff_rationale = (
+                            f"[Contradictory Approval Blocked after re-evaluation: {'; '.join(contradiction_reasons_final)[:240]}] "
+                            + eff_rationale
+                        )[:1800]
+                    elif eff_vote == "revise":
+                        if pinned_ids:
+                            if (
+                                insp["all_pinned_closed"]
+                                and (acceptance_review is None or proposals.acceptance_confirmed(parsed, acceptance_review))
+                                and not proven_regressions_out
+                                and not insp["has_p0_p1_in_req_fixes"]
+                            ):
+                                # All open pinned blockers are explicitly fixed and 0 P0/P1 regressions remain -> clamp P2/P3 scope creep!
+                                for extra_fx in req_fixes:
+                                    if extra_fx not in deferred_improvements_all:
+                                        deferred_improvements_all.append(extra_fx)
+                                req_fixes = []
+                                eff_vote = "approve"
+                                has_p0_p1_blocker = False
+                                scope_creep_clamped = True
+                                eff_rationale = (
+                                    f"[Scope-Lock: all {len(pinned_ids)} pinned blocker(s) fixed, 0 P0/P1 regressions] "
+                                    + eff_rationale
+                                )[:1800]
+                            else:
+                                # Preserve EVERY unfixed/missing pinned item and EVERY deduplicated P0/P1 blocker!
+                                unfixed_texts = [
+                                    pinned_ids[pid]
+                                    for pid in dict.fromkeys(
+                                        insp["unfixed_pinned_ids"] + insp["missing_pinned_ids"] + insp["unverified_pinned_ids"]
+                                    )
+                                    if pid in pinned_ids
+                                ]
+                                dedup_blocker_texts: list[str] = []
+                                seen_blk_keys: set[str] = set()
+                                for r in proven_regressions_out:
+                                    cf_r = _canonicalize_critic_finding(r["fix"], severity=r["severity"], evidence=r["evidence"])
+                                    if cf_r["body_key"] and cf_r["body_key"] not in seen_blk_keys:
+                                        seen_blk_keys.add(cf_r["body_key"])
+                                        dedup_blocker_texts.append(cf_r["text"])
+                                for pf in insp["p01_req_findings"]:
+                                    if pf["body_key"] and pf["body_key"] not in seen_blk_keys:
+                                        seen_blk_keys.add(pf["body_key"])
+                                        dedup_blocker_texts.append(pf["text"])
+                                filtered_fixes: list[str] = []
+                                for item_fx in (unfixed_texts + dedup_blocker_texts):
+                                    if item_fx and item_fx not in filtered_fixes:
+                                        filtered_fixes.append(item_fx)
+                                if filtered_fixes:
+                                    req_fixes = filtered_fixes
+                                has_p0_p1_blocker = bool(
+                                    proven_regressions_out
+                                    or insp["unfixed_pinned_ids"]
+                                    or insp["missing_pinned_ids"]
+                                    or insp["unverified_pinned_ids"]
+                                    or insp["has_p0_p1_in_req_fixes"]
+                                )
+                        elif proven_regressions_out:
+                            seen_r1_keys = {_canonicalize_critic_finding(fx)["body_key"] for fx in req_fixes}
+                            for reg in proven_regressions_out:
+                                cf_r = _canonicalize_critic_finding(reg["fix"], severity=reg["severity"], evidence=reg["evidence"])
+                                if cf_r["body_key"] not in seen_r1_keys:
+                                    seen_r1_keys.add(cf_r["body_key"])
+                                    req_fixes.append(cf_r["text"])
+                            has_p0_p1_blocker = True
+
+                    # Collect suggestions (deferred to end-of-cycle in run_cycle() to stop mid-cycle queue spam!)
                     sugg = parsed.get("next_optimization_suggestions")
-                    if isinstance(sugg, list) and sugg:
-                        ingested_suggestions += self._ingest_critic_suggestions(
-                            project_slug=opportunity["project_slug"],
-                            source_gateway=f"{actual_gw}/{actual_model}" if actual_model else actual_gw,
-                            suggestions=sugg,
-                            axes_weights=(profile or {}).get("axes_weights"),
-                        )
-                    req_fixes = [
-                        str(x).strip()[:280]
-                        for x in (parsed.get("required_fixes") or [])
-                        if str(x).strip()
-                    ][:10]
-                    votes.append({
+                    if not contradictory_approval_blocked and isinstance(sugg, list) and sugg:
+                        src_gw_lbl = f"{actual_gw}/{actual_model}" if actual_model else actual_gw
+                        if defer_suggestion_ingestion:
+                            collected_suggestions.append((src_gw_lbl, list(sugg)))
+                        else:
+                            ingested_suggestions += self._ingest_critic_suggestions(
+                                project_slug=opportunity["project_slug"],
+                                source_gateway=src_gw_lbl,
+                                suggestions=sugg,
+                                axes_weights=(profile or {}).get("axes_weights"),
+                                source_is_meta_kaizen=_is_meta_kaizen_item(
+                                    str(opportunity.get("title") or ""),
+                                    str(opportunity.get("category") or ""),
+                                ),
+                            )
+
+                    vote_entry: dict[str, Any] = {
                         "role_key": rk,
                         "display_name": v["display_name"],
                         "model_gateway": actual_gw,
                         "model_name": actual_model,
+                        "canonical_model": actual_canon,
+                        "model_family": actual_family,
                         "weight": float(v.get("voting_weight") or 1.0),
                         "voting_weight": float(v.get("voting_weight") or 1.0),
-                        "vote": raw_vote,
+                        "vote": eff_vote,
+                        **({
+                            "acceptance_passed": proposals.acceptance_confirmed(parsed, acceptance_review),
+                            "acceptance_evidence": str(parsed.get("acceptance_evidence") or "")[:600],
+                        } if acceptance_review is not None else {}),
                         "confidence": float(parsed.get("confidence") or 0.9),
-                        "rationale": str(parsed.get("rationale") or f"Reviewed by external CLI {actual_gw}")[:1800],
+                        "rationale": eff_rationale,
                         "required_fixes": req_fixes,
                         "external_cli_reviewed": True,
+                        **({"pinned_fixes_status": pinned_status_out} if pinned_status_out else {}),
+                        **({"verified_regressions": proven_regressions_out} if proven_regressions_out else {}),
+                        **({"scope_creep_clamped": True} if scope_creep_clamped else {}),
+                        **({"has_p0_p1_blocker": True, "critical_veto": True} if has_p0_p1_blocker else {}),
+                        **(
+                            {
+                                "contradictory_approval_blocked": True,
+                                "contradiction_reasons": contradiction_reasons_final[:6],
+                                "critical_veto": True,
+                            }
+                            if contradictory_approval_blocked
+                            else {}
+                        ),
+                        **({"contradiction_retried": True} if contradiction_retried else {}),
                         **({"failover_from": failover_from, "failover_reason": failover_reason} if failover_from else {}),
-                    })
+                    }
+                    votes.append(vote_entry)
                     continue
 
-                if is_mandatory_major:
-                    if c_res.get("concurrency_deferred") and not concurrency_deferred_reason:
-                        concurrency_deferred_reason = str(c_res.get("error") or "concurrency_limit")[:240]
-                    # Fail-closed: NEVER silently approve a major optimization if mandatory GPT-6.3-Astra review failed!
-                    votes.append({
-                        "role_key": rk,
-                        "display_name": v["display_name"],
-                        "model_gateway": v_gw,
-                        "model_name": v_model,
-                        "weight": float(v.get("voting_weight") or 2.0),
-                        "voting_weight": float(v.get("voting_weight") or 2.0),
-                        "vote": "reject",
-                        "confidence": 0.99,
-                        "rationale": (
-                            f"Mandatory {v_model or MAJOR_CRITIC_DEFAULT_MODEL} adversarial critique failed/unavailable "
-                            f"({str(c_res.get('error') or 'no valid JSON')[:140]}); blocking auto-merge for major optimization."
-                        ),
-                        "external_cli_reviewed": False,
-                        "mandatory_critic_failed": True,
-                    })
-                    continue
+            if c_res.get("concurrency_deferred") and not concurrency_deferred_reason:
+                concurrency_deferred_reason = str(c_res.get("error") or "concurrency_limit")[:240]
+
+            if is_mandatory_major:
+                # Fail-closed: NEVER silently approve a major optimization if mandatory GPT-6.3-Astra review failed!
+                votes.append({
+                    "role_key": rk,
+                    "display_name": v["display_name"],
+                    "model_gateway": v_gw,
+                    "model_name": v_model,
+                    "weight": float(v.get("voting_weight") or 2.0),
+                    "voting_weight": float(v.get("voting_weight") or 2.0),
+                    "vote": "reject",
+                    "confidence": 0.99,
+                    "rationale": (
+                        f"Mandatory {v_model or MAJOR_CRITIC_DEFAULT_MODEL} adversarial critique failed/unavailable "
+                        f"({str(c_res.get('error') or 'no valid JSON')[:140]}); blocking auto-merge for major optimization."
+                    ),
+                    "external_cli_reviewed": False,
+                    "mandatory_critic_failed": True,
+                    "critical_veto": True,
+                })
+                continue
 
             # Deterministic 0-token fallback / invariant voter
             if rk == "invariant_qa_auditor":
@@ -3460,12 +7429,12 @@ class FactoryMetaDirector:
             elif rk == "pareto_critic":
                 approve = pareto_ok
                 rationale = (
-                    f"Pareto gain +{pareto_verdict.get('target_gain_pct', 0):.2f}% passes threshold with zero cross-axis breach."
+                    f"Pareto gain {float(pareto_verdict.get('target_gain_pct') or 0):+.2f}% passes threshold with zero cross-axis breach."
                     if approve
                     else "; ".join(pareto_verdict.get("reasons") or ["Pareto ratchet rejected"])
                 )
             else:
-                approve = imm_ok and pareto_ok and files_cnt > 0 and lines_cnt <= 2500
+                approve = imm_ok and pareto_ok and files_cnt > 0 and lines_cnt <= MAX_ARCHITECTURE_DIFF_LINES
                 rationale = (
                     f"Surgical diff bounded ({files_cnt} files, {lines_cnt} lines), zero sensitive touches."
                     if approve
@@ -3485,6 +7454,20 @@ class FactoryMetaDirector:
             })
 
         res = evaluate_consensus_votes(votes, threshold_pct=80.0)
+        if is_major:
+            required = {v["role_key"] for v in voters if v.get("mandatory_for_major")}
+            approved = {v["role_key"] for v in votes if v.get("external_cli_reviewed") and v["vote"] == "approve"}
+            if not required.issubset(approved):
+                res["passed"] = False
+        valid_ext_votes = [
+            vt for vt in votes
+            if vt.get("external_cli_reviewed") and not vt.get("deduped_duplicate_model")
+        ]
+        pinned_critic_unavailable = bool(open_pinned_ids and not valid_ext_votes)
+        if pinned_critic_unavailable:
+            # Fail-closed even on `standard` tasks: open pinned fixes MUST be confirmed by a live external critic!
+            res["passed"] = False
+            res["critical_veto"] = True
         astra_reviewed = any(
             vt.get("role_key") == "astra_adversarial_analyst" and vt.get("external_cli_reviewed")
             for vt in votes
@@ -3500,12 +7483,17 @@ class FactoryMetaDirector:
             "votes": votes,
             "external_critics_consulted": external_critics_consulted,
             "models_consulted": models_consulted,
+            "model_families_consulted": sorted(consulted_model_families),
             "astra_reviewed": astra_reviewed,
             "critic_failover_used": critic_failover_used,
+            "pinned_critic_unavailable": pinned_critic_unavailable,
             "decision_impact": decision_impact or {},
             "pre_critique": pre_critique or {},
             "critic_tokens_used": critic_tokens_used,
+            "critic_usage_breakdown": critic_usage_breakdown,
             "ingested_suggestions": ingested_suggestions,
+            "collected_suggestions": collected_suggestions,
+            "deferred_improvements": deferred_improvements_all[:12],
             "concurrency_deferred": bool(concurrency_deferred_reason),
             "concurrency_deferred_reason": concurrency_deferred_reason,
         }
@@ -3548,6 +7536,314 @@ class FactoryMetaDirector:
 
     # ── Core Zero-Human Optimization Cycle ────────────────────────────────────
 
+    @staticmethod
+    def _budget_deferral(state: dict[str, Any]) -> str:
+        if state["remaining_tokens_today"] == 0:
+            return f"daily_token_cap_reached ({state['tokens_used_today']}/{state['daily_token_cap']})"
+        if state["remaining_cycles_today"] == 0:
+            return f"daily_cycle_cap_reached ({state['cycles_today']}/{state['max_cycles_per_day']})"
+        return ""
+
+    def _run_baseline_verify_preflight(
+        self,
+        *,
+        project_slug: str,
+        git_root: Path,
+        wt_path: Path,
+        base_sha: str,
+        verify_command: str,
+        tree_sha: str = "",
+        timeout_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Run a 0-token verification preflight on the clean base worktree.
+
+        Keyed by `(project_slug, tree_sha, verify_command)` with single-flight locking so parallel
+        workers on a dirty live repo (distinct overlay commit timestamps, identical git tree SHA)
+        never miss cache or launch 4 simultaneous test suites.
+        """
+        cmd = str(verify_command or "").strip()
+        if not cmd:
+            return {
+                "ok": True,
+                "cached": False,
+                "returncode": 0,
+                "test_passed": 0,
+                "test_failed": 0,
+                "output_tail": "",
+                "tree_sha": str(tree_sha or base_sha or ""),
+                "failure_signature": "",
+            }
+        eff_tree = str(tree_sha or "").strip()
+        if not eff_tree and wt_path.is_dir():
+            eff_tree = get_worktree_tree_sha(wt_path, ref=base_sha) if base_sha else ""
+        if not eff_tree:
+            eff_tree = str(base_sha or "")
+        cache_key = (str(project_slug), eff_tree, cmd)
+
+        def _check_cache() -> dict[str, Any] | None:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._baseline_preflight_cache.get(cache_key)
+            if cached is None:
+                return None
+            if cached.get("ok"):
+                return {**cached, "cached": True}
+            if (now_m - float(cached.get("_ts") or 0.0)) < DEFAULT_BASELINE_PREFLIGHT_TTL_SECONDS:
+                return {**cached, "cached": True}
+            return None
+
+        hit = _check_cache()
+        if hit is not None:
+            return hit
+
+        # Single-flight execution lock per (project, tree_sha, verify_command)
+        sf_lock = self._get_baseline_preflight_lock(cache_key)
+        with sf_lock:
+            hit2 = _check_cache()
+            if hit2 is not None:
+                return hit2
+
+            temp_nm: Path | None = None
+            src_nm = git_root / "node_modules"
+            wt_nm = wt_path / "node_modules"
+            _audit_log_rel = "knowledge-base/lessons-learned/factory-self-audit-log.md"
+            if src_nm.is_dir() and not wt_nm.exists():
+                try:
+                    wt_nm.symlink_to(src_nm)
+                    temp_nm = wt_nm
+                except OSError:
+                    temp_nm = None
+            try:
+                res = _run_timed_cmd(cmd, wt_path, timeout=timeout_seconds, shell=True)
+            finally:
+                if temp_nm is not None and temp_nm.is_symlink():
+                    try:
+                        temp_nm.unlink()
+                    except OSError:
+                        pass
+                if (wt_path / _audit_log_rel).exists():
+                    try:
+                        run_git(wt_path, ["checkout", "--", _audit_log_rel])
+                    except Exception:
+                        pass
+
+            rc = int(res.get("returncode") if res.get("returncode") is not None else -1)
+            out = str(res.get("output") or "").strip()
+            passed, failed = _parse_test_counts(out, rc)
+            ok = (rc == 0 and failed == 0)
+            sig = "" if ok else _extract_baseline_failure_signature(out[-1200:], rc)
+            entry = {
+                "ok": ok,
+                "cached": False,
+                "returncode": rc,
+                "test_passed": passed,
+                "test_failed": failed,
+                "elapsed_ms": res.get("elapsed_ms"),
+                "output_tail": out[-1200:],
+                "tree_sha": eff_tree,
+                "failure_signature": sig,
+                "_ts": time.monotonic(),
+            }
+            with self._lock:
+                if len(self._baseline_preflight_cache) > 64:
+                    self._baseline_preflight_cache.clear()
+                self._baseline_preflight_cache[cache_key] = entry
+            if ok:
+                self._record_baseline_healthy(
+                    project_slug,
+                    tree_sha=eff_tree,
+                    base_sha=base_sha,
+                    verify_command=cmd,
+                )
+            return entry
+
+    def _capture_round_tree_and_incremental_diff(
+        self,
+        wt_path: Path,
+        base_sha: str,
+        prev_tree_sha: str,
+        *,
+        cycle_id: str,
+    ) -> tuple[str, str]:
+        """Snapshot the worktree's current edits into a git tree SHA via a temporary index & return `(cur_tree, incremental_diff)`."""
+        if not wt_path.is_dir() or not base_sha:
+            return "", ""
+        manifest = compute_worktree_diff_manifest(wt_path, base_commit=base_sha)
+        changed_files = [
+            f for f in (manifest.get("changed_files") or [])
+            if isinstance(f, dict)
+            and f.get("path")
+            and not is_sensitive_path(str(f["path"]))
+            and not _is_benign_build_path(str(f["path"]))
+        ]
+        tmp_idx = wt_path.parent / f".round-idx-{cycle_id[-8:]}-{os.getpid()}"
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = str(tmp_idx)
+        cur_tree = ""
+        inc_diff = ""
+        try:
+            rt = subprocess.run(
+                [get_git_bin(), "-C", str(wt_path), "read-tree", base_sha],
+                env=env,
+                capture_output=True,
+                timeout=20.0,
+            )
+            if rt.returncode != 0:
+                return "", ""
+            add_paths = [str(f["path"]) for f in changed_files if (wt_path / str(f["path"])).exists() or (wt_path / str(f["path"])).is_symlink()]
+            rm_paths = [str(f["path"]) for f in changed_files if not ((wt_path / str(f["path"])).exists() or (wt_path / str(f["path"])).is_symlink())]
+            if add_paths:
+                subprocess.run(
+                    [get_git_bin(), "-C", str(wt_path), "add", "--force", "--", *add_paths],
+                    env=env,
+                    capture_output=True,
+                    timeout=20.0,
+                )
+            if rm_paths:
+                subprocess.run(
+                    [get_git_bin(), "-C", str(wt_path), "rm", "--cached", "--ignore-unmatch", "-q", "--", *rm_paths],
+                    env=env,
+                    capture_output=True,
+                    timeout=20.0,
+                )
+            wt_proc = subprocess.run(
+                [get_git_bin(), "-C", str(wt_path), "write-tree"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+            )
+            if wt_proc.returncode == 0:
+                cur_tree = wt_proc.stdout.strip()
+            if cur_tree and prev_tree_sha and cur_tree != prev_tree_sha:
+                df = run_git(wt_path, ["diff", prev_tree_sha, cur_tree], timeout=20.0)
+                if df.returncode == 0:
+                    inc_diff = df.stdout or ""
+        except Exception:
+            pass
+        finally:
+            try:
+                if tmp_idx.exists():
+                    tmp_idx.unlink()
+            except OSError:
+                pass
+        return cur_tree, inc_diff
+
+    def _flush_cycle_suggestions(
+        self,
+        *,
+        project_slug: str,
+        opp: dict[str, Any],
+        profile: dict[str, Any],
+        pending_suggestions: list[tuple[str, list[dict[str, Any]]]],
+        max_total: int = MAX_CRITIC_SUGGESTIONS_PER_CYCLE,
+    ) -> int:
+        """End-of-cycle gated suggestion flush with hard per-cycle cap and Meta-Kaizen recursion guard."""
+        if not pending_suggestions or max_total <= 0:
+            return 0
+        src_is_meta = _is_meta_kaizen_item(str(opp.get("title") or ""), str(opp.get("category") or ""))
+        remaining = max(0, int(max_total))
+        total_ingested = 0
+        for src_gw, sug_list in pending_suggestions:
+            if remaining <= 0:
+                break
+            if not sug_list:
+                continue
+            try:
+                added = self._ingest_critic_suggestions(
+                    project_slug=project_slug,
+                    source_gateway=src_gw,
+                    suggestions=sug_list,
+                    axes_weights=profile.get("axes_weights"),
+                    max_suggestions=remaining,
+                    source_is_meta_kaizen=src_is_meta,
+                    max_meta_kaizen=0 if src_is_meta else 1,
+                )
+                total_ingested += added
+                remaining -= added
+            except Exception:
+                pass
+        return total_ingested
+
+    def _save_cycle_checkpoint_if_useful(
+        self,
+        *,
+        wt_path: Path | None,
+        base_sha: str,
+        cycle_id: str,
+        project_slug: str,
+        opp: dict[str, Any],
+        outcome_class: str,
+        failure_reason: str = "",
+        imm_guard: dict[str, Any] | None = None,
+        cand_metrics: dict[str, Any] | None = None,
+        pinned_required_fixes: list[dict[str, Any]] | None = None,
+        remaining_required_fixes: list[str] | None = None,
+    ) -> str:
+        """Persist a reusable WD_BLACK git patch checkpoint before worktree cleanup when partial work is worth resuming."""
+        if wt_path is None or not wt_path.is_dir() or not base_sha:
+            return ""
+        if outcome_class not in (
+            OUTCOME_NEEDS_REVISION,
+            OUTCOME_INFRA_ERROR,
+            OUTCOME_GATEWAY_UNAVAILABLE,
+            OUTCOME_DEFERRED,
+            OUTCOME_CANCELLED,
+        ):
+            return ""
+        if isinstance(imm_guard, dict) and imm_guard and not imm_guard.get("ok"):
+            return ""
+        try:
+            res = self.wt.export_worktree_checkpoint(
+                wt_path=wt_path,
+                base_sha=base_sha,
+                cycle_id=cycle_id,
+                project_slug=project_slug,
+                opportunity_id=str(opp.get("id") or ""),
+                outcome_class=outcome_class,
+                failure_reason=failure_reason,
+                test_results={
+                    "test_passed": int((cand_metrics or {}).get("test_passed") or 0),
+                    "test_failed": int((cand_metrics or {}).get("test_failed") or 0),
+                    "lint_errors": int((cand_metrics or {}).get("lint_errors") or 0),
+                    "type_errors": int((cand_metrics or {}).get("type_errors") or 0),
+                },
+                pinned_required_fixes=pinned_required_fixes or [],
+                remaining_required_fixes=remaining_required_fixes or [],
+            )
+            if not res.get("saved"):
+                return ""
+            ckpt_path = str(res["checkpoint_path"])
+            now = utc_now_iso()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE kaizen_cycles SET checkpoint_path = ? WHERE id = ?",
+                    (ckpt_path, cycle_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE kaizen_opportunities
+                       SET checkpoint_path = ?, checkpoint_cycle_id = ?, updated_at = ?
+                     WHERE id = ?
+                    """,
+                    (ckpt_path, cycle_id, now, opp["id"]),
+                )
+            return ckpt_path
+        except Exception:
+            return ""
+
+    def _clear_opportunity_checkpoint(self, opp_id: str) -> None:
+        if not opp_id:
+            return
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE kaizen_opportunities SET checkpoint_path = '', checkpoint_cycle_id = '' WHERE id = ?",
+                    (opp_id,),
+                )
+        except Exception:
+            pass
+
     def run_cycle(
         self,
         project_slug: str,
@@ -3567,9 +7863,13 @@ class FactoryMetaDirector:
         benchmark_fn: Callable[[Path, dict[str, Any], dict[str, Any] | None], dict[str, Any]] | None = None,
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
         push_fn: Callable[..., dict[str, Any]] | None = None,
+        baseline_preflight_fn: Callable[..., dict[str, Any]] | None = None,
+        scope_expansion_invoke_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run one complete, bounded, fail-safe 3D Kaizen cycle with Instant Janitor cleanup."""
         t0 = time.monotonic()
+        if self.deploy_coord.is_draining():
+            return {"ok": True, "deferred": True, "reason": "draining_for_coordinated_deploy"}
         director = self._ensure_director_row()
         if not bypass_kill_switch and not director["enabled"]:
             return {
@@ -3577,20 +7877,9 @@ class FactoryMetaDirector:
                 "deferred": True,
                 "reason": f"director_paused: {director.get('paused_reason') or 'disabled'}",
             }
-        daily_tok_cap = int(director["daily_token_cap"] or 0)
-        if daily_tok_cap > 0 and int(director["tokens_used_today"]) >= daily_tok_cap:
-            return {
-                "ok": True,
-                "deferred": True,
-                "reason": f"daily_token_cap_reached ({director['tokens_used_today']}/{daily_tok_cap})",
-            }
-        daily_cyc_cap = int(director["max_cycles_per_day"] or 0)
-        if daily_cyc_cap > 0 and int(director["cycles_today"]) >= daily_cyc_cap:
-            return {
-                "ok": True,
-                "deferred": True,
-                "reason": f"daily_cycle_cap_reached ({director['cycles_today']}/{daily_cyc_cap})",
-            }
+        budget_reason = self._budget_deferral(director)
+        if budget_reason:
+            return {"ok": True, "deferred": True, "reason": budget_reason}
 
         # Yield project exclusively to Mission Engine whenever an active mission exists
         active_mission = self._find_active_mission_for_project(project_slug)
@@ -3637,26 +7926,24 @@ class FactoryMetaDirector:
         slot_key = str(lease_res.get("slot_key") or "")
 
         lease_hb: ExecutionLeaseHeartbeat | None = None
-        if owned_lease and lease_keys:
-            lease_hb = ExecutionLeaseHeartbeat(
-                self.db,
-                keys=lease_keys,
-                holder_id=active_holder,
-                ttl_seconds=lease_ttl_seconds,
-            ).start()
-
         cycle_id = new_id("kcyc")
         with self._lock:
-            if len(self._active_cycle_slots) >= max_parallel:
-                if lease_hb is not None:
-                    lease_hb.stop()
-                if owned_lease and lease_keys:
-                    try:
-                        self.db.release_execution_leases(lease_keys, active_holder)
-                    except Exception:
-                        pass
-                return {"ok": True, "deferred": True, "reason": "parallel_slots_full"}
-            self._active_cycle_slots[cycle_id] = project_slug
+            # Transfer a pending worker into its slot atomically, so a deploy
+            # or another tick cannot mistake a worker starting up for idle.
+            self._pending_workers.discard(threading.current_thread())
+            remaining = director["remaining_cycles_today"]
+            full = len(self._active_cycle_slots) >= max_parallel
+            reserved = remaining is not None and len(self._active_cycle_slots) >= remaining
+            if not full and not reserved:
+                self._active_cycle_slots[cycle_id] = project_slug
+        if full or reserved:
+            if owned_lease and lease_keys:
+                try:
+                    self.db.release_execution_leases(lease_keys, active_holder)
+                except Exception:
+                    pass
+            reason = "parallel_slots_full" if full else "daily_cycle_budget_reserved"
+            return {"ok": True, "deferred": True, "reason": reason}
 
         wt_info: dict[str, Any] | None = None
         opp: dict[str, Any] | None = None
@@ -3664,6 +7951,17 @@ class FactoryMetaDirector:
         temp_node_modules_link: Path | None = None
 
         try:
+            # Admission can take time. Recheck after publishing our active slot.
+            if self.deploy_coord.is_draining():
+                return {"ok": True, "deferred": True, "reason": "draining_for_coordinated_deploy"}
+            if owned_lease and lease_keys:
+                lease_hb = ExecutionLeaseHeartbeat(
+                    self.db,
+                    keys=lease_keys,
+                    holder_id=active_holder,
+                    ttl_seconds=lease_ttl_seconds,
+                ).start()
+
             pdir = self._resolve_project_dir(project_slug)
             git_root = _ensure_project_git_repo(pdir, project_slug)
 
@@ -3739,6 +8037,7 @@ class FactoryMetaDirector:
 
             # If live repo has uncommitted/untracked changes (e.g. active Factory dev), snapshot them as an
             # ephemeral base commit INSIDE the isolated worktree so agents & tests see real live files!
+            overlay_applied = False
             if _live_repo_dirty_paths(git_root):
                 overlay_sha, overlay_ok = _sync_live_overlay_to_worktree(
                     git_root,
@@ -3747,16 +8046,111 @@ class FactoryMetaDirector:
                 )
                 if overlay_ok and overlay_sha:
                     base_sha = overlay_sha
+                    overlay_applied = True
+            base_tree_sha = get_worktree_tree_sha(wt_path, ref=base_sha) or base_sha
+
+            # Measure (or reuse content-addressed cache for) an accurate baseline snapshot on the live dirty overlay!
+            # Prevents comparing today's candidate against a stale clean-HEAD frontier from hours/days ago.
+            baseline_snap = frontier
+            verify_cmd_for_base = str(profile.get("verify_command") or "").strip()
+            if (
+                overlay_applied
+                and base_sha
+                and base_sha != head_sha
+                and benchmark_fn is None
+                and baseline_preflight_fn is None
+            ):
+                ov_cache_key = (project_slug, base_tree_sha, verify_cmd_for_base)
+                with self._lock:
+                    cached_ov = self._overlay_baseline_cache.get(ov_cache_key)
+                if cached_ov is not None:
+                    baseline_snap = cached_ov
+                else:
+                    with self._get_baseline_refresh_lock(f"{project_slug}:overlay:{base_tree_sha[:16]}"):
+                        with self._lock:
+                            cached_ov = self._overlay_baseline_cache.get(ov_cache_key)
+                        if cached_ov is not None:
+                            baseline_snap = cached_ov
+                        else:
+                            ov_nm_link: Path | None = None
+                            src_nm_ov = git_root / "node_modules"
+                            wt_nm_ov = wt_path / "node_modules"
+                            if src_nm_ov.is_dir() and not wt_nm_ov.exists():
+                                try:
+                                    wt_nm_ov.symlink_to(src_nm_ov)
+                                    ov_nm_link = wt_nm_ov
+                                except OSError:
+                                    ov_nm_link = None
+                            try:
+                                ov_report = run_3d_benchmark(
+                                    wt_path,
+                                    project_slug=project_slug,
+                                    run_checks=True,
+                                    benchmark_url=str(profile.get("benchmark_url") or ""),
+                                    verify_command=verify_cmd_for_base,
+                                    write_symbol_index=False,
+                                    db=self.db,
+                                    baseline_metrics=frontier,
+                                    axes_weights=profile.get("axes_weights"),
+                                )
+                            finally:
+                                if ov_nm_link is not None and ov_nm_link.is_symlink():
+                                    try:
+                                        ov_nm_link.unlink()
+                                    except OSError:
+                                        pass
+                                _audit_log_ov = "knowledge-base/lessons-learned/factory-self-audit-log.md"
+                                if (wt_path / _audit_log_ov).exists():
+                                    try:
+                                        run_git(wt_path, ["checkout", "--", _audit_log_ov])
+                                    except Exception:
+                                        pass
+                            ov_metrics = ov_report.get("metrics") or {}
+                            ov_details = ov_report.get("details") or {}
+                            ov_details["tree_sha"] = base_tree_sha
+                            ov_details["overlay_baseline"] = True
+                            ov_checks = ov_details.get("checks") if isinstance(ov_details.get("checks"), dict) else {}
+                            ov_vchk = ov_checks.get("verify_command") if isinstance(ov_checks.get("verify_command"), dict) else {}
+                            ov_verify_passed = (
+                                int(ov_metrics.get("test_failed") or 0) == 0
+                                and (not ov_vchk or bool(ov_vchk.get("ok", True)))
+                            )
+                            ov_snap = self._save_snapshot(
+                                project_slug=project_slug,
+                                metrics=ov_metrics,
+                                details=ov_details,
+                                trigger_kind="baseline",
+                                axis=opp["axis"],
+                                promote_frontier=False,
+                            )
+                            baseline_snap = ov_snap
+                            if ov_verify_passed:
+                                with self._lock:
+                                    self._overlay_baseline_cache[ov_cache_key] = ov_snap
+                                    if verify_cmd_for_base:
+                                        self._baseline_preflight_cache[ov_cache_key] = {
+                                            "ok": True,
+                                            "tree_sha": base_tree_sha,
+                                            "returncode": int(ov_vchk.get("returncode") or 0),
+                                            "test_passed": int(ov_metrics.get("test_passed") or 0),
+                                            "test_failed": 0,
+                                            "output_tail": str(ov_details.get("verify_output_tail") or "")[-1400:],
+                                            "cached": True,
+                                        }
 
             now = utc_now_iso()
+            est_tok_snapshot = max(0, int(opp.get("estimated_tokens") or 0))
+            target_files_cnt = len(_norm_rel_paths(opp.get("target_paths") or []))
+            builder_model_name = str(specialist.get("model_name") or specialist.get("model_gateway") or "")
             with self.db.transaction() as conn:
                 conn.execute(
                     """
                     INSERT INTO kaizen_cycles (
                         id, project_slug, opportunity_id, axis, playbook_key, merge_policy,
-                        status, base_sha, worktree_path, spawned_agents_json, baseline_snapshot_id,
-                        started_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                        status, outcome_class, base_sha, worktree_path, spawned_agents_json,
+                        baseline_snapshot_id, estimated_tokens_snapshot, target_files_count,
+                        builder_model, started_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cycle_id,
@@ -3765,10 +8159,14 @@ class FactoryMetaDirector:
                         opp["axis"],
                         opp["playbook_key"],
                         profile["merge_policy"],
+                        OUTCOME_RUNNING,
                         base_sha,
                         str(wt_path),
                         json.dumps(spawned_agents, ensure_ascii=False),
-                        frontier["id"],
+                        baseline_snap["id"],
+                        est_tok_snapshot,
+                        target_files_cnt,
+                        builder_model_name,
                         now,
                         now,
                     ),
@@ -3776,6 +8174,7 @@ class FactoryMetaDirector:
             should_run_pre_astra = bool(
                 decision_impact["is_major"]
                 and astra_agent is not None
+                and str(opp.get("category") or "") != BASELINE_FIX_CATEGORY
                 and (
                     pre_critic_invoke_fn is not None
                     or (
@@ -3792,6 +8191,8 @@ class FactoryMetaDirector:
             cancel_ev = self._register_live_cycle(cycle_id, {
                 "project_slug": project_slug,
                 "opportunity_id": opp["id"],
+                "category": str(opp.get("category") or ""),
+                "tree_sha": base_tree_sha,
                 "owned_paths": _norm_rel_paths(opp.get("target_paths") or []),
                 "slot_key": slot_key,
                 "axis": opp["axis"],
@@ -3825,51 +8226,308 @@ class FactoryMetaDirector:
             live_registered = True
 
             tokens_used = 0
+            cycle_usage = _extract_usage_breakdown({})
             pre_critique: dict[str, Any] = {}
             debate_transcript: list[dict[str, Any]] = []
+            pending_cycle_suggestions: list[tuple[str, list[dict[str, Any]]]] = []
+            pinned_required_fixes: list[dict[str, Any]] = []
+            cycle_deferred_improvements: list[str] = []
+            resumed_from_cycle_id = ""
+
+            def _cancel_outcome_and_reason() -> tuple[str, str]:
+                with self._lock:
+                    rec = self._live_cycles.get(cycle_id) or {}
+                    if rec.get("baseline_failed_stop"):
+                        return OUTCOME_BASELINE_FAILED, str(rec.get("baseline_failed_reason") or "Stopped due to shared baseline failure")
+                return OUTCOME_CANCELLED, "Cancelled by operator"
+
+            # 0a) Zero-Token Baseline Health Preflight (keyed by content-addressed tree_sha + single-flight lock;
+            #     for `baseline_health_fix` tasks, verify baseline is STILL broken and this task is still current BEFORE calling AI!)
+            verify_cmd_preflight = str(profile.get("verify_command") or "").strip()
+            is_baseline_fix_task = str(opp.get("category") or "") == BASELINE_FIX_CATEGORY
+            if is_baseline_fix_task:
+                bh_now = self.get_baseline_health(project_slug)
+                bh_status_now = str(bh_now.get("status") or "healthy").strip().lower()
+                bh_fix_id_now = str(bh_now.get("fix_opportunity_id") or "").strip()
+                bh_tree_now = str(bh_now.get("tree_sha") or "").strip()
+                stale_bl_reason = ""
+                stale_bl_res_kind = "direct_fixed"
+                if bh_status_now != "failed":
+                    stale_bl_reason = "Baseline is already healthy — retired stale baseline_health_fix task at 0 tokens"
+                    stale_bl_res_kind = "direct_fixed"
+                elif bh_fix_id_now and bh_fix_id_now != str(opp.get("id") or ""):
+                    stale_bl_reason = (
+                        f"Obsolete baseline_health_fix task (superseded by active {bh_fix_id_now}) — stopped at 0 tokens"
+                    )
+                    stale_bl_res_kind = "superseded"
+                elif (
+                    bh_tree_now
+                    and base_tree_sha
+                    and bh_tree_now != base_tree_sha
+                    and (baseline_preflight_fn is not None or verify_cmd_preflight)
+                ):
+                    # HEAD moved since this baseline_health_fix was created -> re-verify before spending AI tokens!
+                    if baseline_preflight_fn is not None:
+                        bf_pf = baseline_preflight_fn(
+                            project_slug=project_slug,
+                            git_root=git_root,
+                            wt_path=wt_path,
+                            base_sha=base_sha,
+                            verify_command=verify_cmd_preflight,
+                        )
+                    else:
+                        bf_pf = self._run_baseline_verify_preflight(
+                            project_slug=project_slug,
+                            git_root=git_root,
+                            wt_path=wt_path,
+                            base_sha=base_sha,
+                            tree_sha=base_tree_sha,
+                            verify_command=verify_cmd_preflight,
+                        )
+                    if isinstance(bf_pf, dict) and bf_pf.get("ok"):
+                        self._record_baseline_healthy(
+                            project_slug,
+                            tree_sha=str(bf_pf.get("tree_sha") or base_tree_sha),
+                            base_sha=base_sha,
+                            verify_command=verify_cmd_preflight,
+                        )
+                        stale_bl_reason = (
+                            f"Baseline already passes verification on current tree {base_tree_sha[:12]} — "
+                            "retired stale baseline_health_fix at 0 tokens"
+                        )
+                        stale_bl_res_kind = "direct_fixed"
+                if stale_bl_reason:
+                    res_stale = self._finalize_discard(
+                        cycle_id,
+                        project_slug,
+                        opp,
+                        profile,
+                        status="discarded",
+                        outcome_class=OUTCOME_CANCELLED,
+                        failure_reason="baseline_already_healthy" if stale_bl_res_kind == "direct_fixed" else "obsolete_baseline_fix",
+                        reason=stale_bl_reason,
+                        tokens_used=0,
+                        t0=t0,
+                        usage_breakdown=cycle_usage,
+                    )
+                    try:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                """
+                                UPDATE kaizen_opportunities
+                                   SET status = 'superseded',
+                                       cooldown_until = NULL,
+                                       resolution_kind = CASE WHEN COALESCE(resolution_kind, '') = '' THEN ? ELSE resolution_kind END,
+                                       updated_at = ?
+                                 WHERE id = ?
+                                """,
+                                (stale_bl_res_kind, utc_now_iso(), opp["id"]),
+                            )
+                    except Exception:
+                        pass
+                    res_stale["skipped_stale_baseline_fix"] = True
+                    return res_stale
+
+            should_run_preflight = bool(
+                not is_baseline_fix_task
+                and (
+                    baseline_preflight_fn is not None
+                    or (benchmark_fn is None and executor_fn is None and verify_cmd_preflight)
+                )
+            )
+            if should_run_preflight:
+                self._update_live_cycle(
+                    cycle_id,
+                    stage=f"Kiểm tra sức khỏe nền 0-token trên base {base_sha[:10]}...",
+                    steps=1,
+                )
+                if baseline_preflight_fn is not None:
+                    pf_res = baseline_preflight_fn(
+                        project_slug=project_slug,
+                        git_root=git_root,
+                        wt_path=wt_path,
+                        base_sha=base_sha,
+                        verify_command=verify_cmd_preflight,
+                    )
+                else:
+                    pf_res = self._run_baseline_verify_preflight(
+                        project_slug=project_slug,
+                        git_root=git_root,
+                        wt_path=wt_path,
+                        base_sha=base_sha,
+                        tree_sha=base_tree_sha,
+                        verify_command=verify_cmd_preflight,
+                    )
+                if not isinstance(pf_res, dict) or not pf_res.get("ok"):
+                    pf_rc = pf_res.get("returncode") if isinstance(pf_res, dict) else -1
+                    pf_fail = pf_res.get("test_failed") if isinstance(pf_res, dict) else 1
+                    pf_tail = str((pf_res or {}).get("output_tail") or (pf_res or {}).get("error") or "").strip()
+                    pf_tail_one = " ".join(pf_tail.splitlines()[-4:])[:240]
+                    pf_sig = str((pf_res or {}).get("failure_signature") or "") or _extract_baseline_failure_signature(pf_tail, int(pf_rc or 1))
+                    pf_reason = (
+                        f"Baseline verify preflight failed on {base_sha[:10]} "
+                        f"(rc={pf_rc}, failed={pf_fail}) — stopped at 0 tokens"
+                        + (f": {pf_tail_one}" if pf_tail_one else "")
+                    )
+                    coord = self._record_baseline_failure_and_coordinate(
+                        project_slug,
+                        tree_sha=str((pf_res or {}).get("tree_sha") or base_tree_sha),
+                        base_sha=base_sha,
+                        verify_command=verify_cmd_preflight,
+                        error_summary=pf_reason,
+                        output_tail=pf_tail,
+                        failure_signature=pf_sig,
+                        profile=profile,
+                        exclude_cycle_id=cycle_id,
+                    )
+                    res_bf = self._finalize_deferred(
+                        cycle_id,
+                        project_slug,
+                        opp,
+                        reason=pf_reason,
+                        tokens_used=0,
+                        t0=t0,
+                        outcome_class=OUTCOME_BASELINE_FAILED,
+                        failure_reason="baseline_preflight_failed",
+                        usage_breakdown=cycle_usage,
+                    )
+                    res_bf["baseline_failed"] = True
+                    res_bf["failure_signature"] = coord.get("failure_signature", pf_sig)
+                    res_bf["fix_opportunity_id"] = coord.get("fix_opportunity_id", "")
+                    res_bf["stopped_siblings"] = coord.get("stopped_siblings") or []
+                    return res_bf
+                else:
+                    self._record_baseline_healthy(
+                        project_slug,
+                        tree_sha=str(pf_res.get("tree_sha") or base_tree_sha),
+                        base_sha=base_sha,
+                        verify_command=verify_cmd_preflight,
+                    )
+
+            # 0b) Resume from saved WD_BLACK Checkpoint on retry (if compatible with current base tree!)
+            saved_ckpt_path = str(opp.get("checkpoint_path") or "").strip()
+            if saved_ckpt_path and not is_baseline_fix_task:
+                ckpt_res = self.wt.apply_worktree_checkpoint(
+                    wt_path=wt_path,
+                    checkpoint_path=saved_ckpt_path,
+                )
+                if ckpt_res.get("applied"):
+                    ck_meta = ckpt_res.get("checkpoint") if isinstance(ckpt_res.get("checkpoint"), dict) else {}
+                    resumed_from_cycle_id = str(ck_meta.get("cycle_id") or opp.get("checkpoint_cycle_id") or "")
+                    opp["resumed_checkpoint"] = ckpt_res
+                    pinned_required_fixes = _restore_pinned_fixes_from_checkpoint(ck_meta)
+                    try:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                "UPDATE kaizen_cycles SET resumed_from_cycle_id = ? WHERE id = ?",
+                                (resumed_from_cycle_id, cycle_id),
+                            )
+                    except Exception:
+                        pass
+                    debate_transcript.append({
+                        "round": 0,
+                        "phase": "checkpoint_resumed",
+                        "speaker": "Factory Meta-Director",
+                        "resumed_from_cycle_id": resumed_from_cycle_id,
+                        "mode": str(ckpt_res.get("mode") or "clean"),
+                        "changed_files": list(ckpt_res.get("changed_files") or [])[:12],
+                    })
+                else:
+                    self._clear_opportunity_checkpoint(str(opp.get("id") or ""))
+                    debate_transcript.append({
+                        "round": 0,
+                        "phase": "checkpoint_resume_skipped",
+                        "speaker": "Factory Meta-Director",
+                        "reason": str(ckpt_res.get("reason") or "incompatible")[:220],
+                    })
+
+            if proposals.factory_suggestion(opp) and not should_run_pre_astra:
+                return self._finalize_discard(
+                    cycle_id, project_slug, opp, profile, status="failed",
+                    outcome_class=OUTCOME_GATEWAY_UNAVAILABLE, failure_reason="pre_critic_unavailable",
+                    reason="Independent Factory pre-review unavailable. Builder not started.",
+                    tokens_used=tokens_used, t0=t0, usage_breakdown=cycle_usage,
+                )
+
+            def _cycle_progress() -> dict[str, Any]:
+                # Read the current token total at the exit point, after the last agent turn.
+                return {
+                    "tokens_used": tokens_used, "t0": t0, "usage_breakdown": cycle_usage,
+                    "resumed_from_cycle_id": resumed_from_cycle_id,
+                }
 
             # 0) Pre-Execution Analysis & Adversarial Critique (GPT-6.3-Astra, auto-failover on credit/quota exhaustion)
             if should_run_pre_astra and astra_agent is not None:
                 pre_invoker = pre_critic_invoke_fn or self._invoke_pre_execution_astra_critic
-                pre_res = self._invoke_critic_with_quota_failover(
-                    invoker=pre_invoker,
-                    critic_agent=astra_agent,
-                    invoke_kwargs={
-                        "worktree_path": wt_path,
-                        "opportunity": opp,
-                        "decision_impact": decision_impact,
-                        "profile": profile,
-                        "cycle_id": cycle_id,
-                        "cancel_event": cancel_ev,
-                    },
-                    builder_gw=str(specialist.get("model_gateway") or ""),
-                    builder_model=str(specialist.get("model_name") or ""),
-                )
-                pre_toks = max(0, int(pre_res.get("tokens_used") or 0))
-                tokens_used += pre_toks
-                self._record_cycle_live_tokens(cycle_id, tokens_used, pre_critic_tokens=pre_toks)
+                pre_toks = 0
+                pre_input = opp
+                # Only repair an incomplete positive review once on the first attempt.
+                # Never solicit a different answer to a rejection or repeat an unavailable gateway.
+                for review_index in range(2):
+                    pre_res = self._invoke_critic_with_quota_failover(
+                        invoker=pre_invoker,
+                        critic_agent=astra_agent,
+                        invoke_kwargs={
+                            "worktree_path": wt_path,
+                            "opportunity": pre_input,
+                            "decision_impact": decision_impact,
+                            "profile": profile,
+                            "cycle_id": cycle_id,
+                            "cancel_event": cancel_ev,
+                        },
+                        builder_gw=str(specialist.get("model_gateway") or ""),
+                        builder_model=str(specialist.get("model_name") or ""),
+                    )
+                    pre_ub = _extract_usage_breakdown(pre_res)
+                    _add_usage_breakdowns(cycle_usage, pre_ub)
+                    turn_tokens = max(0, int(pre_res.get("tokens_used") or pre_ub["total_tokens"] or 0))
+                    pre_toks += turn_tokens
+                    tokens_used += turn_tokens
+                    self._record_cycle_live_tokens(cycle_id, tokens_used, pre_critic_tokens=pre_toks)
+                    pre_payload = pre_res["parsed"] if isinstance(pre_res.get("parsed"), dict) else {}
+                    pre_decision = str(pre_payload.get("decision") or "").strip().lower()
+                    problem = ""
+                    if (cancel_ev.is_set() or pre_res.get("concurrency_deferred") or not pre_res.get("ok")
+                            or not proposals.factory_suggestion(opp) or pre_decision not in ("proceed", "refine_scope")):
+                        break
+                    pre_payload["decision"] = pre_decision
+                    problem = proposals.review_error(pre_payload, _norm_scope_paths(opp.get("target_paths")), wt_path)
+                    if not problem or review_index or int(opp.get("attempt_count") or 0) > 1:
+                        break
+                    pre_input = {**opp, "review_validation_error": problem[:240]}
                 if cancel_ev.is_set():
+                    c_out, c_rsn = _cancel_outcome_and_reason()
+                    if c_out == OUTCOME_BASELINE_FAILED:
+                        return self._finalize_deferred(
+                            cycle_id, project_slug, opp,
+                            reason=c_rsn,
+                            outcome_class=OUTCOME_BASELINE_FAILED, failure_reason="shared_baseline_stop",
+                            **_cycle_progress(),
+                        )
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
-                        status="discarded", reason="Cancelled by operator", tokens_used=tokens_used, t0=t0,
+                        status="discarded", reason=c_rsn,
+                        outcome_class=OUTCOME_CANCELLED, failure_reason="operator_cancelled",
+                        **_cycle_progress(),
                     )
                 if pre_res.get("concurrency_deferred"):
                     return self._finalize_deferred(
                         cycle_id, project_slug, opp,
                         reason=str(pre_res.get("error") or "ResourceGovernor concurrency limit"),
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        outcome_class=OUTCOME_DEFERRED,
+                        failure_reason="concurrency_deferred",
+                        **_cycle_progress(),
                     )
-                if not pre_res.get("ok") or not isinstance(pre_res.get("parsed"), dict):
+                if not pre_res.get("ok") or pre_decision not in ("proceed", "refine_scope", "reject"):
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
                         status="failed",
+                        outcome_class=OUTCOME_GATEWAY_UNAVAILABLE,
+                        failure_reason="pre_critic_unavailable",
                         reason=(
                             f"Mandatory {pre_res.get('model') or astra_agent.get('model_name') or MAJOR_CRITIC_DEFAULT_MODEL} "
                             f"pre-execution analysis failed: {str(pre_res.get('error') or 'unavailable')[:220]}"
                         ),
-                        tokens_used=tokens_used,
-                        t0=t0,
                         council_verdict={
                             "approved": False,
                             "passed": False,
@@ -3877,6 +8535,15 @@ class FactoryMetaDirector:
                             "pre_critique": pre_res,
                             "astra_pre_failed": True,
                         },
+                        **_cycle_progress(),
+                    )
+                if problem:
+                    return self._finalize_discard(
+                        cycle_id, project_slug, opp, profile, status="failed",
+                        outcome_class=OUTCOME_NEEDS_REVISION, failure_reason="proposal_evidence_missing",
+                        reason=f"Pre-review incomplete before builder: {problem}",
+                        council_verdict={"pre_critique": pre_payload, "approved": False},
+                        **_cycle_progress(),
                     )
                 pre_critique = {
                     **pre_res["parsed"],
@@ -3892,7 +8559,6 @@ class FactoryMetaDirector:
                         else {}
                     ),
                 }
-                pre_decision = str(pre_critique.get("decision") or "proceed").strip().lower()
                 debate_transcript.append({
                     "round": 0,
                     "phase": "pre_critique",
@@ -3933,29 +8599,29 @@ class FactoryMetaDirector:
                         )
                 except Exception:
                     pass
-                # Auto-ingest any concrete replacement proposals / suggestions Astra proposed
+                # Buffer pre-critique suggestions until end-of-cycle (prevents mid-cycle queue spam!)
                 repl_suggs = (
                     list(pre_critique.get("replacement_proposals") or [])
                     + list(pre_critique.get("next_optimization_suggestions") or [])
                 )
-                if repl_suggs:
-                    try:
-                        self._ingest_critic_suggestions(
-                            project_slug=project_slug,
-                            source_gateway=f"{pre_critique['gateway']}/{pre_critique['model']}",
-                            suggestions=repl_suggs,
-                            axes_weights=profile.get("axes_weights"),
-                        )
-                    except Exception:
-                        pass
+                pre_src_gw = f"{pre_critique['gateway']}/{pre_critique['model']}"
                 if pre_decision == "reject":
+                    # On pre-reject, allow AT MOST 1 concrete replacement proposal into queue
+                    if repl_suggs:
+                        self._flush_cycle_suggestions(
+                            project_slug=project_slug,
+                            opp=opp,
+                            profile=profile,
+                            pending_suggestions=[(pre_src_gw, repl_suggs[:2])],
+                            max_total=1,
+                        )
                     rej_analysis = str(pre_critique.get("analysis") or "Rejected by pre-execution architectural critique")[:520]
                     res_rej = self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
                         status="discarded",
+                        outcome_class=OUTCOME_REJECTED,
+                        failure_reason="astra_pre_reject",
                         reason=f"[{pre_critique['model']} phản biện từ chối trước khi sửa code]: {rej_analysis}",
-                        tokens_used=tokens_used,
-                        t0=t0,
                         council_verdict={
                             "approved": False,
                             "passed": False,
@@ -3965,16 +8631,39 @@ class FactoryMetaDirector:
                             "rounds_completed": 0,
                             "astra_pre_rejected": True,
                         },
+                        **_cycle_progress(),
                     )
                     # Permanently supersede false-positive generic static proposals on `factory` so they never zombie-loop
                     if project_slug == "factory" and str(opp.get("category") or "") in _NOISY_STATIC_CATEGORIES_FOR_FACTORY:
                         self._set_opportunity_state(opp["id"], status="superseded", cycle_id=cycle_id)
                     return res_rej
-                pre_narrowed = _norm_rel_paths(pre_critique.get("narrowed_target_paths") or [])
+                elif repl_suggs:
+                    pending_cycle_suggestions.append((pre_src_gw, repl_suggs[:2]))
+                base_scope_paths = _norm_scope_paths(opp.get("target_paths") or [])
+                resolved_pre_scope, rejected_pre_narrowed = _resolve_approved_scope_paths(
+                    base_scope_paths,
+                    pre_critique.get("narrowed_target_paths"),
+                )
+                if rejected_pre_narrowed:
+                    pre_critique["ignored_out_of_scope_narrowed_paths"] = list(rejected_pre_narrowed)
+                pre_narrowed = resolved_pre_scope if pre_critique.get("narrowed_target_paths") else []
                 if pre_narrowed:
+                    pre_lane_conflicts = _paths_conflict(
+                        pre_narrowed,
+                        self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id),
+                    )
+                    if pre_lane_conflicts:
+                        return self._finalize_deferred(
+                            cycle_id, project_slug, opp,
+                            reason=f"Narrowed scope collides with sibling locked paths: {', '.join(pre_lane_conflicts[:5])}",
+                            outcome_class=OUTCOME_DEFERRED,
+                            failure_reason="lane_collision_deferred",
+                            council_verdict={"debate_transcript": debate_transcript, "pre_critique": pre_critique},
+                            **_cycle_progress(),
+                        )
                     self._update_live_cycle(
                         cycle_id,
-                        owned_paths=_norm_rel_paths(list(opp.get("target_paths") or []) + pre_narrowed),
+                        owned_paths=_norm_rel_paths(list(base_scope_paths) + pre_narrowed),
                     )
                 self._update_live_cycle(
                     cycle_id,
@@ -4004,8 +8693,98 @@ class FactoryMetaDirector:
             else:
                 eff_max_rounds = 1
 
+            raw_base_target_paths = list(opp.get("target_paths") or [])
+            approved_scope_paths, _ = _resolve_approved_scope_paths(
+                raw_base_target_paths,
+                (pre_critique or {}).get("narrowed_target_paths"),
+            )
+            if not approved_scope_paths:
+                # Fail-closed BEFORE calling Builder: NEVER allow unconstrained edits when base target_paths
+                # is empty or normalizes to empty (e.g. ["./"], [""], ["*"])!
+                if scope_expansion_invoke_fn is not None:
+                    try:
+                        se_init = scope_expansion_invoke_fn(
+                            worktree_path=wt_path,
+                            opportunity=opp,
+                            approved_scope_paths=[],
+                            requested_extra_paths=[],
+                            cycle_id=cycle_id,
+                            cancel_event=cancel_ev,
+                            scope_refinement_required=True,
+                        )
+                    except Exception as exc_si:
+                        se_init = {"ok": False, "parsed": {}, "error": str(exc_si)[:200]}
+                    if isinstance(se_init, dict):
+                        si_ub = _extract_usage_breakdown(se_init)
+                        _add_usage_breakdowns(cycle_usage, si_ub)
+                        tokens_used += max(0, int(se_init.get("tokens_used") or si_ub["total_tokens"] or 0))
+                        si_parsed = se_init.get("parsed") if isinstance(se_init.get("parsed"), dict) else {}
+                        si_paths = _norm_scope_paths(
+                            si_parsed.get("approved_target_paths")
+                            or si_parsed.get("narrowed_target_paths")
+                            or []
+                        )
+                        if se_init.get("ok") and si_parsed.get("scope_expansion_approved") is True and si_paths:
+                            si_conflicts = _paths_conflict(
+                                si_paths,
+                                self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id),
+                            )
+                            if si_conflicts:
+                                return self._finalize_deferred(
+                                    cycle_id, project_slug, opp,
+                                    reason=f"Cross-worker file-ownership collision avoided on {', '.join(si_conflicts[:5])} (scope refinement)",
+                                    outcome_class=OUTCOME_DEFERRED,
+                                    failure_reason="lane_collision_deferred",
+                                    council_verdict={"debate_transcript": debate_transcript, "pre_critique": pre_critique},
+                                    **_cycle_progress(),
+                                )
+                            approved_scope_paths = si_paths
+                            self._update_live_cycle(cycle_id, owned_paths=list(approved_scope_paths))
+                            debate_transcript.append({
+                                "round": 0,
+                                "phase": "scope_refinement_approved",
+                                "speaker": "Scope Governance Guard",
+                                "approved_scope_paths": list(approved_scope_paths),
+                            })
+                if not approved_scope_paths:
+                    debate_transcript.append({
+                        "round": 0,
+                        "phase": "scope_violation",
+                        "speaker": "File Scope Guard",
+                        "verdict": "invalid_empty_target_scope",
+                        "reasons": [
+                            f"Opportunity target_paths is empty/invalid after normalization (raw={json.dumps(raw_base_target_paths[:6])}); "
+                            "must define explicit file scope before invoking Builder."
+                        ],
+                    })
+                    return self._finalize_discard(
+                        cycle_id,
+                        project_slug,
+                        opp,
+                        profile,
+                        status="discarded",
+                        outcome_class=OUTCOME_REJECTED,
+                        failure_reason="invalid_empty_target_scope",
+                        reason=(
+                            f"Invalid or empty target_paths after normalization (raw={json.dumps(raw_base_target_paths[:6])}) — "
+                            "scope must be refined before calling Builder"
+                        ),
+                        rounds_completed=0,
+                        council_verdict={
+                            "approved": False,
+                            "passed": False,
+                            "decision_impact": decision_impact,
+                            "pre_critique": pre_critique,
+                            "debate_transcript": debate_transcript,
+                            "pinned_required_fixes": pinned_required_fixes,
+                            "rounds_completed": 0,
+                        },
+                        **_cycle_progress(),
+                    )
+            scope_re_evaluated = False
             revision_feedback: dict[str, Any] | None = None
             prev_verify_failure_sig: tuple[Any, ...] | None = None
+            prev_round_tree_sha = base_tree_sha
             round_num = 0
             imm_guard: dict[str, Any] = {}
             cand_report: dict[str, Any] = {}
@@ -4015,6 +8794,37 @@ class FactoryMetaDirector:
             council_verdict: dict[str, Any] = {}
             total_exec_toks = 0
             total_post_toks = 0
+
+            def _round_progress() -> dict[str, Any]:
+                return {**_cycle_progress(), "rounds_completed": round_num}
+
+            def _builder_verdict() -> dict[str, Any]:
+                return {
+                    "debate_transcript": debate_transcript, "rounds_completed": round_num,
+                    "pre_critique": pre_critique, "pinned_required_fixes": pinned_required_fixes,
+                }
+
+            def _review_progress() -> dict[str, Any]:
+                return {
+                    **_round_progress(),
+                    "candidate_snapshot_id": cand_snap["id"],
+                    "immutable_guard": imm_guard,
+                    "pareto_verdict": pareto_verdict,
+                    "council_verdict": council_verdict,
+                }
+
+            def _save_checkpoint(
+                outcome: str, failure: str, *,
+                imm_guard: dict[str, Any] | None = None, cand_metrics: dict[str, Any] | None = None,
+            ) -> str:
+                return self._save_cycle_checkpoint_if_useful(
+                    wt_path=wt_path, base_sha=base_sha, cycle_id=cycle_id, project_slug=project_slug,
+                    opp=opp, outcome_class=outcome, failure_reason=failure,
+                    imm_guard=imm_guard, cand_metrics=cand_metrics, pinned_required_fixes=pinned_required_fixes,
+                    remaining_required_fixes=[
+                        p["text"] for p in pinned_required_fixes if p.get("status") != "fixed"
+                    ],
+                )
 
             while True:
                 round_num += 1
@@ -4031,6 +8841,8 @@ class FactoryMetaDirector:
                         exec_opp["pre_critique"] = pre_critique
                     if revision_feedback:
                         exec_opp["revision_feedback"] = revision_feedback
+                    if pinned_required_fixes:
+                        exec_opp["pinned_required_fixes"] = list(pinned_required_fixes)
                     exec_opp["revision_round"] = round_num
                     exec_res = executor_fn(wt_path, exec_opp, spawned_agents, profile)
                 else:
@@ -4046,7 +8858,9 @@ class FactoryMetaDirector:
                         revision_round=round_num,
                     )
 
-                exec_toks = max(0, int(exec_res.get("tokens_used") or 0))
+                exec_ub = _extract_usage_breakdown(exec_res)
+                _add_usage_breakdowns(cycle_usage, exec_ub)
+                exec_toks = max(0, int(exec_res.get("tokens_used") or exec_ub["total_tokens"] or 0))
                 total_exec_toks += exec_toks
                 tokens_used += exec_toks
                 self._record_cycle_live_tokens(cycle_id, tokens_used, exec_tokens=total_exec_toks)
@@ -4054,58 +8868,287 @@ class FactoryMetaDirector:
                     "round": round_num,
                     "phase": "builder",
                     "speaker": specialist["display_name"],
-                    "model": str(specialist.get("model_name") or specialist.get("model_gateway") or ""),
+                    "model": str(exec_res.get("model") or specialist.get("model_name") or specialist.get("model_gateway") or ""),
                     "ok": bool(exec_res.get("ok")),
                     "summary": str(exec_res.get("summary") or "")[:900],
                     "tokens_used": exec_toks,
                 })
                 if cancel_ev.is_set():
+                    c_out, c_rsn = _cancel_outcome_and_reason()
+                    if c_out == OUTCOME_BASELINE_FAILED:
+                        return self._finalize_deferred(
+                            cycle_id, project_slug, opp,
+                            reason=c_rsn,
+                            outcome_class=OUTCOME_BASELINE_FAILED, failure_reason="shared_baseline_stop",
+                            council_verdict=_builder_verdict(),
+                            **_round_progress(),
+                        )
+                    ckpt_p = _save_checkpoint(OUTCOME_CANCELLED, "operator_cancelled")
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
-                        status="discarded", reason="Cancelled by operator", tokens_used=tokens_used, t0=t0,
-                        council_verdict={"debate_transcript": debate_transcript, "rounds_completed": round_num, "pre_critique": pre_critique},
+                        status="discarded", outcome_class=OUTCOME_CANCELLED, failure_reason="operator_cancelled",
+                        reason=c_rsn,
+                        checkpoint_path=ckpt_p,
+                        council_verdict=_builder_verdict(),
+                        **_round_progress(),
                     )
                 if exec_res.get("concurrency_deferred"):
+                    ckpt_p = _save_checkpoint(OUTCOME_DEFERRED, "concurrency_deferred")
                     return self._finalize_deferred(
                         cycle_id, project_slug, opp,
                         reason=str(exec_res.get("summary") or "ResourceGovernor concurrency limit"),
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        outcome_class=OUTCOME_DEFERRED,
+                        failure_reason="concurrency_deferred",
+                        checkpoint_path=ckpt_p,
+                        **_round_progress(),
                     )
                 if not exec_res.get("ok"):
-                    return self._finalize_discard(
-                        cycle_id, project_slug, opp, profile,
-                        status="failed",
-                        reason=str(exec_res.get("summary") or "Specialist execution failed"),
-                        tokens_used=tokens_used,
-                        t0=t0,
-                        council_verdict={"debate_transcript": debate_transcript, "rounds_completed": round_num, "pre_critique": pre_critique},
-                    )
+                    exec_err_txt = str(exec_res.get("error") or exec_res.get("summary") or "")
+                    is_wall_timeout = bool(exec_res.get("timed_out")) or ("timed out" in exec_err_txt.lower())
+                    salvage_ok = False
+                    if is_wall_timeout:
+                        try:
+                            probe_guard = validate_kaizen_immutable_harness(
+                                wt_path,
+                                base_commit=base_sha,
+                                extra_immutable_globs=profile.get("immutable_test_globs"),
+                                allowed_target_paths=approved_scope_paths or None,
+                            )
+                            if probe_guard.get("ok") and probe_guard.get("touched_paths"):
+                                salvage_ok = True
+                                debate_transcript.append({
+                                    "round": round_num,
+                                    "phase": "wall_cap_salvage",
+                                    "speaker": "Factory Meta-Director",
+                                    "touched_paths": list(probe_guard.get("touched_paths") or [])[:12],
+                                    "note": (
+                                        f"Builder hit wall-clock timeout ({DEFAULT_BUILDER_MAX_WALL_SECONDS}s) with "
+                                        f"{len(probe_guard.get('touched_paths') or [])} modified file(s); "
+                                        "salvaging candidate worktree into Immutable Guard + 3D Verification + Council."
+                                    ),
+                                })
+                        except Exception:
+                            salvage_ok = False
+                    if not salvage_ok:
+                        gw_fail_kind = _classify_gateway_failure(exec_err_txt, "")
+                        exec_outcome = (
+                            OUTCOME_GATEWAY_UNAVAILABLE
+                            if gw_fail_kind in ("quota_exhausted", "auth_error", "permission_denied", "model_unsupported")
+                            else OUTCOME_INFRA_ERROR
+                        )
+                        ckpt_p = _save_checkpoint(exec_outcome, f"builder_{gw_fail_kind}")
+                        return self._finalize_discard(
+                            cycle_id, project_slug, opp, profile,
+                            status="failed",
+                            outcome_class=exec_outcome,
+                            failure_reason=f"builder_{gw_fail_kind}",
+                            reason=str(exec_res.get("error") or exec_res.get("summary") or "Specialist execution failed"),
+                            checkpoint_path=ckpt_p,
+                            council_verdict=_builder_verdict(),
+                            **_round_progress(),
+                        )
 
-                # 2) Immutable Verification Harness Guard (BEFORE any node_modules link or benchmark!)
-                self._update_live_cycle(cycle_id, stage=f"[Vòng {round_num}] Kiểm tra Immutable Verification Harness Guard...", steps=2)
+                # 2) Immutable Verification Harness + Approved File Scope Guard (BEFORE node_modules link or benchmark!)
+                self._update_live_cycle(cycle_id, stage=f"[Vòng {round_num}] Kiểm tra Immutable Harness & File Scope Guard...", steps=2)
                 imm_guard = validate_kaizen_immutable_harness(
                     wt_path,
                     base_commit=base_sha,
                     extra_immutable_globs=profile.get("immutable_test_globs"),
+                    allowed_target_paths=approved_scope_paths or None,
                 )
                 if not imm_guard["ok"]:
+                    viols_list = [v for v in (imm_guard.get("violations") or []) if isinstance(v, dict)]
+                    is_infra_imm_fail = bool(viols_list) and all(
+                        str(v.get("code") or "") in ("missing_worktree", "git_status_error")
+                        for v in viols_list
+                    )
+                    scope_only_viols = [
+                        v for v in viols_list
+                        if str(v.get("code") or "") == "outside_kaizen_scope"
+                    ]
+                    hard_imm_viols = [
+                        v for v in viols_list
+                        if str(v.get("code") or "") not in ("missing_worktree", "git_status_error", "outside_kaizen_scope")
+                    ]
+                    is_pure_scope_violation = bool(scope_only_viols) and not is_infra_imm_fail and not hard_imm_viols
                     viol_paths = [
                         str(v.get("path") or "").strip()
-                        for v in (imm_guard.get("violations") or [])
-                        if isinstance(v, dict) and v.get("path")
+                        for v in viols_list
+                        if v.get("path")
+                    ]
+                    if is_pure_scope_violation:
+                        oos_paths = [
+                            str(v.get("path") or "").strip()
+                            for v in scope_only_viols
+                            if v.get("path")
+                        ]
+                        oos_lane_conflicts = _paths_conflict(
+                            oos_paths,
+                            self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id),
+                        )
+                        if oos_lane_conflicts:
+                            ckpt_p = _save_checkpoint(OUTCOME_DEFERRED, "lane_collision_deferred", imm_guard=imm_guard)
+                            return self._finalize_deferred(
+                                cycle_id, project_slug, opp,
+                                reason=f"Cross-worker file-ownership collision avoided on {', '.join(oos_lane_conflicts[:5])} (out-of-scope edit)",
+                                outcome_class=OUTCOME_DEFERRED,
+                                failure_reason="lane_collision_deferred",
+                                checkpoint_path=ckpt_p,
+                                immutable_guard=imm_guard,
+                                **_round_progress(),
+                            )
+
+                        # Fail-closed explicit scope expansion re-evaluation (ONLY when explicitly configured or real LLM pre-critic)
+                        can_request_scope_eval = (
+                            not scope_re_evaluated
+                            and not proposals.factory_suggestion(opp)
+                            and bool(oos_paths)
+                            and len(oos_paths) <= 3
+                            and (
+                                scope_expansion_invoke_fn is not None
+                                or (should_run_pre_astra and pre_critic_invoke_fn is None and executor_fn is None and astra_agent is not None)
+                            )
+                        )
+                        if can_request_scope_eval:
+                            scope_re_evaluated = True
+                            se_res: dict[str, Any] = {}
+                            try:
+                                if scope_expansion_invoke_fn is not None:
+                                    se_res = scope_expansion_invoke_fn(
+                                        worktree_path=wt_path,
+                                        opportunity=opp,
+                                        approved_scope_paths=list(approved_scope_paths),
+                                        requested_extra_paths=list(oos_paths),
+                                        cycle_id=cycle_id,
+                                        cancel_event=cancel_ev,
+                                    )
+                                elif astra_agent is not None:
+                                    se_opp = {
+                                        **opp,
+                                        "title": f"[Scope Expansion Check] {opp['title']}"[:175],
+                                        "description": (
+                                            f"Builder edited file(s) outside approved scope {json.dumps(approved_scope_paths)}: "
+                                            f"{json.dumps(oos_paths)}. ONLY approve if strictly necessary and safe; "
+                                            "return JSON with {\"scope_expansion_approved\": true|false, \"approved_target_paths\": [...], \"analysis\": \"...\"}."
+                                        ),
+                                        "target_paths": _norm_rel_paths(approved_scope_paths + oos_paths),
+                                    }
+                                    se_res = self._invoke_critic_with_quota_failover(
+                                        invoker=self._invoke_pre_execution_astra_critic,
+                                        critic_agent=astra_agent,
+                                        invoke_kwargs={
+                                            "worktree_path": wt_path,
+                                            "opportunity": se_opp,
+                                            "decision_impact": decision_impact,
+                                            "profile": profile,
+                                            "cycle_id": cycle_id,
+                                            "cancel_event": cancel_ev,
+                                        },
+                                        builder_gw=builder_gw,
+                                        builder_model=builder_model,
+                                    )
+                            except Exception as exc_se:
+                                se_res = {"ok": False, "parsed": {}, "error": str(exc_se)[:200]}
+                            if isinstance(se_res, dict):
+                                se_ub = _extract_usage_breakdown(se_res)
+                                _add_usage_breakdowns(cycle_usage, se_ub)
+                                se_toks = max(0, int(se_res.get("tokens_used") or se_ub["total_tokens"] or 0))
+                                tokens_used += se_toks
+                                se_parsed = se_res.get("parsed") if isinstance(se_res.get("parsed"), dict) else {}
+                                se_extra = _norm_rel_paths(
+                                    se_parsed.get("approved_target_paths")
+                                    or se_parsed.get("narrowed_target_paths")
+                                    or []
+                                )
+                                all_oos_approved = (
+                                    bool(se_res.get("ok"))
+                                    and se_parsed.get("scope_expansion_approved") is True
+                                    and bool(se_extra)
+                                    and all(
+                                        any(match_glob_or_prefix(p, pat) for pat in se_extra)
+                                        for p in oos_paths
+                                    )
+                                )
+                                if all_oos_approved:
+                                    # Atomically verify zero sibling lock collision BEFORE expanding scope & acquiring locks!
+                                    recheck_conflicts = _paths_conflict(
+                                        oos_paths,
+                                        self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id),
+                                    )
+                                    if not recheck_conflicts:
+                                        approved_scope_paths = _norm_rel_paths(approved_scope_paths + oos_paths)
+                                        self._update_live_cycle(
+                                            cycle_id,
+                                            owned_paths=_norm_rel_paths(list(opp.get("target_paths") or []) + approved_scope_paths),
+                                        )
+                                        debate_transcript.append({
+                                            "round": round_num,
+                                            "phase": "scope_expansion_approved",
+                                            "speaker": "Scope Governance Guard",
+                                            "approved_extra_paths": list(oos_paths),
+                                            "approved_scope_paths": list(approved_scope_paths),
+                                        })
+                                        imm_guard = validate_kaizen_immutable_harness(
+                                            wt_path,
+                                            base_commit=base_sha,
+                                            extra_immutable_globs=profile.get("immutable_test_globs"),
+                                            allowed_target_paths=approved_scope_paths or None,
+                                        )
+
+                if not imm_guard["ok"]:
+                    viols_list = [v for v in (imm_guard.get("violations") or []) if isinstance(v, dict)]
+                    is_infra_imm_fail = bool(viols_list) and all(
+                        str(v.get("code") or "") in ("missing_worktree", "git_status_error")
+                        for v in viols_list
+                    )
+                    scope_only_viols = [
+                        v for v in viols_list
+                        if str(v.get("code") or "") == "outside_kaizen_scope"
+                    ]
+                    hard_imm_viols = [
+                        v for v in viols_list
+                        if str(v.get("code") or "") not in ("missing_worktree", "git_status_error", "outside_kaizen_scope")
+                    ]
+                    is_pure_scope_violation = bool(scope_only_viols) and not is_infra_imm_fail and not hard_imm_viols
+                    viol_paths = [
+                        str(v.get("path") or "").strip()
+                        for v in viols_list
+                        if v.get("path")
                     ]
                     debate_transcript.append({
                         "round": round_num,
-                        "phase": "verification_failed",
-                        "speaker": "Immutable Verification Harness Guard",
-                        "verdict": "immutable_harness_violation",
+                        "phase": "scope_violation" if is_pure_scope_violation else "verification_failed",
+                        "speaker": "File Scope Guard" if is_pure_scope_violation else "Immutable Verification Harness Guard",
+                        "verdict": (
+                            "infra_error"
+                            if is_infra_imm_fail
+                            else ("out_of_scope_file_edit" if is_pure_scope_violation else "immutable_harness_violation")
+                        ),
                         "reasons": [
-                            f"Touched protected verification/test path(s): {', '.join(viol_paths[:6]) or 'immutable harness'}"
+                            (
+                                f"Infrastructure worktree error: {', '.join(str(v.get('code') or '') for v in viols_list[:4])}"
+                                if is_infra_imm_fail
+                                else (
+                                    f"Modified file(s) outside approved scope ({', '.join(approved_scope_paths[:6])}): {', '.join(viol_paths[:6])}"
+                                    if is_pure_scope_violation
+                                    else f"Touched protected verification/test path(s): {', '.join(viol_paths[:6]) or 'immutable harness'}"
+                                )
+                            )
                         ],
                     })
+                    if is_infra_imm_fail:
+                        return self._finalize_discard(
+                            cycle_id, project_slug, opp, profile,
+                            status="failed",
+                            outcome_class=OUTCOME_INFRA_ERROR,
+                            failure_reason="worktree_infra_error",
+                            reason=f"Worktree infrastructure error ({', '.join(str(v.get('code') or '') for v in viols_list[:4])})",
+                            immutable_guard=imm_guard,
+                            council_verdict=_builder_verdict(),
+                            **_round_progress(),
+                        )
                     if round_num < eff_max_rounds and viol_paths:
-                        # Auto-revert violated immutable paths in the worktree and give Builder a clean in-cycle repair round
+                        # Auto-revert violated immutable/out-of-scope paths in the worktree and give Builder a clean repair round
                         for vrel in viol_paths:
                             try:
                                 vp = (wt_path / vrel).resolve()
@@ -4117,47 +9160,81 @@ class FactoryMetaDirector:
                                         vp.unlink()
                             except Exception:
                                 pass
-                        revision_feedback = {
-                            "kind": "verification_failed",
-                            "round": round_num,
-                            "reasons": [
-                                f"Immutable Verification Harness violation: NEVER modify/create {json.dumps(viol_paths[:6])}. "
-                                "Those protected files were reverted — apply ONLY safe production code edits."
-                            ],
-                            "test_tail": "",
-                        }
+                        if is_pure_scope_violation:
+                            revision_feedback = {
+                                "kind": "scope_violation",
+                                "round": round_num,
+                                "reasons": [
+                                    f"Out-of-scope file edit blocked: NEVER modify {json.dumps(viol_paths[:6])}. "
+                                    f"Approved scope is strictly {json.dumps(approved_scope_paths[:10])} (plus brand-new standalone regression test files). "
+                                    "Those out-of-scope files were reverted."
+                                ],
+                                "out_of_scope_paths": viol_paths[:10],
+                                "approved_scope_paths": approved_scope_paths[:10],
+                                "test_tail": "",
+                                "pinned_required_fixes": list(pinned_required_fixes),
+                            }
+                        else:
+                            revision_feedback = {
+                                "kind": "verification_failed",
+                                "round": round_num,
+                                "reasons": [
+                                    f"Immutable Verification Harness violation: NEVER modify/create {json.dumps(viol_paths[:6])}. "
+                                    "Those protected files were reverted — apply ONLY safe production code edits."
+                                ],
+                                "test_tail": "",
+                                "pinned_required_fixes": list(pinned_required_fixes),
+                            }
                         continue
                     viol_detail = f": {', '.join(viol_paths[:4])}" if viol_paths else ""
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
                         status="discarded",
-                        reason=f"Immutable verification harness violation (anti-Goodhart){viol_detail}",
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        outcome_class=OUTCOME_REJECTED,
+                        failure_reason="out_of_scope_file_edit" if is_pure_scope_violation else "immutable_harness_violation",
+                        reason=(
+                            f"Out-of-scope file edit blocked{viol_detail} (approved scope: {', '.join(approved_scope_paths[:4])})"
+                            if is_pure_scope_violation
+                            else f"Immutable verification harness violation (anti-Goodhart){viol_detail}"
+                        ),
                         immutable_guard=imm_guard,
-                        council_verdict={"debate_transcript": debate_transcript, "rounds_completed": round_num, "pre_critique": pre_critique},
+                        council_verdict=_builder_verdict(),
+                        **_round_progress(),
                     )
                 if not imm_guard.get("touched_paths"):
+                    exec_summ_low = str(exec_res.get("summary") or "").lower()
+                    already_fixed = any(
+                        tok in exec_summ_low
+                        for tok in ("already implemented", "already fixed", "already resolved", "đã được sửa", "đã xử lý sẵn")
+                    )
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
                         status="discarded",
-                        reason="Specialist produced empty diff (0 modified files)",
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        outcome_class=OUTCOME_REJECTED,
+                        failure_reason="empty_diff_already_resolved" if already_fixed else "empty_diff",
+                        reason=(
+                            "Already resolved directly on base branch (0 changes needed)"
+                            if already_fixed
+                            else "Specialist produced empty diff (0 modified files)"
+                        ),
                         immutable_guard=imm_guard,
                         council_verdict={"debate_transcript": debate_transcript, "rounds_completed": round_num, "pre_critique": pre_critique},
+                        **_round_progress(),
                     )
 
                 # 2b) Cross-Worker File-Ownership Guard: NEVER export/merge edits that strayed onto a sibling worker's locked files
                 sibling_locked_now = self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id)
                 lane_conflicts = _paths_conflict(imm_guard.get("touched_paths") or [], sibling_locked_now)
                 if lane_conflicts:
+                    ckpt_p = _save_checkpoint(OUTCOME_DEFERRED, "lane_collision_deferred", imm_guard=imm_guard)
                     return self._finalize_deferred(
                         cycle_id, project_slug, opp,
                         reason=f"Cross-worker file-ownership collision avoided on {', '.join(lane_conflicts[:5])}",
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        outcome_class=OUTCOME_DEFERRED,
+                        failure_reason="lane_collision_deferred",
+                        checkpoint_path=ckpt_p,
                         immutable_guard=imm_guard,
+                        **_round_progress(),
                     )
 
                 # 3) Candidate 3D Benchmark inside worktree (attach read-only node_modules symlink only for check run)
@@ -4172,9 +9249,10 @@ class FactoryMetaDirector:
                         temp_node_modules_link = wt_nm
                     except OSError:
                         temp_node_modules_link = None
+                added_tests_result: dict[str, Any] | None = None
                 try:
                     if benchmark_fn is not None:
-                        cand_report = benchmark_fn(wt_path, profile, frontier)
+                        cand_report = benchmark_fn(wt_path, profile, baseline_snap)
                     else:
                         cand_report = run_3d_benchmark(
                             wt_path,
@@ -4184,9 +9262,36 @@ class FactoryMetaDirector:
                             verify_command=str(profile.get("verify_command") or ""),
                             write_symbol_index=False,
                             db=self.db,
-                            baseline_metrics=frontier,
+                            baseline_metrics=baseline_snap,
                             axes_weights=profile.get("axes_weights"),
                         )
+                        new_py_tests = _discover_new_standalone_python_tests(
+                            wt_path,
+                            base_sha=base_sha,
+                            touched_paths=list(imm_guard.get("touched_paths") or []),
+                            verify_command=str(profile.get("verify_command") or ""),
+                        )
+                        if new_py_tests:
+                            added_tests_result = _run_added_standalone_python_tests(
+                                wt_path,
+                                new_py_tests,
+                                timeout_seconds=180,
+                            )
+                            cm_mut = cand_report.setdefault("metrics", {})
+                            cd_mut = cand_report.setdefault("details", {})
+                            checks_mut = cd_mut.setdefault("checks", {})
+                            checks_mut["added_regression_tests"] = added_tests_result
+                            cm_mut["test_passed"] = int(cm_mut.get("test_passed") or 0) + int(added_tests_result.get("passed") or 0)
+                            cm_mut["test_failed"] = int(cm_mut.get("test_failed") or 0) + int(added_tests_result.get("failed") or 0)
+                            if not added_tests_result.get("ok"):
+                                prev_tail = str(cd_mut.get("verify_output_tail") or "").strip()
+                                add_tail = str(added_tests_result.get("output_tail") or "").strip()
+                                combined_tail = (
+                                    f"{prev_tail}\n[added_regression_tests rc={added_tests_result.get('returncode')}]\n{add_tail}"
+                                    if prev_tail
+                                    else f"[added_regression_tests rc={added_tests_result.get('returncode')}]\n{add_tail}"
+                                )
+                                cd_mut["verify_output_tail"] = combined_tail[-2400:]
                 finally:
                     if temp_node_modules_link is not None and temp_node_modules_link.is_symlink():
                         try:
@@ -4211,8 +9316,12 @@ class FactoryMetaDirector:
                     promote_frontier=False,
                 )
 
-                # 4) 3D Pareto Frontier Ratchet (or Reliability/Workflow Upgrade Invariant Gate for Factory self-opt)
-                opp_mode = "reliability_upgrade" if is_factory_self_opt_opportunity(opp) else "metric_3d"
+                # 4) 3D Pareto Frontier Ratchet (or Reliability/Workflow Upgrade Invariant Gate for Factory self-opt / baseline fix)
+                opp_mode = (
+                    "reliability_upgrade"
+                    if (is_factory_self_opt_opportunity(opp) or is_baseline_fix_task)
+                    else "metric_3d"
+                )
                 self._update_live_cycle(
                     cycle_id,
                     stage=(
@@ -4223,7 +9332,7 @@ class FactoryMetaDirector:
                     steps=4,
                 )
                 pareto_verdict = evaluate_pareto_ratchet(
-                    frontier,
+                    baseline_snap,
                     cand_metrics,
                     target_axis=opp["axis"],
                     tolerances=profile.get("tolerances"),
@@ -4272,9 +9381,31 @@ class FactoryMetaDirector:
                         "test_tail": test_tail[:800],
                         **({"short_circuited_repeated_failure": True} if repeated_same_verify_failure else {}),
                     })
+                    # FIX P0 BUG: Check `verify_command` (written by kaizen_benchmark.py!) in addition to `verify` and `test`!
+                    verify_cmd_chk = cand_checks.get("verify_command") if isinstance(cand_checks.get("verify_command"), dict) else {}
+                    verify_chk = cand_checks.get("verify") if isinstance(cand_checks.get("verify"), dict) else {}
+                    test_chk = cand_checks.get("test") if isinstance(cand_checks.get("test"), dict) else {}
+                    verify_rc_raw = (
+                        verify_cmd_chk.get("returncode")
+                        if verify_cmd_chk
+                        else (verify_chk.get("returncode") if verify_chk else test_chk.get("returncode"))
+                    )
+                    is_verify_infra_err = (
+                        str(pareto_verdict.get("verdict") or "") == "infra_error"
+                        or str(cand_details.get("test_status") or "").strip().lower() == "unavailable"
+                        or (
+                            isinstance(verify_rc_raw, int)
+                            and not isinstance(verify_rc_raw, bool)
+                            and verify_rc_raw in (124, 127)
+                            and int(cand_metrics.get("test_passed") or 0) == 0
+                            and "Traceback (most recent call last):" not in test_tail
+                            and "AssertionError" not in test_tail
+                        )
+                    )
                     can_repair_verify = (
                         round_num < eff_max_rounds
                         and not repeated_same_verify_failure
+                        and not is_verify_infra_err
                         and (
                             int(cand_metrics.get("test_failed") or 0) > 0
                             or int(cand_metrics.get("type_errors") or 0) > 0
@@ -4283,19 +9414,46 @@ class FactoryMetaDirector:
                         )
                     )
                     if can_repair_verify:
+                        # Preserve pinned council required_fixes across interleaved verification repair rounds!
                         revision_feedback = {
                             "kind": "verification_failed",
                             "round": round_num,
                             "reasons": list(pareto_verdict.get("reasons") or [pareto_verdict["verdict"]]),
                             "test_tail": test_tail,
+                            "pinned_required_fixes": list(pinned_required_fixes),
                         }
                         continue
+                    ckpt_p = ""
+                    preserve_late_pareto_work = (
+                        not is_verify_infra_err
+                        and round_num >= 2
+                        and bool(pinned_required_fixes)
+                        and bool(imm_guard.get("ok"))
+                        and int(cand_metrics.get("test_failed") or 0) == 0
+                        and int(cand_metrics.get("type_errors") or 0) == 0
+                        and int(cand_metrics.get("lint_errors") or 0) == 0
+                        and str(pareto_verdict.get("verdict") or "") == "cross_axis_regression"
+                    )
+                    if is_verify_infra_err:
+                        ckpt_p = _save_checkpoint(
+                            OUTCOME_INFRA_ERROR, "verify_infra_error", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                        )
+                    elif preserve_late_pareto_work:
+                        ckpt_p = _save_checkpoint(
+                            OUTCOME_NEEDS_REVISION, "pareto_cross_axis_regression", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                        )
+                    final_v_outcome = (
+                        OUTCOME_INFRA_ERROR
+                        if is_verify_infra_err
+                        else (OUTCOME_NEEDS_REVISION if preserve_late_pareto_work else OUTCOME_REJECTED)
+                    )
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
-                        status="discarded",
+                        status="failed" if is_verify_infra_err else "discarded",
+                        outcome_class=final_v_outcome,
+                        failure_reason="verify_infra_error" if is_verify_infra_err else f"pareto_{pareto_verdict.get('verdict') or 'rejected'}",
                         reason="; ".join(pareto_verdict.get("reasons") or [pareto_verdict["verdict"]]),
-                        tokens_used=tokens_used,
-                        t0=t0,
+                        checkpoint_path=ckpt_p,
                         candidate_snapshot_id=cand_snap["id"],
                         immutable_guard=imm_guard,
                         pareto_verdict=pareto_verdict,
@@ -4305,25 +9463,67 @@ class FactoryMetaDirector:
                             "decision_impact": decision_impact,
                             "pre_critique": pre_critique,
                             "debate_transcript": debate_transcript,
+                            "pinned_required_fixes": pinned_required_fixes,
                             "rounds_completed": round_num,
                         },
+                        **_round_progress(),
                     )
 
                 # 5) Independent Cross-Gateway Consensus Council (>80% quorum — GPT-6.3-Astra + external CLIs review diff!)
                 diff_manifest = compute_worktree_diff_manifest(wt_path, base_commit=base_sha)
+                # Keep the independent pre-review. Avoid spending a council turn
+                # on a candidate that already exceeds the architecture budget.
+                diff_lines = int(diff_manifest.get("lines_changed_count") or 0)
+                if diff_lines > MAX_ARCHITECTURE_DIFF_LINES:
+                    reason = (
+                        f"Patch has {diff_lines} added + deleted lines (limit {MAX_ARCHITECTURE_DIFF_LINES}). "
+                        f"Reduce by at least {diff_lines - MAX_ARCHITECTURE_DIFF_LINES} lines, including new tests. "
+                        "Consolidate duplicate code and fixtures without dropping coverage."
+                    )
+                    debate_transcript.append({
+                        "round": round_num, "phase": "architecture_guard", "speaker": "Architecture Guard",
+                        "lines_changed_count": diff_lines, "limit": MAX_ARCHITECTURE_DIFF_LINES,
+                        "reasons": [reason],
+                    })
+                    if round_num < eff_max_rounds:
+                        revision_feedback = {
+                            "kind": "verification_failed", "round": round_num, "reasons": [reason],
+                            "pinned_required_fixes": list(pinned_required_fixes),
+                        }
+                        continue
+                    council_verdict = {
+                        **_builder_verdict(), "passed": False, "approved": False,
+                        "needs_revision": True, "review_skipped": "diff_too_large",
+                    }
+                    ckpt_p = _save_checkpoint(
+                        OUTCOME_NEEDS_REVISION, "diff_too_large", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                    )
+                    return self._finalize_discard(
+                        cycle_id, project_slug, opp, profile, status="failed",
+                        outcome_class=OUTCOME_NEEDS_REVISION, failure_reason="diff_too_large",
+                        reason=reason, checkpoint_path=ckpt_p, **_review_progress(),
+                    )
+                cur_round_tree_sha, round_incremental_diff = self._capture_round_tree_and_incremental_diff(
+                    wt_path,
+                    base_sha,
+                    prev_round_tree_sha if round_num > 1 else "",
+                    cycle_id=cycle_id,
+                )
                 post_impact = classify_kaizen_decision_impact(opp, diff_manifest=diff_manifest)
+                post_routing = resolve_asymmetric_gateway_roles(verified_gws) if post_impact["is_major"] else {}
                 if (
                     post_impact["is_major"]
                     and not any(a.get("role_key") == "astra_adversarial_analyst" for a in spawned_agents)
-                    and any(g.get("adapter_id") == MAJOR_CRITIC_DEFAULT_GATEWAY for g in verified_gws)
+                    and post_routing.get("has_astra_major_critic")
+                    and post_routing.get("major_critic_gateway")
                 ):
                     spawned_agents.insert(
                         2,
                         build_astra_major_critic_agent(
                             project_slug=project_slug,
                             axis=opp["axis"],
-                            gateway_id=MAJOR_CRITIC_DEFAULT_GATEWAY,
-                            model_name=MAJOR_CRITIC_DEFAULT_MODEL,
+                            gateway_id=str(post_routing["major_critic_gateway"]),
+                            model_name=str(post_routing.get("major_critic_model") or MAJOR_CRITIC_DEFAULT_MODEL),
                         ),
                     )
                     with self.db.transaction() as conn:
@@ -4337,6 +9537,37 @@ class FactoryMetaDirector:
                     else f"[Vòng {round_num}] Hội đồng CLI ngoài Review & Phản biện (>80%)..."
                 )
                 self._update_live_cycle(cycle_id, stage=stage_label, steps=5)
+                cand_details_now = cand_report.get("details") or {}
+                verify_tail_now = str(
+                    cand_details_now.get("verify_output_tail")
+                    or cand_details_now.get("test_output_tail")
+                    or ""
+                ).strip()
+                verification_receipt = {
+                    "immutable_harness_ok": bool(imm_guard.get("ok")),
+                    "immutable_harness_intact": bool(imm_guard.get("immutable_harness_intact", imm_guard.get("ok"))),
+                    "h3_source_integrity": bool(imm_guard.get("h3_source_integrity", imm_guard.get("ok"))),
+                    "violations": list(imm_guard.get("violations") or []),
+                    "touched_paths": list(imm_guard.get("touched_paths") or []),
+                    "verify_command": str(profile.get("verify_command") or ""),
+                    "test_status": str(
+                        cand_details_now.get("test_status")
+                        or (
+                            "passed"
+                            if int(cand_metrics.get("test_failed") or 0) == 0 and int(cand_metrics.get("test_passed") or 0) > 0
+                            else ""
+                        )
+                    ),
+                    "test_passed": int(cand_metrics.get("test_passed") or 0),
+                    "test_failed": int(cand_metrics.get("test_failed") or 0),
+                    "test_ms": cand_metrics.get("test_ms"),
+                    "type_errors": cand_metrics.get("type_errors"),
+                    "lint_errors": cand_metrics.get("lint_errors"),
+                    "pareto_verdict": str(pareto_verdict.get("verdict") or ""),
+                    "pareto_reasons": list(pareto_verdict.get("reasons") or []),
+                    "verify_output_tail": verify_tail_now[-1200:] if verify_tail_now else "",
+                    **({"added_regression_tests": added_tests_result} if isinstance(added_tests_result, dict) else {}),
+                }
                 if council_fn is not None:
                     council_verdict = council_fn(
                         spawned_agents=spawned_agents,
@@ -4360,13 +9591,87 @@ class FactoryMetaDirector:
                         decision_impact=post_impact,
                         revision_round=round_num,
                         debate_history=debate_transcript,
+                        verification_receipt=verification_receipt,
+                        pinned_required_fixes=pinned_required_fixes or None,
+                        incremental_diff=round_incremental_diff,
+                        defer_suggestion_ingestion=True,
                     )
+                post_ub = council_verdict.get("critic_usage_breakdown") if isinstance(council_verdict.get("critic_usage_breakdown"), dict) else {}
+                if post_ub:
+                    _add_usage_breakdowns(cycle_usage, post_ub)
+                elif int(council_verdict.get("critic_tokens_used") or 0) > 0:
+                    ct = int(council_verdict.get("critic_tokens_used") or 0)
+                    _add_usage_breakdowns(cycle_usage, {"total_tokens": ct, "billable_tokens": ct})
                 post_toks = max(0, int(council_verdict.get("critic_tokens_used") or 0))
                 total_post_toks += post_toks
                 tokens_used += post_toks
                 self._record_cycle_live_tokens(cycle_id, tokens_used, post_critic_tokens=total_post_toks)
+                for src_gw_c, sugg_c in (council_verdict.pop("collected_suggestions", None) or []):
+                    if sugg_c:
+                        pending_cycle_suggestions.append((src_gw_c, sugg_c))
+                for di in (council_verdict.get("deferred_improvements") or []):
+                    if di not in cycle_deferred_improvements:
+                        cycle_deferred_improvements.append(di)
 
                 council_passed = bool(council_verdict.get("passed") or council_verdict.get("approved"))
+                # Update pinned_required_fixes statuses from structured critic votes BEFORE checking merge gate
+                # so both the merge decision AND persisted post-merge history reflect true fixed/open status!
+                votes_check = list(council_verdict.get("votes") or [])
+                ext_votes_check = [
+                    vt for vt in votes_check
+                    if isinstance(vt, dict)
+                    and vt.get("external_cli_reviewed")
+                    and not vt.get("deduped_duplicate_model")
+                ]
+                if pinned_required_fixes and ext_votes_check:
+                    _sync_pinned_required_fixes(
+                        pinned_required_fixes,
+                        votes=votes_check,
+                        round_num=round_num,
+                        include_new_findings=False,
+                    )
+
+                # Defense-in-depth hard gate: NEVER auto-merge when any vote has a confirmed P0/P1 blocker,
+                # contradictory approval, critical_veto, or ANY unfixed/unverified pinned fix (even on `standard`
+                # tasks if the external critic gateway was unavailable!).
+                has_unclosed_pinned = bool(
+                    pinned_required_fixes
+                    and any(str(p.get("status") or "open") != "fixed" for p in pinned_required_fixes)
+                )
+                pinned_critic_missing = bool(
+                    has_unclosed_pinned
+                    and (not ext_votes_check or council_verdict.get("pinned_critic_unavailable"))
+                )
+                acceptance_missing = proposals.factory_suggestion(opp) and not any(
+                    vt.get("role_key") == "astra_adversarial_analyst" and vt.get("vote") == "approve"
+                    and proposals.acceptance_confirmed(vt, pre_critique) for vt in ext_votes_check
+                )
+                has_vote_blocker = acceptance_missing or has_unclosed_pinned or pinned_critic_missing or any(
+                    isinstance(vt, dict)
+                    and (
+                        vt.get("contradictory_approval_blocked")
+                        or vt.get("has_p0_p1_blocker")
+                        or vt.get("critical_veto")
+                        or any(
+                            isinstance(vr, dict) and str(vr.get("severity") or "").strip().upper() in ("P0", "P1")
+                            for vr in (vt.get("verified_regressions") or [])
+                        )
+                        or any(
+                            isinstance(ps, dict) and str(ps.get("status") or "").strip().lower() != "fixed"
+                            for ps in (vt.get("pinned_fixes_status") or [])
+                        )
+                    )
+                    for vt in votes_check
+                )
+                if council_passed and has_vote_blocker:
+                    council_passed = False
+                    council_verdict["passed"] = False
+                    council_verdict["approved"] = False
+                    council_verdict["blocker_veto_enforced"] = True
+                    if acceptance_missing:
+                        council_verdict["acceptance_missing"] = True
+                    if pinned_critic_missing:
+                        council_verdict["pinned_critic_unavailable"] = True
                 council_pct = float(council_verdict.get("score_pct") if "score_pct" in council_verdict else council_verdict.get("approval_pct") or 0.0)
                 debate_transcript.append({
                     "round": round_num,
@@ -4383,42 +9688,109 @@ class FactoryMetaDirector:
                             "rationale": vt.get("rationale"),
                             "required_fixes": vt.get("required_fixes") or [],
                             "external_cli_reviewed": bool(vt.get("external_cli_reviewed")),
+                            **({"scope_creep_clamped": True} if vt.get("scope_creep_clamped") else {}),
+                            **({"has_p0_p1_blocker": True} if vt.get("has_p0_p1_blocker") else {}),
+                            **({"contradictory_approval_blocked": True} if vt.get("contradictory_approval_blocked") else {}),
+                            **({"contradiction_retried": True} if vt.get("contradiction_retried") else {}),
+                            **({"deduped_duplicate_model": True} if vt.get("deduped_duplicate_model") else {}),
                             **({"failover_from": vt.get("failover_from")} if vt.get("failover_from") else {}),
                         }
-                        for vt in (council_verdict.get("votes") or [])
+                        for vt in votes_check
                     ],
                 })
                 council_verdict["debate_transcript"] = list(debate_transcript)
                 council_verdict["rounds_completed"] = round_num
+                council_verdict["pinned_required_fixes"] = list(pinned_required_fixes)
+                council_verdict["deferred_improvements"] = list(cycle_deferred_improvements[:12])
+
+                if cancel_ev.is_set():
+                    c_out, c_rsn = _cancel_outcome_and_reason()
+                    if c_out == OUTCOME_BASELINE_FAILED:
+                        return self._finalize_deferred(
+                            cycle_id, project_slug, opp,
+                            reason=c_rsn,
+                            outcome_class=OUTCOME_BASELINE_FAILED, failure_reason="shared_baseline_stop",
+                            **_review_progress(),
+                        )
+                    ckpt_p = _save_checkpoint(
+                        OUTCOME_CANCELLED, "operator_cancelled", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                    )
+                    return self._finalize_discard(
+                        cycle_id, project_slug, opp, profile,
+                        status="discarded", outcome_class=OUTCOME_CANCELLED, failure_reason="operator_cancelled",
+                        reason=c_rsn,
+                        checkpoint_path=ckpt_p,
+                        **_review_progress(),
+                    )
 
                 if council_passed:
                     break
 
                 if council_verdict.get("concurrency_deferred"):
+                    ckpt_p = _save_checkpoint(
+                        OUTCOME_DEFERRED, "council_concurrency_deferred", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                    )
                     return self._finalize_deferred(
                         cycle_id, project_slug, opp,
                         reason=str(council_verdict.get("concurrency_deferred_reason") or "ResourceGovernor concurrency limit during council review"),
-                        tokens_used=tokens_used,
-                        t0=t0,
-                        candidate_snapshot_id=cand_snap["id"],
-                        immutable_guard=imm_guard,
-                        pareto_verdict=pareto_verdict,
-                        council_verdict=council_verdict,
+                        outcome_class=OUTCOME_DEFERRED,
+                        failure_reason="council_concurrency_deferred",
+                        checkpoint_path=ckpt_p,
+                        **_review_progress(),
                     )
 
                 votes_list = list(council_verdict.get("votes") or [])
-                mandatory_failed = any(bool(vt.get("mandatory_critic_failed")) for vt in votes_list)
+                pinned_critic_failed = bool(council_verdict.get("pinned_critic_unavailable")) or pinned_critic_missing
+                mandatory_failed = any(bool(vt.get("mandatory_critic_failed")) for vt in votes_list) or pinned_critic_failed
+                contradictory_blocked = bool(council_verdict.get("acceptance_missing")) or any(
+                    bool(vt.get("contradictory_approval_blocked")) for vt in votes_list
+                )
                 ext_dissent = [
                     vt for vt in votes_list
-                    if vt.get("external_cli_reviewed") and str(vt.get("vote") or "") in ("revise", "reject")
+                    if vt.get("external_cli_reviewed")
+                    and not vt.get("deduped_duplicate_model")
+                    and (
+                        str(vt.get("vote") or "") in ("revise", "reject")
+                        or vt.get("contradictory_approval_blocked")
+                        or vt.get("has_p0_p1_blocker")
+                    )
                 ]
-                has_explicit_revise = any(str(vt.get("vote") or "") == "revise" for vt in ext_dissent)
-                # Allow in-place Builder ↔ Critic revision round when an external critic actually reviewed and asked to fix/revise
+                has_explicit_revise = bool(contradictory_blocked) or any(
+                    str(vt.get("vote") or "") == "revise" or vt.get("has_p0_p1_blocker")
+                    for vt in ext_dissent
+                )
+                has_hard_reject_only = bool(ext_dissent) and not has_explicit_revise and not any(
+                    vt.get("required_fixes") for vt in ext_dissent
+                )
+                # Sync full pinned-fix ledger via the single shared manager (no 10-item drop cap, canonical dedup!)
+                _sync_pinned_required_fixes(
+                    pinned_required_fixes,
+                    votes=votes_list,
+                    round_num=round_num,
+                    include_new_findings=True,
+                )
+                council_verdict["pinned_required_fixes"] = [dict(p) for p in pinned_required_fixes]
+                open_pinned_texts = [
+                    p["text"] for p in pinned_required_fixes if str(p.get("status") or "open") != "fixed"
+                ]
+                if not open_pinned_texts:
+                    fallback_canon = _canonicalize_fallback_required_fixes(
+                        [
+                            fx
+                            for vt in ext_dissent
+                            for fx in (vt.get("required_fixes") or [])
+                            if str(fx).strip()
+                        ],
+                        round_added=round_num,
+                    )
+                    open_pinned_texts = [p["text"] for p in fallback_canon]
+
+                # Allow in-place Builder ↔ Critic revision round when an external critic asked to fix/revise
+                # (If approval remained contradictory AFTER re-evaluation, stop immediately, checkpoint & mark NEEDS_REVISION!)
                 eff_loop_cap = max(eff_max_rounds, 2 if (has_explicit_revise and max_revision_rounds is None) else eff_max_rounds)
-                if not mandatory_failed and ext_dissent and round_num < eff_loop_cap:
-                    req_fixes: list[str] = []
-                    for vt in ext_dissent:
-                        req_fixes.extend(vt.get("required_fixes") or [])
+                if not mandatory_failed and not contradictory_blocked and ext_dissent and not has_hard_reject_only and round_num < eff_loop_cap:
+                    if cur_round_tree_sha:
+                        prev_round_tree_sha = cur_round_tree_sha
                     revision_feedback = {
                         "kind": "council_critique",
                         "round": round_num,
@@ -4432,7 +9804,8 @@ class FactoryMetaDirector:
                             }
                             for vt in ext_dissent
                         ],
-                        "required_fixes": req_fixes[:10],
+                        "required_fixes": list(open_pinned_texts),
+                        "pinned_required_fixes": [dict(p) for p in pinned_required_fixes],
                     }
                     # Persist live debate transcript so Dashboard shows ongoing back-and-forth immediately
                     try:
@@ -4445,20 +9818,72 @@ class FactoryMetaDirector:
                         pass
                     continue
 
-                return self._finalize_discard(
-                    cycle_id, project_slug, opp, profile,
-                    status="discarded",
-                    reason=(
+                if mandatory_failed:
+                    exit_status = "failed"
+                    exit_outcome = OUTCOME_GATEWAY_UNAVAILABLE
+                    exit_fail_reason = "pinned_critic_unavailable" if pinned_critic_failed else "mandatory_critic_unavailable"
+                    exit_reason = (
+                        f"Critic gateway unavailable to verify {len(open_pinned_texts)} open pinned blocker(s) on round {round_num} — checkpoint preserved"
+                        if pinned_critic_failed
+                        else (
+                            f"Mandatory critic infrastructure failure after {round_num} round(s) ({council_pct:.1f}% <= 80.0%)"
+                            if round_num > 1
+                            else f"Mandatory critic infrastructure failure ({council_pct:.1f}% <= 80.0%)"
+                        )
+                    )
+                elif contradictory_blocked:
+                    council_verdict["needs_revision"] = True
+                    council_verdict["contradictory_approval_blocked"] = True
+                    exit_status = "failed"
+                    exit_outcome = OUTCOME_NEEDS_REVISION
+                    exit_fail_reason = "contradictory_critic_approval"
+                    exit_reason = (
+                        f"Blocked contradictory critic approval after re-evaluation on round {round_num} — "
+                        f"checkpoint saved with {len(open_pinned_texts)} unresolved blocker(s)"
+                    )
+                elif has_explicit_revise:
+                    # Critic asked for revisions (`revise`), NOT an architectural `reject` -> preserve partial work as NEEDS_REVISION!
+                    council_verdict["needs_revision"] = True
+                    exit_status = "failed"
+                    exit_outcome = OUTCOME_NEEDS_REVISION
+                    exit_fail_reason = "council_revise_exhausted"
+                    exit_reason = (
+                        f"Needs revision after {round_num} round(s) ({council_pct:.1f}% <= 80.0%) — "
+                        f"partial work checkpointed with {len(open_pinned_texts)} remaining item(s)"
+                    )
+                else:
+                    exit_status = "discarded"
+                    exit_outcome = OUTCOME_REJECTED
+                    exit_fail_reason = "council_rejected"
+                    exit_reason = (
                         f"Consensus council rejected after {round_num} round(s) ({council_pct:.1f}% <= 80.0%)"
                         if round_num > 1
                         else f"Consensus council rejected ({council_pct:.1f}% <= 80.0%)"
-                    ),
-                    tokens_used=tokens_used,
-                    t0=t0,
-                    candidate_snapshot_id=cand_snap["id"],
-                    immutable_guard=imm_guard,
-                    pareto_verdict=pareto_verdict,
-                    council_verdict=council_verdict,
+                    )
+
+                ckpt_p = ""
+                if exit_outcome in (OUTCOME_GATEWAY_UNAVAILABLE, OUTCOME_NEEDS_REVISION):
+                    ckpt_p = self._save_cycle_checkpoint_if_useful(
+                        wt_path=wt_path,
+                        base_sha=base_sha,
+                        cycle_id=cycle_id,
+                        project_slug=project_slug,
+                        opp=opp,
+                        outcome_class=exit_outcome,
+                        failure_reason=exit_fail_reason,
+                        imm_guard=imm_guard,
+                        cand_metrics=cand_metrics,
+                        pinned_required_fixes=[dict(p) for p in pinned_required_fixes],
+                        remaining_required_fixes=list(open_pinned_texts),
+                    )
+                return self._finalize_discard(
+                    cycle_id, project_slug, opp, profile,
+                    status=exit_status,
+                    outcome_class=exit_outcome,
+                    failure_reason=exit_fail_reason,
+                    reason=exit_reason,
+                    checkpoint_path=ckpt_p,
+                    **_review_progress(),
                 )
 
             # 6) Shadow / Dry-Run Exit
@@ -4467,13 +9892,10 @@ class FactoryMetaDirector:
                 return self._finalize_discard(
                     cycle_id, project_slug, opp, profile,
                     status="discarded",
+                    outcome_class=OUTCOME_DRY_RUN_PASSED,
+                    failure_reason="dry_run_passed",
                     reason="Shadow/dry-run mode: Pareto & Council passed; merge intentionally skipped",
-                    tokens_used=tokens_used,
-                    t0=t0,
-                    candidate_snapshot_id=cand_snap["id"],
-                    immutable_guard=imm_guard,
-                    pareto_verdict=pareto_verdict,
-                    council_verdict=council_verdict,
+                    **_review_progress(),
                 )
 
             # Verify execution lease is still owned before committing/merging into main
@@ -4483,22 +9905,34 @@ class FactoryMetaDirector:
                 else self._verify_director_lease_held(project_slug, active_holder, lease_keys=lease_keys)
             )
             if not lease_still_valid:
+                ckpt_p = _save_checkpoint(
+                    OUTCOME_DEFERRED, "lease_lost_before_merge", imm_guard=imm_guard, cand_metrics=cand_metrics,
+                )
                 return self._finalize_deferred(
                     cycle_id, project_slug, opp,
                     reason="Execution lease lost before merge; requeued for clean retry",
-                    tokens_used=tokens_used,
-                    t0=t0,
-                    candidate_snapshot_id=cand_snap["id"],
-                    immutable_guard=imm_guard,
-                    pareto_verdict=pareto_verdict,
-                    council_verdict=council_verdict,
+                    outcome_class=OUTCOME_DEFERRED,
+                    failure_reason="lease_lost_before_merge",
+                    checkpoint_path=ckpt_p,
+                    **_review_progress(),
                 )
+
+            # End-of-cycle gated suggestion flush (ONLY on verified/passing cycles, capped per cycle!)
+            if pending_cycle_suggestions:
+                flushed_cnt = self._flush_cycle_suggestions(
+                    project_slug=project_slug,
+                    opp=opp,
+                    profile=profile,
+                    pending_suggestions=pending_cycle_suggestions,
+                    max_total=MAX_CRITIC_SUGGESTIONS_PER_CYCLE,
+                )
+                council_verdict["ingested_suggestions"] = int(council_verdict.get("ingested_suggestions") or 0) + flushed_cnt
 
             # 7) Integrate verified worktree: Branch + Auto-Push GitHub (default) OR direct merge if configured
             self._update_live_cycle(
                 cycle_id,
                 stage=(
-                    "Tạo nhánh tối ưu & đẩy lên GitHub (chờ duyệt Merge main)..."
+                    "Tạo nhánh tối ưu cục bộ chờ duyệt..."
                     if profile["merge_policy"] == "auto_branch"
                     else "Auto-Merge & Post-Merge H1 Verification..."
                 ),
@@ -4509,6 +9943,7 @@ class FactoryMetaDirector:
                 project_slug=project_slug,
                 git_root=git_root,
                 wt_path=wt_path,
+                base_sha=base_sha,
                 wt_branch=wt_branch,
                 opp=opp,
                 profile=profile,
@@ -4519,6 +9954,9 @@ class FactoryMetaDirector:
                 pareto_verdict=pareto_verdict,
                 council_verdict=council_verdict,
                 tokens_used=tokens_used,
+                usage_breakdown=cycle_usage,
+                rounds_completed=round_num,
+                resumed_from_cycle_id=resumed_from_cycle_id,
                 t0=t0,
                 post_merge_verify_fn=post_merge_verify_fn,
                 push_fn=push_fn,
@@ -4529,13 +9967,13 @@ class FactoryMetaDirector:
                     temp_node_modules_link.unlink()
                 except OSError:
                     pass
-            # Instant Janitor: NEVER leak temporary worktrees on WD_BLACK (serialized on git metadata lock)
+            # Instant Janitor: NEVER leak temporary worktrees or temporary `sf/*` branches on WD_BLACK
             if wt_info is not None:
                 try:
                     keep_branch = False
                     with self.db.connection() as conn:
                         r = conn.execute("SELECT status, exported_branch FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
-                        if r and r["status"] == "exported" and r["exported_branch"]:
+                        if r and r["status"] == "exported" and r["exported_branch"] and r["exported_branch"] == wt_info["worktree_branch"]:
                             keep_branch = True
                     with _get_repo_merge_lock(Path(wt_info["git_root"])):
                         self.wt.remove_worktree(
@@ -4566,11 +10004,13 @@ class FactoryMetaDirector:
                             """
                             UPDATE kaizen_cycles
                                SET status = 'failed',
+                                   outcome_class = CASE WHEN outcome_class IN ('', 'RUNNING') THEN ? ELSE outcome_class END,
+                                   failure_reason = CASE WHEN failure_reason = '' THEN 'unexpected_exit' ELSE failure_reason END,
                                    summary = CASE WHEN summary = '' THEN 'Cycle exited unexpectedly before finalization' ELSE summary END,
                                    finished_at = COALESCE(finished_at, ?)
                              WHERE id = ? AND status = 'running'
                             """,
-                            (now_clean, cycle_id),
+                            (OUTCOME_INFRA_ERROR, now_clean, cycle_id),
                         )
                 except Exception:
                     pass
@@ -4591,6 +10031,84 @@ class FactoryMetaDirector:
             except Exception:
                 pass
 
+    @staticmethod
+    def _cycle_token_counts(tokens_used: int, usage_breakdown: dict[str, int] | None) -> tuple[int, int, int, int, int]:
+        ub = usage_breakdown or {}
+        return (
+            tokens_used,
+            max(0, int(ub.get("input_tokens") or 0)),
+            max(0, int(ub.get("output_tokens") or 0)),
+            max(0, int(ub.get("cached_input_tokens") or 0)),
+            max(0, int(ub.get("billable_tokens") or tokens_used)),
+        )
+
+    @staticmethod
+    def _write_cycle_outcome(
+        conn: sqlite3.Connection,
+        cycle_id: str,
+        *,
+        status: str,
+        outcome_class: str,
+        failure_reason: str,
+        candidate_snapshot_id: str,
+        immutable_guard: dict[str, Any] | None,
+        pareto_verdict: dict[str, Any] | None,
+        council_verdict: dict[str, Any] | None,
+        token_counts: tuple[int, int, int, int, int],
+        rounds_completed: int,
+        checkpoint_path: str,
+        resumed_from_cycle_id: str,
+        dur_ms: int,
+        summary: str,
+        finished_at: str,
+    ) -> None:
+        """Write only the cycle row. The caller owns the transaction and opportunity policy."""
+        conn.execute(
+            """
+            UPDATE kaizen_cycles
+               SET status = ?, outcome_class = ?, failure_reason = ?,
+                   candidate_snapshot_id = ?, immutable_guard_json = ?,
+                   pareto_verdict_json = ?, council_verdict_json = ?,
+                   tokens_used = ?, input_tokens = ?, output_tokens = ?,
+                   cached_input_tokens = ?, billable_tokens = ?,
+                   rounds_completed = ?, checkpoint_path = COALESCE(NULLIF(?, ''), checkpoint_path),
+                   resumed_from_cycle_id = COALESCE(NULLIF(?, ''), resumed_from_cycle_id),
+                   duration_ms = ?, summary = ?, finished_at = ?
+             WHERE id = ?
+            """,
+            (
+                status,
+                outcome_class,
+                failure_reason[:120],
+                candidate_snapshot_id,
+                json.dumps(immutable_guard or {}, ensure_ascii=False),
+                json.dumps(pareto_verdict or {}, ensure_ascii=False),
+                json.dumps(council_verdict or {}, ensure_ascii=False),
+                *token_counts,
+                rounds_completed,
+                checkpoint_path,
+                resumed_from_cycle_id,
+                dur_ms,
+                summary[:600],
+                finished_at,
+                cycle_id,
+            ),
+        )
+
+    @staticmethod
+    def _restore_opportunity_attempt(conn: sqlite3.Connection, opportunity_id: str, now: str) -> None:
+        conn.execute(
+            """
+            UPDATE kaizen_opportunities
+               SET status = 'open',
+                   cooldown_until = NULL,
+                   attempt_count = MAX(0, attempt_count - 1),
+                   updated_at = ?
+             WHERE id = ?
+            """,
+            (now, opportunity_id),
+        )
+
     def _finalize_deferred(
         self,
         cycle_id: str,
@@ -4600,54 +10118,45 @@ class FactoryMetaDirector:
         reason: str,
         tokens_used: int,
         t0: float,
+        outcome_class: str = "",
+        failure_reason: str = "",
+        usage_breakdown: dict[str, int] | None = None,
+        rounds_completed: int = 0,
+        checkpoint_path: str = "",
+        resumed_from_cycle_id: str = "",
         candidate_snapshot_id: str = "",
         immutable_guard: dict[str, Any] | None = None,
         pareto_verdict: dict[str, Any] | None = None,
         council_verdict: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Cleanly defer a cycle hit by a transient RAM/slot cutoff without poisoning the opportunity into cooldown."""
+        """Cleanly defer a cycle hit by transient RAM/slot/baseline cutoff without poisoning the opportunity."""
         dur_ms = int((time.monotonic() - t0) * 1000.0)
         now = utc_now_iso()
+        eff_outcome = str(outcome_class or "").strip().upper() or _infer_outcome_class(
+            "deferred", reason=reason, council_verdict=council_verdict, immutable_guard=immutable_guard
+        )
+        token_counts = self._cycle_token_counts(tokens_used, usage_breakdown)
+        eff_rounds = max(0, int(rounds_completed or (council_verdict or {}).get("rounds_completed") or 0))
+        summ_prefix = "Baseline failed: " if eff_outcome == OUTCOME_BASELINE_FAILED else "Deferred (resource/concurrency): "
         with self.db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE kaizen_cycles
-                   SET status = 'deferred', candidate_snapshot_id = ?, immutable_guard_json = ?,
-                       pareto_verdict_json = ?, council_verdict_json = ?,
-                       tokens_used = ?, duration_ms = ?, summary = ?, finished_at = ?
-                 WHERE id = ?
-                """,
-                (
-                    candidate_snapshot_id,
-                    json.dumps(immutable_guard or {}, ensure_ascii=False),
-                    json.dumps(pareto_verdict or {}, ensure_ascii=False),
-                    json.dumps(council_verdict or {}, ensure_ascii=False),
-                    tokens_used,
-                    dur_ms,
-                    f"Deferred (resource/concurrency): {reason}"[:600],
-                    now,
-                    cycle_id,
-                ),
+            self._write_cycle_outcome(
+                conn, cycle_id, status="deferred", outcome_class=eff_outcome,
+                failure_reason=failure_reason, candidate_snapshot_id=candidate_snapshot_id,
+                immutable_guard=immutable_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+                token_counts=token_counts, rounds_completed=eff_rounds, checkpoint_path=checkpoint_path,
+                resumed_from_cycle_id=resumed_from_cycle_id, dur_ms=dur_ms, summary=f"{summ_prefix}{reason}", finished_at=now,
             )
-            conn.execute(
-                """
-                UPDATE kaizen_opportunities
-                   SET status = 'open',
-                       cooldown_until = NULL,
-                       attempt_count = MAX(0, attempt_count - 1),
-                       updated_at = ?
-                 WHERE id = ?
-                """,
-                (now, opp["id"]),
-            )
+            self._restore_opportunity_attempt(conn, opp["id"], now)
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
         if tokens_used > 0:
             self._record_director_usage(tokens_delta=tokens_used, cycles_delta=0, discarded_delta=0)
+        reason_prefix = "baseline_failed" if eff_outcome == OUTCOME_BASELINE_FAILED else "concurrency_deferred"
         return {
             "ok": True,
             "deferred": True,
             "merged": False,
-            "reason": f"concurrency_deferred: {reason[:220]}",
+            "outcome_class": eff_outcome,
+            "reason": f"{reason_prefix}: {reason[:220]}",
             "cycle": self._hydrate_cycle(row),
         }
 
@@ -4662,6 +10171,12 @@ class FactoryMetaDirector:
         reason: str,
         tokens_used: int,
         t0: float,
+        outcome_class: str = "",
+        failure_reason: str = "",
+        usage_breakdown: dict[str, int] | None = None,
+        rounds_completed: int = 0,
+        checkpoint_path: str = "",
+        resumed_from_cycle_id: str = "",
         candidate_snapshot_id: str = "",
         immutable_guard: dict[str, Any] | None = None,
         pareto_verdict: dict[str, Any] | None = None,
@@ -4669,38 +10184,43 @@ class FactoryMetaDirector:
     ) -> dict[str, Any]:
         dur_ms = int((time.monotonic() - t0) * 1000.0)
         now = utc_now_iso()
+        eff_outcome = str(outcome_class or "").strip().upper() or _infer_outcome_class(
+            status, reason=reason, council_verdict=council_verdict, immutable_guard=immutable_guard
+        )
+        token_counts = self._cycle_token_counts(tokens_used, usage_breakdown)
+        eff_rounds = max(0, int(rounds_completed or (council_verdict or {}).get("rounds_completed") or 0))
         with self.db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE kaizen_cycles
-                   SET status = ?, candidate_snapshot_id = ?, immutable_guard_json = ?,
-                       pareto_verdict_json = ?, council_verdict_json = ?,
-                       tokens_used = ?, duration_ms = ?, summary = ?, finished_at = ?
-                 WHERE id = ?
-                """,
-                (
-                    status,
-                    candidate_snapshot_id,
-                    json.dumps(immutable_guard or {}, ensure_ascii=False),
-                    json.dumps(pareto_verdict or {}, ensure_ascii=False),
-                    json.dumps(council_verdict or {}, ensure_ascii=False),
-                    tokens_used,
-                    dur_ms,
-                    reason[:600],
-                    now,
-                    cycle_id,
-                ),
+            self._write_cycle_outcome(
+                conn, cycle_id, status=status, outcome_class=eff_outcome,
+                failure_reason=failure_reason, candidate_snapshot_id=candidate_snapshot_id,
+                immutable_guard=immutable_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+                token_counts=token_counts, rounds_completed=eff_rounds, checkpoint_path=checkpoint_path,
+                resumed_from_cycle_id=resumed_from_cycle_id, dur_ms=dur_ms, summary=reason, finished_at=now,
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
             opp_att_row = conn.execute("SELECT attempt_count FROM kaizen_opportunities WHERE id = ?", (opp["id"],)).fetchone()
             cur_attempts = int((opp_att_row["attempt_count"] if opp_att_row else opp.get("attempt_count")) or 0)
-        # Clean Outcome Policy:
-        #   - `failed` (lost connection, timeout, CLI error, git conflict) -> RETRYABLE up to max attempts!
-        #   - `discarded` (Astra veto / Council rejected after debate / Pareto rejected / empty diff / cancelled)
-        #     -> FINAL REJECTED (with explicit reason in cycle.summary), retired immediately (`superseded`) and NEVER re-queued!
-        is_retryable_fail = str(status or "").strip().lower() == "failed"
-        if is_retryable_fail and cur_attempts < _MAX_OPPORTUNITY_ATTEMPTS:
-            cd_min = min(2, int(profile.get("cooldown_minutes") or 60)) if project_slug == "factory" else min(5, int(profile.get("cooldown_minutes") or 60))
+
+        # Clean Outcome Policy (never lump infra/gateway/cancelled/needs_revision into REJECTED!):
+        #   - CANCELLED / DRY_RUN_PASSED -> restore opportunity to `open` without incrementing attempt_count or Rejected count
+        #   - INFRA_ERROR / GATEWAY_UNAVAILABLE / NEEDS_REVISION -> RETRYABLE (`cooldown` with checkpoint) up to max attempts, 0 Rejected count!
+        #   - REJECTED -> FINAL REJECTED (`superseded`), increments `total_discarded_cycles` (+1), clears stale checkpoint!
+        if eff_outcome in (OUTCOME_CANCELLED, OUTCOME_DRY_RUN_PASSED):
+            with self.db.transaction() as conn:
+                self._restore_opportunity_attempt(conn, opp["id"], now)
+            self._record_director_usage(tokens_delta=tokens_used, cycles_delta=0, discarded_delta=0)
+            return {"ok": True, "merged": False, "outcome_class": eff_outcome, "cycle": self._hydrate_cycle(row)}
+
+        is_retryable_outcome = eff_outcome in (OUTCOME_INFRA_ERROR, OUTCOME_GATEWAY_UNAVAILABLE, OUTCOME_NEEDS_REVISION) or (
+            str(status or "").strip().lower() == "failed" and eff_outcome != OUTCOME_REJECTED
+        )
+        if is_retryable_outcome and cur_attempts < _MAX_OPPORTUNITY_ATTEMPTS:
+            base_cd = 2 if project_slug == "factory" else 5
+            if eff_outcome == OUTCOME_GATEWAY_UNAVAILABLE:
+                base_cd = max(base_cd, 5)
+            max_cd = max(base_cd, min(60, int(profile.get("cooldown_minutes") or 60)))
+            backoff_step = max(0, int(cur_attempts or 1) - 1)
+            cd_min = min(max_cd, base_cd * (2 ** backoff_step))
             self._set_opportunity_state(
                 opp["id"],
                 status="cooldown",
@@ -4715,8 +10235,27 @@ class FactoryMetaDirector:
                 cycle_id=cycle_id,
                 cooldown_minutes=None,
             )
-        self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, discarded_delta=1)
-        return {"ok": True, "merged": False, "cycle": self._hydrate_cycle(row)}
+            self._clear_opportunity_checkpoint(str(opp.get("id") or ""))
+            res_kind = "direct_fixed" if failure_reason == "empty_diff_already_resolved" else (
+                "rejected" if eff_outcome == OUTCOME_REJECTED else "superseded"
+            )
+            try:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE kaizen_opportunities SET resolution_kind = ? WHERE id = ?",
+                        (res_kind, opp["id"]),
+                    )
+            except Exception:
+                pass
+
+        # CRITICAL FIX: Only count TRUE REJECTED proposals/code in `total_discarded_cycles`!
+        is_true_rejection = eff_outcome == OUTCOME_REJECTED and failure_reason != "empty_diff_already_resolved"
+        self._record_director_usage(
+            tokens_delta=tokens_used,
+            cycles_delta=1,
+            discarded_delta=1 if is_true_rejection else 0,
+        )
+        return {"ok": True, "merged": False, "outcome_class": eff_outcome, "cycle": self._hydrate_cycle(row)}
 
     def _ensure_github_remote_and_push(
         self,
@@ -4869,6 +10408,7 @@ class FactoryMetaDirector:
         project_slug: str,
         git_root: Path,
         wt_path: Path,
+        base_sha: str,
         wt_branch: str,
         opp: dict[str, Any],
         profile: dict[str, Any],
@@ -4880,9 +10420,36 @@ class FactoryMetaDirector:
         council_verdict: dict[str, Any],
         tokens_used: int,
         t0: float,
+        usage_breakdown: dict[str, int] | None = None,
+        rounds_completed: int = 1,
+        resumed_from_cycle_id: str = "",
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
         push_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        ub = usage_breakdown or {}
+        inp_t = max(0, int(ub.get("input_tokens") or 0))
+        out_t = max(0, int(ub.get("output_tokens") or 0))
+        cache_t = max(0, int(ub.get("cached_input_tokens") or 0))
+        bill_t = max(0, int(ub.get("billable_tokens") or tokens_used))
+        eff_rounds = max(1, int(rounds_completed or council_verdict.get("rounds_completed") or 1))
+
+        def integration_failure(code: str, reason: str) -> dict[str, Any]:
+            checkpoint = self._save_cycle_checkpoint_if_useful(
+                wt_path=wt_path, base_sha=base_sha, cycle_id=cycle_id, project_slug=project_slug,
+                opp=opp, outcome_class=OUTCOME_INFRA_ERROR, failure_reason=code,
+                imm_guard=imm_guard, cand_metrics=cand_metrics,
+                pinned_required_fixes=council_verdict.get("pinned_required_fixes"),
+            )
+            return self._finalize_discard(
+                cycle_id, project_slug, opp, profile,
+                status="failed", outcome_class=OUTCOME_INFRA_ERROR, failure_reason=code,
+                reason=reason, checkpoint_path=checkpoint,
+                tokens_used=tokens_used, t0=t0,
+                usage_breakdown=ub, rounds_completed=eff_rounds, resumed_from_cycle_id=resumed_from_cycle_id,
+                candidate_snapshot_id=cand_snap["id"],
+                immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
+            )
+
         # Remove stray Python bytecode dirs created during worktree test verification before committing
         for pyc_dir in list(wt_path.rglob("__pycache__")):
             if pyc_dir.is_dir():
@@ -4890,13 +10457,7 @@ class FactoryMetaDirector:
         # Commit clean worktree changes onto temporary worktree branch
         add_res = run_git(wt_path, ["add", "-A"])
         if add_res.returncode != 0:
-            return self._finalize_discard(
-                cycle_id, project_slug, opp, profile,
-                status="failed", reason=f"git add failed: {add_res.stderr[:200]}",
-                tokens_used=tokens_used, t0=t0,
-                candidate_snapshot_id=cand_snap["id"],
-                immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
-            )
+            return integration_failure("git_add_failed", f"git add failed: {add_res.stderr[:200]}")
 
         council_pct = float(
             council_verdict.get("score_pct")
@@ -4919,14 +10480,8 @@ class FactoryMetaDirector:
                 "commit", "-m", commit_msg,
             ],
         )
-        if c_res.returncode != 0 and "nothing to commit" not in (c_res.stdout + c_res.stderr).lower():
-            return self._finalize_discard(
-                cycle_id, project_slug, opp, profile,
-                status="failed", reason=f"git commit failed: {c_res.stderr[:200]}",
-                tokens_used=tokens_used, t0=t0,
-                candidate_snapshot_id=cand_snap["id"],
-                immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
-            )
+        if c_res.returncode != 0:
+            return integration_failure("git_commit_failed", f"git commit failed: {(c_res.stderr or c_res.stdout)[:200]}")
 
         merge_policy = profile["merge_policy"]
         lock = _get_repo_merge_lock(git_root)
@@ -4937,7 +10492,9 @@ class FactoryMetaDirector:
                 # per-optimization GitHub PRs! Stage locally and wait for the synchronized rest-round
                 # batch merge + deploy + GitHub push (auto `origin/kaizen` or 1-click `Merge tổng → main`).
                 export_branch = f"kaizen/{opp['axis']}-{cycle_id.split('_')[-1][:8]}"
-                run_git(git_root, ["branch", "-f", export_branch, wt_branch])
+                branch_res = run_git(git_root, ["branch", export_branch, wt_branch])
+                if branch_res.returncode != 0:
+                    return integration_failure("git_branch_failed", f"Cannot create {export_branch}: {branch_res.stderr[:200]}")
                 pushed_remote = ""
                 pr_url = ""
                 pushed_now = False
@@ -4963,14 +10520,18 @@ class FactoryMetaDirector:
                     conn.execute(
                         """
                         UPDATE kaizen_cycles
-                           SET status = 'exported', exported_branch = ?, pushed_remote = ?, pr_url = ?,
+                           SET status = 'exported', outcome_class = ?, exported_branch = ?, pushed_remote = ?, pr_url = ?,
                                approval_status = 'awaiting_merge_approval',
                                candidate_snapshot_id = ?,
                                immutable_guard_json = ?, pareto_verdict_json = ?, council_verdict_json = ?,
-                               tokens_used = ?, duration_ms = ?, summary = ?, finished_at = ?
+                               tokens_used = ?, input_tokens = ?, output_tokens = ?,
+                               cached_input_tokens = ?, billable_tokens = ?, rounds_completed = ?,
+                               resumed_from_cycle_id = COALESCE(NULLIF(?, ''), resumed_from_cycle_id),
+                               duration_ms = ?, summary = ?, finished_at = ?
                          WHERE id = ?
                         """,
                         (
+                            OUTCOME_VERIFIED,
                             export_branch,
                             pushed_remote,
                             pr_url,
@@ -4979,6 +10540,12 @@ class FactoryMetaDirector:
                             json.dumps(pareto_verdict, ensure_ascii=False),
                             json.dumps(council_verdict, ensure_ascii=False),
                             tokens_used,
+                            inp_t,
+                            out_t,
+                            cache_t,
+                            bill_t,
+                            eff_rounds,
+                            resumed_from_cycle_id,
                             dur_ms,
                             reason[:600],
                             utc_now_iso(),
@@ -4986,6 +10553,7 @@ class FactoryMetaDirector:
                         ),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+                self._clear_opportunity_checkpoint(str(opp.get("id") or ""))
                 # Put opportunity into long cooldown while staged for batch sync so Director moves on to next win
                 self._set_opportunity_state(
                     opp["id"],
@@ -5045,8 +10613,10 @@ class FactoryMetaDirector:
                     run_git(git_root, ["cherry-pick", "--abort"])
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
-                        status="failed", reason=f"Cherry-pick conflict on live branch: {(m_res.stderr or m_res.stdout)[:220]}",
+                        status="failed", outcome_class=OUTCOME_INFRA_ERROR, failure_reason="git_cherry_pick_conflict",
+                        reason=f"Cherry-pick conflict on live branch: {(m_res.stderr or m_res.stdout)[:220]}",
                         tokens_used=tokens_used, t0=t0,
+                        usage_breakdown=ub, rounds_completed=eff_rounds, resumed_from_cycle_id=resumed_from_cycle_id,
                         candidate_snapshot_id=cand_snap["id"],
                         immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
                     )
@@ -5065,8 +10635,10 @@ class FactoryMetaDirector:
                     run_git(git_root, ["merge", "--abort"])
                     return self._finalize_discard(
                         cycle_id, project_slug, opp, profile,
-                        status="failed", reason=f"Merge conflict on live branch: {m_res.stderr[:220]}",
+                        status="failed", outcome_class=OUTCOME_INFRA_ERROR, failure_reason="git_merge_conflict",
+                        reason=f"Merge conflict on live branch: {m_res.stderr[:220]}",
                         tokens_used=tokens_used, t0=t0,
+                        usage_breakdown=ub, rounds_completed=eff_rounds, resumed_from_cycle_id=resumed_from_cycle_id,
                         candidate_snapshot_id=cand_snap["id"],
                         immutable_guard=imm_guard, pareto_verdict=pareto_verdict, council_verdict=council_verdict,
                     )
@@ -5086,20 +10658,31 @@ class FactoryMetaDirector:
                     conn.execute(
                         """
                         UPDATE kaizen_cycles
-                           SET status = 'rolled_back', candidate_snapshot_id = ?,
+                           SET status = 'rolled_back', outcome_class = ?, failure_reason = 'post_merge_h1_rollback',
+                               candidate_snapshot_id = ?,
                                immutable_guard_json = ?, pareto_verdict_json = ?,
                                council_verdict_json = ?, post_merge_h1_json = ?,
-                               tokens_used = ?, duration_ms = ?, summary = ?,
+                               tokens_used = ?, input_tokens = ?, output_tokens = ?,
+                               cached_input_tokens = ?, billable_tokens = ?, rounds_completed = ?,
+                               resumed_from_cycle_id = COALESCE(NULLIF(?, ''), resumed_from_cycle_id),
+                               duration_ms = ?, summary = ?,
                                rollback_reason = ?, finished_at = ?
                          WHERE id = ?
                         """,
                         (
+                            OUTCOME_ROLLED_BACK,
                             cand_snap["id"],
                             json.dumps(imm_guard, ensure_ascii=False),
                             json.dumps(pareto_verdict, ensure_ascii=False),
                             json.dumps(council_verdict, ensure_ascii=False),
                             json.dumps(h1_res, ensure_ascii=False),
                             tokens_used,
+                            inp_t,
+                            out_t,
+                            cache_t,
+                            bill_t,
+                            eff_rounds,
+                            resumed_from_cycle_id,
                             dur_ms,
                             "Auto-rolled back after post-merge H1 failure",
                             rb_reason[:600],
@@ -5108,6 +10691,7 @@ class FactoryMetaDirector:
                         ),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+                self._clear_opportunity_checkpoint(str(opp.get("id") or ""))
                 self._set_opportunity_state(
                     opp["id"],
                     status="superseded" if project_slug == "factory" else "cooldown",
@@ -5168,14 +10752,18 @@ class FactoryMetaDirector:
             conn.execute(
                 """
                 UPDATE kaizen_cycles
-                   SET status = 'merged', merged_sha = ?, candidate_snapshot_id = ?,
+                   SET status = 'merged', outcome_class = ?, merged_sha = ?, candidate_snapshot_id = ?,
                        immutable_guard_json = ?, pareto_verdict_json = ?,
                        council_verdict_json = ?, post_merge_h1_json = ?,
-                       tokens_used = ?, duration_ms = ?, summary = ?,
+                       tokens_used = ?, input_tokens = ?, output_tokens = ?,
+                       cached_input_tokens = ?, billable_tokens = ?, rounds_completed = ?,
+                       resumed_from_cycle_id = COALESCE(NULLIF(?, ''), resumed_from_cycle_id),
+                       duration_ms = ?, summary = ?,
                        distilled_note_path = ?, finished_at = ?
                  WHERE id = ?
                 """,
                 (
+                    OUTCOME_MERGED,
                     merged_sha,
                     promoted_snap["id"],
                     json.dumps(imm_guard, ensure_ascii=False),
@@ -5183,6 +10771,12 @@ class FactoryMetaDirector:
                     json.dumps(council_verdict, ensure_ascii=False),
                     json.dumps(h1_res, ensure_ascii=False),
                     tokens_used,
+                    inp_t,
+                    out_t,
+                    cache_t,
+                    bill_t,
+                    eff_rounds,
+                    resumed_from_cycle_id,
                     dur_ms,
                     summary,
                     distilled_rel,
@@ -5191,7 +10785,19 @@ class FactoryMetaDirector:
                 ),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+            conn.execute(
+                "UPDATE kaizen_opportunities SET resolution_kind = 'auto_merged', checkpoint_path = '', checkpoint_cycle_id = '' WHERE id = ?",
+                (opp["id"],),
+            )
         self._set_opportunity_state(opp["id"], status="merged", cycle_id=cycle_id)
+        if str(opp.get("category") or "") == BASELINE_FIX_CATEGORY:
+            merged_tree = get_worktree_tree_sha(git_root, ref=merged_sha) or merged_sha
+            self._record_baseline_healthy(
+                project_slug,
+                tree_sha=merged_tree,
+                base_sha=merged_sha,
+                verify_command=str(profile.get("verify_command") or ""),
+            )
         self._record_director_usage(tokens_delta=tokens_used, cycles_delta=1, merged_delta=1)
         return {
             "ok": True,
@@ -5262,17 +10868,19 @@ class FactoryMetaDirector:
     def _collect_active_deploy_parties(self) -> dict[str, int]:
         """Count active in-flight turns across EVERY SoftwareFactory party before coordinated deploy."""
         with self._lock:
-            kaizen_cnt = len(self._active_cycle_slots) + self._pending_worker_spawns
+            kaizen_cnt = len(self._active_cycle_slots) + len(self._pending_workers)
         mission_cnt = 0
         if self.missions is not None:
             try:
-                with self.missions._lock:
-                    m_ids = set(self.missions._live_turns.keys()) | set(self.missions._active_workers.keys())
-                mission_cnt = len(m_ids)
+                if hasattr(self.missions, "active_in_flight_count"):
+                    mission_cnt = int(self.missions.active_in_flight_count())
+                else:
+                    with self.missions._lock:
+                        m_ids = set(self.missions._live_turns.keys()) | set(self.missions._active_workers.keys())
+                    mission_cnt = len(m_ids)
             except Exception:
                 mission_cnt = 0
         chat_cnt = 0
-        scout_cnt = 0
         if self._deploy_fn is None:
             try:
                 with self.db.connection() as conn:
@@ -5284,14 +10892,23 @@ class FactoryMetaDirector:
                     )
             except Exception:
                 chat_cnt = 0
-            try:
-                scout_cnt = sum(
-                    1
-                    for r in self.db.list_execution_leases()
-                    if str(r.get("lease_key") or "") == "singleton:daily_scout"
-                )
-            except Exception:
-                scout_cnt = 0
+        # Local registries miss CLI workers and scheduler handoffs. Deduplicate
+        # the two keys of each mission and avoid counting local workers twice.
+        leases = self.db.list_execution_leases()
+        mission_holders = {
+            r["holder_id"] for r in leases
+            if r["workload_kind"] in ("mission_cycle", "mission_scheduler", "mission_preflight", "mission_operator")
+        }
+        director_holders = {
+            r["holder_id"] for r in leases
+            if r["lease_key"].startswith(DIRECTOR_SLOT_LEASE_PREFIX)
+            or r["lease_key"] == DIRECTOR_SINGLETON_LEASE_KEY
+            or r["workload_kind"] == "director_tick"
+        }
+        kaizen_cnt = max(kaizen_cnt, len(director_holders))
+        kaizen_cnt += sum(r["lease_key"] == FACTORY_AUDIT_LEASE_KEY for r in leases)
+        mission_cnt = max(mission_cnt, len(mission_holders))
+        scout_cnt = sum(r["lease_key"] == "singleton:daily_scout" for r in leases)
         return {
             "kaizen_director": kaizen_cnt,
             "mission_engine": mission_cnt,
@@ -5301,7 +10918,13 @@ class FactoryMetaDirector:
 
     def get_git_sync_status(self, project_slug: str = "factory") -> dict[str, Any]:
         """Return lightweight 0-token local Git sync telemetry for `kaizen` & `main` branches."""
-        pending = self.list_pending_merge_approvals(project_slug)
+        with self.db.connection() as conn:
+            pending_count = conn.execute(
+                """SELECT COUNT(*) FROM kaizen_cycles
+                    WHERE project_slug = ? AND status = 'exported' AND exported_branch != ''
+                      AND approval_status IN ('awaiting_merge_approval', '')""",
+                (project_slug,),
+            ).fetchone()[0]
         base: dict[str, Any] = {
             "project_slug": project_slug,
             "has_git": False,
@@ -5316,9 +10939,9 @@ class FactoryMetaDirector:
             "main_ahead_count": 0,
             "dirty_paths": [],
             "dirty_count": 0,
-            "pending_exported_count": len(pending),
+            "pending_exported_count": pending_count,
             "needs_kaizen_sync": False,
-            "needs_main_merge": len(pending) > 0,
+            "needs_main_merge": pending_count > 0,
         }
         try:
             pdir = self._resolve_project_dir(project_slug)
@@ -5375,8 +10998,8 @@ class FactoryMetaDirector:
                 "main_ahead_count": main_ahead,
                 "dirty_paths": dirty[:8],
                 "dirty_count": len(dirty),
-                "needs_kaizen_sync": bool(has_origin and (not kaizen_remote_exists or kaizen_ahead > 0 or len(pending) > 0)),
-                "needs_main_merge": bool(len(pending) > 0 or (has_origin and main_ahead > 0)),
+                "needs_kaizen_sync": bool(has_origin and (not kaizen_remote_exists or kaizen_ahead > 0 or pending_count > 0)),
+                "needs_main_merge": bool(pending_count > 0 or (has_origin and main_ahead > 0)),
             })
         except Exception:
             pass
@@ -5633,12 +11256,13 @@ class FactoryMetaDirector:
                 conn.execute(
                     """
                     UPDATE kaizen_cycles
-                       SET status = 'merged', merged_sha = ?, approval_status = 'approved_merged',
+                       SET status = 'merged', outcome_class = ?, merged_sha = ?, approval_status = 'approved_merged',
                            approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
                            distilled_note_path = ?, summary = ?
                      WHERE id = ?
                     """,
                     (
+                        OUTCOME_MERGED,
                         merged_sha,
                         approved_by,
                         now,
@@ -5649,6 +11273,11 @@ class FactoryMetaDirector:
                     ),
                 )
                 row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cid,)).fetchone())
+                if opp_row:
+                    conn.execute(
+                        "UPDATE kaizen_opportunities SET resolution_kind = 'auto_merged', checkpoint_path = '', checkpoint_cycle_id = '' WHERE id = ?",
+                        (opp_row["id"],),
+                    )
             finalized.append(self._hydrate_cycle(row))
             if exp_branch:
                 run_git(git_root, ["branch", "-D", exp_branch])
@@ -5791,13 +11420,16 @@ class FactoryMetaDirector:
                         conn.execute(
                             """
                             UPDATE kaizen_cycles
-                               SET status = 'rolled_back', approval_status = 'rolled_back',
+                               SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
+                                   approval_status = 'rolled_back',
                                    approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
                                    rollback_reason = ?, summary = ?
                              WHERE id = ?
                             """,
-                            (approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after batch merge H1 failure", bad["id"]),
+                            (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after batch merge H1 failure", bad["id"]),
                         )
+                    if bad.get("opportunity_id"):
+                        self._set_opportunity_state(bad["opportunity_id"], status="superseded", cycle_id=bad["id"], cooldown_minutes=None)
                     self._record_director_usage(rollback_delta=1)
                     rolled_back_ids.append(bad["id"])
                     merged_sha = batch_pre_head
@@ -5826,13 +11458,16 @@ class FactoryMetaDirector:
                                 conn.execute(
                                     """
                                     UPDATE kaizen_cycles
-                                       SET status = 'rolled_back', approval_status = 'rolled_back',
+                                       SET status = 'rolled_back', outcome_class = ?, failure_reason = 'batch_h1_rollback',
+                                           approval_status = 'rolled_back',
                                            approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
                                            rollback_reason = ?, summary = ?
                                      WHERE id = ?
                                     """,
-                                    (approved_by, now, json.dumps(step_h1, ensure_ascii=False), rb_reason[:600], "Auto-rolled back during batch H1 isolation", cyc["id"]),
+                                    (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(step_h1, ensure_ascii=False), rb_reason[:600], "Auto-rolled back during batch H1 isolation", cyc["id"]),
                                 )
+                            if cyc.get("opportunity_id"):
+                                self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cyc["id"], cooldown_minutes=None)
                             self._record_director_usage(rollback_delta=1)
                             rolled_back_ids.append(cyc["id"])
                     merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
@@ -6416,14 +12051,17 @@ class FactoryMetaDirector:
                     conn.execute(
                         """
                         UPDATE kaizen_cycles
-                           SET status = 'rolled_back', approval_status = 'rolled_back',
+                           SET status = 'rolled_back', outcome_class = ?, failure_reason = 'approved_merge_h1_rollback',
+                               approval_status = 'rolled_back',
                                approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
                                rollback_reason = ?, summary = ?
                          WHERE id = ?
                         """,
-                        (approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after human-approved merge H1 failure", cycle_id),
+                        (OUTCOME_ROLLED_BACK, approved_by, now, json.dumps(h1_res, ensure_ascii=False), rb_reason[:600], "Auto-rolled back after human-approved merge H1 failure", cycle_id),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+                if cyc.get("opportunity_id"):
+                    self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
                 self._record_director_usage(rollback_delta=1)
                 return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
 
@@ -6472,12 +12110,13 @@ class FactoryMetaDirector:
             conn.execute(
                 """
                 UPDATE kaizen_cycles
-                   SET status = 'merged', merged_sha = ?, approval_status = 'approved_merged',
+                   SET status = 'merged', outcome_class = ?, merged_sha = ?, approval_status = 'approved_merged',
                        approved_by = ?, approved_at = ?, post_merge_h1_json = ?,
                        distilled_note_path = ?, summary = ?
                  WHERE id = ?
                 """,
                 (
+                    OUTCOME_MERGED,
                     merged_sha,
                     approved_by,
                     now,
@@ -6488,6 +12127,11 @@ class FactoryMetaDirector:
                 ),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+            if opp_row:
+                conn.execute(
+                    "UPDATE kaizen_opportunities SET resolution_kind = 'auto_merged', checkpoint_path = '', checkpoint_cycle_id = '' WHERE id = ?",
+                    (opp_row["id"],),
+                )
         self._record_director_usage(merged_delta=1)
         return {
             "ok": True,
@@ -6529,16 +12173,18 @@ class FactoryMetaDirector:
             conn.execute(
                 """
                 UPDATE kaizen_cycles
-                   SET status = 'discarded', approval_status = 'rejected',
+                   SET status = 'discarded', outcome_class = ?, failure_reason = 'operator_rejected_branch',
+                       approval_status = 'rejected',
                        approved_by = ?, approved_at = ?, summary = ?
                  WHERE id = ?
                 """,
-                (rejected_by, now, rej_summary, cycle_id),
+                (OUTCOME_REJECTED, rejected_by, now, rej_summary, cycle_id),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
         if cyc.get("opportunity_id"):
             # Operator explicitly rejected -> permanently retire (`superseded`), never auto-retry!
             self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
+            self._clear_opportunity_checkpoint(str(cyc["opportunity_id"]))
         self._record_director_usage(discarded_delta=1)
         return {"ok": True, "rejected": True, "cycle": self._hydrate_cycle(row)}
 
@@ -6551,9 +12197,10 @@ class FactoryMetaDirector:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     """
-                    SELECT DISTINCT project_slug, target_url, workspace_path
+                    SELECT DISTINCT project_slug, target_url
                       FROM missions
-                     WHERE project_slug != '' AND target_url != ''
+                     WHERE playbook_key = 'website-reverse-engineer' AND status = 'completed'
+                       AND project_slug != '' AND target_url != ''
                      ORDER BY updated_at DESC
                     """
                 ).fetchall()
@@ -6565,8 +12212,8 @@ class FactoryMetaDirector:
             if not slug:
                 continue
             try:
-                pdir = self._resolve_project_dir(slug)
-                _ensure_project_git_repo(pdir, slug)
+                # Only run_cycle may initialize Git, after it holds the project slot.
+                self._resolve_project_dir(slug)
                 prof = self.get_or_create_profile(slug)
                 refs = list(prof.get("reference_urls") or [])
                 if turl and turl not in refs:
@@ -6608,7 +12255,10 @@ class FactoryMetaDirector:
                     active_slugs = [
                         str(r["slug"])
                         for r in conn.execute(
-                            "SELECT slug FROM projects_ref WHERE status = 'active' ORDER BY CASE WHEN slug = 'factory' THEN 0 ELSE 1 END ASC, slug ASC"
+                            """SELECT slug FROM projects_ref p WHERE status = 'active'
+                               AND NOT EXISTS (SELECT 1 FROM missions m WHERE m.project_slug = p.slug
+                                               AND m.status != 'completed')
+                               ORDER BY CASE WHEN slug = 'factory' THEN 0 ELSE 1 END ASC, slug ASC"""
                         ).fetchall()
                     ]
                 for slug in active_slugs:
@@ -6636,8 +12286,6 @@ class FactoryMetaDirector:
             ]
         if focus_mode == "factory_only":
             profiles = [p for p in profiles if p["project_slug"] == "factory"]
-            if not profiles and factory_has_git:
-                profiles = [self.get_or_create_profile("factory")]
         elif not profiles:
             seed_slugs = ["factory"] if focus_mode == "factory_first" else list(DEFAULT_PILOT_PROFILES.keys())
             for slug in seed_slugs:
@@ -6645,14 +12293,16 @@ class FactoryMetaDirector:
                     pdir = self._resolve_project_dir(slug)
                     if slug == "factory" and not (pdir / ".git").exists():
                         continue
-                    profiles.append(self.get_or_create_profile(slug))
+                    profile = self.get_or_create_profile(slug)
+                    if profile["enabled"]:
+                        profiles.append(profile)
                 except Exception:
                     pass
 
         admitted_now, _defer_preview, gov_preview = self.check_resource_admission(force_resource=force_resource)
         max_parallel = max(1, min(MAX_PARALLEL_CYCLES_LIMIT, int(state.get("max_parallel_cycles") or DEFAULT_MAX_PARALLEL_CYCLES)))
         with self._lock:
-            active_now = len(self._active_cycle_slots) + self._pending_worker_spawns
+            active_now = len(self._active_cycle_slots) + len(self._pending_workers)
         tick_summary: dict[str, Any] = {
             "ticked_at": now,
             "focus_mode": focus_mode,
@@ -6685,15 +12335,21 @@ class FactoryMetaDirector:
                 "reason": "draining_for_coordinated_deploy",
                 "waiting_on": (dep_res or {}).get("waiting_on") or [],
             })
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE kaizen_director_state SET last_tick_at = ?, last_tick_summary_json = ?, updated_at = ? WHERE id = 'global'",
-                    (now, json.dumps(tick_summary, ensure_ascii=False, default=str)[:8000], now),
-                )
-            return {"ok": True, **tick_summary}
+            return self._finish_tick(tick_summary)
+
+        # A deferred worker used to wake this same tick immediately, causing
+        # continuous scans and thread creation until the next UTC day.
+        budget_reason = self._budget_deferral(state)
+        if budget_reason:
+            tick_summary["results"].append({"deferred": True, "reason": budget_reason, "spawned": 0})
+            return self._finish_tick(tick_summary)
 
         # 0b) Factory-First 0-Token Multi-Source Signal Mining (sessions, human feedback, errors, website missions)
-        if factory_has_git:
+        # Share one snapshot across mining, self-audit and baseline observation
+        # for this tick only. Manual requests still collect a fresh snapshot.
+        sig_res = None
+        factory_enabled = factory_has_git and any(p["project_slug"] == "factory" for p in profiles)
+        if factory_enabled:
             try:
                 sig_res = self.refresh_factory_self_signals()
                 tick_summary["factory_signals"] = {
@@ -6743,7 +12399,7 @@ class FactoryMetaDirector:
 
         # 3) Periodic Autonomous Multi-Agent Factory Self-Audit (ONLY when backlog is low so prior unfinished tasks finish first!)
         factory_open_backlog = 0
-        if factory_has_git:
+        if factory_enabled:
             try:
                 with self.db.connection() as conn:
                     factory_open_backlog = int(
@@ -6755,14 +12411,14 @@ class FactoryMetaDirector:
             except Exception:
                 factory_open_backlog = 0
         if (
-            factory_has_git
+            factory_enabled
             and admitted_now
             and factory_open_backlog < 3
             and self.should_run_factory_self_audit(min_interval_hours=6.0)
             and self._list_verified_gateways()
         ):
             try:
-                sa_res = self.run_factory_self_audit(force=False)
+                sa_res = self.run_factory_self_audit(force=False, factory_signals=sig_res)
                 tick_summary["factory_self_audit"] = {
                     "ok": sa_res.get("ok"),
                     "skipped": bool(sa_res.get("skipped")),
@@ -6787,12 +12443,14 @@ class FactoryMetaDirector:
                 "spawned": 0,
                 "reason": "draining_for_auto_deploy",
             })
-            with self.db.transaction() as conn:
-                conn.execute(
-                    "UPDATE kaizen_director_state SET last_tick_at = ?, last_tick_summary_json = ?, updated_at = ? WHERE id = 'global'",
-                    (now, json.dumps(tick_summary, ensure_ascii=False, default=str)[:8000], now),
-                )
-            return {"ok": True, **tick_summary}
+            return self._finish_tick(tick_summary)
+
+        if tick_summary["factory_self_audit"]:
+            state = self._ensure_director_row()
+            budget_reason = self._budget_deferral(state)
+            if budget_reason:
+                tick_summary["results"].append({"deferred": True, "reason": budget_reason, "spawned": 0})
+                return self._finish_tick(tick_summary)
 
         # 4) Autonomous 3D Observe (if missing or >6h stale) & Optimization Cycles (parallel when `spawn_parallel=True`)
         # Under `factory_first`, `factory` ALWAYS runs first and downstream projects only run if `factory` has no open work!
@@ -6822,17 +12480,37 @@ class FactoryMetaDirector:
                         break
 
                     with self._lock:
-                        cur_active = len(self._active_cycle_slots) + self._pending_worker_spawns
-                    free_slots = max(0, max_parallel - cur_active)
+                        cur_active = len(self._active_cycle_slots) + len(self._pending_workers)
+                        pending_now = len(self._pending_workers)
+                    slot_limit = max_parallel
+                    if state["remaining_cycles_today"] is not None:
+                        slot_limit = min(slot_limit, state["remaining_cycles_today"])
+                    free_slots = max(0, slot_limit - cur_active)
+                    gov_slot_limited = False
+                    if free_slots > 0 and not force_resource:
+                        try:
+                            gov_free_slots, _ = self.governor.available_slots("worker", persist=False)
+                            if int(gov_free_slots) < 999:
+                                capped_slots = max(0, int(gov_free_slots) - pending_now)
+                                if capped_slots < free_slots:
+                                    free_slots = capped_slots
+                                    if free_slots <= 0:
+                                        gov_slot_limited = True
+                        except Exception:
+                            pass
                     if free_slots <= 0:
                         tick_summary["results"].append({
                             "project_slug": slug,
-                            "deferred": False,
+                            "deferred": gov_slot_limited,
                             "merged": False,
                             "spawned": 0,
                             "active_parallel": cur_active,
                             "max_parallel": max_parallel,
-                            "reason": "running_at_capacity",
+                            "reason": (
+                                "gateway_slots_busy"
+                                if gov_slot_limited
+                                else ("running_at_capacity" if cur_active >= max_parallel else "daily_cycle_budget_reserved")
+                            ),
                         })
                         break
 
@@ -6844,6 +12522,7 @@ class FactoryMetaDirector:
                             run_checks=True,
                             write_symbol_index=True,
                             trigger_kind="baseline" if frontier is None else "observe",
+                            factory_signals=sig_res if slug == "factory" else None,
                         )
                         if obs_res.get("deferred"):
                             tick_summary["results"].append({
@@ -6854,177 +12533,38 @@ class FactoryMetaDirector:
                             })
                             break
 
-                    # Re-open expired cooldowns, enforce Backlog-First gate (clear Deferred/Rejected before Brand-New),
-                    # and greedily count strictly file-disjoint open opportunities
+                    locked = self._live_owned_paths(slug)
                     with self.db.transaction() as conn:
-                        conn.execute(
-                            """
-                            UPDATE kaizen_opportunities
-                               SET status = 'superseded', cooldown_until = NULL, updated_at = ?
-                             WHERE project_slug = ? AND status IN ('open', 'cooldown') AND attempt_count >= ?
-                            """,
-                            (now, slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                        )
-                        conn.execute(
-                            """
-                            UPDATE kaizen_opportunities
-                               SET status = 'open', cooldown_until = NULL, updated_at = ?
-                             WHERE project_slug = ? AND status = 'cooldown'
-                               AND cooldown_until IS NOT NULL AND cooldown_until <= ?
-                            """,
-                            (now, slug, now),
-                        )
-                        backlog_only_clause = ""
-                        if slug == "factory":
-                            unresolved_bl = int(
-                                conn.execute(
-                                    """
-                                    SELECT COUNT(*) FROM kaizen_opportunities
-                                     WHERE project_slug = ?
-                                       AND status IN ('open', 'running', 'cooldown')
-                                       AND attempt_count < ?
-                                       AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                                    """,
-                                    (slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                                ).fetchone()[0]
-                            )
-                            if unresolved_bl > 0:
-                                open_bl = int(
-                                    conn.execute(
-                                        """
-                                        SELECT COUNT(*) FROM kaizen_opportunities
-                                         WHERE project_slug = ? AND status = 'open' AND attempt_count < ?
-                                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                                        """,
-                                        (slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                                    ).fetchone()[0]
-                                )
-                                if open_bl == 0:
-                                    conn.execute(
-                                        """
-                                        UPDATE kaizen_opportunities
-                                           SET status = 'open', cooldown_until = NULL, updated_at = ?
-                                         WHERE project_slug = ? AND status = 'cooldown' AND attempt_count < ?
-                                           AND last_cycle_id IS NOT NULL AND last_cycle_id != ''
-                                           AND NOT EXISTS (
-                                               SELECT 1 FROM kaizen_cycles lc
-                                                WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                                  AND lc.status = 'exported'
-                                           )
-                                        """,
-                                        (now, slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                                    )
-                                backlog_only_clause = "AND last_cycle_id IS NOT NULL AND last_cycle_id != ''"
-                        running_opp_rows = conn.execute(
-                            "SELECT target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
-                            (slug,),
-                        ).fetchall()
-                        open_opp_rows = conn.execute(
-                            f"""
-                            SELECT id, target_paths_json FROM kaizen_opportunities
-                             WHERE project_slug = ? AND status = 'open' AND attempt_count < ?
-                             {backlog_only_clause}
-                             ORDER BY CASE
-                                        WHEN EXISTS (
-                                            SELECT 1 FROM kaizen_cycles lc
-                                             WHERE lc.id = kaizen_opportunities.last_cycle_id
-                                               AND lc.status IN ('deferred', 'exported')
-                                        ) THEN 0
-                                        WHEN last_cycle_id IS NOT NULL AND last_cycle_id != '' THEN 1
-                                        ELSE 2
-                                      END ASC,
-                                      roi_score DESC, attempt_count ASC, created_at ASC
-                             LIMIT 32
-                            """,
-                            (slug, _MAX_OPPORTUNITY_ATTEMPTS),
-                        ).fetchall()
-
-                    open_cnt = len(open_opp_rows)
-                    planned_paths: set[str] = set(self._sibling_locked_paths(slug))
-                    has_running_or_planned = cur_active > 0 or len(running_opp_rows) > 0
-                    running_wildcard = any(
-                        not _norm_rel_paths(_safe_json_loads(rr["target_paths_json"], []))
-                        for rr in running_opp_rows
-                    )
-                    disjoint_cnt = 0
-                    if open_cnt > 0 and not (has_running_or_planned and running_wildcard):
-                        for cand in open_opp_rows:
-                            if disjoint_cnt >= free_slots:
-                                break
-                            cpaths = _norm_rel_paths(_safe_json_loads(cand["target_paths_json"], []))
-                            if has_running_or_planned or disjoint_cnt > 0:
-                                if not cpaths or _paths_conflict(cpaths, planned_paths):
-                                    continue
-                                planned_paths.update(cpaths)
-                                disjoint_cnt += 1
-                            else:
-                                disjoint_cnt += 1
-                                if not cpaths:
-                                    break  # Wildcard task must run alone on this project
-                                planned_paths.update(cpaths)
-
-                    if open_cnt <= 0 or disjoint_cnt <= 0:
-                        if cur_active > 0:
-                            tick_summary["results"].append({
-                                "project_slug": slug,
-                                "deferred": False,
-                                "merged": False,
-                                "spawned": 0,
-                                "active_parallel": cur_active,
-                                "max_parallel": max_parallel,
-                                "reason": "target_paths_overlap_running" if open_cnt > 0 else "running_active_cycles",
-                            })
-                            break
+                        planned, reason = self._plan_opportunities(conn, slug, free_slots, locked)
+                    if not planned and reason == "baseline_needs_recheck" and cur_active == 0:
+                        self.recheck_baseline_health(slug)
+                        with self.db.transaction() as conn:
+                            planned, reason = self._plan_opportunities(conn, slug, free_slots, locked)
+                    if not planned:
                         tick_summary["results"].append({
                             "project_slug": slug,
-                            "deferred": True,
+                            "deferred": not cur_active,
                             "merged": False,
-                            "reason": "no_eligible_opportunity",
+                            "spawned": 0,
+                            "active_parallel": cur_active,
+                            "max_parallel": max_parallel,
+                            "reason": "running_active_cycles" if cur_active and reason == "no_eligible_opportunity" else reason,
                         })
+                        if cur_active:
+                            break
                         continue
 
-                    to_spawn = min(free_slots, disjoint_cnt)
                     spawned_here = 0
-                    for _idx in range(to_spawn):
-                        ok_adm, _adm_reason, _ = self.check_resource_admission(force_resource=force_resource)
-                        if not ok_adm:
+                    for idx in range(len(planned)):
+                        if not self._start_cycle_worker(
+                            slug, slot_limit, force_resource=force_resource, name=f"KaizenParallel-{slug}-{idx + 1}",
+                        ):
                             break
-                        with self._lock:
-                            if (len(self._active_cycle_slots) + self._pending_worker_spawns) >= max_parallel:
-                                break
-                            self._pending_worker_spawns += 1
-
-                        def _parallel_worker(target_slug: str = slug, force_res: bool = force_resource) -> None:
-                            decremented = False
-                            try:
-                                # Yield briefly before slot claim only if we are releasing pending count on entry
-                                with self._lock:
-                                    self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
-                                    decremented = True
-                                self.run_cycle(
-                                    target_slug,
-                                    force_resource=force_res,
-                                    bypass_kill_switch=False,
-                                )
-                            except Exception:
-                                pass
-                            finally:
-                                if not decremented:
-                                    with self._lock:
-                                        self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
-                                self.wake_scheduler()
-
-                        t = threading.Thread(
-                            target=_parallel_worker,
-                            daemon=True,
-                            name=f"KaizenParallel-{slug}-{_idx + 1}",
-                        )
-                        t.start()
                         spawned_here += 1
 
                     tick_summary["spawned_count"] += spawned_here
                     with self._lock:
-                        tick_summary["active_parallel_cycles"] = len(self._active_cycle_slots) + self._pending_worker_spawns
+                        tick_summary["active_parallel_cycles"] = len(self._active_cycle_slots) + len(self._pending_workers)
                     tick_summary["results"].append({
                         "project_slug": slug,
                         "deferred": False,
@@ -7106,6 +12646,7 @@ class FactoryMetaDirector:
                             run_checks=True,
                             write_symbol_index=True,
                             trigger_kind="baseline" if frontier is None else "observe",
+                            factory_signals=sig_res if slug == "factory" else None,
                             lease_holder_id=tick_holder,
                         )
                         if obs_res.get("deferred"):
@@ -7148,9 +12689,14 @@ class FactoryMetaDirector:
                     if tick_holder:
                         try:
                             self.db.release_execution_leases(tick_lease_keys, tick_holder)
+                            self.deploy_coord.notify_party_idle("kaizen_director")
                         except Exception:
                             pass
 
+        return self._finish_tick(tick_summary)
+
+    def _finish_tick(self, tick_summary: dict[str, Any]) -> dict[str, Any]:
+        now = tick_summary["ticked_at"]
         with self.db.transaction() as conn:
             conn.execute(
                 "UPDATE kaizen_director_state SET last_tick_at = ?, last_tick_summary_json = ?, updated_at = ? WHERE id = 'global'",
@@ -7169,62 +12715,72 @@ class FactoryMetaDirector:
     ) -> bool:
         state = self._ensure_director_row()
         max_parallel = max(1, min(MAX_PARALLEL_CYCLES_LIMIT, int(state.get("max_parallel_cycles") or DEFAULT_MAX_PARALLEL_CYCLES)))
-        with self._lock:
-            if (len(self._active_cycle_slots) + self._pending_worker_spawns) >= max_parallel:
-                return False
-            self._pending_worker_spawns += 1
-            self._last_manual_dispatch = {
-                "project_slug": project_slug,
-                "opportunity_id": opportunity_id or "",
-                "status": "dispatched",
-                "at": utc_now_iso(),
-            }
+        return self._start_cycle_worker(
+            project_slug, max_parallel, name=f"KaizenCycle-{project_slug}", manual=True,
+            opportunity_id=opportunity_id, axis=axis, dry_run=dry_run, force_resource=force_resource,
+        )
+
+    def _start_cycle_worker(
+        self,
+        project_slug: str,
+        slot_limit: int,
+        *,
+        name: str,
+        force_resource: bool,
+        manual: bool = False,
+        opportunity_id: str | None = None,
+        axis: str | None = None,
+        dry_run: bool = False,
+    ) -> bool:
+        dispatch = {"project_slug": project_slug, "opportunity_id": opportunity_id or ""}
 
         def _worker() -> None:
-            decremented = False
+            result: dict[str, Any] = {}
             try:
-                with self._lock:
-                    self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
-                    decremented = True
-                res = self.run_cycle(
-                    project_slug,
-                    opportunity_id=opportunity_id,
-                    axis=axis,
-                    dry_run=dry_run,
-                    force_resource=force_resource,
-                    bypass_kill_switch=True,
+                result = self.run_cycle(
+                    project_slug, opportunity_id=opportunity_id, axis=axis, dry_run=dry_run,
+                    force_resource=force_resource, bypass_kill_switch=manual,
                 )
-                cyc = res.get("cycle") if isinstance(res, dict) else None
-                with self._lock:
-                    self._last_manual_dispatch = {
-                        "project_slug": project_slug,
-                        "opportunity_id": opportunity_id or "",
-                        "status": "deferred" if res.get("deferred") else ("merged" if res.get("merged") else str((cyc or {}).get("status") or "finished")),
-                        "deferred": bool(res.get("deferred")),
-                        "merged": bool(res.get("merged")),
-                        "reason": str(res.get("reason") or (cyc or {}).get("summary") or "")[:300],
-                        "cycle_id": str((cyc or {}).get("id") or ""),
-                        "at": utc_now_iso(),
-                    }
-            except Exception as exc:
-                with self._lock:
-                    self._last_manual_dispatch = {
-                        "project_slug": project_slug,
-                        "opportunity_id": opportunity_id or "",
-                        "status": "error",
-                        "deferred": False,
-                        "merged": False,
-                        "reason": f"{type(exc).__name__}: {str(exc)[:240]}",
-                        "at": utc_now_iso(),
-                    }
-            finally:
-                if not decremented:
+                if manual:
+                    cycle = result.get("cycle") or {}
+                    status = "deferred" if result.get("deferred") else ("merged" if result.get("merged") else cycle.get("status", "finished"))
                     with self._lock:
-                        self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
-                self.wake_scheduler()
+                        self._last_manual_dispatch = {
+                            **dispatch, "status": status, "deferred": bool(result.get("deferred")),
+                            "merged": bool(result.get("merged")), "cycle_id": cycle.get("id", ""),
+                            "reason": str(result.get("reason") or cycle.get("summary") or "")[:300],
+                            "at": utc_now_iso(),
+                        }
+            except Exception as exc:
+                if manual:
+                    with self._lock:
+                        self._last_manual_dispatch = {
+                            **dispatch, "status": "error", "deferred": False, "merged": False,
+                            "reason": f"{type(exc).__name__}: {str(exc)[:240]}", "at": utc_now_iso(),
+                        }
+            finally:
+                with self._lock:
+                    self._pending_workers.discard(threading.current_thread())
+                # Back off to the normal heartbeat on lease/resource deferral
+                # or startup failure. Only completed work merits an early tick.
+                if result and not result.get("deferred"):
+                    self.wake_scheduler()
 
-        t = threading.Thread(target=_worker, daemon=True, name=f"KaizenCycle-{project_slug}")
-        t.start()
+        worker = threading.Thread(target=_worker, daemon=True, name=name)
+        with self._lock:
+            if self.deploy_coord.is_draining():
+                return False
+            if len(self._active_cycle_slots) + len(self._pending_workers) >= slot_limit:
+                return False
+            self._pending_workers.add(worker)
+            if manual:
+                self._last_manual_dispatch = {**dispatch, "status": "dispatched", "at": utc_now_iso()}
+        try:
+            worker.start()
+        except Exception:
+            with self._lock:
+                self._pending_workers.discard(worker)
+            raise
         return True
 
     def wake_scheduler(self) -> None:

@@ -20,6 +20,15 @@ DEFAULT_TOLERANCES: dict[str, float] = {
 }
 
 
+def comparable_duplicate_baseline(baseline: dict[str, Any], candidate: dict[str, Any]) -> int | None:
+    """Persisted snapshots carry the counting version in metrics_detail, raw reports at top level."""
+    def version(metrics: dict[str, Any]) -> int:
+        details = metrics.get("metrics_detail") or {}
+        return metrics.get("duplicate_lines_version") or details.get("duplicate_lines_version", 1)
+
+    return baseline.get("duplicate_lines_est") if version(baseline) == version(candidate) else None
+
+
 def _pct_improvement(
     base_val: Any,
     cand_val: Any,
@@ -130,7 +139,7 @@ def evaluate_pareto_ratchet(
     deltas = {
         "effective_loc_pct": _pct_improvement(baseline.get("effective_loc"), candidate.get("effective_loc"), min_abs_delta=loc_min_delta),
         "bundle_size_kb_pct": _pct_improvement(baseline.get("bundle_size_kb"), candidate.get("bundle_size_kb")),
-        "duplicate_lines_pct": _pct_improvement(baseline.get("duplicate_lines_est"), candidate.get("duplicate_lines_est")),
+        "duplicate_lines_pct": _pct_improvement(comparable_duplicate_baseline(baseline, candidate), candidate.get("duplicate_lines_est")),
         "dead_exports_pct": _pct_improvement(baseline.get("dead_export_candidates"), candidate.get("dead_export_candidates")),
         "dependency_count_pct": _pct_improvement(baseline.get("dependency_count"), candidate.get("dependency_count")),
         "http_p95_ms_pct": _pct_improvement(baseline.get("http_p95_ms"), candidate.get("http_p95_ms"), min_abs_delta=5.0),
@@ -216,14 +225,16 @@ def evaluate_pareto_ratchet(
         if mode == "metric_3d" and other_axis == axis:
             continue
         other_gain = axis_gains[other_axis]
-        # Dampen single-sample wall-clock `test_ms` CPU jitter on shared host when evaluating non-target `time`
-        # (only when neither HTTP latency nor static perf hotspots regressed!)
+        # Dampen single-sample wall-clock `test_ms` CPU jitter on shared host when evaluating `time`:
+        # - In `reliability_upgrade` mode (where invariants already passed with 0 test failures), always exclude
+        #   noisy single-sample `test_ms` whenever HTTP latency is healthy (real HTTP/typecheck/hotspot regressions still fail!).
+        # - In `metric_3d` mode (non-target `time`), dampen `test_ms` only when both HTTP latency and static hotspots are healthy.
         if other_axis == "time" and (mode == "reliability_upgrade" or axis != "time"):
             http_ok = (deltas["http_p95_ms_pct"] is None or deltas["http_p95_ms_pct"] >= -tol_map["time"]) and (
                 deltas["http_ttfb_ms_pct"] is None or deltas["http_ttfb_ms_pct"] >= -tol_map["time"]
             )
             hotspots_ok = deltas["perf_hotspots_pct"] is None or deltas["perf_hotspots_pct"] >= 0.0
-            if http_ok and hotspots_ok:
+            if http_ok and (mode == "reliability_upgrade" or hotspots_ok):
                 other_gain = _weighted_axis_gain([
                     (0.35, deltas["http_p95_ms_pct"]),
                     (0.20, deltas["http_ttfb_ms_pct"]),
@@ -232,8 +243,9 @@ def evaluate_pareto_ratchet(
                 ])
         max_reg = tol_map[other_axis]
         if other_gain < -max_reg:
+            axis_label = "Axis" if other_axis == axis else "Non-target axis"
             regressions.append(
-                f"Non-target axis '{other_axis}' regressed {other_gain:.2f}% (exceeds max tolerance -{max_reg:.2f}%)"
+                f"{axis_label} '{other_axis}' regressed {other_gain:.2f}% (exceeds max tolerance -{max_reg:.2f}%)"
             )
 
     if regressions:

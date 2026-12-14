@@ -31,6 +31,8 @@ echo "🔍 Pre-deploy syntax verification..."
 python3 -m py_compile \
   "$SF_ROOT/dashboard/server.py" \
   "$SF_ROOT/dashboard/cli_adapters.py" \
+  "$SF_ROOT/dashboard/adapters/http_agent_tools.py" \
+  "$SF_ROOT/dashboard/adapters/http_provider.py" \
   "$SF_ROOT/dashboard/adapters/parsing.py" \
   "$SF_ROOT/dashboard/control_plane/resource_governor.py" \
   "$SF_ROOT/dashboard/control_plane/orchestrator.py" \
@@ -42,6 +44,7 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/control_plane/kaizen_benchmark.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_pareto.py" \
   "$SF_ROOT/dashboard/control_plane/github_scout.py" \
+  "$SF_ROOT/dashboard/control_plane/mission_engine.py" \
   "$SF_ROOT/dashboard/control_plane/mission_playbooks.py" \
   "$SF_ROOT/dashboard/control_plane/runtime.py" \
   "$SF_ROOT/dashboard/control_plane/telegram_agent.py" \
@@ -91,7 +94,9 @@ except Exception:
 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 os.makedirs(os.path.dirname(p), exist_ok=True)
 payload = {
-    "status": "draining",
+    # The CLI owns this local restart. The scheduler must only wait, never
+    # claim the barrier and trigger a second deploy or a Git push.
+    "status": "deploying",
     "target_sha": sha,
     "requested_by": "safe_reload_cli",
     "reason": "Coordinated graceful deploy via safe-reload-dashboard.sh",
@@ -119,8 +124,8 @@ PY
         break
       fi
     done
-    if [[ -z "$BUSY" && -f "$FACTORY_DB" ]]; then
-      DB_BUSY=$(python3 - "$FACTORY_DB" <<'PY' 2>/dev/null || true
+    if [[ -z "$BUSY" ]]; then
+      DB_BUSY=$(python3 - "$FACTORY_DB" <<'PY' || echo "cannot verify active work"
 import sqlite3, sys
 from datetime import datetime, timezone
 p = sys.argv[1]
@@ -130,20 +135,20 @@ try:
     kc = conn.execute("SELECT COUNT(*) FROM kaizen_cycles WHERE status = 'running'").fetchone()[0]
     if kc > 0:
         parts.append(f"kaizen_cycles={kc}")
-    cj = conn.execute("SELECT COUNT(*) FROM chat_jobs WHERE status = 'running'").fetchone()[0]
+    cj = conn.execute("SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'cancelling')").fetchone()[0]
     if cj > 0:
         parts.append(f"chat_jobs={cj}")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    try:
-        el = conn.execute("SELECT COUNT(*) FROM execution_leases WHERE expires_at > ?", (now,)).fetchone()[0]
-        if el > 0:
-            parts.append(f"execution_leases={el}")
-    except Exception:
-        pass
+    el = conn.execute("SELECT COUNT(*) FROM factory_execution_leases WHERE expires_at > ?", (now,)).fetchone()[0]
+    if el > 0:
+        parts.append(f"factory_execution_leases={el}")
+    runs = conn.execute("SELECT COUNT(*) FROM runs WHERE execution_status IN ('claimed','starting','running')").fetchone()[0]
+    if runs:
+        parts.append(f"runs={runs}")
     if parts:
         print(", ".join(parts))
-except Exception:
-    pass
+except sqlite3.Error as exc:
+    print(f"database check unavailable ({type(exc).__name__})")
 PY
 )
       if [[ -n "$DB_BUSY" ]]; then

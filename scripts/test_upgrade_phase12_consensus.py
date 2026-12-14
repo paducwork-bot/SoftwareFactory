@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -90,7 +91,6 @@ def _create_mini_git_project(root: Path, slug: str, *, with_build_script: bool =
         )
     git_bin = get_git_bin()
     env = dict(os.environ)
-    env["TMPDIR"] = "/tmp"
     subprocess.run([git_bin, "init", "-q"], cwd=str(proj), env=env, check=False)
     subprocess.run([git_bin, "config", "user.name", "Test"], cwd=str(proj), env=env, check=False)
     subprocess.run([git_bin, "config", "user.email", "test@local"], cwd=str(proj), env=env, check=False)
@@ -99,15 +99,12 @@ def _create_mini_git_project(root: Path, slug: str, *, with_build_script: bool =
     return proj
 
 
-def _proc_lease_worker(db_path: str, barrier_file: str, holder_id: str, out_q: Any) -> None:
+def _proc_lease_worker(db_path: str, barrier: Any, holder_id: str, out_q: Any) -> None:
     """Separate OS process worker for L01 cross-process SQLite lease race."""
     tmp_dir = Path(db_path).parent.parent
     guard = _make_test_guard(tmp_dir)
     db = ControlPlaneDB(guard, db_path=Path(db_path))
-    # Wait briefly until both processes are ready
-    deadline = time.time() + 5.0
-    while not Path(barrier_file).exists() and time.time() < deadline:
-        time.sleep(0.01)
+    barrier.wait(timeout=10)
     res = db.acquire_execution_leases(
         ["global:heavy_slot", "project:race-proj"],
         holder_id=holder_id,
@@ -117,6 +114,9 @@ def _proc_lease_worker(db_path: str, barrier_file: str, holder_id: str, out_q: A
     )
     out_q.put((holder_id, bool(res.get("acquired")), res.get("reason")))
     db.close_all_connections()
+    # Keep both PIDs alive until both attempts finish. Otherwise a slower
+    # contender can legitimately reclaim the lease from an exited process.
+    barrier.wait(timeout=10)
 
 
 class _NormalGovernor(ResourceGovernor):
@@ -163,15 +163,14 @@ class TestPhase12ConsensusUpgrade(unittest.TestCase):
         """L01: Two OS processes racing for global:heavy_slot -> strictly one wins."""
         ctx = multiprocessing.get_context("spawn")
         q = ctx.Queue()
-        barrier = self.tmp_dir / "go.flag"
-        p1 = ctx.Process(target=_proc_lease_worker, args=(str(self.db.db_path), str(barrier), "proc_A", q))
-        p2 = ctx.Process(target=_proc_lease_worker, args=(str(self.db.db_path), str(barrier), "proc_B", q))
+        barrier = ctx.Barrier(2)
+        p1 = ctx.Process(target=_proc_lease_worker, args=(str(self.db.db_path), barrier, "proc_A", q))
+        p2 = ctx.Process(target=_proc_lease_worker, args=(str(self.db.db_path), barrier, "proc_B", q))
         p1.start()
         p2.start()
-        time.sleep(0.15)
-        barrier.write_text("go", encoding="utf-8")
         p1.join(timeout=15)
         p2.join(timeout=15)
+        self.assertEqual((p1.exitcode, p2.exitcode), (0, 0))
         results = [q.get(timeout=5), q.get(timeout=5)]
         winners = [r for r in results if r[1] is True]
         losers = [r for r in results if r[1] is False]
@@ -540,7 +539,7 @@ class TestPhase12ConsensusUpgrade(unittest.TestCase):
         m_paused = self._seed_mission_row(engine, "m-paused", status="paused")
         m_cancelled = self._seed_mission_row(engine, "m-cancelled", status="cancelled")
 
-        # Restart into fresh MissionEngine instance (empty RAM _mission_backoff_until)
+        # Restart into fresh MissionEngine instance with only SQLite state
         engine2 = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
         tick1 = engine2.scheduler_tick(async_dispatch=False, force_resource=True)
         # M04: m_expired_in_backoff MUST be paused for deadline even though it was in backoff!
@@ -705,6 +704,350 @@ class TestPhase12ConsensusUpgrade(unittest.TestCase):
 
         tk = director.tick_once(force_resource=True)
         self.assertEqual(tk["results"][0]["reason"], "active_mission_in_progress")
+
+    def test_flow_parallel_slots_exclude_only_conflicting_projects(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, engine, sf_root=self.sf_root)
+        claim = director._acquire_or_verify_director_cycle_lease
+        holder, _, keys, _ = claim("alpha", max_parallel_cycles=2)
+        self.assertTrue(holder)
+        self.assertTrue(director._verify_director_lease_held("alpha", holder))
+        self.assertFalse(director._verify_director_lease_held("beta", holder))
+        second, _, other_keys, _ = claim("alpha", max_parallel_cycles=2)
+        self.assertTrue(second)
+        self.assertNotEqual(keys, other_keys)
+        self.assertFalse(director._acquire_or_verify_director_lease("alpha", workload_kind="director_observe")[0])
+        self._seed_mission_row(engine, "alpha")
+        beta = self._seed_mission_row(engine, "beta")
+        with mock.patch.object(engine, "_step_improvement_iteration", return_value={"ok": True}):
+            result = engine.scheduler_tick(async_dispatch=False, force_resource=True)
+        self.assertEqual(result["mission_id"], beta)
+        self.assertEqual({r["holder_id"] for r in self.db.list_execution_leases()}, {holder, second})
+
+    def test_flow_pause_during_dispatch_releases_both_leases(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "race")
+        original = engine.execute_cycle
+
+        def pause_before_start(mid, **kwargs):
+            engine.pause_mission(mid)
+            return original(mid, **kwargs)
+
+        with mock.patch.object(engine, "execute_cycle", side_effect=pause_before_start):
+            result = engine.scheduler_tick(async_dispatch=False, force_resource=True)
+        self.assertTrue(result["cycle_result"]["skipped"])
+        self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_failed_worker_launch_does_not_consume_turn(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "launch")
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            with self.assertRaisesRegex(RuntimeError, "no threads"):
+                engine.scheduler_tick(force_resource=True)
+        self.assertEqual(self.db.list_execution_leases(), [])
+        self.assertNotIn(mid, engine._active_workers)
+        self.assertIsNone(engine.get_mission_detail(mid)["mission"]["last_dispatched_at"])
+
+    def test_flow_heartbeat_start_failure_releases_owned_leases(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "heartbeat")
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, engine, sf_root=self.sf_root)
+        with mock.patch.object(ExecutionLeaseHeartbeat, "start", side_effect=RuntimeError("no heartbeat")):
+            self.assertEqual(engine.execute_cycle(mid, force_resource=True)["reason"], "lease_error")
+            self.assertEqual(self.db.list_execution_leases(), [])
+            scout = GitHubScoutEngine(self.db, self.guard, sf_root=self.sf_root)
+            self.assertEqual(scout.run_daily_scout(dry_run=True)["reason"], "lease_error")
+            self.assertEqual(self.db.list_execution_leases(), [])
+            engine.pause_mission(mid)
+            for method in (director.observe_project, director.run_cycle):
+                kwargs = {} if method == director.observe_project else {"bypass_kill_switch": True, "force_resource": True}
+                with self.assertRaisesRegex(RuntimeError, "no heartbeat"):
+                    method("heartbeat", **kwargs)
+                self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_stale_candidate_cannot_erase_new_backoff(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "stale")
+        later = _add_seconds_iso(900)
+        acquire = self.db.acquire_execution_leases
+
+        def delayed_claim(*args, **kwargs):
+            engine._update_mission(mid, next_eligible_at=later)
+            return acquire(*args, **kwargs)
+
+        with mock.patch.object(self.db, "acquire_execution_leases", side_effect=delayed_claim), \
+                mock.patch.object(engine, "_step_improvement_iteration") as step:
+            self.assertFalse(engine.scheduler_tick(async_dispatch=False, force_resource=True)["dispatched"])
+            step.assert_not_called()
+        mission = engine.get_mission_detail(mid)["mission"]
+        self.assertEqual(mission["next_eligible_at"], later)
+        self.assertIsNone(mission["last_dispatched_at"])
+        self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_resume_and_reopen_expired_mission(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "expired", status="paused", deadline_at=_add_seconds_iso(-60))
+        resumed = engine.resume_mission(mid, auto_step=False)["mission"]
+        self.assertGreater(resumed["deadline_at"], utc_now_iso())
+        engine._update_mission(mid, status="completed", deadline_at=_add_seconds_iso(-10),
+                               iteration_count=120, max_iterations=120, next_eligible_at=_add_seconds_iso(900))
+        reopened = engine.reopen_for_feedback(mid, auto_step=False)["mission"]
+        self.assertGreater(reopened["deadline_at"], utc_now_iso())
+        self.assertEqual(reopened["max_iterations"], 160)
+        self.assertIsNone(reopened["next_eligible_at"])
+        with mock.patch.object(engine, "_step_improvement_iteration", return_value={"ok": True}):
+            self.assertTrue(engine.scheduler_tick(async_dispatch=False, force_resource=True)["dispatched"])
+
+    def test_flow_deploy_waits_for_sync_mission_and_blocks_new_work(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, engine, sf_root=self.sf_root)
+        engine.deploy_coord = director.deploy_coord
+        mid = self._seed_mission_row(engine, "sync")
+        self._seed_mission_row(engine, "other", status="paused")
+        director._deploy_fn = mock.Mock(return_value={"ok": True})
+
+        def sync_phase(*args, **kwargs):
+            self.assertEqual(director._collect_active_deploy_parties()["mission_engine"], 1)
+            director._queue_factory_auto_deploy(merged_sha="abc", cycle_id="one", title="Test")
+            self.assertFalse(director._maybe_trigger_factory_auto_deploy()["triggered"])
+            self.assertFalse(director.trigger_async_cycle("other"))
+            self.assertFalse(engine.trigger_async_cycle(mid))
+            self.assertEqual(director.run_cycle("other", bypass_kill_switch=True, force_resource=True)["reason"],
+                             "draining_for_coordinated_deploy")
+            return {"ok": True}
+
+        with mock.patch.object(engine, "_step_improvement_iteration", side_effect=sync_phase):
+            self.assertTrue(engine.execute_cycle(mid, force_resource=True)["ok"])
+        director._deploy_fn.assert_called_once()
+        self.assertFalse(engine.deploy_coord.is_draining())
+
+    def test_flow_only_completed_websites_are_auto_enrolled(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, engine, sf_root=self.sf_root)
+        for status in ("running", "paused", "awaiting_resources", "failed", "cancelled", "completed"):
+            self._seed_mission_row(engine, f"web-{status}", status=status)
+        with mock.patch("control_plane.autonomous_director._ensure_project_git_repo") as init_git:
+            self.assertEqual(director._enroll_long_term_website_projects(), ["web-completed"])
+            init_git.assert_not_called()
+        self.assertEqual(director.get_or_create_profile("web-completed")["reference_urls"],
+                         ["https://web-completed.example/"])
+
+    def test_flow_terminal_mission_cannot_restart_via_preflight(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "terminal", status="completed")
+        with mock.patch("control_plane.mission_engine.run_website_preflight") as probe:
+            with self.assertRaisesRegex(ValueError, "completed"):
+                engine._run_preflight_phase(mid)
+            probe.assert_not_called()
+        self.assertFalse(engine.trigger_async_cycle(mid))
+
+    def test_flow_feedback_cannot_bypass_preflight_or_restart_cancelled_work(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        for status in ("cancelled", "running", "awaiting_resources", "paused"):
+            with self.subTest(status=status):
+                mid = self._seed_mission_row(engine, "early-" + status, status=status, phase="preflight")
+                with self.assertRaises(ValueError):
+                    engine.reopen_for_feedback(mid, auto_step=False)
+                self.assertEqual(engine.get_mission_detail(mid)["mission"]["status"], status)
+        self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_operator_actions_cannot_overlap_a_director_slot(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "occupied")
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, engine, sf_root=self.sf_root)
+        holder, _, keys, _ = director._acquire_or_verify_director_cycle_lease("occupied", max_parallel_cycles=2)
+        self.assertTrue(holder)
+        with self.assertRaisesRegex(ValueError, "busy"):
+            engine.run_blackbox_login(mid)
+        engine._update_mission(mid, status="completed")
+        with self.assertRaisesRegex(ValueError, "busy"):
+            engine.reopen_for_feedback(mid, auto_step=False)
+        self.assertEqual(engine.get_mission_detail(mid)["mission"]["status"], "completed")
+        self.db.release_execution_leases(keys, holder)
+
+    def test_flow_failed_ceo_turn_retries_before_architecture(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "ceo-retry", phase="org_bootstrap")
+        with mock.patch.object(engine, "_invoke_agent_role", side_effect=[
+            {"ok": False, "error": "timeout"},
+            {"ok": True, "parsed": {"ceo_brief": "Recovered", "custom_roles": []}},
+        ]):
+            attempt = engine.execute_cycle(mid, force_resource=True)
+            self.assertEqual(attempt.get("reason"), "transient_failure")
+            row = engine.get_mission_detail(mid)["mission"]
+            self.assertEqual(row["current_phase"], "org_bootstrap")
+            self.assertGreater(row["next_eligible_at"], utc_now_iso())
+            self.assertEqual(row["iteration_count"], 0)
+            self.assertNotIn("ceo_brief", row["summary"])
+            result = engine.execute_cycle(mid, force_resource=True)
+        row = result["detail"]["mission"]
+        self.assertEqual(row["current_phase"], "architecture_spec")
+        self.assertEqual(row["summary"]["ceo_brief"], "Recovered")
+        self.assertFalse(row["last_error"])
+        self.assertIsNone(row["next_eligible_at"])
+        self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_failed_spec_invocation_cannot_advance_to_build(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "spec-failure", phase="architecture_spec")
+        engine.spawn_agent_role(mid, {"role_key": "team_lead", "model_name": "test"})
+        with (mock.patch.object(engine, "_invoke_agent_role", return_value={"ok": False, "error": "timeout"}),
+              mock.patch.object(engine, "_run_consensus_council") as council):
+            result = engine.execute_cycle(mid, force_resource=True)
+            council.assert_not_called()
+        self.assertTrue(result["deferred"])
+        row = engine.get_mission_detail(mid)["mission"]
+        self.assertEqual(row["current_phase"], "architecture_spec")
+        self.assertGreater(row["next_eligible_at"], utc_now_iso())
+
+    def test_flow_initial_preflight_is_not_a_schedulable_second_turn(self) -> None:
+        observed = []
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+
+        def probe(url):
+            with mock.patch.object(engine, "execute_cycle", return_value={"ok": True}):
+                observed.append(engine.scheduler_tick(async_dispatch=False, force_resource=True)["dispatched"])
+            return {"ok": True, "status_code": 200, "final_url": url, "html": "<html>Example</html>", "error": ""}
+
+        engine._http_probe = probe
+        detail = engine.create_mission(target_url="https://offline.example/", auto_start=False)
+        self.assertTrue(observed)
+        self.assertFalse(any(observed))
+        self.assertEqual(detail["mission"]["status"], "running")
+        self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_factory_tick_mines_signals_once(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        (self.sf_root / ".git").mkdir()
+        director.set_director_config(enabled=True, focus_mode="factory_only")
+        with (mock.patch.object(director, "_list_verified_gateways", return_value=[{"adapter_id": "fake"}]),
+              mock.patch.object(director, "get_factory_signal_digest", return_value={}) as digest,
+              mock.patch("control_plane.autonomous_director.run_factory_multi_agent_self_audit",
+                         return_value={"ok": True}) as audit,
+              mock.patch("control_plane.autonomous_director.synthesize_factory_opportunities", return_value=[]) as synth,
+              mock.patch("control_plane.autonomous_director.run_3d_benchmark",
+                         return_value={"metrics": {}, "details": {}}),
+              mock.patch("control_plane.autonomous_director.discover_opportunities", return_value=[])):
+            result = director.tick_once(force_resource=True, spawn_parallel=True)
+            self.assertTrue(result["factory_self_audit"]["ok"])
+            self.assertFalse(any("error" in entry for entry in result["results"]))
+            audit.assert_called_once()
+            digest.assert_called_once()
+            synth.assert_called_once()
+
+    def test_flow_deploy_counts_leases_from_other_processes(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        self.db.acquire_execution_leases(["global:heavy_slot", "project:alpha"], "m", "mission_scheduler", "alpha")
+        director._acquire_or_verify_director_cycle_lease("beta", max_parallel_cycles=2)
+        counts = director._collect_active_deploy_parties()
+        self.assertEqual(counts["mission_engine"], 1)
+        self.assertEqual(counts["kaizen_director"], 1)
+
+    def test_flow_concurrent_self_audit_is_skipped_and_releases_on_error(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        key = "singleton:factory_self_audit"
+        self.db.acquire_execution_leases([key], "other", "factory_self_audit", "factory")
+        with mock.patch("control_plane.autonomous_director.run_factory_multi_agent_self_audit",
+                        side_effect=RuntimeError("audit interrupted")) as audit:
+            self.assertTrue(director.run_factory_self_audit(force=True)["skipped"])
+            audit.assert_not_called()
+            self.db.release_execution_leases([key], "other")
+            with self.assertRaisesRegex(RuntimeError, "audit interrupted"):
+                director.run_factory_self_audit(force=True)
+            self.assertEqual(self.db.list_execution_leases(), [])
+
+    def test_flow_runtime_waits_for_initialization_before_reading_cooldowns(self) -> None:
+        with mock.patch.object(self.db, "connection", wraps=self.db.connection) as connect:
+            cp = ControlPlaneRuntime(sf_root=self.sf_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+            connect.assert_not_called()
+        with self.db.transaction() as conn:
+            conn.execute("""INSERT INTO gateway_cooldowns(scope, adapter_id, expires_at, updated_at)
+                            VALUES ('gateway', 'codex_local', ?, ?)""", (_add_seconds_iso(900), utc_now_iso()))
+        try:
+            cp.ensure_initialized()
+            self.assertFalse(cp.missions.gateway_quota_status()["healthy"])
+        finally:
+            cp.shutdown()
+
+    def test_flow_critic_type_error_is_not_retried(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        invoker = mock.Mock(side_effect=TypeError("internal error after the request"))
+        args = {"critic_agent": {"model_gateway": "codex_local"},
+                "invoke_kwargs": {"revision_round": 2, "verification_receipt": {}, "debate_history": []}}
+        with self.assertRaisesRegex(TypeError, "internal error"):
+            director._invoke_critic_with_quota_failover(invoker=invoker, **args)
+        invoker.assert_called_once()
+
+        def legacy(*, critic_agent, revision_round):
+            return {"ok": True, "parsed": {"vote": "approve", "round": revision_round}}
+
+        result = director._invoke_critic_with_quota_failover(invoker=legacy, **args)
+        self.assertEqual(result["parsed"]["round"], 2)
+
+    def test_flow_critic_does_not_call_a_cooled_gateway(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        director._record_critic_gateway_cooldown("codex_local", "out of credits")
+        invoker = mock.Mock(return_value={"ok": False})
+        result = director._invoke_critic_with_quota_failover(
+            invoker=invoker, critic_agent={"model_gateway": "codex_local"}, invoke_kwargs={},
+        )
+        invoker.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["tokens_used"], 0)
+
+    def test_flow_malformed_mission_votes_are_not_saved_as_approval(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "malformed")
+        mission = engine.get_mission_detail(mid)["mission"]
+        engine.spawn_agent_role(mid, {"role_key": "reviewer", "can_vote": True, "model_name": "test"})
+        voter = engine.get_mission_detail(mid)["agents"][0]
+        with (mock.patch.object(engine, "_select_council_voters", return_value=([voter], False)),
+              mock.patch.object(engine, "_invoke_agent_role", return_value={"ok": True, "parsed": {"vote": "maybe"}})):
+            result = engine._run_consensus_council(
+                mission=mission, agents=[voter], iteration_id=None, iteration_number=0,
+                proposal_type="org_plan", proposal_summary="plan", evidence_snapshot={},
+            )
+        self.assertTrue(result.get("transient_failure"))
+        self.assertEqual(engine.get_mission_detail(mid)["consensus_votes"], [])
+
+    def test_flow_cancelled_voter_cannot_leave_an_approved_partial_tally(self) -> None:
+        engine = MissionEngine(self.db, self.guard, self.gov, sf_root=self.sf_root, run_external_tools=False)
+        mid = self._seed_mission_row(engine, "cancelled-voter")
+        for role in ("reviewer", "reviewer_two"):
+            engine.spawn_agent_role(mid, {"role_key": role, "can_vote": True, "model_name": "test"})
+        detail = engine.get_mission_detail(mid)
+        def cast(**kwargs):
+            if kwargs["agent"]["role_key"] == "reviewer":
+                return {"ok": True, "parsed": {"vote": "approve"}}
+            return {"ok": False, "cancelled": True}
+
+        with (mock.patch.object(engine, "_select_council_voters", return_value=(detail["agents"], False)),
+              mock.patch.object(engine, "_invoke_agent_role", side_effect=cast)):
+            result = engine._run_consensus_council(
+                mission=detail["mission"], agents=detail["agents"], iteration_id=None, iteration_number=0,
+                proposal_type="org_plan", proposal_summary="plan", evidence_snapshot={},
+            )
+        self.assertTrue(result.get("cancelled"))
+        self.assertFalse(result["tally"]["passed"])
+        self.assertEqual(len(result["votes"]), 1)
+
+    def test_flow_mandatory_critic_requires_explicit_approval(self) -> None:
+        director = FactoryMetaDirector(self.db, self.guard, self.gov, self.wt, sf_root=self.sf_root)
+        mandatory = {"role_key": "astra_adversarial_analyst", "display_name": "Review", "can_vote": True,
+                     "mandatory_for_major": True, "model_gateway": "codex_local", "voting_weight": 1}
+        local = {"role_key": "pareto_critic", "display_name": "Local", "can_vote": True,
+                 "model_gateway": "deterministic_local", "voting_weight": 10}
+        for choice in (None, "unknown", "abstain", "reject", "approve"):
+            with self.subTest(choice=choice):
+                result = director._default_council_vote(
+                    spawned_agents=[mandatory, local], immutable_guard={"ok": True},
+                    pareto_verdict={"accepted": True}, diff_manifest={"files_changed_count": 1},
+                    worktree_path=self.sf_root, opportunity={"project_slug": "factory"},
+                    decision_impact={"is_major": True},
+                    critic_invoke_fn=lambda **kwargs: {"ok": True, "parsed": {"vote": choice}},
+                )
+                self.assertEqual(result["approved"], choice == "approve")
+                self.assertEqual(result["passed"], choice == "approve")
 
     # ── C. Website Quality Gate (W01–W10) ─────────────────────────────────────
 
@@ -879,7 +1222,6 @@ class TestPhase12ConsensusUpgrade(unittest.TestCase):
         # V01: Auto-commit changes git HEAD -> mismatch against fp1!
         git_bin = get_git_bin()
         env = dict(os.environ)
-        env["TMPDIR"] = "/tmp"
         subprocess.run([git_bin, "add", "-A"], cwd=str(ws), env=env, check=False)
         subprocess.run([git_bin, "commit", "-q", "-m", "post-vote commit"], cwd=str(ws), env=env, check=False)
         fp_committed = compute_delivery_fingerprint(ws)

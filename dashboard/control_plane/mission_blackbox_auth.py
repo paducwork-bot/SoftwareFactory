@@ -538,6 +538,10 @@ def run_mission_blackbox_login(
     prof_arg = (chrome_profile or "").strip() or None
     if prof_arg == "auto":
         prof_arg = None
+    try:
+        fallback_prof = str(wqa.resolve_default_qa_profile(root) or "shared")
+    except Exception:
+        fallback_prof = "shared"
 
     effective_onboarding_profile = resolve_real_onboarding_profile(
         root,
@@ -585,7 +589,7 @@ def run_mission_blackbox_login(
             "authenticated": False,
             "auth_outcome": "error",
             "verdict": "FAIL",
-            "chrome_profile": prof_arg or "web-qa",
+            "chrome_profile": prof_arg or fallback_prof,
             "target_url": target_url,
             "origin": "",
             "account_email": "",
@@ -671,7 +675,7 @@ def run_mission_blackbox_login(
         "authenticated": authenticated,
         "auth_outcome": auth_outcome,
         "verdict": verdict,
-        "chrome_profile": str(report.get("chrome_profile") or prof_arg or "web-qa"),
+        "chrome_profile": str(report.get("chrome_profile") or prof_arg or fallback_prof),
         "target_url": str(report.get("target_url") or target_url),
         "final_url": final_live_url,
         "origin": str(report.get("origin") or ""),

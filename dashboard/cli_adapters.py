@@ -86,6 +86,12 @@ _CUSTOM_CLI_PLACEHOLDER_RE = re.compile(r"\{(prompt|model|cwd)\}")
 MASK_SENTINEL = "••••••••"
 SYNTHETIC_SESSION_PREFIXES: tuple[str, ...] = ("sess_", "plan_")
 _DEFAULT_MODEL_SENTINEL = "(default)"
+CODEX_ASTRA_MODEL = (
+    os.environ.get("SF_CODEX_DEFAULT_MODEL", "gpt-6.3-astra").strip() or "gpt-6.3-astra"
+)
+CODEX_API_ASTRA_MODEL = (
+    CODEX_ASTRA_MODEL if CODEX_ASTRA_MODEL.lower().startswith("cx/") else f"cx/{CODEX_ASTRA_MODEL}"
+)
 
 
 _FATAL_QUOTA_ERROR_PHRASES: tuple[str, ...] = (
@@ -95,6 +101,64 @@ _FATAL_QUOTA_ERROR_PHRASES: tuple[str, ...] = (
     "credit balance is too low",
     "usage limit reached",
 )
+
+_CODEX_FB_QUOTA_TOKENS: tuple[str, ...] = (
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "insufficient_quota",
+    "resource_exhausted",
+    "usage limit",
+    "limit reached",
+    "exhausted",
+    "credit",
+    "billing",
+    "overloaded",
+    "capacity",
+    "service unavailable",
+)
+_CODEX_FB_QUOTA_STATUS_RE = re.compile(
+    r"(?:http|status|error|code|failed)[^\n]{0,20}\b(?:429|503|529)\b|\b429\s+too\s+many",
+    re.IGNORECASE,
+)
+_CODEX_FB_AUTH_TOKENS: tuple[str, ...] = (
+    "unauthorized",
+    "invalid_api_key",
+    "invalid api key",
+    "authentication required",
+    "login required",
+    "not authenticated",
+    "expired token",
+    "verify your account",
+    "account verification",
+)
+_CODEX_FB_AUTH_STATUS_RE = re.compile(
+    r"(?:http|status|error|code|failed|error_code)[^\n]{0,20}\b(?:401|403)\b",
+    re.IGNORECASE,
+)
+_CODEX_FB_MODEL_UNSUPPORTED_TOKENS: tuple[str, ...] = (
+    "model is not supported",
+    "unsupported model",
+    "not supported when using codex",
+)
+_CODEX_FB_PERM_TOKENS: tuple[str, ...] = (
+    "no output produced",
+    "auto-denied",
+    "permission that headless",
+)
+_CODEX_FB_BINARY_UNAVAILABLE_TOKENS: tuple[str, ...] = (
+    "cli binary không tìm thấy",
+    "binary not found",
+    "failed to spawn cli process",
+)
+_CODEX_FB_TIMEOUT_TOKENS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "deadline",
+    "wall-clock",
+)
+_CODEX_MCP_NOISE_RE = re.compile(r"(?:codex_mcp_startup|rmcp::transport::worker)", re.IGNORECASE)
 
 
 def _detect_fatal_quota_line(line: str, *, is_stderr: bool = False) -> str:
@@ -1106,8 +1170,8 @@ def _append_run(entry: dict[str, Any]) -> None:
         runs.insert(0, entry)
         runs = runs[:MAX_RUN_HISTORY]
         serialized = json.dumps(runs, ensure_ascii=False, separators=(",", ":"))
-        _atomic_write_secret_text(RUNS_PATH, serialized)
         try:
+            _atomic_write_secret_text(RUNS_PATH, serialized)
             st = RUNS_PATH.stat()
             with _RUNS_CACHE_LOCK:
                 _RUNS_CACHE.update({
@@ -1116,9 +1180,16 @@ def _append_run(entry: dict[str, Any]) -> None:
                     "size": st.st_size,
                     "data": list(runs),
                 })
-        except OSError:
+        except OSError as exc:
             with _RUNS_CACHE_LOCK:
                 _RUNS_CACHE["data"] = None
+            try:
+                print(
+                    f"[cli_adapters] warning: failed to persist run history ({RUNS_PATH}): {exc}",
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
     _invalidate_adapters_cache()
 
 
@@ -1371,6 +1442,24 @@ def normalize_execution_mode(
     return "auto"
 
 
+_AGY_REVIEW_READONLY_SETTINGS = json.dumps(
+    {
+        "permissions": {
+            "allow": [
+                "read_file",
+                "grep_search",
+                "find_by_name",
+                "list_dir",
+                "view_file",
+                "view_file_outline",
+                "view_code_item",
+            ]
+        }
+    },
+    separators=(",", ":"),
+)
+
+
 def build_command(
     adapter_id: str,
     binary_path: str,
@@ -1412,6 +1501,7 @@ def build_command(
         has_mode_flag = any(a == "--mode" or a.startswith("--mode=") for a in extra_args)
         has_skip_perm = "--dangerously-skip-permissions" in extra_args
         has_disable_slash = "--disable-slash-commands" in extra_args
+        has_settings_flag = any(a == "--settings" or a.startswith("--settings=") for a in extra_args)
         if not has_output_fmt:
             # Use stream-json so live progress events (init, tool calls, text deltas, result)
             # stream immediately instead of staying silent until process exit.
@@ -1428,10 +1518,12 @@ def build_command(
             if not has_disable_slash:
                 cmd += ["--disable-slash-commands"]
         elif eff_mode == "review":
-            # Request Review / Read-only: keep default read tools without triggering interactive
-            # `agy --mode plan` approval workflow; disable slash expansion in print mode.
+            # Request Review / Read-only: keep read-only tools allowed in headless print mode
+            # without triggering interactive approval prompts or write permissions.
             if not has_disable_slash:
                 cmd += ["--disable-slash-commands"]
+            if not has_settings_flag and not has_skip_perm:
+                cmd += ["--settings", _AGY_REVIEW_READONLY_SETTINGS]
         elif eff_mode == "turbo":
             if not has_disable_slash:
                 cmd += ["--disable-slash-commands"]
@@ -1720,6 +1812,10 @@ def _discover_codex_models(binary_path: str, env: dict[str, str]) -> tuple[list[
                 })
     except Exception:
         pass
+
+    # Prefer native Astra 6.3 default when ~/.codex/config.toml has no default or a legacy cx/* profile
+    if (not cli_default or cli_default.lower().startswith("cx/")) and CODEX_ASTRA_MODEL in seen:
+        cli_default = CODEX_ASTRA_MODEL
 
     # Ensure configured default model is included and marked default
     if cli_default:
@@ -3122,6 +3218,7 @@ class PersistentAgySessionPool:
         has_mode_flag = any(a == "--mode" or a.startswith("--mode=") for a in extra_args)
         has_skip_perm = "--dangerously-skip-permissions" in extra_args
         has_disable_slash = "--disable-slash-commands" in extra_args
+        has_settings_flag = any(a == "--settings" or a.startswith("--settings=") for a in extra_args)
         cmd = [binary_path, "--input-format", "stream-json", "--output-format", "stream-json"]
         session_id = _sanitize_cli_session_id(session_id)
         if clean_model:
@@ -3131,6 +3228,8 @@ class PersistentAgySessionPool:
         if eff_mode == "review":
             if not has_disable_slash:
                 cmd += ["--disable-slash-commands"]
+            if not has_settings_flag and not has_skip_perm:
+                cmd += ["--settings", _AGY_REVIEW_READONLY_SETTINGS]
         elif eff_mode == "turbo":
             if not has_disable_slash:
                 cmd += ["--disable-slash-commands"]
@@ -3589,6 +3688,7 @@ def _execute_prompt_core(
             req_timeout = float(default_timeout)
         timeout_seconds = max(float(MIN_TIMEOUT_SECONDS), min(float(MAX_TIMEOUT_SECONDS), req_timeout))
 
+        http_enable_tools = bool(body.get("enable_tools", False)) and not probe_mode
         http_res = execute_http_prompt(
             protocol=proto,
             base_url=base_url,
@@ -3603,6 +3703,12 @@ def _execute_prompt_core(
             stream=not probe_mode,
             cancel_event=cancel_event,
             on_progress=on_progress,
+            cwd=cwd_path if http_enable_tools else None,
+            enable_tools=http_enable_tools,
+            readonly=readonly_mode or (eff_exec_mode == "review"),
+            execution_mode=eff_exec_mode,
+            max_tool_rounds=body.get("max_tool_rounds"),
+            tool_env=env,
         )
         run_record = {
             "id": f"run-{int(time.time() * 1000)}",
@@ -3627,6 +3733,9 @@ def _execute_prompt_core(
             "raw_stdout": _truncate_head_tail(http_res.get("raw_stdout") or "", 20_000),
             "raw_stderr": _truncate_head_tail(http_res.get("raw_stderr") or "", 20_000),
         }
+        if http_res.get("tool_events"):
+            run_record["tool_events"] = list(http_res["tool_events"])[-30:]
+            run_record["tool_rounds"] = int(http_res.get("tool_rounds") or 0)
         _append_run(run_record)
         return run_record
 
@@ -3961,3 +4070,405 @@ def _execute_prompt_core(
 
     _append_run(run_record)
     return run_record
+
+
+# ── Unified Codex CLI -> API CLI (Astra 6.3) Fallback Engine ────────────────
+
+
+def _collect_adapter_model_pool(
+    adapter_id: str,
+    available_models: list[str] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return deduplicated model IDs from explicit list + saved adapter config/cache/spec."""
+    pool: list[str] = []
+    seen: set[str] = set()
+
+    def _add(m: Any) -> None:
+        ms = _sanitize_model_name(m)
+        if ms and ms not in seen:
+            seen.add(ms)
+            pool.append(ms)
+
+    for m in available_models or ():
+        _add(m)
+
+    if not pool:
+        try:
+            loaded = cfg if isinstance(cfg, dict) else _load_config()
+            acfg = (loaded.get("adapters") or {}).get(adapter_id) or {}
+            _add(acfg.get("default_model"))
+            mcache = acfg.get("models_cache") if isinstance(acfg.get("models_cache"), dict) else {}
+            _add(mcache.get("cli_default_model"))
+            for it in mcache.get("items") or ():
+                if isinstance(it, dict):
+                    _add(it.get("id"))
+            spec = get_adapter_spec(adapter_id, loaded)
+            if isinstance(spec, dict) and (spec.get("custom") or adapter_id == "codex_local"):
+                _add(spec.get("default_model"))
+                for sm in spec.get("suggested_models") or ():
+                    _add(sm)
+        except Exception:
+            pass
+    return pool
+
+
+def is_codex_proxy_api_adapter(
+    adapter_id: str,
+    cfg: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if `adapter_id` is an HTTP API gateway capable of serving Codex / Astra 6.3."""
+    aid = str(adapter_id or "").strip()
+    low = aid.lower()
+    if not low or low == "codex_local":
+        return False
+    if low == "custom_api_9router" or ("9router" in low and (low.startswith("custom_api_") or low.endswith("_api"))):
+        return True
+    try:
+        loaded = cfg if isinstance(cfg, dict) else _load_config()
+        spec = get_adapter_spec(aid, loaded)
+        if not isinstance(spec, dict) or str(spec.get("kind") or "").lower() != "api":
+            return False
+        if "9router" in low or "codex" in low:
+            return True
+        meta_blob = f"{spec.get('label', '')} {spec.get('provider', '')} {spec.get('description', '')}".lower()
+        if "9router" in meta_blob or "6.3-astra" in meta_blob:
+            return True
+        acfg = (loaded.get("adapters") or {}).get(aid) or {}
+        pool = _collect_adapter_model_pool(aid, cfg=loaded)
+        if any("6.3-astra" in m.lower() for m in pool):
+            return True
+        if "6.3-astra" in str(acfg.get("default_model") or "").lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_astra_model_for_adapter(
+    adapter_id: str,
+    available_models: list[str] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve the canonical Astra 6.3 model ID for `codex_local` or any Codex-compatible API adapter.
+
+    - `codex_local` -> `gpt-6.3-astra` (or `SF_CODEX_DEFAULT_MODEL`)
+    - `custom_api_9router` / `*9router*` -> `cx/gpt-6.3-astra` (or `gpt-6.3-astra` if exposed bare)
+    - Other `custom_api_*` / `*_api` -> `cx/gpt-6.3-astra` / `gpt-6.3-astra` when present in config/cache,
+      otherwise adapter's non-review default (or `""` if unconfigured).
+    """
+    aid = str(adapter_id or "").strip()
+    low = aid.lower()
+    if not aid:
+        return ""
+
+    if aid == "codex_local":
+        pool = [m for m in (available_models or ()) if _sanitize_model_name(m)]
+        native = [m for m in pool if not m.lower().startswith("cx/")]
+        search_pool = native or pool
+        if search_pool:
+            for target in (CODEX_ASTRA_MODEL, "gpt-6.3-astra"):
+                if target in search_pool:
+                    return target
+            a63 = next((m for m in search_pool if "6.3-astra" in m.lower()), "")
+            if a63:
+                return a63
+            astra = next((m for m in search_pool if "astra" in m.lower()), "")
+            if astra:
+                return astra
+            return search_pool[0]
+        return CODEX_ASTRA_MODEL
+
+    is_9router = low == "custom_api_9router" or "9router" in low
+    pool = _collect_adapter_model_pool(aid, available_models=available_models, cfg=cfg)
+    if pool:
+        non_review = [
+            m for m in pool
+            if "auto-review" not in m.lower() and not m.lower().endswith("-review")
+        ]
+        search_pool = non_review or pool
+        for target in (
+            CODEX_API_ASTRA_MODEL,
+            "cx/gpt-6.3-astra",
+            CODEX_ASTRA_MODEL,
+            "gpt-6.3-astra",
+        ):
+            if target and target in search_pool:
+                return target
+        # Prefer base 6.3-astra variant over [1m] long-context alias when both exist
+        a63_base = next(
+            (m for m in search_pool if "6.3-astra" in m.lower() and "[1m]" not in m.lower()),
+            "",
+        )
+        if a63_base:
+            return a63_base
+        a63_any = next((m for m in search_pool if "6.3-astra" in m.lower()), "")
+        if a63_any:
+            return a63_any
+        for target in ("cx/gpt-6.2-astra", "gpt-6.2-astra"):
+            if target in search_pool:
+                return target
+        if is_9router and available_models is None:
+            return CODEX_API_ASTRA_MODEL
+        return search_pool[0]
+
+    if is_9router:
+        return CODEX_API_ASTRA_MODEL
+    return ""
+
+
+def find_codex_api_fallback_adapters(
+    verified_adapter_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
+    """Return ordered `[(api_adapter_id, astra_6_3_model_id)]` fallback candidates for `codex_local`.
+
+    Priority:
+      1. `custom_api_9router` (`cx/gpt-6.3-astra`)
+      2. Other `*9router*` HTTP API adapters
+      3. Other `custom_api_*` adapters exposing Astra 6.3 / Codex models
+      4. Other `custom_api_*` HTTP API adapters
+      5. `openai_api` (only when configured & verified / tested)
+
+    When `verified_adapter_ids` is provided (Control Plane AC-18 mode), ONLY adapters present
+    in `verified_adapter_ids` are returned. When `verified_adapter_ids` is None (AI CLI
+    Playground standalone mode), requires valid credentials and either Codex proxy match or
+    a passing `last_test`.
+    """
+    loaded = cfg if isinstance(cfg, dict) else _load_config()
+    specs = get_all_adapter_specs(loaded)
+    spec_map = {str(s.get("id") or ""): s for s in specs if isinstance(s, dict) and s.get("id")}
+    adapters_cfg = loaded.get("adapters") if isinstance(loaded.get("adapters"), dict) else {}
+
+    verified_set: set[str] | None = (
+        {str(x).strip() for x in verified_adapter_ids if str(x).strip()}
+        if verified_adapter_ids is not None
+        else None
+    )
+
+    candidate_ids: list[str] = []
+    if verified_set is not None:
+        for aid in sorted(verified_set):
+            if aid == "codex_local":
+                continue
+            sp = spec_map.get(aid)
+            is_api = (
+                (isinstance(sp, dict) and str(sp.get("kind") or "").lower() == "api")
+                or aid.startswith("custom_api_")
+                or aid.endswith("_api")
+            )
+            if is_api:
+                candidate_ids.append(aid)
+    else:
+        for aid, sp in spec_map.items():
+            if aid == "codex_local" or str(sp.get("kind") or "").lower() != "api":
+                continue
+            acfg = adapters_cfg.get(aid) if isinstance(adapters_cfg.get(aid), dict) else {}
+            env = _build_env(acfg.get("env_overrides"), adapter_id=aid)
+            _, base_url, api_key, key_source = _resolve_api_credentials(sp, acfg, env)
+            if not base_url or (not api_key and key_source != "local"):
+                continue
+            last_ok = str((acfg.get("last_test") or {}).get("status") or "").lower() == "pass"
+            if last_ok or is_codex_proxy_api_adapter(aid, loaded):
+                candidate_ids.append(aid)
+
+    def _rank(aid: str) -> tuple[int, str]:
+        low = aid.lower()
+        if low == "custom_api_9router":
+            return (0, low)
+        if "9router" in low:
+            return (1, low)
+        if low.startswith("custom_api_") and is_codex_proxy_api_adapter(aid, loaded):
+            return (2, low)
+        if is_codex_proxy_api_adapter(aid, loaded):
+            return (3, low)
+        if low.startswith("custom_api_"):
+            return (4, low)
+        if low == "openai_api":
+            return (5, low)
+        return (6, low)
+
+    candidate_ids.sort(key=_rank)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for aid in candidate_ids:
+        if aid in seen:
+            continue
+        # Only include Codex-compatible APIs (9router, custom_api_*, or APIs exposing Astra 6.3 / OpenAI)
+        low = aid.lower()
+        if not (
+            low.startswith("custom_api_")
+            or is_codex_proxy_api_adapter(aid, loaded)
+            or low == "openai_api"
+        ):
+            continue
+        seen.add(aid)
+        mdl = resolve_astra_model_for_adapter(aid, cfg=loaded)
+        out.append((aid, mdl))
+    return out
+
+
+def classify_codex_fallback_error(
+    run_or_error: dict[str, Any] | str,
+    stderr_text: str = "",
+    *,
+    fallback_on_timeout: bool = False,
+) -> tuple[bool, str]:
+    """Classify whether a `codex_local` failure should trigger immediate API CLI fallback."""
+    if isinstance(run_or_error, dict):
+        if run_or_error.get("cancelled"):
+            return False, "cancelled"
+        err_text = str(run_or_error.get("error") or "")
+        stderr_combined = str(stderr_text or run_or_error.get("raw_stderr") or "")
+        timed_out = bool(run_or_error.get("timed_out"))
+    else:
+        err_text = str(run_or_error or "")
+        stderr_combined = str(stderr_text or "")
+        timed_out = False
+
+    err_low = err_text.lower()
+    combined = f"{err_text}\n{stderr_combined}".lower()
+    if any(tok in combined for tok in _CODEX_FB_BINARY_UNAVAILABLE_TOKENS):
+        return True, "binary_unavailable"
+    if any(tok in combined for tok in _CODEX_FB_QUOTA_TOKENS) or _CODEX_FB_QUOTA_STATUS_RE.search(combined):
+        return True, "quota_exhausted"
+    if any(tok in combined for tok in _CODEX_FB_MODEL_UNSUPPORTED_TOKENS):
+        return True, "model_unsupported"
+    if timed_out or any(tok in err_low for tok in _CODEX_FB_TIMEOUT_TOKENS):
+        return bool(fallback_on_timeout), "timeout"
+    clean_err = "\n".join(ln for ln in err_text.splitlines() if not _CODEX_MCP_NOISE_RE.search(ln)).lower()
+    clean_stderr = "\n".join(ln for ln in stderr_combined.splitlines() if not _CODEX_MCP_NOISE_RE.search(ln)).lower()
+    clean_comb = f"{clean_err}\n{clean_stderr}"
+    if any(tok in clean_comb for tok in _CODEX_FB_AUTH_TOKENS) or _CODEX_FB_AUTH_STATUS_RE.search(clean_comb):
+        return True, "auth_error"
+    if any(tok in combined for tok in _CODEX_FB_PERM_TOKENS):
+        return True, "permission_denied"
+    return False, "other"
+
+
+def execute_prompt_with_codex_api_fallback(
+    body: dict[str, Any],
+    *,
+    verified_adapter_ids: list[str] | set[str] | tuple[str, ...] | None = None,
+    allow_api_fallback: bool = True,
+    allow_write_fallback: bool = False,
+    fallback_on_timeout: bool = False,
+    skip_codex_cli: bool = False,
+    skip_reason: str = "",
+    http_prompt: str | None = None,
+    http_context_note: str = "",
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    concurrency_governor: Any = None,
+    slot_owner_id: str = "",
+) -> dict[str, Any]:
+    """Execute `body` via `execute_prompt()`, automatically falling back `codex_local` -> API CLI (Astra 6.3).
+
+    Safety invariants:
+      - Never falls back when `_probe_mode=True` (adapter health probes must test the exact target).
+      - Never falls back when `allow_api_fallback=False`.
+      - Never falls back on user cancellation.
+      - Enforces `readonly=True` on fallback unless `allow_write_fallback=True` (agentic HTTP workspace tools).
+      - Always uses the canonical Astra 6.3 model (`gpt-6.3-astra` on `codex_local`, `cx/gpt-6.3-astra` on 9Router).
+    """
+    req = dict(body or {})
+    aid = str(req.get("adapter_id") or "").strip()
+    probe_mode = bool(req.get("_probe_mode", False))
+
+    if aid != "codex_local" or probe_mode or not allow_api_fallback:
+        return execute_prompt(
+            req,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            concurrency_governor=concurrency_governor,
+            slot_owner_id=slot_owner_id,
+        )
+
+    # Normalize blank or legacy cx/* Codex CLI model to Astra 6.3
+    raw_model = _sanitize_model_name(req.get("model"))
+    if not raw_model or raw_model.lower().startswith("cx/"):
+        req["model"] = CODEX_ASTRA_MODEL
+    primary_model = str(req.get("model") or CODEX_ASTRA_MODEL).strip()
+
+    fallbacks = find_codex_api_fallback_adapters(verified_adapter_ids=verified_adapter_ids)
+    primary_run: dict[str, Any] | None = None
+    failover_reason = ""
+    failover_kind = ""
+
+    if skip_codex_cli and fallbacks:
+        failover_reason = str(skip_reason or "codex_local đang trong thời gian cooldown quota")[:240]
+        failover_kind = "quota_exhausted"
+    else:
+        primary_run = execute_prompt(
+            req,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            concurrency_governor=concurrency_governor,
+            slot_owner_id=slot_owner_id,
+        )
+        if primary_run.get("ok") or primary_run.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+            return primary_run
+        should_fb, fb_kind = classify_codex_fallback_error(
+            primary_run,
+            fallback_on_timeout=fallback_on_timeout,
+        )
+        if not should_fb or not fallbacks:
+            return primary_run
+        failover_kind = fb_kind
+        failover_reason = str(primary_run.get("error") or primary_run.get("raw_stderr") or fb_kind)[:240]
+
+    last_res: dict[str, Any] = primary_run or {
+        "ok": False,
+        "adapter_id": "codex_local",
+        "model": primary_model,
+        "error": failover_reason or "Codex CLI unavailable",
+    }
+    base_http_prompt = str(http_prompt if http_prompt is not None else req.get("prompt") or "").strip()
+    if http_context_note and base_http_prompt and http_context_note not in base_http_prompt:
+        base_http_prompt = f"{http_context_note.strip()}\n\n{base_http_prompt}"
+
+    for fb_aid, fb_model in fallbacks:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        eff_fb_model = fb_model or resolve_astra_model_for_adapter(fb_aid)
+        if on_progress is not None:
+            try:
+                on_progress({
+                    "stage": f"↪ codex_local ({failover_kind or 'fallback'}) → chuyển sang {fb_aid} ({eff_fb_model or 'Astra 6.3'})...",
+                    "adapter_id": fb_aid,
+                    "model": eff_fb_model,
+                    "step": False,
+                })
+            except Exception:
+                pass
+        fb_req = dict(req)
+        fb_req["adapter_id"] = fb_aid
+        fb_req["model"] = eff_fb_model
+        fb_req["prompt"] = base_http_prompt
+        fb_req["session_id"] = ""
+        if allow_write_fallback:
+            fb_req["readonly"] = bool(req.get("readonly", False))
+            fb_req["execution_mode"] = str(req.get("execution_mode") or ("review" if fb_req["readonly"] else "auto"))
+        else:
+            fb_req["readonly"] = True
+            fb_req["execution_mode"] = "review"
+        if "enable_tools" in req:
+            fb_req["enable_tools"] = bool(req.get("enable_tools"))
+        fb_run = execute_prompt(
+            fb_req,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            concurrency_governor=concurrency_governor,
+            slot_owner_id=f"{slot_owner_id}:fb:{fb_aid}" if slot_owner_id else "",
+        )
+        fb_run["failover_from"] = f"codex_local/{primary_model}"
+        fb_run["failover_reason"] = failover_reason
+        fb_run["failover_kind"] = failover_kind
+        last_res = fb_run
+        if fb_run.get("ok") or fb_run.get("cancelled"):
+            return fb_run
+        fb_retry, _ = classify_codex_fallback_error(fb_run, fallback_on_timeout=fallback_on_timeout)
+        if not fb_retry:
+            return fb_run
+
+    return last_res

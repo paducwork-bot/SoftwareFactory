@@ -387,6 +387,7 @@ class TestAiCliProvidersAndKeys(unittest.TestCase):
         guard.assert_volume_identity = lambda *a, **kw: None  # type: ignore[assignment]
         guard.assert_path_on_volume = lambda p, *a, **kw: Path(p)  # type: ignore[assignment]
         db = ControlPlaneDB(guard, db_path=db_path)
+        self.addCleanup(db.close_all_connections)
         db.migrate()
 
         harness = CapabilityVerificationHarness(db, guard, use_sandbox=False, timeout_seconds=15)

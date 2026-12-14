@@ -91,6 +91,10 @@ class StorageGuardConfig:
         return self.state_dir / "backups"
 
     @property
+    def checkpoints_dir(self) -> Path:
+        return self.state_dir / "kaizen-checkpoints"
+
+    @property
     def sentinel_path(self) -> Path:
         return self.state_dir / ".volume-identity.json"
 

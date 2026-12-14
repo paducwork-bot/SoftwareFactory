@@ -331,7 +331,19 @@ def _extract_usage_from_obj(obj: dict[str, Any]) -> dict[str, Any]:
             _first_not_none(src, "thinking_tokens", "thinkingTokens", "reasoning_output_tokens", "reasoning_tokens")
         )
         cache_tok = _safe_int(
-            _first_not_none(src, "cache_read_tokens", "cacheReadTokens", "cached_input_tokens", "cache_read_input_tokens")
+            _first_not_none(
+                src,
+                "cache_read_tokens",
+                "cacheReadTokens",
+                "cached_input_tokens",
+                "cache_read_input_tokens",
+                "prompt_cache_hit_tokens",
+            )
+        )
+        if cache_tok is None and isinstance(src.get("prompt_tokens_details"), dict):
+            cache_tok = _safe_int(src["prompt_tokens_details"].get("cached_tokens"))
+        cache_create_tok = _safe_int(
+            _first_not_none(src, "cache_creation_input_tokens", "cache_write_tokens", "cacheCreationInputTokens")
         )
         if in_tok is not None:
             usage["input_tokens"] = in_tok
@@ -345,9 +357,18 @@ def _extract_usage_from_obj(obj: dict[str, Any]) -> dict[str, Any]:
             usage["thinking_tokens"] = think_tok
         if cache_tok is not None:
             usage["cache_read_tokens"] = cache_tok
+            usage["cached_input_tokens"] = cache_tok
+        if cache_create_tok is not None:
+            usage["cache_creation_input_tokens"] = cache_create_tok
+        if "cache_read_input_tokens" in src or "cache_creation_input_tokens" in src:
+            usage["usage_semantics"] = "anthropic"
+        elif in_tok is not None or cache_tok is not None:
+            usage["usage_semantics"] = "inclusive"
         if isinstance(src.get("models"), dict) and not usage:
             total_in = 0
             total_out = 0
+            total_cached = 0
+            total_thoughts = 0
             saw_any = False
             for mdata in src["models"].values():
                 if isinstance(mdata, dict):
@@ -355,16 +376,30 @@ def _extract_usage_from_obj(obj: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(toks, dict):
                         pi = _safe_int(_first_not_none(toks, "prompt", "input"))
                         po = _safe_int(_first_not_none(toks, "candidates", "output"))
+                        pc = _safe_int(_first_not_none(toks, "cached", "cache_read_tokens", "cached_input_tokens"))
+                        pt = _safe_int(_first_not_none(toks, "thoughts", "thinking"))
                         if pi is not None:
                             total_in += pi
                             saw_any = True
                         if po is not None:
                             total_out += po
                             saw_any = True
+                        if pc is not None:
+                            total_cached += pc
+                            saw_any = True
+                        if pt is not None:
+                            total_thoughts += pt
+                            saw_any = True
             if saw_any:
                 usage["input_tokens"] = total_in
                 usage["output_tokens"] = total_out
                 usage["total_tokens"] = total_in + total_out
+                if total_cached > 0:
+                    usage["cache_read_tokens"] = total_cached
+                    usage["cached_input_tokens"] = total_cached
+                if total_thoughts > 0:
+                    usage["thinking_tokens"] = total_thoughts
+                usage["usage_semantics"] = "inclusive"
 
     cost = _first_not_none(obj, "total_cost_usd", "cost_usd")
     if cost is None and src:
@@ -573,11 +608,31 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
                 saw_tool_since_msg = False
             continue
 
+        ev_type = str(ev.get("type") or "").lower()
         u = _extract_usage_from_obj(ev)
         if u:
-            result["usage"].update(u)
+            if ev_type == "turn.completed" and result["usage"]:
+                # Multi-turn Codex streams emit per-turn usage; accumulate rather than overwrite.
+                for num_k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "cache_read_tokens",
+                    "cached_input_tokens",
+                    "cache_creation_input_tokens",
+                    "thinking_tokens",
+                ):
+                    if num_k in u and isinstance(u[num_k], int):
+                        result["usage"][num_k] = int(result["usage"].get(num_k) or 0) + int(u[num_k])
+                if "cost_usd" in u and isinstance(u["cost_usd"], (int, float)):
+                    result["usage"]["cost_usd"] = round(
+                        float(result["usage"].get("cost_usd") or 0.0) + float(u["cost_usd"]), 6
+                    )
+                if u.get("usage_semantics"):
+                    result["usage"]["usage_semantics"] = u["usage_semantics"]
+            else:
+                result["usage"].update(u)
 
-        ev_type = str(ev.get("type") or "").lower()
         if ev_type:
             saw_protocol_event = True
         if ev_type == "message" and ev.get("role") == "assistant" and ev.get("content"):

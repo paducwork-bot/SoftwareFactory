@@ -42,6 +42,7 @@ import time
 import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -629,13 +630,12 @@ def _probe_single_port(port: int, project_hints: set[int]) -> dict[str, Any] | N
     title = ""
     is_http = False
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.35)
-        conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}", "Accept": "text/html,*/*"})
-        resp = conn.getresponse()
-        is_http = True
-        ctype = (resp.getheader("Content-Type") or "").lower()
-        chunk = resp.read(6144)
-        conn.close()
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.35)) as conn:
+            conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}", "Accept": "text/html,*/*"})
+            with conn.getresponse() as resp:
+                is_http = True
+                ctype = (resp.getheader("Content-Type") or "").lower()
+                chunk = resp.read(6144)
         if "html" in ctype or b"<title" in chunk.lower():
             m = re.search(rb"<title[^>]*>(.*?)</title>", chunk, flags=re.IGNORECASE | re.DOTALL)
             if m:
@@ -1732,6 +1732,9 @@ class _ExtViewPanel:
             self._cdp.call("Page.enable", timeout=5.0)
             self._cdp.call("Runtime.enable", timeout=5.0)
             self._cdp.call("Log.enable", timeout=5.0)
+            if kind == "sidepanel" and not created_by_us:
+                # Let Chrome's native side-panel layout animation settle before locking metrics
+                time.sleep(0.32)
             self._apply_viewport_locked()
             self._start_screencast_locked()
         except Exception:
@@ -1773,11 +1776,18 @@ class _ExtViewPanel:
     def _apply_viewport_locked(self) -> None:
         if not self._cdp or not self._cdp._alive:
             return
+        try:
+            self._cdp.call("Emulation.clearDeviceMetricsOverride", timeout=3.0)
+            time.sleep(0.06)
+        except Exception:
+            pass
         self._cdp.call("Emulation.setDeviceMetricsOverride", {
             "width": self.width,
             "height": self.height,
             "deviceScaleFactor": 1,
             "mobile": False,
+            "screenWidth": self.width,
+            "screenHeight": self.height,
         }, timeout=4.0)
 
     def _start_screencast_locked(self) -> None:
@@ -1906,7 +1916,7 @@ class CDPBrowserSession:
         self.main_page_target_id = ""
         self.debug_port: int | None = None
         self.last_activity = time.monotonic()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._title_refresh_lock = threading.Lock()
         self._title_refresh_running = False
         self._title_refresh_pending = False
@@ -1937,6 +1947,8 @@ class CDPBrowserSession:
             chrome_env["TMPDIR"] = str(WD_BLACK_TEMP)
 
         cache_dir = self.profile_dir / "Cache"
+        init_win_w = min(3840, max(1280, self.width) + 560)
+        init_win_h = min(2400, max(800, self.height) + 240)
         args = [
             chrome_bin,
             "--headless=new",
@@ -1944,7 +1956,7 @@ class CDPBrowserSession:
             "--remote-allow-origins=*",
             f"--user-data-dir={self.profile_dir}",
             f"--disk-cache-dir={cache_dir}",
-            f"--window-size={self.width},{self.height}",
+            f"--window-size={init_win_w},{init_win_h}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-crash-reporter",
@@ -2032,11 +2044,10 @@ class CDPBrowserSession:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", self.debug_port, timeout=2.0)
-                conn.request("GET", "/json/list")
-                resp = conn.getresponse()
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                conn.close()
+                with closing(http.client.HTTPConnection("127.0.0.1", self.debug_port, timeout=2.0)) as conn:
+                    conn.request("GET", "/json/list")
+                    with conn.getresponse() as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 for t in data:
                     if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
                         return str(t["webSocketDebuggerUrl"]), str(t.get("id") or "")
@@ -2250,10 +2261,13 @@ class CDPBrowserSession:
         if req_mode not in ("action", "popup", "sidepanel", "options"):
             req_mode = "action"
 
+        result_flags: dict[str, Any] = {"triggered": False, "view_opened": False}
         with self._lock:
             if self._ext_view:
                 self._ext_view.close(self._browser_cdp)
                 self._ext_view = None
+
+            self._sync_window_bounds_locked(extra_width=width + 100, min_height=height)
 
             # Options page: always open as a background extension target so the real webpage stays active
             if req_mode == "options":
@@ -2280,116 +2294,132 @@ class CDPBrowserSession:
                     created_by_us=True,
                     on_console_error=self._append_console_error,
                 )
-                return {"triggered": True, "view_opened": True, **self.status_dict()}
+                result_flags = {"triggered": True, "view_opened": True}
+            else:
+                # Native Chrome toolbar click via Extensions.triggerAction on the REAL active webpage tab
+                before_targets = self._list_extension_page_targets(eid)
+                before_ids = {t["targetId"] for t in before_targets}
+                tab_id = self._get_active_tab_target_id()
+                triggered = False
 
-            # Native Chrome toolbar click via Extensions.triggerAction on the REAL active webpage tab
-            before_targets = self._list_extension_page_targets(eid)
-            before_ids = {t["targetId"] for t in before_targets}
-            tab_id = self._get_active_tab_target_id()
-            triggered = False
-
-            should_trigger = (
-                req_mode == "action"
-                or (req_mode == "sidepanel" and bool(entry.get("side_panel")))
-                or (req_mode == "popup" and bool(entry.get("default_popup")))
-            )
-            if should_trigger and tab_id:
-                try:
-                    self._browser_cdp.call(
-                        "Extensions.triggerAction",
-                        {"id": eid, "targetId": tab_id},
-                        timeout=5.0,
-                    )
-                    triggered = True
-                except Exception as exc:
-                    if req_mode == "action" and not (entry.get("popup_url") or entry.get("sidepanel_url")):
-                        raise RuntimeError(f"triggerAction failed: {exc}") from exc
-
-            # Wait up to ~1.4s for Chrome to spawn the native popup / sidepanel target
-            chosen_target: dict[str, Any] | None = None
-            if triggered:
-                deadline = time.monotonic() + 1.4
-                while time.monotonic() < deadline:
-                    cur_targets = self._list_extension_page_targets(eid)
-                    new_targets = [t for t in cur_targets if t["targetId"] not in before_ids]
-                    if new_targets:
-                        chosen_target = new_targets[0]
-                        break
-                    if cur_targets and req_mode == "sidepanel":
-                        chosen_target = cur_targets[0]
-                    time.sleep(0.1)
-
-                # Side panel toggle recovery: if triggerAction toggled an existing side panel closed, trigger once more
-                if chosen_target is None and before_ids and (req_mode == "sidepanel" or entry.get("side_panel")):
-                    cur_after = self._list_extension_page_targets(eid)
-                    if not cur_after and tab_id:
-                        try:
-                            self._browser_cdp.call(
-                                "Extensions.triggerAction",
-                                {"id": eid, "targetId": tab_id},
-                                timeout=5.0,
-                            )
-                            deadline2 = time.monotonic() + 1.2
-                            while time.monotonic() < deadline2:
-                                cur2 = self._list_extension_page_targets(eid)
-                                if cur2:
-                                    chosen_target = cur2[0]
-                                    break
-                                time.sleep(0.1)
-                        except Exception:
-                            pass
-
-            if chosen_target:
-                t_url = str(chosen_target.get("url") or "")
-                kind = "sidepanel" if (entry.get("side_panel") and entry["side_panel"] in t_url) else "popup"
-                self._ext_view = _ExtViewPanel(
-                    debug_port=self.debug_port,
-                    target_id=str(chosen_target["targetId"]),
-                    url=t_url,
-                    extension_id=eid,
-                    extension_name=entry["name"],
-                    kind=kind,
-                    width=width,
-                    height=height,
-                    created_by_us=False,
-                    on_console_error=self._append_console_error,
+                should_trigger = (
+                    req_mode == "action"
+                    or (req_mode == "sidepanel" and bool(entry.get("side_panel")))
+                    or (req_mode == "popup" and bool(entry.get("default_popup")))
                 )
-                return {"triggered": True, "view_opened": True, **self.status_dict()}
+                if should_trigger and tab_id:
+                    try:
+                        self._browser_cdp.call(
+                            "Extensions.triggerAction",
+                            {"id": eid, "targetId": tab_id},
+                            timeout=5.0,
+                        )
+                        triggered = True
+                    except Exception as exc:
+                        if req_mode == "action" and not (entry.get("popup_url") or entry.get("sidepanel_url")):
+                            raise RuntimeError(f"triggerAction failed: {exc}") from exc
 
-            # Fallback for explicit popup/sidepanel request if triggerAction didn't spawn a target
-            fallback_url = ""
-            fallback_kind = req_mode
-            if req_mode == "popup" and entry.get("popup_url"):
-                fallback_url = entry["popup_url"]
-            elif req_mode == "sidepanel" and entry.get("sidepanel_url"):
-                fallback_url = entry["sidepanel_url"]
-            elif req_mode == "action" and not triggered:
-                fallback_url = entry.get("sidepanel_url") or entry.get("popup_url") or ""
-                fallback_kind = "sidepanel" if entry.get("sidepanel_url") else "popup"
+                # Wait up to ~1.4s for Chrome to spawn the native popup / sidepanel target
+                chosen_target: dict[str, Any] | None = None
+                if triggered:
+                    deadline = time.monotonic() + 1.4
+                    while time.monotonic() < deadline:
+                        cur_targets = self._list_extension_page_targets(eid)
+                        new_targets = [t for t in cur_targets if t["targetId"] not in before_ids]
+                        if new_targets:
+                            chosen_target = new_targets[0]
+                            break
+                        if cur_targets and req_mode == "sidepanel":
+                            chosen_target = cur_targets[0]
+                        time.sleep(0.1)
 
-            if fallback_url:
-                created = self._browser_cdp.call(
-                    "Target.createTarget",
-                    {"url": fallback_url, "background": True},
-                    timeout=5.0,
-                )
-                tid = str(created.get("targetId") or "")
-                if tid:
+                    # Side panel toggle recovery: if triggerAction toggled an existing side panel closed, trigger once more
+                    if chosen_target is None and before_ids and (req_mode == "sidepanel" or entry.get("side_panel")):
+                        cur_after = self._list_extension_page_targets(eid)
+                        if not cur_after and tab_id:
+                            try:
+                                self._browser_cdp.call(
+                                    "Extensions.triggerAction",
+                                    {"id": eid, "targetId": tab_id},
+                                    timeout=5.0,
+                                )
+                                deadline2 = time.monotonic() + 1.2
+                                while time.monotonic() < deadline2:
+                                    cur2 = self._list_extension_page_targets(eid)
+                                    if cur2:
+                                        chosen_target = cur2[0]
+                                        break
+                                    time.sleep(0.1)
+                            except Exception:
+                                pass
+
+                if chosen_target:
+                    t_url = str(chosen_target.get("url") or "")
+                    kind = "sidepanel" if (entry.get("side_panel") and entry["side_panel"] in t_url) else "popup"
                     self._ext_view = _ExtViewPanel(
                         debug_port=self.debug_port,
-                        target_id=tid,
-                        url=fallback_url,
+                        target_id=str(chosen_target["targetId"]),
+                        url=t_url,
                         extension_id=eid,
                         extension_name=entry["name"],
-                        kind=fallback_kind,
+                        kind=kind,
                         width=width,
                         height=height,
-                        created_by_us=True,
+                        created_by_us=False,
                         on_console_error=self._append_console_error,
                     )
-                    return {"triggered": triggered, "view_opened": True, **self.status_dict()}
+                    # Opening a native Side Panel resizes Chrome's main WebContents; re-apply metrics
+                    # and restart screencast so both main webpage and extension view stay exact-sized.
+                    if self._sync_window_bounds_locked(extra_width=width + 120, min_height=height):
+                        time.sleep(0.2)
+                    self._refresh_main_viewport_locked()
+                    if kind == "sidepanel":
+                        try:
+                            self._ext_view.set_viewport(width, height)
+                        except Exception:
+                            pass
+                    result_flags = {"triggered": True, "view_opened": True}
+                else:
+                    # Fallback for explicit popup/sidepanel request if triggerAction didn't spawn a target
+                    fallback_url = ""
+                    fallback_kind = req_mode
+                    if req_mode == "popup" and entry.get("popup_url"):
+                        fallback_url = entry["popup_url"]
+                    elif req_mode == "sidepanel" and entry.get("sidepanel_url"):
+                        fallback_url = entry["sidepanel_url"]
+                    elif req_mode == "action" and not triggered:
+                        fallback_url = entry.get("sidepanel_url") or entry.get("popup_url") or ""
+                        fallback_kind = "sidepanel" if entry.get("sidepanel_url") else "popup"
 
-            return {"triggered": triggered, "view_opened": False, **self.status_dict()}
+                    if fallback_url:
+                        created = self._browser_cdp.call(
+                            "Target.createTarget",
+                            {"url": fallback_url, "background": True},
+                            timeout=5.0,
+                        )
+                        tid = str(created.get("targetId") or "")
+                        if tid:
+                            self._ext_view = _ExtViewPanel(
+                                debug_port=self.debug_port,
+                                target_id=tid,
+                                url=fallback_url,
+                                extension_id=eid,
+                                extension_name=entry["name"],
+                                kind=fallback_kind,
+                                width=width,
+                                height=height,
+                                created_by_us=True,
+                                on_console_error=self._append_console_error,
+                            )
+                            result_flags = {"triggered": triggered, "view_opened": True}
+                        else:
+                            result_flags = {"triggered": triggered, "view_opened": False}
+                    else:
+                        if triggered:
+                            self._refresh_main_viewport_locked()
+                        result_flags = {"triggered": triggered, "view_opened": False}
+
+        return {**result_flags, **self.status_dict()}
 
     def get_extension_view(self) -> _ExtViewPanel | None:
         with self._lock:
@@ -2398,6 +2428,19 @@ class CDPBrowserSession:
                 self._ext_view = None
                 return None
             return v
+
+    def resize_extension_view(self, width: int, height: int) -> dict[str, Any] | None:
+        self._touch()
+        with self._lock:
+            ev = self._ext_view
+            if ev is None or not ev.is_alive():
+                self._ext_view = None
+                return None
+            grew = self._sync_window_bounds_locked(extra_width=int(width) + 100, min_height=int(height))
+            stat = ev.set_viewport(width, height)
+            if grew:
+                self._refresh_main_viewport_locked()
+            return stat
 
     def close_extension_view(self) -> dict[str, Any]:
         self._touch()
@@ -2491,6 +2534,48 @@ class CDPBrowserSession:
             with self._title_refresh_lock:
                 self._title_refresh_running = False
 
+    def _sync_window_bounds_locked(self, *, extra_width: int = 0, min_height: int = 0) -> bool:
+        """Keep Chrome's browser window large enough for main page + native Side Panel + top chrome."""
+        if not self._browser_cdp or not self._browser_cdp._alive or not self.main_page_target_id:
+            return False
+        ext_w = int(extra_width)
+        ext_h = int(min_height)
+        if self._ext_view and self._ext_view.is_alive():
+            ext_w = max(ext_w, self._ext_view.width + 120)
+            ext_h = max(ext_h, self._ext_view.height)
+        elif self.loaded_extensions:
+            ext_w = max(ext_w, 520)
+        target_w = max(800, min(3840, self.width + ext_w + 40))
+        target_h = max(600, min(2400, max(self.height, ext_h) + 240))
+        try:
+            win = self._browser_cdp.call(
+                "Browser.getWindowForTarget",
+                {"targetId": self.main_page_target_id},
+                timeout=3.0,
+            )
+            wid = win.get("windowId")
+            cur = win.get("bounds") or {}
+            if wid is not None and (
+                int(cur.get("width") or 0) < target_w
+                or int(cur.get("height") or 0) < target_h
+            ):
+                self._browser_cdp.call(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": wid,
+                        "bounds": {
+                            "width": target_w,
+                            "height": target_h,
+                            "windowState": "normal",
+                        },
+                    },
+                    timeout=3.0,
+                )
+                return True
+        except Exception:
+            pass
+        return False
+
     def _apply_viewport_locked(self) -> None:
         if not self._page_cdp:
             return
@@ -2499,7 +2584,24 @@ class CDPBrowserSession:
             "height": self.height,
             "deviceScaleFactor": 1,
             "mobile": self.width <= 480,
+            "screenWidth": self.width,
+            "screenHeight": self.height,
         })
+
+    def _refresh_main_viewport_locked(self) -> None:
+        if not self._page_cdp or not self._page_cdp._alive:
+            return
+        try:
+            self._page_cdp.call("Page.stopScreencast", timeout=3.0)
+        except Exception:
+            pass
+        try:
+            self._page_cdp.call("Emulation.clearDeviceMetricsOverride", timeout=3.0)
+            time.sleep(0.06)
+        except Exception:
+            pass
+        self._apply_viewport_locked()
+        self._start_screencast_locked()
 
     def _start_screencast_locked(self) -> None:
         if not self._page_cdp:
@@ -2581,12 +2683,8 @@ class CDPBrowserSession:
             self.width = max(240, min(2560, int(width)))
             self.height = max(240, min(2400, int(height)))
             if self._page_cdp:
-                try:
-                    self._page_cdp.call("Page.stopScreencast", timeout=3.0)
-                except Exception:
-                    pass
-                self._apply_viewport_locked()
-                self._start_screencast_locked()
+                self._sync_window_bounds_locked()
+                self._refresh_main_viewport_locked()
         return self.status_dict()
 
     def dispatch_input(self, payload: dict[str, Any]) -> None:
@@ -2740,9 +2838,14 @@ class CDPBrowserSession:
         self._closed = True
         with self._frame_cond:
             self._frame_cond.notify_all()
-        with self._lock:
+        ev = None
+        acquired = self._lock.acquire(timeout=1.5)
+        try:
             ev = self._ext_view
             self._ext_view = None
+        finally:
+            if acquired:
+                self._lock.release()
         try:
             if ev is not None:
                 ev.close(self._browser_cdp)

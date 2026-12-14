@@ -125,6 +125,7 @@ class TestSSECompositeCursorCondition3(unittest.TestCase):
         self.db.transition_run_execution(self.run["id"], ExecutionStatus.RUNNING.value)
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_ac09_cond3_interleaved_db_stdout_stderr_and_unsent_drop_reconnect(self) -> None:
@@ -292,6 +293,7 @@ class TestReviewRunnerAndSecurityAC10AC11AC17(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_ac10_detached_readonly_snapshot_excludes_git_and_env(self) -> None:

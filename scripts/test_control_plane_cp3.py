@@ -29,6 +29,7 @@ class TestCapabilitiesAndSelection(unittest.TestCase):
         self.db.initialize()
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_ac18_scoring_priority_and_mandatory_gates(self) -> None:

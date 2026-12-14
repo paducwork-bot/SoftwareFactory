@@ -15,6 +15,7 @@ Invariants:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -23,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .contracts import DiskHeadroomMode
+from .contracts import DiskHeadroomMode, utc_now_iso
 from .storage_guard import StorageGuard
 
 MAX_UNIFIED_DIFF_BYTES = 256 * 1024
@@ -109,6 +110,12 @@ def parse_porcelain_z(raw: bytes) -> list[dict[str, str]]:
                 i += 1
         entries.append({"xy": xy, "path": path, "orig_path": orig_path})
     return entries
+
+
+def get_worktree_tree_sha(wt_path: Path | str, ref: str = "HEAD") -> str:
+    """Return content-addressed git tree SHA for `ref` (stable even if ephemeral overlay commit timestamps differ)."""
+    res = run_git(wt_path, ["rev-parse", f"{ref}^{{tree}}"], timeout=15.0)
+    return res.stdout.strip() if res.returncode == 0 else ""
 
 
 def compute_worktree_diff_manifest(
@@ -272,7 +279,7 @@ def compute_worktree_diff_manifest(
             fp = wt / item["path"]
             if fp.is_file() and not fp.is_symlink():
                 try:
-                    txt = fp.read_text(encoding="utf-8", errors="replace")[:8192]
+                    txt = fp.read_text(encoding="utf-8", errors="replace")[:24576]
                     diff_parts.append(f"--- /dev/null\n+++ b/{item['path']}\n" + "\n".join(f"+{ln}" for ln in txt.splitlines()) + "\n")
                 except OSError:
                     pass
@@ -465,4 +472,239 @@ class WorktreeManager:
                 removed.append(resolved)
         for repo_root in pruned_git_roots:
             run_git(repo_root, ["worktree", "prune"], timeout=15.0)
+        return removed
+
+    def export_worktree_checkpoint(
+        self,
+        *,
+        wt_path: Path | str,
+        base_sha: str,
+        cycle_id: str,
+        project_slug: str,
+        opportunity_id: str,
+        outcome_class: str,
+        failure_reason: str = "",
+        test_results: dict[str, Any] | None = None,
+        pinned_required_fixes: list[dict[str, Any]] | None = None,
+        remaining_required_fixes: list[str] | None = None,
+        extra_meta: dict[str, Any] | None = None,
+        max_patch_bytes: int = 2 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Export a lossless git patch + metadata checkpoint on WD_BLACK before destroying a worktree."""
+        wt = Path(wt_path)
+        if not wt.is_dir() or not base_sha:
+            return {"ok": False, "saved": False, "reason": "missing_worktree_or_base_sha"}
+        from .path_policy import is_sensitive_path
+
+        manifest = compute_worktree_diff_manifest(wt, base_commit=base_sha)
+        changed_files = [
+            f for f in (manifest.get("changed_files") or [])
+            if isinstance(f, dict)
+            and f.get("path")
+            and not is_sensitive_path(str(f["path"]))
+            and not _is_benign_build_path(str(f["path"]))
+        ]
+        if not changed_files:
+            return {"ok": False, "saved": False, "reason": "no_changes_to_checkpoint"}
+
+        self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
+        safe_slug = _sanitize_branch_segment(project_slug or "project")
+        safe_cid = _sanitize_branch_segment(cycle_id or "cycle")
+        ckpt_dir = self.guard.config.checkpoints_dir / safe_slug / safe_cid
+        self.guard.assert_volume_identity(ckpt_dir, require_writable=True)
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        tmp_idx = ckpt_dir / ".tmp-git-index"
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = str(tmp_idx)
+        patch_bytes = b""
+        try:
+            rt = subprocess.run(
+                [get_git_bin(), "-C", str(wt), "read-tree", base_sha],
+                env=env,
+                capture_output=True,
+                timeout=30.0,
+            )
+            if rt.returncode != 0:
+                return {"ok": False, "saved": False, "reason": f"git_read_tree_failed: {rt.stderr.decode('utf-8', 'replace')[:180]}"}
+            add_paths: list[str] = []
+            rm_paths: list[str] = []
+            for item in changed_files:
+                rel = str(item["path"])
+                fp = wt / rel
+                if fp.exists() or fp.is_symlink():
+                    add_paths.append(rel)
+                else:
+                    rm_paths.append(rel)
+            if add_paths:
+                ar = subprocess.run(
+                    [get_git_bin(), "-C", str(wt), "add", "--force", "--", *add_paths],
+                    env=env,
+                    capture_output=True,
+                    timeout=30.0,
+                )
+                if ar.returncode != 0:
+                    return {"ok": False, "saved": False, "reason": f"git_add_failed: {ar.stderr.decode('utf-8', 'replace')[:180]}"}
+            if rm_paths:
+                subprocess.run(
+                    [get_git_bin(), "-C", str(wt), "rm", "--cached", "--ignore-unmatch", "-q", "--", *rm_paths],
+                    env=env,
+                    capture_output=True,
+                    timeout=30.0,
+                )
+            diff_proc = subprocess.run(
+                [get_git_bin(), "-C", str(wt), "diff", "--cached", "--binary", base_sha],
+                env=env,
+                capture_output=True,
+                timeout=30.0,
+            )
+            if diff_proc.returncode != 0:
+                return {"ok": False, "saved": False, "reason": f"git_diff_failed: {diff_proc.stderr.decode('utf-8', 'replace')[:180]}"}
+            patch_bytes = diff_proc.stdout or b""
+        finally:
+            try:
+                if tmp_idx.exists():
+                    tmp_idx.unlink()
+            except OSError:
+                pass
+
+        if not patch_bytes:
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            return {"ok": False, "saved": False, "reason": "empty_patch"}
+        if len(patch_bytes) > max_patch_bytes:
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            return {"ok": False, "saved": False, "reason": f"patch_too_large ({len(patch_bytes)} bytes)"}
+
+        patch_file = ckpt_dir / "patch.diff"
+        patch_file.write_bytes(patch_bytes)
+        tree_sha = get_worktree_tree_sha(wt, ref=base_sha) or get_worktree_tree_sha(wt, ref="HEAD")
+        meta = {
+            "version": 1,
+            "cycle_id": cycle_id,
+            "project_slug": project_slug,
+            "opportunity_id": opportunity_id,
+            "base_sha": base_sha,
+            "tree_sha": tree_sha,
+            "outcome_class": outcome_class,
+            "failure_reason": failure_reason,
+            "diff_hash": manifest.get("diff_hash") or "",
+            "changed_files": [str(f["path"]) for f in changed_files],
+            "files_changed_count": len(changed_files),
+            "lines_changed_count": int(manifest.get("lines_changed_count") or 0),
+            "test_results": test_results or {},
+            "pinned_required_fixes": list(pinned_required_fixes or []),
+            "remaining_required_fixes": list(remaining_required_fixes or []),
+            "patch_file": str(patch_file),
+            "patch_bytes": len(patch_bytes),
+            "extra": extra_meta or {},
+            "created_at": utc_now_iso(),
+        }
+        meta_file = ckpt_dir / "checkpoint.json"
+        meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {
+            "ok": True,
+            "saved": True,
+            "checkpoint_path": str(meta_file),
+            "patch_file": str(patch_file),
+            "patch_bytes": len(patch_bytes),
+            "changed_files": meta["changed_files"],
+            "meta": meta,
+        }
+
+    def apply_worktree_checkpoint(
+        self,
+        *,
+        wt_path: Path | str,
+        checkpoint_path: Path | str,
+    ) -> dict[str, Any]:
+        """Verify compatibility and re-apply a saved WD_BLACK checkpoint patch into a fresh worktree."""
+        wt = Path(wt_path)
+        cp = Path(checkpoint_path)
+        meta_file = cp / "checkpoint.json" if cp.is_dir() else cp
+        if not wt.is_dir() or not meta_file.is_file():
+            return {"ok": False, "applied": False, "reason": "checkpoint_missing"}
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "applied": False, "reason": f"checkpoint_corrupt: {exc}"}
+        patch_file = Path(str(meta.get("patch_file") or (meta_file.parent / "patch.diff")))
+        if not patch_file.is_file() or patch_file.stat().st_size == 0:
+            return {"ok": False, "applied": False, "reason": "patch_file_missing"}
+
+        # First try strict clean apply check
+        chk = run_git(wt, ["apply", "--check", "--binary", str(patch_file)], timeout=30.0)
+        if chk.returncode == 0:
+            ap = run_git(wt, ["apply", "--binary", str(patch_file)], timeout=30.0)
+            if ap.returncode == 0:
+                return {
+                    "ok": True,
+                    "applied": True,
+                    "mode": "clean",
+                    "checkpoint": meta,
+                    "changed_files": list(meta.get("changed_files") or []),
+                }
+
+        # Fallback to 3-way apply (safe rollback to clean HEAD on any conflict)
+        ap3 = run_git(wt, ["apply", "--3way", "--binary", str(patch_file)], timeout=30.0)
+        unmerged = run_git(wt, ["diff", "--name-only", "--diff-filter=U"], timeout=15.0)
+        if ap3.returncode == 0 and not (unmerged.stdout or "").strip():
+            # Keep resumed edits unstaged in the working tree for Builder + diff manifest consistency
+            run_git(wt, ["reset", "HEAD"], timeout=15.0)
+            return {
+                "ok": True,
+                "applied": True,
+                "mode": "3way",
+                "checkpoint": meta,
+                "changed_files": list(meta.get("changed_files") or []),
+            }
+
+        # Conflict or incompatible base -> leave fresh worktree 100% clean
+        run_git(wt, ["reset", "--hard", "HEAD"], timeout=15.0)
+        run_git(wt, ["clean", "-fd"], timeout=15.0)
+        err_msg = (ap3.stderr or chk.stderr or "patch incompatible with current base").strip()[:220]
+        return {
+            "ok": False,
+            "applied": False,
+            "reason": f"patch_incompatible: {err_msg}",
+            "checkpoint": meta,
+        }
+
+    def sweep_old_checkpoints(
+        self,
+        *,
+        active_checkpoint_paths: set[str] | None = None,
+        max_age_seconds: float = 7 * 86400.0,
+    ) -> list[str]:
+        """Remove stale WD_BLACK checkpoints no longer referenced by active/retryable opportunities."""
+        self.guard.assert_disk_headroom(DiskHeadroomMode.FINALIZE_OR_CLEANUP)
+        root = self.guard.config.checkpoints_dir
+        if not root.is_dir():
+            return []
+        active_dirs: set[str] = set()
+        for p in (active_checkpoint_paths or set()):
+            if not p:
+                continue
+            pp = Path(p)
+            active_dirs.add(str((pp.parent if pp.name == "checkpoint.json" else pp).resolve()))
+        removed: list[str] = []
+        now_ts = time.time()
+        max_age = max(60.0, float(max_age_seconds))
+        for proj_dir in sorted(root.iterdir()):
+            if not proj_dir.is_dir():
+                continue
+            for ckpt_dir in sorted(proj_dir.iterdir()):
+                if not ckpt_dir.is_dir():
+                    continue
+                resolved = str(ckpt_dir.resolve())
+                if resolved in active_dirs:
+                    continue
+                try:
+                    age = now_ts - ckpt_dir.stat().st_mtime
+                except OSError:
+                    continue
+                if age < max_age:
+                    continue
+                self.guard.assert_volume_identity(ckpt_dir, require_writable=True)
+                shutil.rmtree(ckpt_dir, ignore_errors=True)
+                removed.append(resolved)
         return removed

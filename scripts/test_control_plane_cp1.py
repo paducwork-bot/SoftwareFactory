@@ -219,6 +219,7 @@ class TestControlPlaneDBAndLocks(unittest.TestCase):
             )
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def _spawn_work_item_and_run(
@@ -245,6 +246,18 @@ class TestControlPlaneDBAndLocks(unittest.TestCase):
         )
         return wi, run
 
+    def test_run_activity_counts_distinguish_queued_active_and_finished(self) -> None:
+        self.assertEqual(self.db.count_run_activity(), (0, 0))
+        _, run = self._spawn_work_item_and_run()
+        self.assertEqual(self.db.count_run_activity(), (0, 1))
+        self.db.transition_run_execution(run["id"], "claimed")
+        self._spawn_work_item_and_run(feature_id="other")
+        self.assertEqual(self.db.count_run_activity(), (1, 1))
+        self.db.transition_run_execution(run["id"], "starting")
+        self.db.transition_run_execution(run["id"], "running")
+        self.db.transition_run_execution(run["id"], "succeeded")
+        self.assertEqual(self.db.count_run_activity(), (0, 1))
+
     def test_ac02_migrations_pragmas_clean_schema_and_online_backup(self) -> None:
         self.assertIn(1, self.applied)
         # Second migrate() must be strictly idempotent
@@ -254,6 +267,7 @@ class TestControlPlaneDBAndLocks(unittest.TestCase):
         p1_only_db = ControlPlaneDB(
             self.guard, db_path=self.guard.config.state_dir / "phase1_only_check.db"
         )
+        self.addCleanup(p1_only_db.close_all_connections)
         p1_applied = p1_only_db.initialize(max_version=1)
         self.assertEqual(p1_applied, [1])
         with p1_only_db.connection() as p1_conn:

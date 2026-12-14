@@ -372,26 +372,6 @@ def _git_status_map_with_folders(proj_dir: Path) -> tuple[dict[str, str], dict[s
     return mapping, fmap
 
 
-def _git_status_map(proj_dir: Path) -> dict[str, str]:
-    """Return map of rel_path -> compact git status code ('M', 'A', 'D', 'U', 'R')."""
-    mapping, _ = _git_status_map_with_folders(proj_dir)
-    return mapping
-
-
-def _folder_git_indicator(folder_rel: str, git_map: dict[str, str]) -> str:
-    if not git_map:
-        return ""
-    prefix = f"{folder_rel}/"
-    has_u = False
-    for k, v in git_map.items():
-        if k.startswith(prefix):
-            if v in ("M", "D", "R", "A"):
-                return "M"
-            if v == "U":
-                has_u = True
-    return "U" if has_u else ""
-
-
 def workspace_tree(
     proj_dir: Path,
     rel_path: str = "",

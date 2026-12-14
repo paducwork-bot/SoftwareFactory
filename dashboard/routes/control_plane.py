@@ -23,6 +23,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             cp = handler._cp()
             st_out = cp.status_summary()
             live_runs = srv._list_unified_active_runs(cp)
+            st_out["open_findings_count"] = cp.gov.count_open_findings()
             st_out["active_cp_runs"] = int(st_out.get("active_runs") or 0)
             st_out["active_chat_jobs"] = sum(1 for r in live_runs if r.get("source") == "chat_job")
             st_out["active_cli_runs"] = sum(1 for r in live_runs if r.get("source") == "cli_playground")
@@ -49,7 +50,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             cp.ensure_initialized()
             proj_slug = params.get("project", [""])[0].strip()
             live_runs = srv._list_unified_active_runs(cp, project_slug=proj_slug)
-            handler._json_response({
+            result = {
                 "ok": True,
                 "active_runs": live_runs,
                 "count": len(live_runs),
@@ -58,7 +59,10 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
                 "cli_runs_count": sum(1 for r in live_runs if r.get("source") == "cli_playground"),
                 "mission_runs_count": sum(1 for r in live_runs if r.get("source") == "mission_agent"),
                 "kaizen_runs_count": sum(1 for r in live_runs if r.get("source") == "kaizen_director"),
-            })
+            }
+            if not proj_slug:
+                result["open_findings_count"] = cp.gov.count_open_findings()
+            handler._json_response(result)
         except StorageGuardError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         return True
@@ -294,11 +298,20 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
         return True
 
-    if path == "/api/kaizen/status":
+    if path in ("/api/kaizen/status", "/api/kaizen/panel") or path.startswith("/api/kaizen/cycles/"):
         try:
             cp = handler._cp()
             cp.ensure_initialized()
-            handler._json_response(cp.kaizen.get_director_status())
+            if path == "/api/kaizen/panel":
+                handler._json_response(cp.kaizen.get_factory_panel())
+            elif path == "/api/kaizen/status":
+                handler._json_response(cp.kaizen.get_director_status())
+            else:
+                cycle = cp.kaizen.get_cycle_detail(unquote(path[len("/api/kaizen/cycles/"):]))
+                if cycle:
+                    handler._json_response({"ok": True, "cycle": cycle})
+                else:
+                    handler._json_response({"ok": False, "error": "Cycle not found"}, status=404)
         except StorageGuardError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
@@ -604,24 +617,12 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             elif len(parts) == 2 and action == "preflight":
                 attempt_bb = body.get("attempt_blackbox_login")
                 sync_mode = bool(body.get("sync", False))
-                if attempt_bb is False:
-                    pf = cp.missions._run_preflight_phase(
-                        mission_id,
-                        attempt_blackbox_login=False,
-                        defer_blackbox_login=False,
-                    )
-                elif sync_mode or attempt_bb is True:
-                    pf = cp.missions._run_preflight_phase(
-                        mission_id,
-                        attempt_blackbox_login=True,
-                        defer_blackbox_login=False,
-                    )
-                else:
-                    pf = cp.missions._run_preflight_phase(
-                        mission_id,
-                        attempt_blackbox_login=False,
-                        defer_blackbox_login=True,
-                    )
+                attempt_now = attempt_bb is not False and (sync_mode or attempt_bb is True)
+                pf = cp.missions.rescan_preflight(
+                    mission_id,
+                    attempt_login=attempt_now,
+                    defer_login=attempt_bb is not False and not attempt_now,
+                )
                 detail = cp.missions.get_mission_detail(mission_id)
                 if detail and detail["mission"]["status"] in ("preflight", "running"):
                     cp.missions.trigger_async_cycle(mission_id)

@@ -113,6 +113,7 @@ class TestP0ResourceGovernorMatrix(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.rm.shutdown()
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_g01_normal_ram_above_4gb_runs_all_uncapped(self) -> None:
@@ -583,6 +584,7 @@ class TestP0SlotLockLeaseLifecycle(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.rm.shutdown()
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def _submit(self, feature_id: str, cmd: list[str], *, profile: str = "fix", dispatch: bool = False) -> dict:
@@ -854,6 +856,7 @@ class TestP1P2ObserverContextCompilerKpiAndParsing(unittest.TestCase):
         self.gov_store = GovernanceStore(self.db)
 
     def tearDown(self) -> None:
+        self.db.close_all_connections()
         self._tmp.cleanup()
 
     def test_context_compiler_bounded_io_and_streaming_hash(self) -> None:

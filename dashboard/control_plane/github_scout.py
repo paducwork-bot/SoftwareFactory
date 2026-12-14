@@ -1544,6 +1544,7 @@ class GitHubScoutEngine:
                 return data
         except urllib.error.HTTPError as exc:
             if exc.code == 304 and cached is not None:
+                exc.close()
                 self._http_stats["not_modified_304"] += 1
                 self._write_http_cache(
                     url,
@@ -1553,6 +1554,7 @@ class GitHubScoutEngine:
                 )
                 return cached["data"]
             if exc.code in (403, 429, 502, 503, 504) and cached is not None:
+                exc.close()
                 self._http_stats["stale_fallbacks"] += 1
                 return cached["data"]
             raise
@@ -3310,46 +3312,46 @@ class GitHubScoutEngine:
         lease_hb: ExecutionLeaseHeartbeat | None = None
 
         try:
-            if active_holder:
-                if not self.db.verify_execution_leases(lease_keys, active_holder):
-                    return {
-                        "ok": True,
-                        "deferred": True,
-                        "reason": "lease_busy",
-                        "conflicts": [],
-                    }
-            else:
-                active_holder = new_id("lease_scout")
-                lease_res = self.db.acquire_execution_leases(
-                    lease_keys,
-                    holder_id=active_holder,
-                    workload_kind="daily_scout",
-                    project_slug="",
-                    ttl_seconds=lease_ttl_seconds,
-                )
-                if not lease_res.get("acquired"):
-                    return {
-                        "ok": True,
-                        "deferred": True,
-                        "reason": str(lease_res.get("reason") or "lease_busy"),
-                        "conflicts": lease_res.get("conflicts") or [],
-                    }
-                owned_lease = True
-                lease_hb = ExecutionLeaseHeartbeat(
-                    self.db,
-                    keys=lease_keys,
-                    holder_id=active_holder,
-                    ttl_seconds=lease_ttl_seconds,
-                ).start()
-        except Exception as exc:
-            return {
-                "ok": True,
-                "deferred": True,
-                "reason": "lease_error",
-                "error": str(exc)[:240],
-            }
+            try:
+                if active_holder:
+                    if not self.db.verify_execution_leases(lease_keys, active_holder):
+                        return {
+                            "ok": True,
+                            "deferred": True,
+                            "reason": "lease_busy",
+                            "conflicts": [],
+                        }
+                else:
+                    active_holder = new_id("lease_scout")
+                    lease_res = self.db.acquire_execution_leases(
+                        lease_keys,
+                        holder_id=active_holder,
+                        workload_kind="daily_scout",
+                        project_slug="",
+                        ttl_seconds=lease_ttl_seconds,
+                    )
+                    if not lease_res.get("acquired"):
+                        return {
+                            "ok": True,
+                            "deferred": True,
+                            "reason": str(lease_res.get("reason") or "lease_busy"),
+                            "conflicts": lease_res.get("conflicts") or [],
+                        }
+                    owned_lease = True
+                    lease_hb = ExecutionLeaseHeartbeat(
+                        self.db,
+                        keys=lease_keys,
+                        holder_id=active_holder,
+                        ttl_seconds=lease_ttl_seconds,
+                    ).start()
+            except Exception as exc:
+                return {
+                    "ok": True,
+                    "deferred": True,
+                    "reason": "lease_error",
+                    "error": str(exc)[:240],
+                }
 
-        try:
             return self._run_daily_scout_body(
                 trigger_source=trigger_source,
                 dry_run=dry_run,
@@ -3515,6 +3517,35 @@ class GitHubScoutEngine:
             "ok": status != "failed",
             "run": run_row,
             "slot_matrix": cleanup["slot_matrix"],
+        }
+
+    def get_panel_summary(self) -> dict[str, Any]:
+        """Only data displayed by the Director. Runtime initialization seeds slots."""
+        with self.db.connection() as conn:
+            slots = {
+                r["slot_key"]: {**dict(r), "primary": None, "fallbacks": []}
+                for r in conn.execute("SELECT slot_key, axis_focus FROM capability_slots ORDER BY slot_key")
+            }
+            for row in conn.execute(
+                """SELECT slot_key, role, resource_id, arena_score, execution_ms, footprint_kb
+                     FROM capability_slot_entries WHERE role IN ('primary', 'fallback') ORDER BY arena_score DESC"""
+            ):
+                slot = slots[row["slot_key"]]
+                if row["role"] == "fallback":
+                    slot["fallbacks"].append(dict(row))
+                elif slot["primary"] is None:
+                    slot["primary"] = dict(row)
+            watchlist = [dict(r) for r in conn.execute(
+                """SELECT repo_full_name, repo_url, stars, why_useful FROM github_candidates
+                    WHERE track = 'idea_watchlist' AND status = 'watchlisted'
+                    ORDER BY star_velocity DESC, stars DESC LIMIT 50"""
+            )]
+            latest = conn.execute("SELECT status FROM github_scout_runs ORDER BY started_at DESC LIMIT 1").fetchone()
+            total = conn.execute("SELECT COUNT(*) FROM knowledge_radar_items").fetchone()[0]
+        return {
+            "ok": True, "slot_matrix": list(slots.values()), "watchlist": watchlist[:8],
+            "watchlist_count": len(watchlist), "recent_runs": [dict(latest)] if latest else [],
+            "knowledge_radar": {"total_items": total},
         }
 
     def get_scout_status(self) -> dict[str, Any]:

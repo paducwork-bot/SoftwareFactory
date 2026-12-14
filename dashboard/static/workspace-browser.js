@@ -2,7 +2,7 @@
 // Supports Fast Same-Origin Proxy (localhost) + Real Chrome CDP (external sites, SPAs, Chrome Extensions)
 // with interactive Select & Comment element picker, numbered pins, and direct AI Chat integration.
 
-const CSRF_HEADER = { 'X-SF-Requested-With': 'SoftwareFactory' };
+import { apiJson as bpApi } from './api-json.js?v=1';
 
 const VIEWPORT_PRESETS = [
   { id: 'responsive', label: 'Fit', w: 0, h: 0, title: 'Khớp khung nhìn hiện tại' },
@@ -49,17 +49,6 @@ function esc(s) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-async function bpApi(url, opts = {}) {
-  const headers = { ...CSRF_HEADER, ...(opts.headers || {}) };
-  const res = await fetch(url, { ...opts, headers, credentials: 'same-origin' });
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-  return { status: res.status, data };
 }
 
 function loadPrefs(projectSlug) {

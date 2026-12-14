@@ -121,6 +121,24 @@ def _participant_tag(p: dict[str, Any]) -> str:
     return f"{p['name']} ({role_str} · {model_str})"
 
 
+def _parse_verdict(
+    reply: str, explicit: str | None, valid: frozenset[str],
+    standalone: re.Pattern[str], inline: re.Pattern[str], default: str,
+) -> tuple[str, str]:
+    text = str(reply or "").strip()
+    verdict = str(explicit or "").strip().upper()
+    matches = list(standalone.finditer(text))
+    if matches:
+        text = standalone.sub("", text).strip()
+    elif verdict not in valid:
+        # Inline verdicts count only in the last three non-empty lines.
+        tail = [line for line in text.splitlines() if line.strip()][-3:]
+        matches = list(inline.finditer("\n".join(tail)))
+    if verdict not in valid:
+        verdict = matches[-1].group(1).upper() if matches else default
+    return verdict, text
+
+
 def parse_agent_verdict(
     reply_text: str,
     *,
@@ -128,33 +146,10 @@ def parse_agent_verdict(
     is_opening_turn: bool = False,
 ) -> tuple[str, str]:
     """Extract verdict (`AGREE` | `REVISE` | `NEED_USER_INPUT`) and clean raw tag line from reply."""
-    text = str(reply_text or "").strip()
-    found: str | None = None
-
-    if explicit_verdict:
-        ev = str(explicit_verdict).strip().upper()
-        if ev in VALID_VERDICTS:
-            found = ev
-
-    # Strip standalone verdict line(s) from the text so chat UI renders a clean pill instead
-    matches = list(_VERDICT_RE.finditer(text))
-    if matches:
-        if found is None:
-            found = matches[-1].group(1).upper()
-        text = _VERDICT_RE.sub("", text).strip()
-    elif found is None:
-        # Only inspect the last 3 non-empty lines for inline verdicts so prose discussion never misfires
-        tail_lines = [ln for ln in text.splitlines() if ln.strip()][-3:]
-        inline_matches = list(_VERDICT_INLINE_RE.finditer("\n".join(tail_lines)))
-        if inline_matches:
-            found = inline_matches[-1].group(1).upper()
-
-    if found is None:
-        # Opening speaker is proposing a plan (default REVISE semantics -> others must review it)
-        # Subsequent speakers without an explicit tag default conservatively to REVISE
-        found = VERDICT_REVISE if not is_opening_turn else "PROPOSAL"
-
-    return found, text
+    return _parse_verdict(
+        reply_text, explicit_verdict, VALID_VERDICTS, _VERDICT_RE, _VERDICT_INLINE_RE,
+        "PROPOSAL" if is_opening_turn else VERDICT_REVISE,
+    )
 
 
 def parse_review_verdict(
@@ -167,29 +162,10 @@ def parse_review_verdict(
     Strictly fail-closed: if no explicit verdict tag is found, defaults to `NEEDS_FIX`
     so an ambiguous or truncated review can never falsely report 100% OK.
     """
-    text = str(reply_text or "").strip()
-    found: str | None = None
-
-    if explicit_verdict:
-        ev = str(explicit_verdict).strip().upper()
-        if ev in VALID_REVIEW_VERDICTS:
-            found = ev
-
-    matches = list(_REVIEW_VERDICT_RE.finditer(text))
-    if matches:
-        if found is None:
-            found = matches[-1].group(1).upper()
-        text = _REVIEW_VERDICT_RE.sub("", text).strip()
-    elif found is None:
-        tail_lines = [ln for ln in text.splitlines() if ln.strip()][-3:]
-        inline_matches = list(_REVIEW_VERDICT_INLINE_RE.finditer("\n".join(tail_lines)))
-        if inline_matches:
-            found = inline_matches[-1].group(1).upper()
-
-    if found is None:
-        found = REVIEW_VERDICT_NEEDS_FIX
-
-    return found, text
+    return _parse_verdict(
+        reply_text, explicit_verdict, VALID_REVIEW_VERDICTS, _REVIEW_VERDICT_RE,
+        _REVIEW_VERDICT_INLINE_RE, REVIEW_VERDICT_NEEDS_FIX,
+    )
 
 
 def normalize_planning_config(
@@ -296,52 +272,26 @@ def normalize_planning_config(
         (p for p in normalized if p.get("role") == "pragmatist"),
         normalized[lead_index],
     )
-    raw_exec = cfg.get("executor")
-    norm_executor: dict[str, Any]
-    if isinstance(raw_exec, dict):
-        exec_pid = str(raw_exec.get("participant_id") or "").strip()[:32]
-        matched_p = next((p for p in normalized if p["id"] == exec_pid), None) if exec_pid else None
-        if matched_p is not None:
-            norm_executor = {
-                "participant_id": matched_p["id"],
-                "adapter_id": matched_p["adapter_id"],
-                "model": matched_p["model"],
-                "name": matched_p["name"],
-            }
-        else:
-            exec_aid = str(raw_exec.get("adapter_id") or "").strip()
-            if exec_aid:
-                if exec_aid not in verified_map:
-                    if auto_execute:
-                        raise ValueError(
-                            f"Adapter '{exec_aid}' của Execution Agent chưa được verify hoặc không được phép theo policy."
-                        )
-                    norm_executor = {
-                        "participant_id": default_exec_p["id"],
-                        "adapter_id": default_exec_p["adapter_id"],
-                        "model": default_exec_p["model"],
-                        "name": default_exec_p["name"],
-                    }
-                else:
-                    norm_executor = {
-                        "participant_id": "",
-                        "adapter_id": exec_aid,
-                        "model": str(raw_exec.get("model") or "").strip()[:120],
-                        "name": str(raw_exec.get("name") or "Executor").strip()[:40] or "Executor",
-                    }
-            else:
-                norm_executor = {
-                    "participant_id": default_exec_p["id"],
-                    "adapter_id": default_exec_p["adapter_id"],
-                    "model": default_exec_p["model"],
-                    "name": default_exec_p["name"],
-                }
-    else:
+    raw_exec = cfg["executor"] if isinstance(cfg.get("executor"), dict) else {}
+    exec_pid = str(raw_exec.get("participant_id") or "").strip()[:32]
+    matched_p = next((p for p in normalized if p["id"] == exec_pid), None) if exec_pid else None
+    exec_aid = "" if matched_p else str(raw_exec.get("adapter_id") or "").strip()
+    if exec_aid and exec_aid not in verified_map and auto_execute:
+        raise ValueError(f"Adapter '{exec_aid}' của Execution Agent chưa được verify hoặc không được phép theo policy.")
+    if exec_aid and exec_aid in verified_map:
         norm_executor = {
-            "participant_id": default_exec_p["id"],
-            "adapter_id": default_exec_p["adapter_id"],
-            "model": default_exec_p["model"],
-            "name": default_exec_p["name"],
+            "participant_id": "",
+            "adapter_id": exec_aid,
+            "model": str(raw_exec.get("model") or "").strip()[:120],
+            "name": str(raw_exec.get("name") or "Executor").strip()[:40] or "Executor",
+        }
+    else:
+        executor = matched_p or default_exec_p
+        norm_executor = {
+            "participant_id": executor["id"],
+            "adapter_id": executor["adapter_id"],
+            "model": executor["model"],
+            "name": executor["name"],
         }
 
     distinct_pairs = {(p["adapter_id"], p["model"]) for p in normalized}
@@ -1093,6 +1043,52 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _apply_planning_vote(
+    agreed: set[str], needs_input: set[str], pid: str, verdict: str, *, opening: bool,
+) -> tuple[set[str], set[str], bool]:
+    """Return the new votes and whether this turn revised a prior proposal."""
+    if verdict == VERDICT_NEED_USER_INPUT:
+        return (set() if opening else agreed - {pid}), needs_input | {pid}, False
+    if not opening and verdict == VERDICT_AGREE:
+        return agreed | {pid}, needs_input - {pid}, False
+    # The author backs the new proposal. All peers must evaluate it again.
+    return {pid}, needs_input - {pid}, not opening
+
+
+def _debate_outcome(
+    surviving: set[str], spoken: set[str], agreed: set[str], needs_input: set[str],
+) -> str | None:
+    if not surviving or not surviving.issubset(spoken):
+        return None
+    if len(surviving) < 2:
+        return "solo_fallback"
+    if surviving.issubset(agreed):
+        return "consensus"
+    if surviving.issubset(needs_input) or (len(needs_input) >= 2 and len(needs_input) * 2 >= len(surviving)):
+        return "need_user_input"
+    return None
+
+
+def _turn_stage(status: str, verdict: str, phase: str) -> str:
+    if status == "cancelled":
+        return "Đã dừng"
+    if status == "error":
+        return "Lỗi CLI"
+    return {
+        VERDICT_AGREE: "Đồng thuận",
+        VERDICT_NEED_USER_INPUT: "Cần hỏi người dùng",
+        VERDICT_REVISE: "Đã đề xuất / phản biện",
+        "PROPOSAL": "Đã đề xuất / phản biện",
+        REVIEW_VERDICT_PASS: "OK 100%",
+        REVIEW_VERDICT_NEEDS_FIX: "Yêu cầu sửa thêm",
+    }.get(verdict, "Đã thực thi" if phase == "execution" else "Hoàn tất")
+
+
+def _participant_info(participant: dict[str, Any], *, with_role: bool = False) -> dict[str, Any]:
+    keys = ("id", "name", "role", "adapter_id", "model") if with_role else ("id", "name", "adapter_id", "model")
+    return {key: participant[key] for key in keys}
+
+
 def run_planning_discussion(
     *,
     chat_service: Any,
@@ -1230,7 +1226,6 @@ def run_planning_discussion(
         for p in participants
     }
     posted_messages: list[dict[str, Any]] = [start_msg]
-    messages_posted_count = 1
     recorded_adapters: set[str] = set()
 
     def _emit(event_type: str, extra: dict[str, Any] | None = None) -> None:
@@ -1238,7 +1233,7 @@ def run_planning_discussion(
             return
         with state_lock:
             status_snapshot = [dict(agent_states[p["id"]]) for p in live_roster if p["id"] in agent_states]
-            posted_cnt = messages_posted_count
+            posted_cnt = len(posted_messages)
         payload = {
             "event": event_type,
             "planning_turn_id": turn_id,
@@ -1294,7 +1289,7 @@ def run_planning_discussion(
         responder_override: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         store_session_kind: str = "participant",
     ) -> dict[str, Any]:
-        nonlocal messages_posted_count, executor_session_id
+        nonlocal executor_session_id
         pid = participant["id"]
         eff_total_rounds = total_rounds_hint if total_rounds_hint is not None else max_rounds
         phase_label = (
@@ -1325,13 +1320,11 @@ def run_planning_discussion(
             if pid in agent_states:
                 agent_states[pid]["status"] = "running"
                 agent_states[pid]["stage"] = f"Đang {phase_label}..."
+        event_fields = {"phase": phase, "round": round_num, "total_rounds": eff_total_rounds, "participant_id": pid}
         _emit(
             "agent_start",
             {
-                "phase": phase,
-                "round": round_num,
-                "total_rounds": eff_total_rounds,
-                "participant_id": pid,
+                **event_fields,
                 "stage": f"Vòng {round_num} · {participant['name']} đang {phase_label}...",
             },
         )
@@ -1353,10 +1346,7 @@ def run_planning_discussion(
                     should_emit = True
             if should_emit:
                 ev_extra: dict[str, Any] = {
-                    "phase": phase,
-                    "round": round_num,
-                    "total_rounds": eff_total_rounds,
-                    "participant_id": pid,
+                    **event_fields,
                     "step": bool(prog.get("step")),
                     "stage": (
                         f"Vòng {round_num} · {participant['name']}: {st_txt[:100]}"
@@ -1481,44 +1471,23 @@ def run_planning_discussion(
             )
             with state_lock:
                 posted_messages.append(msg)
-                messages_posted_count += 1
 
         with state_lock:
             if pid in agent_states:
-                agent_states[pid]["status"] = "cancelled" if was_cancelled else ("done" if is_ok else "error")
+                agent_states[pid]["status"] = "done" if is_ok else status_str
                 agent_states[pid]["verdict"] = verdict
                 agent_states[pid]["duration_ms"] = duration_ms
                 if used_model:
                     agent_states[pid]["model"] = used_model
-                if was_cancelled:
-                    agent_states[pid]["stage"] = "Đã dừng"
-                elif not is_ok:
-                    agent_states[pid]["stage"] = "Lỗi CLI"
-                elif verdict == VERDICT_AGREE:
-                    agent_states[pid]["stage"] = "Đồng thuận"
-                elif verdict == VERDICT_NEED_USER_INPUT:
-                    agent_states[pid]["stage"] = "Cần hỏi người dùng"
-                elif verdict in (VERDICT_REVISE, "PROPOSAL"):
-                    agent_states[pid]["stage"] = "Đã đề xuất / phản biện"
-                elif verdict == REVIEW_VERDICT_PASS:
-                    agent_states[pid]["stage"] = "OK 100%"
-                elif verdict == REVIEW_VERDICT_NEEDS_FIX:
-                    agent_states[pid]["stage"] = "Yêu cầu sửa thêm"
-                elif phase == "execution":
-                    agent_states[pid]["stage"] = "Đã thực thi"
-                else:
-                    agent_states[pid]["stage"] = "Hoàn tất"
-                done_stage_label = agent_states[pid]["stage"]
+                done_stage_label = _turn_stage(status_str, verdict, phase)
+                agent_states[pid]["stage"] = done_stage_label
             else:
                 done_stage_label = "Hoàn tất"
 
         _emit(
             "agent_done",
             {
-                "phase": phase,
-                "round": round_num,
-                "total_rounds": eff_total_rounds,
-                "participant_id": pid,
+                **event_fields,
                 "status": status_str,
                 "verdict": verdict,
                 "duration_ms": duration_ms,
@@ -1541,7 +1510,6 @@ def run_planning_discussion(
 
     # ── Sequential Consensus Loop ──────────────────────────────────────────
     debate_entries: list[dict[str, Any]] = []
-    healthy_participants: list[dict[str, Any]] = list(participants)
     failed_ids: set[str] = set()
     spoken_ids: set[str] = set()
     agreed_ids: set[str] = set()
@@ -1556,7 +1524,7 @@ def run_planning_discussion(
             outcome = "cancelled"
             break
 
-        active_this_round = [p for p in healthy_participants if p["id"] not in failed_ids]
+        active_this_round = [p for p in participants if p["id"] not in failed_ids]
         if not active_this_round:
             outcome = "failed"
             break
@@ -1614,33 +1582,22 @@ def run_planning_discussion(
             parent_slot_lock = threading.Lock()
 
             def _invoke_governed(idx_in_round: int, participant_obj: dict[str, Any]) -> dict[str, Any]:
+                def _open() -> dict[str, Any]:
+                    return _invoke_one(
+                        participant_obj, phase="opening", round_num=1, turn_index=global_turn_index + idx_in_round,
+                        prompt_text=r1_prompts[participant_obj["id"]], is_opening_turn=True,
+                    )
+
                 if eff_governor is None or max_workers <= 1:
                     with parent_slot_lock:
-                        return _invoke_one(
-                            participant_obj,
-                            phase="opening",
-                            round_num=1,
-                            turn_index=global_turn_index + idx_in_round,
-                            prompt_text=r1_prompts[participant_obj["id"]],
-                            parse_verdict=True,
-                            is_opening_turn=True,
-                        )
+                        return _open()
                 # First try claiming the parent's already-held slot without blocking,
                 # otherwise acquire an extra ResourceGovernor slot (or fall back to waiting on parent slot).
                 if parent_slot_lock.acquire(blocking=False):
                     try:
-                        return _invoke_one(
-                            participant_obj,
-                            phase="opening",
-                            round_num=1,
-                            turn_index=global_turn_index + idx_in_round,
-                            prompt_text=r1_prompts[participant_obj["id"]],
-                            parse_verdict=True,
-                            is_opening_turn=True,
-                        )
+                        return _open()
                     finally:
                         parent_slot_lock.release()
-                extra_lease = None
                 try:
                     extra_lease = eff_governor.try_acquire_slot(
                         "planning_turn",
@@ -1651,27 +1608,11 @@ def run_planning_discussion(
                     extra_lease = None
                 if extra_lease is not None:
                     try:
-                        return _invoke_one(
-                            participant_obj,
-                            phase="opening",
-                            round_num=1,
-                            turn_index=global_turn_index + idx_in_round,
-                            prompt_text=r1_prompts[participant_obj["id"]],
-                            parse_verdict=True,
-                            is_opening_turn=True,
-                        )
+                        return _open()
                     finally:
                         eff_governor.release_slot(extra_lease["lease_id"])
                 with parent_slot_lock:
-                    return _invoke_one(
-                        participant_obj,
-                        phase="opening",
-                        round_num=1,
-                        turn_index=global_turn_index + idx_in_round,
-                        prompt_text=r1_prompts[participant_obj["id"]],
-                        parse_verdict=True,
-                        is_opening_turn=True,
-                    )
+                    return _open()
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = [
@@ -1680,16 +1621,11 @@ def run_planning_discussion(
                 ]
                 global_turn_index += len(active_this_round)
                 for p, fut in futs:
-                    if _is_cancelled():
+                    res = None if _is_cancelled() else fut.result()
+                    if res is None or res["cancelled"] or _is_cancelled():
                         outcome = "cancelled"
-                        for _p2, f2 in futs:
-                            f2.cancel()
-                        break
-                    res = fut.result()
-                    if res["cancelled"] or _is_cancelled():
-                        outcome = "cancelled"
-                        for _p2, f2 in futs:
-                            f2.cancel()
+                        for _, pending in futs:
+                            pending.cancel()
                         break
                     if not res["ok"]:
                         failed_ids.add(p["id"])
@@ -1703,22 +1639,17 @@ def run_planning_discussion(
                     spoken_ids.add(p["id"])
                     if res["verdict"] == VERDICT_NEED_USER_INPUT:
                         need_input_ids.add(p["id"])
-                    else:
-                        round_had_revise = True
             rounds_completed = 1
-            if outcome in ("cancelled", "failed"):
+            if outcome == "cancelled":
                 break
-            surviving_ids = {x["id"] for x in healthy_participants if x["id"] not in failed_ids}
+            surviving_ids = {p["id"] for p in participants if p["id"] not in failed_ids}
             if not surviving_ids or not debate_entries:
                 outcome = "failed"
                 break
-            if len(surviving_ids) < 2:
-                outcome = "solo_fallback"
-                break
-            if surviving_ids.issubset(need_input_ids) or (
-                len(need_input_ids) >= 2 and len(need_input_ids) * 2 >= len(surviving_ids)
-            ):
-                outcome = "need_user_input"
+            # Parallel proposals are independent. They do not count as peer approvals.
+            decision = _debate_outcome(surviving_ids, spoken_ids, agreed_ids, need_input_ids)
+            if decision:
+                outcome = decision
                 break
             continue
 
@@ -1800,49 +1731,21 @@ def run_planning_discussion(
             participant_seen_indices[pid] = set(range(len(debate_entries)))
             spoken_ids.add(p["id"])
 
-            v = res["verdict"]
-            if is_opening:
-                if v == VERDICT_NEED_USER_INPUT:
-                    agreed_ids.clear()
-                    need_input_ids.add(p["id"])
-                else:
-                    # Opening speaker stands behind its own proposal; teammates still need to review
-                    agreed_ids = {p["id"]}
-                    need_input_ids.discard(p["id"])
-            else:
-                if v == VERDICT_AGREE:
-                    agreed_ids.add(p["id"])
-                    need_input_ids.discard(p["id"])
-                elif v == VERDICT_NEED_USER_INPUT:
-                    agreed_ids.discard(p["id"])
-                    need_input_ids.add(p["id"])
-                else:  # VERDICT_REVISE
-                    round_had_revise = True
-                    # This agent proposed a revision/objection; everyone else must evaluate it
-                    agreed_ids = {p["id"]}
-                    need_input_ids.discard(p["id"])
-
-            # Check immediate stopping conditions once every surviving agent has spoken at least once
-            surviving_ids = {x["id"] for x in healthy_participants if x["id"] not in failed_ids}
-            if surviving_ids and surviving_ids.issubset(spoken_ids):
-                # Require >= 2 surviving agents to declare genuine peer consensus (never false consensus with 1 survivor!)
-                if len(surviving_ids) < 2:
-                    outcome = "solo_fallback"
-                    break
-                if surviving_ids.issubset(agreed_ids):
-                    outcome = "consensus"
-                    break
-                if surviving_ids.issubset(need_input_ids) or (
-                    len(need_input_ids) >= 2 and len(need_input_ids) * 2 >= len(surviving_ids)
-                ):
-                    outcome = "need_user_input"
-                    break
+            agreed_ids, need_input_ids, revised = _apply_planning_vote(
+                agreed_ids, need_input_ids, pid, res["verdict"], opening=is_opening,
+            )
+            round_had_revise |= revised
+            surviving_ids = {x["id"] for x in participants if x["id"] not in failed_ids}
+            decision = _debate_outcome(surviving_ids, spoken_ids, agreed_ids, need_input_ids)
+            if decision:
+                outcome = decision
+                break
 
         rounds_completed = rnd
         if outcome in ("consensus", "need_user_input", "cancelled", "failed", "solo_fallback"):
             break
 
-        surviving_ids = {x["id"] for x in healthy_participants if x["id"] not in failed_ids}
+        surviving_ids = {x["id"] for x in participants if x["id"] not in failed_ids}
         if not surviving_ids or not debate_entries:
             outcome = "failed"
             break
@@ -1854,21 +1757,13 @@ def run_planning_discussion(
             outcome = "need_user_input"
             break
 
-    if outcome == "cancelled" or _is_cancelled():
-        cancel_msg = chat_service.append_message(
-            conversation_id=conversation_id,
-            sender="system",
-            content="⏹️ Đã dừng phiên thảo luận Planning theo yêu cầu.",
-            adapter_id=lead["adapter_id"],
-            metadata={"kind": "planning_cancelled", "mode": "planning", "planning_turn_id": turn_id},
-        )
-        posted_messages.append(cancel_msg)
+    def _result(outcome_code: str, *, ok: bool, **fields: Any) -> dict[str, Any]:
         return {
-            "ok": True,
+            "ok": ok,
             "route_mode": "planning",
-            "outcome": "cancelled",
-            "cancelled": True,
-            "needs_user_input": False,
+            "outcome": outcome_code,
+            "cancelled": outcome_code == "cancelled",
+            "needs_user_input": outcome_code == "need_user_input",
             "rounds_completed": rounds_completed,
             "planning_turn_id": turn_id,
             "config": config,
@@ -1876,33 +1771,29 @@ def run_planning_discussion(
             "messages": posted_messages,
             "final_plan_message": None,
             "context_tokens_est": compiled["context_tokens_est"],
+            **fields,
         }
 
-    surviving_participants = [p for p in healthy_participants if p["id"] not in failed_ids]
-    if not surviving_participants or not debate_entries:
-        fail_msg = chat_service.append_message(
-            conversation_id=conversation_id,
-            sender="system",
-            content="⚠️ Tất cả các agent đều gặp lỗi nên đã dừng phiên Planning. Hãy kiểm tra kết nối CLI tại mục AI CLI.",
-            adapter_id=lead["adapter_id"],
-            metadata={"kind": "planning_failed", "mode": "planning", "planning_turn_id": turn_id},
+    def _stop_discussion(adapter_id: str, message: str, *, failed: bool = False, **fields: Any) -> dict[str, Any]:
+        code = "failed" if failed else "cancelled"
+        msg = chat_service.append_message(
+            conversation_id=conversation_id, sender="system", content=message, adapter_id=adapter_id,
+            metadata={"kind": f"planning_{code}", "mode": "planning", "planning_turn_id": turn_id},
         )
-        posted_messages.append(fail_msg)
-        return {
-            "ok": False,
-            "route_mode": "planning",
-            "outcome": "failed",
-            "cancelled": False,
-            "needs_user_input": False,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "config": config,
-            "error": "All planning agents failed during discussion",
-            "human_message": human_msg,
-            "messages": posted_messages,
-            "final_plan_message": None,
-            "context_tokens_est": compiled["context_tokens_est"],
-        }
+        with state_lock:
+            posted_messages.append(msg)
+        return _result(code, ok=not failed, **fields)
+
+    if outcome == "cancelled" or _is_cancelled():
+        return _stop_discussion(lead["adapter_id"], "⏹️ Đã dừng phiên thảo luận Planning theo yêu cầu.")
+
+    surviving_participants = [p for p in participants if p["id"] not in failed_ids]
+    if not surviving_participants or not debate_entries:
+        return _stop_discussion(
+            lead["adapter_id"],
+            "⚠️ Tất cả các agent đều gặp lỗi nên đã dừng phiên Planning. Hãy kiểm tra kết nối CLI tại mục AI CLI.",
+            failed=True, error="All planning agents failed during discussion",
+        )
 
     synthesizer = next(
         (p for p in surviving_participants if p["id"] == lead["id"]),
@@ -1939,49 +1830,14 @@ def run_planning_discussion(
             resume_session_id=participant_sessions.get(synthesizer["id"], ""),
         )
         if clar_res["cancelled"] or _is_cancelled():
-            cancel_msg = chat_service.append_message(
-                conversation_id=conversation_id,
-                sender="system",
-                content="⏹️ Đã dừng phiên Planning theo yêu cầu.",
-                adapter_id=synthesizer["adapter_id"],
-                metadata={"kind": "planning_cancelled", "mode": "planning", "planning_turn_id": turn_id},
-            )
-            posted_messages.append(cancel_msg)
-            return {
-                "ok": True,
-                "route_mode": "planning",
-                "outcome": "cancelled",
-                "cancelled": True,
-                "needs_user_input": False,
-                "rounds_completed": rounds_completed,
-                "planning_turn_id": turn_id,
-                "config": config,
-                "human_message": human_msg,
-                "messages": posted_messages,
-                "final_plan_message": None,
-                "context_tokens_est": compiled["context_tokens_est"],
-            }
+            return _stop_discussion(synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning theo yêu cầu.")
 
-        return {
-            "ok": bool(clar_res["ok"]),
-            "route_mode": "planning",
-            "outcome": "need_user_input",
-            "cancelled": False,
-            "needs_user_input": True,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "adapter_id": synthesizer["adapter_id"],
-            "model": synthesizer["model"],
-            "config": config,
-            "human_message": human_msg,
-            "agent_message": clar_res["message"],
-            "final_plan_message": None,
-            "clarification_message": clar_res["message"] if clar_res["ok"] else None,
-            "messages": posted_messages,
-            "context_tokens_est": compiled["context_tokens_est"],
-            "work_item": None,
-            "run": None,
-        }
+        return _result(
+            "need_user_input", ok=bool(clar_res["ok"]),
+            adapter_id=synthesizer["adapter_id"], model=synthesizer["model"],
+            agent_message=clar_res["message"], clarification_message=clar_res["message"] if clar_res["ok"] else None,
+            work_item=None, run=None,
+        )
 
     # ── Outcome B: Final Consensus Plan Synthesis ──────────────────────────
     reached_consensus = outcome == "consensus"
@@ -2019,52 +1875,22 @@ def run_planning_discussion(
     )
 
     if synth_res["cancelled"] or _is_cancelled():
-        cancel_msg = chat_service.append_message(
-            conversation_id=conversation_id,
-            sender="system",
-            content="⏹️ Đã dừng phiên Planning trước khi hoàn tất tổng hợp kế hoạch.",
-            adapter_id=synthesizer["adapter_id"],
-            metadata={"kind": "planning_cancelled", "mode": "planning", "planning_turn_id": turn_id},
+        return _stop_discussion(
+            synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning trước khi hoàn tất tổng hợp kế hoạch.",
         )
-        posted_messages.append(cancel_msg)
-        return {
-            "ok": True,
-            "route_mode": "planning",
-            "outcome": "cancelled",
-            "cancelled": True,
-            "needs_user_input": False,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "config": config,
-            "human_message": human_msg,
-            "messages": posted_messages,
-            "final_plan_message": None,
-            "context_tokens_est": compiled["context_tokens_est"],
-        }
 
     global_turn_index += 1
 
+    def _plan_result(**fields: Any) -> dict[str, Any]:
+        return _result(
+            outcome, ok=bool(synth_res["ok"]), reached_consensus=reached_consensus,
+            adapter_id=synthesizer["adapter_id"], model=synthesizer["model"],
+            agent_message=synth_res["message"], final_plan_message=synth_res["message"] if synth_res["ok"] else None,
+            work_item=None, run=None, **fields,
+        )
+
     if not auto_exec_enabled:
-        return {
-            "ok": bool(synth_res["ok"]),
-            "route_mode": "planning",
-            "outcome": outcome,
-            "reached_consensus": reached_consensus,
-            "cancelled": False,
-            "needs_user_input": False,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "adapter_id": synthesizer["adapter_id"],
-            "model": synthesizer["model"],
-            "config": config,
-            "human_message": human_msg,
-            "agent_message": synth_res["message"],
-            "final_plan_message": synth_res["message"] if synth_res["ok"] else None,
-            "messages": posted_messages,
-            "context_tokens_est": compiled["context_tokens_est"],
-            "work_item": None,
-            "run": None,
-        }
+        return _plan_result()
 
     # ── Outcome C: Post-Consensus Auto-Execution (Full Permissions) + Critic Review Loop ──
     max_review_cycles = int(config.get("max_review_cycles") or DEFAULT_MAX_REVIEW_CYCLES)
@@ -2099,7 +1925,6 @@ def run_planning_discussion(
         )
         with state_lock:
             posted_messages.append(skip_msg)
-            messages_posted_count += 1
         _emit(
             "phase_start",
             {
@@ -2109,25 +1934,9 @@ def run_planning_discussion(
                 "stage": skip_reason,
             },
         )
-        return {
-            "ok": bool(synth_res["ok"]),
-            "route_mode": "planning",
-            "outcome": outcome,
-            "reached_consensus": reached_consensus,
-            "verified_ok": False,
-            "execution_cycles": 0,
-            "cancelled": False,
-            "needs_user_input": False,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "adapter_id": synthesizer["adapter_id"],
-            "model": synthesizer["model"],
-            "config": config,
-            "human_message": human_msg,
-            "agent_message": synth_res["message"],
-            "final_plan_message": synth_res["message"] if synth_res["ok"] else None,
-            "exec_report_message": None,
-            "execution_summary": {
+        return _plan_result(
+            verified_ok=False, execution_cycles=0, exec_report_message=None,
+            execution_summary={
                 "ran": False,
                 "verified_ok": False,
                 "cycles": 0,
@@ -2137,11 +1946,7 @@ def run_planning_discussion(
                 "changed_files": [],
                 "skipped_reason": skip_reason,
             },
-            "messages": posted_messages,
-            "context_tokens_est": compiled["context_tokens_est"],
-            "work_item": None,
-            "run": None,
-        }
+        )
 
     # Resolve Execution Agent participant & independent Reviewers (Critic first)
     exec_pid = str(executor_cfg.get("participant_id") or "").strip()
@@ -2197,29 +2002,13 @@ def run_planning_discussion(
             "mode": "planning",
             "planning_turn_id": turn_id,
             "permission_mode": perm_mode,
-            "executor": {
-                "id": exec_participant["id"],
-                "name": exec_participant["name"],
-                "role": exec_participant["role"],
-                "adapter_id": exec_participant["adapter_id"],
-                "model": exec_participant["model"],
-            },
-            "reviewers": [
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "role": r["role"],
-                    "adapter_id": r["adapter_id"],
-                    "model": r["model"],
-                }
-                for r in reviewers
-            ],
+            "executor": _participant_info(exec_participant, with_role=True),
+            "reviewers": [_participant_info(r, with_role=True) for r in reviewers],
             "max_review_cycles": max_review_cycles,
         },
     )
     with state_lock:
         posted_messages.append(exec_start_msg)
-        messages_posted_count += 1
 
     final_exec_outcome = "executed_needs_fix"
     verified_ok = False
@@ -2255,12 +2044,7 @@ def run_planning_discussion(
                 "phase": "execution",
                 "round": cycle,
                 "total_rounds": max_review_cycles,
-                "executor": {
-                    "id": exec_participant["id"],
-                    "name": exec_participant["name"],
-                    "adapter_id": exec_participant["adapter_id"],
-                    "model": exec_participant["model"],
-                },
+                "executor": _participant_info(exec_participant),
                 "stage": (
                     f"⚡ Vòng {cycle}/{max_review_cycles} · {exec_participant['name']} đang tự động thực thi (Full quyền)..."
                     if cycle == 1
@@ -2443,7 +2227,6 @@ def run_planning_discussion(
                 )
                 with state_lock:
                     posted_messages.append(retry_msg)
-                    messages_posted_count += 1
                 _emit(
                     "phase_start",
                     {
@@ -2464,34 +2247,11 @@ def run_planning_discussion(
         break
 
     if was_exec_cancelled or _is_cancelled():
-        cancel_msg = chat_service.append_message(
-            conversation_id=conversation_id,
-            sender="system",
-            content="⏹️ Đã dừng chu trình tự động thực thi & phản biện theo yêu cầu.",
-            adapter_id=exec_participant["adapter_id"],
-            metadata={"kind": "planning_cancelled", "mode": "planning", "planning_turn_id": turn_id},
+        return _stop_discussion(
+            exec_participant["adapter_id"], "⏹️ Đã dừng chu trình tự động thực thi & phản biện theo yêu cầu.",
+            reached_consensus=True, verified_ok=False, execution_cycles=cycles_used,
+            final_plan_message=synth_res["message"] if synth_res["ok"] else None, exec_report_message=None,
         )
-        with state_lock:
-            posted_messages.append(cancel_msg)
-            messages_posted_count += 1
-        return {
-            "ok": True,
-            "route_mode": "planning",
-            "outcome": "cancelled",
-            "reached_consensus": True,
-            "verified_ok": False,
-            "execution_cycles": cycles_used,
-            "cancelled": True,
-            "needs_user_input": False,
-            "rounds_completed": rounds_completed,
-            "planning_turn_id": turn_id,
-            "config": config,
-            "human_message": human_msg,
-            "final_plan_message": synth_res["message"] if synth_res["ok"] else None,
-            "exec_report_message": None,
-            "messages": posted_messages,
-            "context_tokens_est": compiled["context_tokens_est"],
-        }
 
     # ── Final Verification / Escalation Report Card ────────────────────────
     reporter = reviewers[0] if reviewers else synthesizer
@@ -2540,12 +2300,7 @@ def run_planning_discussion(
             "execution_cycles": cycles_used,
             "max_review_cycles": max_review_cycles,
             "permission_mode": perm_mode,
-            "executor": {
-                "id": exec_participant["id"],
-                "name": exec_participant["name"],
-                "adapter_id": exec_participant["adapter_id"],
-                "model": exec_participant["model"],
-            },
+            "executor": _participant_info(exec_participant),
             "changed_files": list(last_ws_changes.get("changed_files") or []),
             "remaining_feedback": last_feedback[:4000] if not verified_ok else "",
             "status": "ok" if (verified_ok or final_exec_outcome == "executed_needs_fix") else "error",
@@ -2554,7 +2309,6 @@ def run_planning_discussion(
     )
     with state_lock:
         posted_messages.append(report_msg)
-        messages_posted_count += 1
     _emit(
         "agent_done",
         {
@@ -2574,53 +2328,23 @@ def run_planning_discussion(
     )
 
     overall_ok = final_exec_outcome in ("executed_verified", "executed_needs_fix")
-    return {
-        "ok": overall_ok,
-        "route_mode": "planning",
-        "outcome": final_exec_outcome,
-        "reached_consensus": True,
-        "verified_ok": verified_ok,
-        "execution_cycles": cycles_used,
-        "cancelled": False,
-        "needs_user_input": False,
-        "rounds_completed": rounds_completed,
-        "planning_turn_id": turn_id,
-        "adapter_id": exec_participant["adapter_id"],
-        "model": exec_participant["model"],
-        "config": config,
-        "error": exec_error_detail if not overall_ok else "",
-        "human_message": human_msg,
-        "agent_message": report_msg,
-        "final_plan_message": synth_res["message"] if synth_res["ok"] else None,
-        "exec_report_message": report_msg,
-        "execution_summary": {
+    return _result(
+        final_exec_outcome, ok=overall_ok, reached_consensus=True,
+        verified_ok=verified_ok, execution_cycles=cycles_used,
+        adapter_id=exec_participant["adapter_id"], model=exec_participant["model"],
+        error=exec_error_detail if not overall_ok else "",
+        agent_message=report_msg, final_plan_message=synth_res["message"] if synth_res["ok"] else None,
+        exec_report_message=report_msg, work_item=None, run=None,
+        execution_summary={
             "ran": True,
             "verified_ok": verified_ok,
             "outcome": final_exec_outcome,
             "cycles": cycles_used,
             "max_cycles": max_review_cycles,
             "permission_mode": perm_mode,
-            "executor": {
-                "id": exec_participant["id"],
-                "name": exec_participant["name"],
-                "adapter_id": exec_participant["adapter_id"],
-                "model": exec_participant["model"],
-            },
-            "reviewers": [
-                {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "role": r["role"],
-                    "adapter_id": r["adapter_id"],
-                    "model": r["model"],
-                }
-                for r in reviewers
-            ],
+            "executor": _participant_info(exec_participant),
+            "reviewers": [_participant_info(r, with_role=True) for r in reviewers],
             "changed_files": list(last_ws_changes.get("changed_files") or []),
             "skipped_reason": "",
         },
-        "messages": posted_messages,
-        "context_tokens_est": compiled["context_tokens_est"],
-        "work_item": None,
-        "run": None,
-    }
+    )
