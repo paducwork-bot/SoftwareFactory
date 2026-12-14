@@ -32,6 +32,7 @@ import os
 import re
 import statistics
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -1670,3 +1671,726 @@ def discover_opportunities(
 
     opportunities.sort(key=lambda o: float(o["roi_score"]), reverse=True)
     return opportunities
+
+
+# ── On-Demand Diagnostic Benchmark: Self-Audit Digest Peak Allocation ─────────
+# Strictly separate from `run_3d_benchmark`, 3D scores, and `kaizen_pareto.py`.
+# Runs an isolated `python -I -B` subprocess per checkout so `tracemalloc` never
+# runs in the shared Director process and never creates a circular import.
+
+DIGEST_PEAK_DEFAULT_BUDGETS: tuple[int, ...] = (9500, 48000)
+DIGEST_PEAK_MIN_SAMPLES: int = 7
+DIGEST_PEAK_DEFAULT_WARMUP: int = 2
+DIGEST_PEAK_REQUIRED_SOURCES: tuple[str, ...] = (
+    "sessions",
+    "human_feedback",
+    "errors",
+    "kaizen_health",
+    "website_missions",
+)
+DIGEST_PEAK_TARGET_SYMBOL = "control_plane.factory_self_optimizer._pack_self_audit_digest_json"
+DIGEST_PEAK_SCHEMA_VERSION = 1
+
+_DIGEST_PEAK_REQUIRED_VALIDATIONS: tuple[str, ...] = (
+    "valid_json",
+    "within_budget",
+    "input_immutable",
+    "has_all_5_sources",
+    "has_summary_counts",
+    "omitted_counts_consistent",
+    "deterministic_output",
+    "positive_peak_bytes",
+    "sufficient_samples",
+)
+
+_DIGEST_PEAK_WORKER_SCRIPT = r"""
+import copy, gc, hashlib, importlib, json, platform, statistics, sys, tracemalloc
+from pathlib import Path
+
+_REAL_STDOUT = sys.stdout
+sys.stdout = sys.stderr
+
+REQUIRED_SOURCES = ("sessions", "human_feedback", "errors", "kaizen_health", "website_missions")
+TARGET_SYMBOL = "control_plane.factory_self_optimizer._pack_self_audit_digest_json"
+
+
+def _exact(obj):
+    return json.dumps(obj, sort_keys=False, ensure_ascii=False, separators=(",", ":"))
+
+
+def _canon(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fp(*parts):
+    return _sha256("|".join(str(p or "").strip() for p in parts))[:24]
+
+
+def _num_stat(val):
+    return int(val) if float(val).is_integer() else round(float(val), 2)
+
+
+def _validate(raw_fixture, out_text, max_chars):
+    checks = {
+        "valid_json": False,
+        "within_budget": False,
+        "has_all_5_sources": False,
+        "has_summary_counts": False,
+        "omitted_counts_consistent": False,
+    }
+    errors, parsed, omitted_by_src, kept_total, omitted_total = [], None, {}, 0, 0
+    if not isinstance(out_text, str):
+        return checks, ["output_not_str"], None, 0, 0, {}
+    checks["within_budget"] = len(out_text) <= max_chars
+    if not checks["within_budget"]:
+        errors.append(f"output_exceeds_budget:{len(out_text)}>{max_chars}")
+    try:
+        parsed = json.loads(out_text)
+    except Exception as exc:
+        errors.append(f"invalid_json:{exc}")
+        return checks, errors, None, 0, 0, {}
+    if not isinstance(parsed, dict):
+        errors.append("parsed_json_not_dict")
+        return checks, errors, None, 0, 0, {}
+    checks["valid_json"] = True
+    checks["has_summary_counts"] = (
+        isinstance(parsed.get("summary_counts"), dict)
+        and "generated_at" in parsed
+        and "lookback_days" in parsed
+    )
+    if not checks["has_summary_counts"]:
+        errors.append("missing_summary_counts_or_metadata")
+    checks["has_all_5_sources"] = all(isinstance(parsed.get(s), dict) for s in REQUIRED_SOURCES)
+    if not checks["has_all_5_sources"]:
+        errors.append("missing_sources:" + ",".join(s for s in REQUIRED_SOURCES if not isinstance(parsed.get(s), dict)))
+        return checks, errors, parsed, 0, 0, {}
+
+    omitted_ok = True
+    for src in REQUIRED_SOURCES:
+        raw_src = raw_fixture.get(src) if isinstance(raw_fixture.get(src), dict) else {}
+        out_src = parsed[src]
+        om_cnt = out_src.get("omitted_count")
+        if not isinstance(om_cnt, int) or isinstance(om_cnt, bool) or om_cnt < 0:
+            omitted_ok = False
+            errors.append(f"invalid_omitted_count:{src}")
+            continue
+        in_lists = {
+            str(k): len(v)
+            for k, v in raw_src.items()
+            if str(k) not in ("omitted_count", "omitted_by_field") and isinstance(v, list)
+        }
+        src_kept, exp_obf = 0, {}
+        for fname, in_len in in_lists.items():
+            if fname in out_src:
+                val = out_src[fname]
+                if not isinstance(val, list) or len(val) > in_len:
+                    omitted_ok = False
+                    errors.append(f"invalid_output_list:{src}.{fname}")
+                    continue
+                kept_f = len(val)
+            else:
+                kept_f = 0
+            src_kept += kept_f
+            if in_len - kept_f > 0:
+                exp_obf[fname] = in_len - kept_f
+        if src_kept + om_cnt != sum(in_lists.values()):
+            omitted_ok = False
+            errors.append(f"omitted_count_mismatch:{src}")
+        if "omitted_by_field" in out_src:
+            obf = out_src["omitted_by_field"]
+            valid_obf = (
+                isinstance(obf, dict)
+                and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in obf.values())
+                and sum(obf.values()) == om_cnt
+                and obf == exp_obf
+            )
+            if not valid_obf:
+                omitted_ok = False
+                errors.append(f"omitted_by_field_mismatch:{src}")
+        omitted_by_src[src] = om_cnt
+        kept_total += src_kept
+        omitted_total += om_cnt
+    checks["omitted_counts_consistent"] = omitted_ok
+    return checks, errors, parsed, kept_total, omitted_total, omitted_by_src
+
+
+def main():
+    py_ver = platform.python_version()
+    try:
+        payload = json.loads(sys.stdin.read())
+    except Exception as exc:
+        _REAL_STDOUT.write(json.dumps({"ok": False, "python_version": py_ver, "errors": [f"invalid_stdin:{exc}"]}))
+        return
+
+    checkout_dir = Path(payload["checkout_dir"]).resolve()
+    expected_mod = (checkout_dir / "dashboard" / "control_plane" / "factory_self_optimizer.py").resolve()
+    resp = {
+        "ok": False,
+        "python_version": py_ver,
+        "python_executable": sys.executable,
+        "checkout_dir": str(checkout_dir),
+        "module_path": "",
+        "module_path_verified": False,
+        "cases": {},
+        "errors": [],
+    }
+    if not expected_mod.is_file():
+        resp["errors"].append(f"target_module_missing:{expected_mod}")
+        _REAL_STDOUT.write(json.dumps(resp))
+        return
+
+    sys.path.insert(0, str((checkout_dir / "dashboard").resolve()))
+    try:
+        mod = importlib.import_module("control_plane.factory_self_optimizer")
+    except Exception as exc:
+        resp["errors"].append(f"import_failed:{type(exc).__name__}:{exc}")
+        _REAL_STDOUT.write(json.dumps(resp))
+        return
+
+    actual_raw = getattr(mod, "__file__", "") or ""
+    actual_mod = Path(actual_raw).resolve() if actual_raw else Path("")
+    resp["module_path"] = str(actual_mod)
+    if actual_mod != expected_mod or not actual_mod.is_relative_to(checkout_dir):
+        resp["errors"].append(f"module_path_mismatch:expected={expected_mod},actual={actual_mod}")
+        _REAL_STDOUT.write(json.dumps(resp))
+        return
+
+    pack_fn = getattr(mod, "_pack_self_audit_digest_json", None)
+    if not callable(pack_fn):
+        resp["errors"].append("missing_symbol:_pack_self_audit_digest_json")
+        _REAL_STDOUT.write(json.dumps(resp))
+        return
+
+    resp["module_path_verified"] = True
+    budgets = [int(b) for b in payload["budgets"]]
+    samples = int(payload["samples"])
+    warmup = max(1, int(payload["warmup"]))
+    min_samples = int(payload["min_samples"])
+    all_ok = True
+
+    for fixture_name, raw_fixture in payload["fixtures"].items():
+        fixture_sha = _sha256(_exact(raw_fixture))
+        for max_chars in budgets:
+            case_key = f"{fixture_name}@{max_chars}"
+            workload_fp = _fp("digest_peak_v1", TARGET_SYMBOL, fixture_name, fixture_sha, str(max_chars), py_ver)
+            fixture = copy.deepcopy(raw_fixture)  # initialized outside tracemalloc
+            case_errors, peak_samples, ref_output, deterministic = [], [], None, True
+
+            try:
+                for _ in range(warmup):  # warm-up outside tracemalloc
+                    out = pack_fn(fixture, max_chars=max_chars)
+                    if ref_output is None:
+                        ref_output = out
+                    elif out != ref_output:
+                        deterministic = False
+                    del out
+            except Exception as exc:
+                case_errors.append(f"warmup_exception:{type(exc).__name__}:{exc}")
+
+            if not case_errors:
+                for _ in range(max(0, samples)):
+                    gc.collect()
+                    tracemalloc.start()
+                    try:
+                        out = pack_fn(fixture, max_chars=max_chars)
+                        _, peak_b = tracemalloc.get_traced_memory()
+                    except Exception as exc:
+                        case_errors.append(f"measure_exception:{type(exc).__name__}:{exc}")
+                        break
+                    finally:
+                        tracemalloc.stop()
+                    if ref_output is None:
+                        ref_output = out
+                    elif out != ref_output:
+                        deterministic = False
+                    peak_samples.append(int(peak_b))
+                    del out
+
+            input_immutable = _sha256(_exact(fixture)) == fixture_sha
+            if not input_immutable:
+                case_errors.append("input_mutated")
+            v_checks, v_errors, parsed, kept_total, omitted_total, omitted_by_src = _validate(
+                raw_fixture, ref_output, max_chars
+            )
+            case_errors.extend(v_errors)
+
+            positive_peak = bool(peak_samples) and all(isinstance(p, int) and p > 0 for p in peak_samples)
+            if not positive_peak:
+                case_errors.append("non_positive_or_missing_peak_bytes")
+            sufficient = len(peak_samples) >= min_samples
+            if not sufficient:
+                case_errors.append(f"insufficient_samples:got={len(peak_samples)},min={min_samples}")
+            if not deterministic:
+                case_errors.append("non_deterministic_output")
+
+            validations = {
+                **v_checks,
+                "input_immutable": input_immutable,
+                "deterministic_output": deterministic,
+                "positive_peak_bytes": positive_peak,
+                "sufficient_samples": sufficient,
+            }
+            if positive_peak:
+                srt = sorted(peak_samples)
+                med_val = _num_stat(statistics.median(srt))
+                pk_min, pk_max = srt[0], srt[-1]
+                pk_spread = pk_max - pk_min
+                qs = statistics.quantiles(srt, n=4, method="inclusive") if len(srt) >= 2 else (0, 0, 0)
+                pk_iqr = _num_stat(qs[2] - qs[0]) if len(srt) >= 2 else 0
+            else:
+                med_val = pk_min = pk_max = pk_spread = pk_iqr = None
+
+            case_ok = all(validations.values()) and not case_errors
+            if not case_ok:
+                all_ok = False
+            resp["cases"][case_key] = {
+                "ok": case_ok,
+                "fixture_name": fixture_name,
+                "max_chars": max_chars,
+                "fixture_sha256": fixture_sha,
+                "workload_fingerprint": workload_fp,
+                "python_version": py_ver,
+                "samples_count": len(peak_samples),
+                "peak_bytes_samples": peak_samples if positive_peak else [],
+                "peak_bytes_median": med_val,
+                "peak_bytes_min": pk_min,
+                "peak_bytes_max": pk_max,
+                "peak_bytes_spread": pk_spread,
+                "peak_bytes_iqr": pk_iqr,
+                "output_chars": len(ref_output) if isinstance(ref_output, str) else None,
+                "output_sha256": _sha256(ref_output) if isinstance(ref_output, str) else "",
+                "output_canonical_sha256": _sha256(_canon(parsed)) if parsed is not None else "",
+                "input_immutable": input_immutable,
+                "validations": validations,
+                "kept_total": kept_total if parsed is not None else None,
+                "omitted_total": omitted_total if parsed is not None else None,
+                "omitted_by_source": omitted_by_src if parsed is not None else {},
+                "errors": case_errors,
+            }
+
+    resp["ok"] = bool(resp["cases"]) and all_ok and not resp["errors"]
+    _REAL_STDOUT.write(json.dumps(resp, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def build_digest_peak_fixtures() -> dict[str, dict[str, Any]]:
+    """Return deterministic small and over-budget (5 sources × 100 items) fixtures for digest peak measurement."""
+    source_specs: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
+        ("website_missions", (("model_failover_hotspots", 50), ("recurring_gaps", 50))),
+        ("errors", (("failed_runs_by_family", 50), ("timeout_groups", 50))),
+        ("kaizen_health", (("sample_rejection_reasons", 100),)),
+        ("human_feedback", (("rejected_kaizen_branches", 50), ("mission_directives_and_reopens", 50))),
+        ("sessions", (("failed_or_interrupted_chat_jobs", 50), ("final_consensus_plans", 50))),
+    )
+    unicode_pad = (
+        "Đo peak allocation của self-audit digest bằng tracemalloc trên cùng fixture cố định "
+        "với chuỗi Unicode dài tiếng Việt và ký hiệu kỹ thuật — "
+        + ("bộ_nhớ_đỉnh_meta_kaizen_không_nhầm_với_LOC_" * 6)
+    )
+
+    small: dict[str, Any] = {
+        "generated_at": "2026-12-14T00:00:00Z",
+        "lookback_days": 7,
+        "summary_counts": {src: 2 for src, _ in source_specs},
+    }
+    over_budget: dict[str, Any] = {
+        "generated_at": "2026-12-14T00:00:00Z",
+        "lookback_days": 7,
+        "summary_counts": {src: 100 for src, _ in source_specs},
+    }
+    for src, field_counts in source_specs:
+        first_field = field_counts[0][0]
+        small[src] = {
+            "total_count": 2,
+            first_field: [
+                {"id": f"{src}-s-{i}", "note": f"Fixture nhỏ nguồn {src} #{i}", "step": i}
+                for i in range(2)
+            ],
+        }
+        over_src: dict[str, Any] = {"total_count": 100}
+        for fname, count in field_counts:
+            over_src[fname] = [
+                {
+                    "id": f"{src}-{fname[:6]}-{i:03d}",
+                    "detail": f"[{src}:{fname}:{i:03d}] {unicode_pad}",
+                    "meta": {"idx": i, "bucket": i % 5, "tags": [src, f"t{i % 4}"]},
+                }
+                for i in range(count)
+            ]
+        over_budget[src] = over_src
+
+    return {"small": small, "over_budget": over_budget}
+
+
+def _is_valid_positive_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
+
+
+def measure_digest_peak_allocation(
+    project_dir: Path | str,
+    *,
+    budgets: tuple[int, ...] | list[int] = DIGEST_PEAK_DEFAULT_BUDGETS,
+    samples: int = DIGEST_PEAK_MIN_SAMPLES,
+    warmup: int = DIGEST_PEAK_DEFAULT_WARMUP,
+    fixtures: dict[str, dict[str, Any]] | None = None,
+    python_executable: str | None = None,
+    timeout_seconds: int = 60,
+    min_samples: int = DIGEST_PEAK_MIN_SAMPLES,
+) -> dict[str, Any]:
+    """Measure Python tracemalloc peak allocation of `_pack_self_audit_digest_json` in an isolated subprocess."""
+    py_exe = str(python_executable or sys.executable)
+    effective_min = max(DIGEST_PEAK_MIN_SAMPLES, int(min_samples))
+    req_samples = int(samples)
+    req_warmup = max(1, int(warmup))
+    measured_at = utc_now_iso()
+
+    def _err(checkout_str: str, errors: list[str], *, git_sha: str = "") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status": "error",
+            "schema_version": DIGEST_PEAK_SCHEMA_VERSION,
+            "measurement_kind": "python_tracemalloc_peak_bytes",
+            "diagnostic_only": True,
+            "target_symbol": DIGEST_PEAK_TARGET_SYMBOL,
+            "checkout_dir": checkout_str,
+            "git_sha": git_sha,
+            "module_path": "",
+            "module_path_verified": False,
+            "python_executable": py_exe,
+            "python_version": "",
+            "warmup_runs": req_warmup,
+            "requested_samples": req_samples,
+            "min_samples": effective_min,
+            "cases": {},
+            "errors": errors,
+            "measured_at": measured_at,
+        }
+
+    try:
+        pdir = Path(project_dir).resolve()
+    except OSError as exc:
+        return _err(str(project_dir), [f"invalid_checkout_dir:{exc}"])
+    if not pdir.is_dir():
+        return _err(str(pdir), [f"checkout_dir_not_found:{pdir}"])
+
+    clean_budgets: list[int] = []
+    for raw_b in budgets:
+        if isinstance(raw_b, bool) or not isinstance(raw_b, int) or raw_b <= 0:
+            return _err(str(pdir), [f"invalid_budget:{raw_b!r}"])
+        if raw_b not in clean_budgets:
+            clean_budgets.append(raw_b)
+    if not clean_budgets:
+        return _err(str(pdir), ["empty_budgets"])
+
+    active_fixtures = build_digest_peak_fixtures() if fixtures is None else fixtures
+    if (
+        not isinstance(active_fixtures, dict)
+        or not active_fixtures
+        or not all(isinstance(k, str) and k.strip() and isinstance(v, dict) for k, v in active_fixtures.items())
+    ):
+        return _err(str(pdir), ["invalid_or_empty_fixtures"])
+
+    git_sha = ""
+    try:
+        r_sha = run_git(resolve_git_root(pdir), ["rev-parse", "HEAD"], timeout=10.0)
+        if r_sha.returncode == 0:
+            git_sha = r_sha.stdout.strip()
+    except Exception:
+        git_sha = ""
+
+    try:
+        payload_json = json.dumps(
+            {
+                "checkout_dir": str(pdir),
+                "budgets": clean_budgets,
+                "samples": req_samples,
+                "warmup": req_warmup,
+                "min_samples": effective_min,
+                "fixtures": active_fixtures,
+            },
+            sort_keys=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError) as exc:
+        return _err(str(pdir), [f"unserializable_fixtures:{exc}"], git_sha=git_sha)
+
+    env = _wd_black_env(cwd=pdir)
+    env.pop("PYTHONPATH", None)
+    try:
+        proc = subprocess.run(
+            [py_exe, "-I", "-B", "-c", _DIGEST_PEAK_WORKER_SCRIPT],
+            cwd=str(pdir),
+            input=payload_json,
+            capture_output=True,
+            text=True,
+            timeout=max(5, int(timeout_seconds)),
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return _err(str(pdir), [f"subprocess_timeout:{timeout_seconds}s"], git_sha=git_sha)
+    except OSError as exc:
+        return _err(str(pdir), [f"subprocess_os_error:{exc}"], git_sha=git_sha)
+
+    if proc.returncode != 0:
+        tail = _bounded_stdio(proc.stdout, proc.stderr, max_chars=800)
+        return _err(str(pdir), [f"subprocess_failed:rc={proc.returncode}:{tail}"], git_sha=git_sha)
+
+    try:
+        worker_out = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        tail = _bounded_stdio(proc.stdout, proc.stderr, max_chars=800)
+        return _err(str(pdir), [f"worker_invalid_json:{exc}:{tail}"], git_sha=git_sha)
+    if not isinstance(worker_out, dict):
+        return _err(str(pdir), ["worker_output_not_dict"], git_sha=git_sha)
+
+    expected_mod = (pdir / "dashboard" / "control_plane" / "factory_self_optimizer.py").resolve()
+    raw_mod_path = str(worker_out.get("module_path") or "")
+    errors = list(worker_out.get("errors") or [])
+    mod_verified = bool(worker_out.get("module_path_verified"))
+    try:
+        resolved_mod = Path(raw_mod_path).resolve() if raw_mod_path else Path("")
+        if not raw_mod_path or resolved_mod != expected_mod or not resolved_mod.is_relative_to(pdir):
+            mod_verified = False
+            if raw_mod_path:
+                errors.append(f"parent_module_path_mismatch:expected={expected_mod},actual={resolved_mod}")
+    except OSError as exc:
+        mod_verified = False
+        errors.append(f"parent_module_path_error:{exc}")
+
+    cases = worker_out.get("cases") if isinstance(worker_out.get("cases"), dict) else {}
+    ok = bool(worker_out.get("ok")) and mod_verified and not errors and bool(cases)
+    return {
+        "ok": ok,
+        "status": "ok" if ok else "error",
+        "schema_version": DIGEST_PEAK_SCHEMA_VERSION,
+        "measurement_kind": "python_tracemalloc_peak_bytes",
+        "diagnostic_only": True,
+        "target_symbol": DIGEST_PEAK_TARGET_SYMBOL,
+        "checkout_dir": str(pdir),
+        "git_sha": git_sha,
+        "module_path": raw_mod_path,
+        "module_path_verified": mod_verified,
+        "python_executable": str(worker_out.get("python_executable") or py_exe),
+        "python_version": str(worker_out.get("python_version") or ""),
+        "warmup_runs": req_warmup,
+        "requested_samples": req_samples,
+        "min_samples": effective_min,
+        "cases": cases,
+        "errors": errors,
+        "measured_at": measured_at,
+    }
+
+
+def compare_digest_peak_allocations(
+    baseline_dir: Path | str | None = None,
+    candidate_dir: Path | str | None = None,
+    *,
+    baseline_report: dict[str, Any] | None = None,
+    candidate_report: dict[str, Any] | None = None,
+    budgets: tuple[int, ...] | list[int] = DIGEST_PEAK_DEFAULT_BUDGETS,
+    samples: int = DIGEST_PEAK_MIN_SAMPLES,
+    warmup: int = DIGEST_PEAK_DEFAULT_WARMUP,
+    fixtures: dict[str, dict[str, Any]] | None = None,
+    python_executable: str | None = None,
+    timeout_seconds: int = 60,
+    min_samples: int = DIGEST_PEAK_MIN_SAMPLES,
+) -> dict[str, Any]:
+    """Compare isolated tracemalloc peak allocations between baseline and candidate checkouts.
+
+    Reports percentage deltas only when baseline and candidate share the same Python version,
+    budget, fixture/workload fingerprint, sufficient samples (>= 7), valid verified outputs, and
+    equivalent canonical JSON. Missing sides, mismatches, or errors return `comparable=False`
+    without substituting 0 for peak bytes.
+    """
+    effective_min = max(DIGEST_PEAK_MIN_SAMPLES, int(min_samples))
+    top_reasons: list[str] = []
+
+    def _resolve_side(report: dict[str, Any] | None, path: Path | str | None, label: str) -> dict[str, Any] | None:
+        if report is not None:
+            return report
+        if path is None:
+            top_reasons.append(f"missing_{label}")
+            return None
+        return measure_digest_peak_allocation(
+            path,
+            budgets=budgets,
+            samples=samples,
+            warmup=warmup,
+            fixtures=fixtures,
+            python_executable=python_executable,
+            timeout_seconds=timeout_seconds,
+            min_samples=effective_min,
+        )
+
+    base = _resolve_side(baseline_report, baseline_dir, "baseline")
+    cand = _resolve_side(candidate_report, candidate_dir, "candidate")
+
+    for label, side in (("baseline", base), ("candidate", cand)):
+        if not isinstance(side, dict):
+            if f"missing_{label}" not in top_reasons:
+                top_reasons.append(f"invalid_{label}_report")
+            continue
+        if not side.get("ok"):
+            top_reasons.append(f"{label}_measurement_failed")
+        if not side.get("module_path_verified"):
+            top_reasons.append(f"{label}_module_unverified")
+
+    if isinstance(base, dict) and isinstance(cand, dict):
+        base_py, cand_py = str(base.get("python_version") or ""), str(cand.get("python_version") or "")
+        if not base_py or not cand_py or base_py != cand_py:
+            top_reasons.append(f"python_version_mismatch:{base_py}!={cand_py}")
+        if base.get("target_symbol") != cand.get("target_symbol"):
+            top_reasons.append("target_symbol_mismatch")
+
+    base_cases = base.get("cases") if isinstance(base, dict) and isinstance(base.get("cases"), dict) else {}
+    cand_cases = cand.get("cases") if isinstance(cand, dict) and isinstance(cand.get("cases"), dict) else {}
+    all_keys = sorted(set(base_cases) | set(cand_cases))
+    if not all_keys:
+        top_reasons.append("no_cases_measured")
+
+    compared_cases: dict[str, dict[str, Any]] = {}
+    by_budget: dict[str, dict[str, Any]] = {}
+    comparable_count = 0
+
+    for key in all_keys:
+        bc = base_cases.get(key) if isinstance(base_cases.get(key), dict) else None
+        cc = cand_cases.get(key) if isinstance(cand_cases.get(key), dict) else None
+        reasons = list(top_reasons)
+        if bc is None:
+            reasons.append("missing_baseline_case")
+        if cc is None:
+            reasons.append("missing_candidate_case")
+
+        fixture_name = str((cc or bc or {}).get("fixture_name") or key.split("@", 1)[0])
+        budget_val = (cc or bc or {}).get("max_chars")
+
+        if bc is not None and cc is not None:
+            for lbl, case in (("baseline", bc), ("candidate", cc)):
+                if not case.get("ok"):
+                    reasons.append(f"{lbl}_case_failed")
+                vals = case.get("validations") if isinstance(case.get("validations"), dict) else {}
+                for vname in _DIGEST_PEAK_REQUIRED_VALIDATIONS:
+                    if vals.get(vname) is not True:
+                        reasons.append(f"{lbl}_validation_failed:{vname}")
+                samps = case.get("peak_bytes_samples") if isinstance(case.get("peak_bytes_samples"), list) else []
+                if int(case.get("samples_count") or 0) < effective_min or len(samps) < effective_min:
+                    reasons.append(f"{lbl}_insufficient_samples:<{effective_min}")
+                if not _is_valid_positive_number(case.get("peak_bytes_median")) or not all(
+                    _is_valid_positive_number(x) for x in samps
+                ):
+                    reasons.append(f"{lbl}_invalid_peak_bytes")
+
+            if bc.get("max_chars") != cc.get("max_chars"):
+                reasons.append(f"budget_mismatch:{bc.get('max_chars')}!={cc.get('max_chars')}")
+            if bc.get("python_version") != cc.get("python_version"):
+                reasons.append(f"case_python_version_mismatch:{bc.get('python_version')}!={cc.get('python_version')}")
+            if not bc.get("fixture_sha256") or bc.get("fixture_sha256") != cc.get("fixture_sha256"):
+                reasons.append("fixture_mismatch")
+            if not bc.get("workload_fingerprint") or bc.get("workload_fingerprint") != cc.get("workload_fingerprint"):
+                reasons.append("workload_fingerprint_mismatch")
+            if (
+                not bc.get("output_canonical_sha256")
+                or bc.get("output_canonical_sha256") != cc.get("output_canonical_sha256")
+                or bc.get("output_chars") != cc.get("output_chars")
+            ):
+                reasons.append("output_mismatch")
+
+        dedup_reasons = list(dict.fromkeys(reasons))
+        entry: dict[str, Any] = {
+            "comparable": False,
+            "status": "incomparable",
+            "incomparable_reasons": dedup_reasons,
+            "fixture_name": fixture_name,
+            "max_chars": budget_val,
+            "workload_fingerprint": (cc or bc or {}).get("workload_fingerprint", ""),
+            "output_sha256": (cc or bc or {}).get("output_sha256", ""),
+            "output_canonical_sha256": (cc or bc or {}).get("output_canonical_sha256", ""),
+            "output_exact_text_match": bool(
+                bc and cc and bc.get("output_sha256") and bc.get("output_sha256") == cc.get("output_sha256")
+            ),
+            "output_chars": (cc or bc or {}).get("output_chars"),
+            "baseline_peak_bytes_median": bc.get("peak_bytes_median") if bc else None,
+            "baseline_peak_bytes_min": bc.get("peak_bytes_min") if bc else None,
+            "baseline_peak_bytes_max": bc.get("peak_bytes_max") if bc else None,
+            "baseline_peak_bytes_spread": bc.get("peak_bytes_spread") if bc else None,
+            "baseline_peak_bytes_iqr": bc.get("peak_bytes_iqr") if bc else None,
+            "baseline_samples_count": bc.get("samples_count") if bc else 0,
+            "candidate_peak_bytes_median": cc.get("peak_bytes_median") if cc else None,
+            "candidate_peak_bytes_min": cc.get("peak_bytes_min") if cc else None,
+            "candidate_peak_bytes_max": cc.get("peak_bytes_max") if cc else None,
+            "candidate_peak_bytes_spread": cc.get("peak_bytes_spread") if cc else None,
+            "candidate_peak_bytes_iqr": cc.get("peak_bytes_iqr") if cc else None,
+            "candidate_samples_count": cc.get("samples_count") if cc else 0,
+            "delta_bytes": None,
+            "savings_bytes": None,
+            "delta_pct": None,
+            "savings_pct": None,
+            "noise_band_bytes": None,
+            "exceeds_noise": None,
+            "signal_status": "incomparable",
+            "kept_total": (cc or bc or {}).get("kept_total"),
+            "omitted_total": (cc or bc or {}).get("omitted_total"),
+        }
+        if not dedup_reasons and bc is not None and cc is not None:
+            b_med, c_med = float(bc["peak_bytes_median"]), float(cc["peak_bytes_median"])
+            b_spread, c_spread = int(bc.get("peak_bytes_spread") or 0), int(cc.get("peak_bytes_spread") or 0)
+            delta_b = round(c_med - b_med, 2)
+            savings_b = round(b_med - c_med, 2)
+            noise_band = max(b_spread, c_spread)
+            exceeds_noise = abs(delta_b) > noise_band
+            signal_status = (
+                "no_change_within_noise"
+                if not exceeds_noise
+                else ("reduced_beyond_noise" if savings_b > 0 else "increased_beyond_noise")
+            )
+            comparable_count += 1
+            entry.update({
+                "comparable": True,
+                "status": "comparable",
+                "incomparable_reasons": [],
+                "delta_bytes": delta_b,
+                "savings_bytes": savings_b,
+                "delta_pct": round(((c_med - b_med) / b_med) * 100.0, 4),
+                "savings_pct": round(((b_med - c_med) / b_med) * 100.0, 4),
+                "noise_band_bytes": noise_band,
+                "exceeds_noise": exceeds_noise,
+                "signal_status": signal_status,
+            })
+
+        compared_cases[key] = entry
+        if budget_val is not None:
+            by_budget.setdefault(str(budget_val), {})[fixture_name] = entry
+
+    all_reasons = list(dict.fromkeys(
+        top_reasons + [r for c in compared_cases.values() for r in (c.get("incomparable_reasons") or [])]
+    ))
+    overall_ok = not top_reasons and bool(compared_cases) and comparable_count == len(compared_cases)
+    return {
+        "comparable": overall_ok,
+        "status": "comparable" if overall_ok else "incomparable",
+        "schema_version": DIGEST_PEAK_SCHEMA_VERSION,
+        "measurement_kind": "python_tracemalloc_peak_bytes",
+        "diagnostic_only": True,
+        "target_symbol": DIGEST_PEAK_TARGET_SYMBOL,
+        "min_samples": effective_min,
+        "comparable_cases_count": comparable_count,
+        "total_cases_count": len(compared_cases),
+        "incomparable_reasons": [] if overall_ok else all_reasons,
+        "cases": compared_cases,
+        "by_budget": by_budget,
+        "baseline": base,
+        "candidate": cand,
+        "notes": [
+            "Measures Python tracemalloc peak allocations in isolated subprocesses; excludes total RSS/native memory.",
+            "Diagnostic evidence only; does not alter run_3d_benchmark, 3D scores, test_ms, Energy, or kaizen_pareto verdicts.",
+        ],
+    }
