@@ -1186,9 +1186,12 @@ def run_3d_benchmark(
             else:
                 vres = _run_timed_cmd(verify_cmd, pdir, timeout=timeout_seconds, shell=False)
                 test_ms = vres["elapsed_ms"]
-                tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
+                v_output = vres["output"]
+                v_clean = _ANSI_ESCAPE_RE.sub("", v_output) if "\x1b" in v_output else v_output
+                tp, tf = _parse_test_counts(v_clean, vres["returncode"])
                 test_passed, test_failed = tp, tf
-                type_errors = len(_TSC_ERR_RE.findall(_ANSI_ESCAPE_RE.sub("", vres["output"])))
+                type_errors = len(_TSC_ERR_RE.findall(v_clean))
+                del v_clean
                 test_returncode = vres["returncode"]
                 test_infra = bool(vres.get("infra_error")) or (test_returncode in _INFRA_EXIT_CODES)
                 test_ok = test_returncode == 0 and test_failed == 0 and test_passed > 0
