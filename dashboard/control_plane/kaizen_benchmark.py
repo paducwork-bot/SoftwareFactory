@@ -184,14 +184,13 @@ def _git_ignored_rel_paths(git_root: Path, rel_paths: list[str]) -> set[str]:
         return set()
     try:
         proc = subprocess.run(
-            [get_git_bin(), "-C", str(git_root), "check-ignore", "--stdin"],
-            input="\n".join(rel_paths) + "\n",
+            [get_git_bin(), "-C", str(git_root), "check-ignore", "--stdin", "-z"],
+            input=b"\x00".join(os.fsencode(p) for p in rel_paths) + b"\x00",
             capture_output=True,
-            text=True,
             timeout=15,
         )
         if proc.returncode in (0, 1) and proc.stdout:
-            return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+            return {os.fsdecode(raw) for raw in proc.stdout.split(b"\x00") if raw}
     except Exception:
         pass
     return set()
