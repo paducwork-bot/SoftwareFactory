@@ -452,6 +452,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                 pb_data = json.loads(raw)
                 self.assertTrue(pb_data["ok"])
                 self.assertEqual(pb_data["playbooks"][0]["key"], "website-reverse-engineer")
+                self.assertEqual(pb_data["playbooks"][0]["default_max_iterations"], 100)
 
                 # 2. POST /api/missions without CSRF header -> 403 blocked
                 st_no_csrf, _, _ = _dispatch_handler(
@@ -515,6 +516,16 @@ class TestPhase8MissionControl(unittest.TestCase):
                 )
                 self.assertEqual(st_pause, 200)
                 self.assertEqual(json.loads(raw_pause)["mission"]["status"], "paused")
+                self.assertEqual(created["mission"]["max_iterations"], 100)
+                for count, limit, expected in [(53, 100, 100), (100, 100, 200), (200, 200, 300), (1000, 1000, 1100)]:
+                    cp.missions._update_mission(mid, status="paused", current_phase="build_loop",
+                                                iteration_count=count, max_iterations=limit)
+                    status, _, payload = _dispatch_handler(
+                        _TestHandler, "POST", f"/api/missions/{mid}/resume", headers=auth_headers,
+                        body=json.dumps({"auto_step": False}).encode(),
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(json.loads(payload)["mission"]["max_iterations"], expected)
 
                 # 5. /api/control-plane/status remains backward-compatible and includes missions summary
                 st_cp, _, raw_cp = _dispatch_handler(_TestHandler, "GET", "/api/control-plane/status", headers=auth_headers)
@@ -593,7 +604,10 @@ class TestPhase8MissionControl(unittest.TestCase):
                 self.assertEqual(st_err, 500)
                 err_data = json.loads(raw_err)
                 self.assertFalse(err_data["ok"])
-                self.assertIn("RuntimeError: boom", err_data["error"])
+                self.assertRegex(err_data["error_id"], r"^err_[0-9a-f]{8}$")
+                self.assertIn(err_data["error_id"], err_data["error"])
+                self.assertNotIn("RuntimeError", str(err_data))
+                self.assertNotIn("boom", str(err_data))
 
             # 3. DB failure during create_mission does not leak an orphaned workspace directory
             products_dir = self.tmp_root / "projects" / "products"
@@ -926,18 +940,29 @@ class TestPhase8MissionControl(unittest.TestCase):
 
                 # Mark completed, then test 1-click deploy (dry_run)
                 cp.missions._update_mission(mid, status="completed", current_phase="release_ready")
-                st_dep, _, raw_dep = _dispatch_handler(
-                    _TestHandler,
-                    "POST",
-                    f"/api/missions/{mid}/deploy",
-                    headers=auth_headers,
-                    body=json.dumps({"subdomain": "mytrade", "attach_mexxai_tunnel": True, "dry_run": True}).encode(),
-                )
+                def simulate_preview():
+                    return _dispatch_handler(
+                        _TestHandler,
+                        "POST",
+                        f"/api/missions/{mid}/deploy",
+                        headers=auth_headers,
+                        body=json.dumps({"subdomain": "mytrade", "attach_mexxai_tunnel": True, "dry_run": True}).encode(),
+                    )
+
+                with mock.patch.object(cp.missions, "_allow_public_tunnel_mutation", return_value=False):
+                    locked, _, denied = simulate_preview()
+                    self.assertEqual(locked, 400)
+                    self.assertIn("SF_ALLOW_PUBLIC_TUNNEL_MUTATION=0", json.loads(denied)["error"])
+                with mock.patch.object(cp.missions, "_allow_public_tunnel_mutation", return_value=True):
+                    st_dep, _, raw_dep = simulate_preview()
                 self.assertEqual(st_dep, 200)
                 dep_data = json.loads(raw_dep)
                 self.assertTrue(dep_data["ok"])
                 self.assertEqual(dep_data["deployment"]["url"], "https://mytrade.mexxai.com")
-                self.assertEqual(dep_data["mission"]["summary"]["deployment"]["subdomain"], "mytrade")
+                self.assertTrue(dep_data["deployment"]["simulated_only"])
+                self.assertEqual(dep_data["deployment"]["subdomain"], "mytrade")
+                self.assertNotIn("deployment", dep_data["mission"]["summary"])
+                self.assertNotIn("deployment", cp.missions.get_mission_detail(mid)["mission"]["summary"])
 
                 # Test operator feedback reopen from completed -> running / build_loop
                 st_re, _, raw_re = _dispatch_handler(
@@ -1096,7 +1121,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                     }
                 return {
                     "ok": True,
-                    "reply": '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.2, "rea_coverage_pct": 100.0, "verified_obligations": [], "gaps": []}\n```',
+                    "reply": '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.2, "rea_coverage_pct": 100.0, "visual_parity_desktop": 99.2, "visual_parity_mobile": 98.4, "verified_obligations": [], "gaps": []}\n```',
                     "usage": {"total_tokens": 150},
                 }
             if "biểu quyết" in prompt:
@@ -1272,7 +1297,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                     return {
                         "ok": True,
                         "reply": (
-                            '```json\n{"functional_parity_pct": 99.4, "ux_parity_pct": 99.2, "rea_coverage_pct": 100.0, '
+                            '```json\n{"functional_parity_pct": 99.4, "ux_parity_pct": 99.2, "rea_coverage_pct": 100.0, "visual_parity_desktop": 99.2, "visual_parity_mobile": 98.4, '
                             '"e2e_passed": 10, "e2e_total": 10, '
                             '"blocking_defects": ["Missing favicon causes browser console 404"], '
                             '"residual_notes": ["Clean-room brand badge differs slightly"]}\n```'
@@ -1282,7 +1307,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                 return {
                     "ok": True,
                     "reply": (
-                        '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.3, "rea_coverage_pct": 100.0, '
+                        '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.3, "rea_coverage_pct": 100.0, "visual_parity_desktop": 99.2, "visual_parity_mobile": 98.4, '
                         '"e2e_passed": 10, "e2e_total": 10, '
                         '"blocking_defects": [], '
                         '"residual_notes": ["Clean-room brand badge differs slightly", "External SMTP/Telegram verified via mock-payload tests"]}\n```'
@@ -1415,7 +1440,7 @@ class TestPhase8MissionControl(unittest.TestCase):
                 return {
                     "ok": True,
                     "reply": (
-                        '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.3, "rea_coverage_pct": 100.0, '
+                        '```json\n{"functional_parity_pct": 99.5, "ux_parity_pct": 99.3, "rea_coverage_pct": 100.0, "visual_parity_desktop": 99.2, "visual_parity_mobile": 98.4, '
                         '"e2e_passed": 8, "e2e_total": 8, "blocking_defects": [], "residual_notes": ["Clean-room brand diff"]}\n```'
                     ),
                     "usage": {"total_tokens": 110},
@@ -1528,7 +1553,7 @@ class TestPhase8MissionControl(unittest.TestCase):
             if role_key == "ux_parity_critic" and "functional_parity_pct" in prompt and "biểu quyết" not in prompt:
                 return {
                     "ok": True,
-                    "reply": '```json\n{"functional_parity_pct": 99.6, "ux_parity_pct": 99.4, "rea_coverage_pct": 100.0, "e2e_passed": 6, "e2e_total": 6, "blocking_defects": [], "residual_notes": []}\n```',
+                    "reply": '```json\n{"functional_parity_pct": 99.6, "ux_parity_pct": 99.4, "rea_coverage_pct": 100.0, "visual_parity_desktop": 99.2, "visual_parity_mobile": 98.4, "e2e_passed": 6, "e2e_total": 6, "blocking_defects": [], "residual_notes": []}\n```',
                     "usage": {"total_tokens": 80},
                 }
             if "biểu quyết" in prompt:
@@ -3061,6 +3086,465 @@ class TestZombieLiveTurnAndEpermRecovery(unittest.TestCase):
         director._deploy_fn = lambda: {"ok": True}
         parties = director._collect_active_deploy_parties()
         self.assertEqual(parties["mission_engine"], 0, parties)
+
+
+class TestMissionPreviewDeployReliability(unittest.TestCase):
+    """Regression suite for preview port drift, cloudflared ingress sync, public 502 checks & summary.deployment preservation."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix="sf_mission_deploy_rel_",
+            dir="/Volumes/WD_BLACK/System/Temp",
+        )
+        self.tmp_root = Path(self._tmp.name)
+        (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)
+        (self.tmp_root / "shared" / "templates" / "web-app").mkdir(parents=True, exist_ok=True)
+        self.guard = _make_test_guard(self.tmp_root / "state")
+        self.db = ControlPlaneDB(self.guard)
+        self.db.initialize()
+        _seed_verified_gateways(self.db, ["codex_local", "agy_local"])
+        self.gov = ResourceGovernor(self.db, self.guard)
+
+    def tearDown(self) -> None:
+        try:
+            self.db.close_all_connections()
+        finally:
+            self._tmp.cleanup()
+
+    def _create_mission_with_pkg(self, engine: MissionEngine) -> tuple[str, Path]:
+        res = engine.create_mission(target_url="https://example.org", title="Marketing App", auto_start=False)
+        mid = res["mission"]["id"]
+        ws = Path(res["mission"]["workspace_path"])
+        (ws / "package.json").write_text('{"name":"demo","scripts":{"build":"echo ok"}}', encoding="utf-8")
+        return mid, ws
+
+    def test_01_cloudflared_ingress_parse_and_upsert_port_sync(self) -> None:
+        raw_yml = (
+            "tunnel: 2fa4639a-d9e8-4c8d-8984-20c23b6af1cd\n"
+            "protocol: http2\n\n"
+            "ingress:\n"
+            "  - hostname: api.mexxai.com\n"
+            "    service: http://localhost:20128\n"
+            "  - hostname: rub.mexxai.com\n"
+            "    service: http://127.0.0.1:3220  \n"
+            "    originRequest:\n"
+            "      connectTimeout: 5s\n"
+            "  - hostname: my-marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3249\n"
+            "  - hostname: marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3241\n\n"
+            "  - service: http_status:404\n"
+        )
+        ports = MissionEngine._parse_cloudflared_ingress_ports(raw_yml)
+        self.assertEqual(ports["api.mexxai.com"], 20128)
+        self.assertEqual(ports["rub.mexxai.com"], 3220)
+        self.assertEqual(ports["my-marketing.mexxai.com"], 3249)
+        self.assertEqual(ports["marketing.mexxai.com"], 3241)
+
+        # Drift update: marketing.mexxai.com 3241 -> 3242 (must NOT touch my-marketing or originRequest)
+        updated, action = MissionEngine._upsert_cloudflared_ingress(raw_yml, "marketing.mexxai.com", 3242)
+        self.assertEqual(action, "updated")
+        updated_ports = MissionEngine._parse_cloudflared_ingress_ports(updated)
+        self.assertEqual(updated_ports["marketing.mexxai.com"], 3242)
+        self.assertEqual(updated_ports["my-marketing.mexxai.com"], 3249)
+        self.assertIn("connectTimeout: 5s", updated)
+
+        # Idempotent unchanged check
+        same, action2 = MissionEngine._upsert_cloudflared_ingress(updated, "marketing.mexxai.com", 3242)
+        self.assertEqual(action2, "unchanged")
+        self.assertEqual(same, updated)
+
+        # Add brand new hostname before catch-all
+        added, action3 = MissionEngine._upsert_cloudflared_ingress(updated, "fresh.mexxai.com", 3243)
+        self.assertEqual(action3, "added")
+        added_ports = MissionEngine._parse_cloudflared_ingress_ports(added)
+        self.assertEqual(added_ports["fresh.mexxai.com"], 3243)
+        self.assertLess(added.index("hostname: fresh.mexxai.com"), added.index("http_status:404"))
+
+    def test_02_pick_free_preview_port_reuses_own_hostname_port(self) -> None:
+        cfg = self.tmp_root / "config.yml"
+        cfg.write_text(
+            "tunnel: test-id\ningress:\n"
+            "  - hostname: trade.mexxai.com\n"
+            "    service: http://127.0.0.1:3291\n"
+            "  - hostname: marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3292\n"
+            "  - service: http_status:404\n",
+            encoding="utf-8",
+        )
+        # Reuses its own port 3292 instead of skipping it and drifting!
+        own = MissionEngine._pick_free_preview_port(cloudflared_cfg_path=cfg, hostname="marketing.mexxai.com")
+        self.assertEqual(own, 3292)
+
+        # A different hostname must NOT take 3291 or 3292
+        other = MissionEngine._pick_free_preview_port(cloudflared_cfg_path=cfg, hostname="other.mexxai.com")
+        self.assertNotIn(other, {3291, 3292})
+
+    def test_03_deploy_updates_stale_tunnel_port_and_flags_public_502(self) -> None:
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>M</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mid, ws = self._create_mission_with_pkg(engine)
+        fake_home = self.tmp_root / "fake_home"
+        cf_dir = fake_home / ".cloudflared"
+        cf_dir.mkdir(parents=True, exist_ok=True)
+        cf_cfg = cf_dir / "config.yml"
+        cf_cfg.write_text(
+            "tunnel: 2fa4639a-d9e8-4c8d-8984-20c23b6af1cd\n"
+            "ingress:\n"
+            "  - hostname: trade.mexxai.com\n"
+            "    service: http://127.0.0.1:3240\n"
+            "  - hostname: marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3241\n\n"
+            "  - service: http_status:404\n",
+            encoding="utf-8",
+        )
+        fake_cf_bin = self.tmp_root / "cloudflared"
+        fake_cf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_cf_bin.chmod(0o755)
+
+        # Seed existing deployment at drifted port 3242 (reproducing the exact production mismatch!)
+        engine._update_mission(
+            mid,
+            summary_json={
+                "deployment": {
+                    "url": "https://marketing.mexxai.com",
+                    "local_url": "http://127.0.0.1:3242",
+                    "subdomain": "marketing",
+                    "port": 3242,
+                    "deployed_at": "2026-12-14T10:00:00Z",
+                }
+            },
+        )
+        # Seed commercial:live_preview_and_smoke obligation to verify it is only verified when truly healthy
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_obligations(
+                    id, mission_id, obligation_key, category, title, status, parity_score_pct, updated_at
+                ) VALUES ('mobl_live_smoke', ?, 'commercial:live_preview_and_smoke', 'commercial', 'Live Preview', 'discovered', 0.0, ?)
+                """,
+                (mid, utc_now_iso()),
+            )
+
+        called_cmds: list[list[str]] = []
+
+        def _fake_subproc(cmd, *args, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            called_cmds.append(cmd_list)
+            # launchctl print should report not loaded so bootout loop exits immediately
+            if len(cmd_list) >= 2 and cmd_list[0] == "launchctl" and cmd_list[1] == "print":
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="OK\n", stderr="")
+
+        # Case A: Public 502 while local 3242 is healthy -> MUST sync config.yml to 3242 AND report healthy=False!
+        def _probe_502(base_url: str, **kwargs):
+            if base_url.startswith("http://127.0.0.1:3242"):
+                return True, 200, ""
+            return False, 502, f"HTTP 502 from {base_url}/"
+
+        with (
+            mock.patch.dict(os.environ, {"SF_ALLOW_PUBLIC_TUNNEL_MUTATION": "1"}),
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch("control_plane.mission_engine.shutil.which", side_effect=lambda name: str(fake_cf_bin) if name == "cloudflared" else f"/usr/bin/{name}"),
+            mock.patch("control_plane.mission_engine.subprocess.run", side_effect=_fake_subproc),
+            mock.patch("control_plane.mission_engine.time.sleep", return_value=None),
+            mock.patch("control_plane.mission_engine._sync_project_governance", return_value=None),
+            mock.patch.object(MissionEngine, "_auto_commit_milestone", return_value=""),
+            mock.patch.object(MissionEngine, "_probe_http_healthy", side_effect=_probe_502),
+        ):
+            res_502 = engine.deploy_mission_preview(mid, subdomain="marketing", attach_mexxai_tunnel=True, dry_run=False)
+
+        dep_502 = res_502["deployment"]
+        self.assertEqual(dep_502["port"], 3242)
+        self.assertEqual(dep_502["tunnel_action"], "updated")
+        self.assertTrue(dep_502["tunnel_port_synced"])
+        self.assertTrue(dep_502["local_healthy"])
+        self.assertFalse(dep_502["public_healthy"])
+        self.assertEqual(dep_502["public_status_code"], 502)
+        self.assertFalse(dep_502["healthy"])
+        self.assertIn("502", dep_502["health_error"])
+        # config.yml must now map marketing.mexxai.com -> 3242 and cloudflared must have been validated + kickstarted
+        synced_ports = MissionEngine._parse_cloudflared_ingress_ports(cf_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(synced_ports["marketing.mexxai.com"], 3242)
+        self.assertTrue(any("validate" in c for c in called_cmds), called_cmds)
+        self.assertTrue(any("com.cloudflare.cloudflared.mexxai" in " ".join(c) for c in called_cmds), called_cmds)
+        # Obligation must NOT be marked verified when public URL returned 502
+        with self.db.connection() as conn:
+            ob_status = conn.execute(
+                "SELECT status FROM mission_obligations WHERE mission_id = ? AND obligation_key = 'commercial:live_preview_and_smoke'",
+                (mid,),
+            ).fetchone()["status"]
+        self.assertEqual(ob_status, "discovered")
+
+        # Case B: Public URL returns 200 -> healthy=True, tunnel_action="unchanged", obligation verified!
+        called_cmds.clear()
+
+        def _probe_200(base_url: str, **kwargs):
+            return True, 200, ""
+
+        with (
+            mock.patch.dict(os.environ, {"SF_ALLOW_PUBLIC_TUNNEL_MUTATION": "1"}),
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch("control_plane.mission_engine.shutil.which", side_effect=lambda name: str(fake_cf_bin) if name == "cloudflared" else f"/usr/bin/{name}"),
+            mock.patch("control_plane.mission_engine.subprocess.run", side_effect=_fake_subproc),
+            mock.patch("control_plane.mission_engine.time.sleep", return_value=None),
+            mock.patch("control_plane.mission_engine._sync_project_governance", return_value=None),
+            mock.patch.object(MissionEngine, "_auto_commit_milestone", return_value=""),
+            mock.patch.object(MissionEngine, "_probe_http_healthy", side_effect=_probe_200),
+        ):
+            res_200 = engine.deploy_mission_preview(mid, subdomain="marketing", attach_mexxai_tunnel=True, dry_run=False)
+
+        dep_200 = res_200["deployment"]
+        self.assertTrue(dep_200["healthy"])
+        self.assertTrue(dep_200["public_healthy"])
+        self.assertEqual(dep_200["tunnel_action"], "unchanged")
+        self.assertEqual(dep_200["health_error"], "")
+        with self.db.connection() as conn:
+            ob_status2 = conn.execute(
+                "SELECT status FROM mission_obligations WHERE mission_id = ? AND obligation_key = 'commercial:live_preview_and_smoke'",
+                (mid,),
+            ).fetchone()["status"]
+        self.assertEqual(ob_status2, "verified")
+
+    def test_04_stale_summary_write_preserves_concurrent_deployment(self) -> None:
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>M</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mid, _ = self._create_mission_with_pkg(engine)
+
+        # Snapshot taken at start of long-running iteration (no deployment yet)
+        stale_summary = dict((engine.get_mission_detail(mid)["mission"].get("summary") or {}))
+        self.assertNotIn("deployment", stale_summary)
+
+        # Concurrent real deploy writes summary.deployment (dry_run is pure simulation and must not mutate DB)
+        fake_home = self.tmp_root / "fake_home_stale"
+        fake_home.mkdir(parents=True, exist_ok=True)
+
+        def _fake_subproc_ok(cmd, *args, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            if len(cmd_list) >= 2 and cmd_list[0] == "launchctl" and cmd_list[1] == "print":
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="OK\n", stderr="")
+
+        with (
+            mock.patch.dict(os.environ, {"SF_ALLOW_PUBLIC_TUNNEL_MUTATION": "1"}),
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch.object(MissionEngine, "_pick_free_preview_port", return_value=3242),
+            mock.patch("control_plane.mission_engine.subprocess.run", side_effect=_fake_subproc_ok),
+            mock.patch("control_plane.mission_engine.time.sleep", return_value=None),
+            mock.patch("control_plane.mission_engine._sync_project_governance", return_value=None),
+            mock.patch.object(MissionEngine, "_auto_commit_milestone", return_value=""),
+            mock.patch.object(MissionEngine, "_probe_http_healthy", return_value=(True, 200, "")),
+        ):
+            dep_res = engine.deploy_mission_preview(mid, subdomain="marketing", port=3242, attach_mexxai_tunnel=False, dry_run=False)
+        newer_dep = dep_res["deployment"]
+        self.assertEqual(newer_dep["port"], 3242)
+
+        # Long-running iteration finishes and writes stale_summary (missing deployment)
+        stale_summary["latest_iteration"] = 6
+        engine._update_mission(mid, summary_json=stale_summary)
+        after1 = engine.get_mission_detail(mid)["mission"]["summary"]
+        self.assertEqual(after1["latest_iteration"], 6)
+        self.assertEqual(after1["deployment"]["port"], 3242)
+
+        # Even if a stale snapshot carries an OLDER deployment timestamp, newer deployment must win
+        engine._update_mission(
+            mid,
+            summary_json={
+                "latest_iteration": 7,
+                "deployment": {
+                    "url": "https://marketing.mexxai.com",
+                    "port": 3241,
+                    "subdomain": "marketing",
+                    "deployed_at": "2020-01-01T00:00:00Z",
+                },
+            },
+        )
+        after2 = engine.get_mission_detail(mid)["mission"]["summary"]
+        self.assertEqual(after2["latest_iteration"], 7)
+        self.assertEqual(after2["deployment"]["port"], 3242)
+        self.assertEqual(engine._get_live_deployment(mid)["port"], 3242)
+
+    def test_05_deploy_reuses_config_port_when_dep_missing_and_rolls_back_on_validate_fail(self) -> None:
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>M</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mid, _ = self._create_mission_with_pkg(engine)
+        fake_home = self.tmp_root / "fake_home_rb"
+        cf_dir = fake_home / ".cloudflared"
+        cf_dir.mkdir(parents=True, exist_ok=True)
+        cf_cfg = cf_dir / "config.yml"
+        original_yml = (
+            "tunnel: 2fa4639a-d9e8-4c8d-8984-20c23b6af1cd\n"
+            "ingress:\n"
+            "  - hostname: marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3241\n"
+            "  - service: http_status:404\n"
+        )
+        cf_cfg.write_text(original_yml, encoding="utf-8")
+        fake_cf_bin = self.tmp_root / "cloudflared_rb"
+        fake_cf_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_cf_bin.chmod(0o755)
+
+        # Case 1: summary.deployment is missing -> MUST reuse port 3241 from config.yml instead of drifting to 3242
+        with (
+            mock.patch.dict(os.environ, {"SF_ALLOW_PUBLIC_TUNNEL_MUTATION": "1"}),
+            mock.patch.object(Path, "home", return_value=fake_home),
+        ):
+            dry = engine.deploy_mission_preview(mid, subdomain="marketing", attach_mexxai_tunnel=True, dry_run=True)
+        self.assertEqual(dry["deployment"]["port"], 3241)
+
+        # Case 2: Explicit port change to 3245 when `cloudflared ingress validate` fails -> MUST restore original_yml!
+        def _fake_subproc_fail_validate(cmd, *args, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            if len(cmd_list) >= 2 and cmd_list[0] == "launchctl" and cmd_list[1] == "print":
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            if "validate" in cmd_list:
+                return mock.Mock(returncode=1, stdout="", stderr="invalid ingress rule")
+            return mock.Mock(returncode=0, stdout="OK\n", stderr="")
+
+        with (
+            mock.patch.dict(os.environ, {"SF_ALLOW_PUBLIC_TUNNEL_MUTATION": "1"}),
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch("control_plane.mission_engine.shutil.which", side_effect=lambda name: str(fake_cf_bin) if name == "cloudflared" else f"/usr/bin/{name}"),
+            mock.patch("control_plane.mission_engine.subprocess.run", side_effect=_fake_subproc_fail_validate),
+            mock.patch("control_plane.mission_engine.time.sleep", return_value=None),
+            mock.patch.object(MissionEngine, "_probe_http_healthy", return_value=(True, 200, "")),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                engine.deploy_mission_preview(mid, subdomain="marketing", port=3245, attach_mexxai_tunnel=True, dry_run=False)
+        self.assertIn("cloudflared ingress validate failed", str(ctx.exception))
+        self.assertEqual(cf_cfg.read_text(encoding="utf-8"), original_yml)
+
+    def test_06_p0_tunnel_mutation_kill_switch_and_pure_dry_run(self) -> None:
+        engine = MissionEngine(
+            self.db,
+            self.guard,
+            self.gov,
+            sf_root=self.tmp_root,
+            http_probe=lambda url: {"ok": True, "status_code": 200, "final_url": url, "html": "<html><title>M</title></html>", "error": ""},
+            run_external_tools=False,
+        )
+        mid, _ = self._create_mission_with_pkg(engine)
+        fake_home = self.tmp_root / "fake_home_p0"
+        cf_dir = fake_home / ".cloudflared"
+        cf_dir.mkdir(parents=True, exist_ok=True)
+        cf_cfg = cf_dir / "config.yml"
+        original_yml = (
+            "tunnel: 2fa4639a-d9e8-4c8d-8984-20c23b6af1cd\n"
+            "ingress:\n"
+            "  - hostname: trade.mexxai.com\n"
+            "    service: http://127.0.0.1:3240\n"
+            "  - hostname: marketing.mexxai.com\n"
+            "    service: http://127.0.0.1:3241\n"
+            "  - service: http_status:404\n"
+        )
+        cf_cfg.write_text(original_yml, encoding="utf-8")
+
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_obligations(
+                    id, mission_id, obligation_key, category, title, status, parity_score_pct, updated_at
+                ) VALUES ('mobl_p0_dry', ?, 'commercial:live_preview_and_smoke', 'commercial', 'Live Preview', 'discovered', 0.0, ?)
+                """,
+                (mid, utc_now_iso()),
+            )
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "SF_ALLOW_PUBLIC_TUNNEL_MUTATION"}
+        called_cmds: list[list[str]] = []
+
+        def _fake_subproc_p0(cmd, *args, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            called_cmds.append(cmd_list)
+            if len(cmd_list) >= 2 and cmd_list[0] == "launchctl" and cmd_list[1] == "print":
+                return mock.Mock(returncode=1, stdout="", stderr="")
+            return mock.Mock(returncode=0, stdout="OK\n", stderr="")
+
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(Path, "home", return_value=fake_home),
+            mock.patch("control_plane.mission_engine.subprocess.run", side_effect=_fake_subproc_p0),
+            mock.patch("control_plane.mission_engine.time.sleep", return_value=None),
+            mock.patch("control_plane.mission_engine._sync_project_governance", return_value=None),
+            mock.patch.object(MissionEngine, "_auto_commit_milestone", return_value=""),
+            mock.patch.object(MissionEngine, "_probe_http_healthy", return_value=(True, 200, "")),
+        ):
+            # 1) Default unset env -> attach_mexxai_tunnel=True MUST be rejected without mutating config.yml or running subprocesses
+            with self.assertRaises(ValueError) as ctx1:
+                engine.deploy_mission_preview(mid, subdomain="marketing", attach_mexxai_tunnel=True, dry_run=False)
+            self.assertIn("SF_ALLOW_PUBLIC_TUNNEL_MUTATION=0", str(ctx1.exception))
+            self.assertEqual(cf_cfg.read_text(encoding="utf-8"), original_yml)
+            self.assertEqual(called_cmds, [])
+
+            # 2) Explicit local deploy requesting a tunnel-owned port (3240) MUST be refused
+            with self.assertRaises(ValueError) as ctx2:
+                engine.deploy_mission_preview(mid, port=3240, attach_mexxai_tunnel=False, dry_run=False)
+            self.assertIn("routed by Cloudflare Tunnel", str(ctx2.exception))
+            self.assertEqual(called_cmds, [])
+
+            # 3) Pure dry_run simulation on independent local port MUST NOT write summary.deployment, obligation, or deployment_live event
+            dry = engine.deploy_mission_preview(mid, port=3399, attach_mexxai_tunnel=False, dry_run=True)
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["deployment"]["port"], 3399)
+            self.assertEqual(dry["deployment"]["url"], "http://127.0.0.1:3399")
+            detail_after_dry = engine.get_mission_detail(mid)
+            self.assertNotIn("deployment", (detail_after_dry["mission"].get("summary") or {}))
+            with self.db.connection() as conn:
+                ob_status = conn.execute(
+                    "SELECT status FROM mission_obligations WHERE id = 'mobl_p0_dry'"
+                ).fetchone()["status"]
+                dep_events = conn.execute(
+                    "SELECT COUNT(*) AS c FROM mission_events WHERE mission_id = ? AND event_type = 'deployment_live'",
+                    (mid,),
+                ).fetchone()["c"]
+            self.assertEqual(ob_status, "discovered")
+            self.assertEqual(dep_events, 0)
+
+            # 4) Independent local deploy on non-tunnel port MUST succeed without touching cloudflared
+            local_res = engine.deploy_mission_preview(mid, port=3399, attach_mexxai_tunnel=False, dry_run=False)
+            self.assertTrue(local_res["ok"])
+            self.assertFalse(local_res["deployment"]["tunnel_attached"])
+            self.assertEqual(local_res["deployment"]["url"], "http://127.0.0.1:3399")
+            self.assertFalse(any("cloudflared" in " ".join(c) for c in called_cmds))
+            self.assertEqual(cf_cfg.read_text(encoding="utf-8"), original_yml)
+            called_cmds.clear()
+
+            # 5) Seed an existing tunnel deployment -> auto-redeploy inheriting tunnel_attached=True MUST fail closed & preserve existing deployment
+            existing = {
+                "url": "https://marketing.mexxai.com",
+                "local_url": "http://127.0.0.1:3241",
+                "subdomain": "marketing",
+                "port": 3241,
+                "tunnel_attached": True,
+                "deployed_at": "2099-01-01T00:00:00Z",
+            }
+            engine._update_mission(mid, summary_json={"deployment": existing})
+            with self.assertRaises(ValueError):
+                engine.deploy_mission_preview(mid, subdomain="marketing", port=3241, attach_mexxai_tunnel=True, dry_run=False)
+            # Local deploy without explicit port also MUST NOT overwrite existing tunnel-owned port 3241
+            with self.assertRaises(ValueError):
+                engine.deploy_mission_preview(mid, attach_mexxai_tunnel=False, dry_run=False)
+            self.assertEqual(called_cmds, [])
+            self.assertEqual(engine.get_mission_detail(mid)["mission"]["summary"]["deployment"]["port"], 3241)
+            self.assertEqual(cf_cfg.read_text(encoding="utf-8"), original_yml)
 
 
 if __name__ == "__main__":

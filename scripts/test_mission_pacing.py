@@ -1,4 +1,5 @@
 """Reproduce long-horizon stalls with isolated mission DBs and simulated CLI turns."""
+import json
 import sys
 import threading
 import unittest
@@ -42,6 +43,45 @@ class MissionPacingTests(unittest.TestCase):
         self.assertTrue(self.calls[0]["readonly"])
         self.assertEqual(self.calls[0]["avoid_model"], "builder-1")
         self.assertEqual(self.calls[0]["iteration_number"], 1)
+
+    def test_denied_browser_pauses_before_scoring_and_reuses_last_iteration(self):
+        self.eng._update_mission("pacing", max_iterations=1, current_overall_parity=91)
+        with patch.object(self.eng, "_run_consensus_council", side_effect=AssertionError("no evidence")):
+            result = self.step(BUILD, {"ok": True, "parsed": {"verification_error": "loopback_denied"}})
+        self.assertEqual(result["reason"], "loopback_denied")
+        detail = self.detail()
+        self.assertEqual(detail["mission"]["status"], "paused")
+        self.assertEqual(detail["mission"]["current_overall_parity"], 91)
+        self.assertEqual(detail["iterations"][0]["status"], "verifying")
+        self.eng.resume_mission("pacing", auto_step=False)
+        self.step(CANCEL)
+        self.assertEqual(self.detail()["mission"]["max_iterations"], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(self.calls[0]["readonly"])
+
+    def test_legacy_report_distinguishes_permission_errors_from_broken_apps(self):
+        denied = engine.mission_pacing.loopback_blocked
+        report = {"e2e_passed": 0, "e2e_total": 3, "gaps": ["connect EPERM 127.0.0.1:3310"]}
+        self.assertTrue(denied(report))
+        self.assertFalse(denied(dict(report, e2e_total=0)))  # early build failure with inherited gaps
+        self.assertFalse(denied(dict(report, e2e_passed=1)))
+        for error in ("connect ECONNREFUSED 127.0.0.1", "HTTP 500 localhost", "EPERM writing screenshot"):
+            self.assertFalse(denied(dict(report, gaps=[error])))
+
+    def test_long_release_evidence_keeps_actual_gate_results_and_target(self):
+        snapshot = {"residual_notes": ["long note " * 900], "blocking_defects_count": 0,
+                    "workspace_evidence": {"build_tail": "x" * 6000, "build_status": "pass",
+                                           "reality_audit": {"passed": False}},
+                    "acceptance_pre": {"gates": {"G3_build": {"status": "passed"}}},
+                    "target_parity_pct": 99, "clean_room_passed": True, "e2e_passed": 20, "e2e_total": 20}
+        text = engine.mission_pacing.vote_evidence(snapshot)
+        self.assertLessEqual(len(text), 3800)
+        report = json.loads(text)
+        self.assertEqual(report["target_parity_pct"], 99)
+        self.assertFalse(report["reality_passed"])
+        self.assertEqual(report["workspace_evidence"]["build_status"], "pass")
+        self.assertEqual(report["gate_status"]["G3_build"], "passed")
+        self.assertEqual(report["e2e_total"], 20)
 
     def test_quota_can_resume_last_permitted_iteration(self):
         self.eng._update_mission("pacing", max_iterations=1)
@@ -153,6 +193,152 @@ class MissionPacingTests(unittest.TestCase):
         self.step(CANCEL)
         self.assertEqual(self.calls[0]["agent"]["role_key"], "backend_architect")
         self.assertIn("oauth-provider-service.ts", self.detail()["iterations"][0]["objective"])
+
+    def test_latest_visual_score_can_drop_without_losing_peak(self):
+        key = "ux:mobile_390_pixel_parity"
+        with self.f.db.transaction() as conn:
+            conn.execute("""INSERT INTO mission_obligations (id,mission_id,obligation_key,category,title,updated_at)
+                VALUES ('phone','pacing',?,'ux_visual','Mobile','now')""", (key,))
+        for number, score in enumerate([99.1, 86.86, None], 1):
+            self.eng._update_obligations_after_iteration(
+                mission_id="pacing", iteration_number=number, verified_keys=[key] if number == 1 else [],
+                implemented_keys=[], clean_room_ok=True, desktop_score=96, mobile_score=score)
+        ob = self.detail()["obligations"][0]
+        self.assertEqual((ob["mobile_score_pct"], ob["best_mobile_score_pct"]), (86.86, 99.1))
+        self.assertEqual((ob["parity_score_pct"], ob["best_parity_score_pct"]), (86.86, 99.1))
+        self.assertEqual((ob["status"], ob["verified_by_iteration"]), ("gap", 2))
+
+    def test_missing_visual_evidence_does_not_inherit_high_ux(self):
+        report = {"functional_parity_pct": 99.2, "ux_parity_pct": 99.5, "visual_parity_desktop": 97.4}
+        with (patch.object(engine, "evaluate_website_acceptance_gates", wraps=engine.evaluate_website_acceptance_gates) as gates,
+              patch.object(self.eng, "_run_consensus_council", return_value={
+                  "votes": [], "tally": {"passed": False, "score_pct": 0}})):
+            self.step(BUILD, {"ok": True, "parsed": report})
+        evaluated = gates.call_args_list[0].kwargs["critic_eval"]
+        self.assertEqual(evaluated["visual_parity_mobile"], 0)
+        self.assertEqual(evaluated["visual_parity_desktop"], 97.4)
+        self.assertEqual(self.detail()["iterations"][0]["artifacts"]["checks"]["strategy"], "repair")
+
+    def test_environment_check_does_not_reserve_round(self):
+        self.eng._run_external_tools = True
+        with patch.object(engine.mission_checks, "probe_loopback", side_effect=PermissionError("EPERM")):
+            self.assertTrue(self.step()["paused"])
+        self.assertEqual(self.detail()["mission"]["iteration_count"], 0)
+        self.assertFalse(self.calls)
+
+    def test_retry_after_browser_block_checks_without_builder(self):
+        self.step(BUILD, CANCEL)
+        with self.f.db.transaction() as conn:
+            conn.execute("""UPDATE mission_iterations SET status='rejected',e2e_passed=0,e2e_total=3,
+                gaps_json='["connect EPERM 127.0.0.1:3310"]' WHERE mission_id='pacing'""")
+        self.step(BUSY)
+        self.assertTrue(self.calls[0]["readonly"])
+        self.assertNotIn("EPERM 127.0.0.1:3310", self.calls[0]["prompt"])
+        self.assertIn("verify_only", self.calls[0]["prompt"])
+
+    def test_repeated_failure_changes_builder_prompt(self):
+        self.step(BUILD, CANCEL)
+        self.step(BUILD, CANCEL)
+        with self.f.db.transaction() as conn:
+            for n in (1, 2):
+                conn.execute("""UPDATE mission_iterations SET status='rejected',gaps_json=?
+                    WHERE mission_id='pacing' AND iteration_number=?""",
+                    (json.dumps([f"P0 API invalid property at auth.ts:{n}", "P2 change color"]), n))
+        self.step(CANCEL)
+        self.assertIn("Tạo ca tái hiện tối thiểu", self.calls[0]["prompt"])
+        self.assertNotIn("P2 change color", self.calls[0]["prompt"])
+
+    def test_smoke_error_pauses_then_assertion_rejects_without_voting(self):
+        self.eng._run_external_tools = True
+        with (patch.object(engine.mission_checks, "registered_smoke", return_value=(self.f.ws/"smoke.py", "DEMO_DB_PATH")),
+              patch.object(engine, "_start_ephemeral_verify_server", return_value=(None, "http://127.0.0.1:3399")) as start,
+              patch.object(engine.mission_checks, "smoke_test", side_effect=["", OSError("EPERM"), "broken drawer"]),
+              patch.object(self.eng, "_run_consensus_council", side_effect=AssertionError("no vote"))):
+            self.assertTrue(self.step(BUILD)["paused"])
+            self.assertEqual(self.detail()["iterations"][0]["status"], "verifying")
+            self.eng.resume_mission("pacing", auto_step=False)
+            self.assertTrue(self.step()["fast_gate_failed"])
+            self.assertFalse(self.calls)
+            self.assertFalse(Path(start.call_args.kwargs["demo_db"]["DEMO_DB_PATH"]).parent.exists())
+        self.assertEqual(self.detail()["iterations"][0]["artifacts"]["checks"]["smoke"], "fail")
+        self.assertEqual(self.detail()["mission"]["iteration_count"], 1)
+
+    def test_generated_files_do_not_drop_checkpoint(self):
+        path = self.f.ws / "next-env.d.ts"
+        path.write_text('import "./.next/types/routes.d.ts";')
+        self.step(BUILD, BUSY)
+        (self.f.ws / "tsconfig.tsbuildinfo").write_text("{}")
+        path.write_text('import "./.next/dev/types/routes.d.ts";')
+        self.step(BUSY)
+        self.assertTrue(self.calls[0]["readonly"])
+        path.write_text("declare const something: string")
+        self.step(CANCEL)
+        self.assertFalse(self.calls[0]["readonly"])
+
+    def test_full_suite_failure_vetoes_candidate_before_vote(self):
+        self.eng._run_external_tools = True
+        ev = engine._collect_workspace_evidence(self.f.ws, run_typecheck=False)
+        narrow = dict(ev, unit_test_scope="affected", unit_test_status="pass", selected_test_files=1)
+        full = dict(ev, unit_test_scope="full", unit_test_status="fail(1)", unit_test_tail="other fail")
+        with (patch.object(engine, "_collect_workspace_evidence", side_effect=[narrow, full]) as run,
+              patch.object(self.eng, "_run_consensus_council", side_effect=AssertionError("no vote"))):
+            report = {"functional_parity_pct": 100, "ux_parity_pct": 100}
+            result = self.step(BUILD, {"ok": True, "parsed": report})
+        self.assertTrue(result["fast_gate_failed"])
+        self.assertTrue(run.call_args.kwargs["run_unit_tests"])
+        self.assertFalse(run.call_args.kwargs.get("test_base"))
+        self.assertIn("other fail", result["errors"][0])
+        checks = self.detail()["iterations"][0]["artifacts"]["checks"]
+        self.assertEqual((checks["unit_test_scope"], checks["unit_test_status"]), ("full", "fail(1)"))
+
+    def test_selector_follows_imports_and_defaults_to_full(self):
+        from subprocess import check_output
+        root = self.f.ws
+        def git(*args):
+            return check_output(["git", *args], cwd=root, text=True).strip()
+        git("init", "-q")
+        (root / "src/components").mkdir(parents=True)
+        (root / "tests").mkdir()
+        leaf = root / "src/components/Leaf.tsx"
+        leaf.write_text("initial")
+        (root / "src/components/Parent.tsx").write_text('import Leaf from "./Leaf"')
+        for module in ("Leaf", "Parent", "Other"):
+            (root / f"tests/{module}.test.ts").write_text(module)
+        (root / "package.json").write_text('{"scripts":{"test":"node --import tsx --test tests/*.test.ts"}}')
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=local@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "baseline")
+        base = git("rev-parse", "--short", "HEAD")
+        leaf.write_text("changed")
+        select = engine.mission_checks.affected_tests
+        self.assertEqual(select(root, base), ["tests/Leaf.test.ts", "tests/Parent.test.ts"])
+        (root / "src/shared.ts").write_text("common")
+        self.assertEqual(select(root, base), [])
+
+    def test_growth_warns_on_duplicate_lines_or_deps(self):
+        before = dict(effective_loc=100, duplicate_lines_est=0, dependency_count=2, dev_dependency_count=1)
+        growth = engine.mission_checks.growth
+        self.assertFalse(growth(before, dict(before, effective_loc=105))["review"])
+        for key in ("duplicate_lines_est", "dependency_count", "dev_dependency_count"):
+            self.assertTrue(growth(before, {**before, key: before[key]+1})["review"])
+
+    def test_smoke_test_defaults_playwright_cache_and_surfaces_runtime_line(self):
+        import os
+        from subprocess import CompletedProcess
+        script = self.f.ws / "smoke.py"
+        with (patch.dict(os.environ, {"PATH": "/usr/bin", "TMPDIR": "/tmp"}, clear=True),
+              patch.object(engine.mission_checks.subprocess, "run",
+                           return_value=CompletedProcess([], 0, "", "")) as run):
+            self.assertEqual(engine.mission_checks.smoke_test(script, "http://127.0.0.1:4123"), "")
+        self.assertEqual(run.call_args.kwargs["env"]["PLAYWRIGHT_BROWSERS_PATH"],
+                         "/Volumes/WD_BLACK/System/Caches/playwright")
+        with (patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": "   "}, clear=True),
+              patch.object(engine.mission_checks.subprocess, "run",
+                           return_value=CompletedProcess([], 1, "", "trace\nBrowserType.launch: Executable doesn't exist\nbox\n"))):
+            with self.assertRaises(OSError) as ctx:
+                engine.mission_checks.smoke_test(script, "http://127.0.0.1:4123")
+        self.assertIn("Browser runtime unavailable", str(ctx.exception))
+        self.assertIn("Executable doesn't exist", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -34,9 +34,14 @@ from .worktree_manager import (
     run_git,
 )
 
+SENSITIVE_DIR_RE = re.compile(
+    r"(^|/)(?:chrome-profiles|\.chrome-[^/]+|shared/credentials)(?:/|$)",
+    re.IGNORECASE,
+)
 SENSITIVE_FILE_RE = re.compile(
-    r"(^|/)(\.env(\..+)?|\.dev\.vars|credentials\.json|rclone\.conf|\.npmrc|\.pypirc|\.netrc|"
-    r"id_rsa(\.pub)?|id_ed25519(\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.p8|.*\.pfx|.*\.jks|.*\.secret|.*\.session)$",
+    r"(^|/)(?:\.env(?:\..+)?|\.dev\.vars|credentials\.json|rclone\.conf|\.npmrc|\.pypirc|\.netrc|"
+    r"dashboard-auth\.json|tool-connectors-config\.json|ai-cli-config\.json|ai-cli-runs\.json|web-qa-accounts\.json|"
+    r"id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*\.pem|.*\.key|.*\.p12|.*\.p8|.*\.pfx|.*\.jks|.*\.secret|.*\.session|.*\.keystore)$",
     re.IGNORECASE,
 )
 SAFE_EXAMPLE_RE = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECASE)
@@ -60,6 +65,8 @@ def _strip_dot_slash(p: str) -> str:
 
 def is_sensitive_path(rel_posix: str) -> bool:
     norm = _strip_dot_slash(rel_posix)
+    if SENSITIVE_DIR_RE.search(norm):
+        return True
     if SAFE_EXAMPLE_RE.search(norm):
         return False
     return bool(SENSITIVE_FILE_RE.search(norm))

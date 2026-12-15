@@ -39,6 +39,13 @@ const state = {
     busy: false,
     status: null,
   },
+  docker: {
+    status: null,
+    busy: false,
+    action: '',
+    savingPolicy: false,
+    savingProject: '',
+  },
   gmailAuth: {
     busy: false,
     savingApp: false,
@@ -212,6 +219,7 @@ export async function loadToolsPage(force = false) {
     state.data = data;
     updateToolsNavBadge(data);
     renderToolsHub();
+    loadDockerStatus(Boolean(force));
     if (force && data.summary) {
       showToast(`Đã quét ${data.summary.total} connectors · ${data.summary.connected} đang kết nối`);
     }
@@ -375,6 +383,7 @@ function bindCardsRegionEvents(region) {
       state.selectedId = card.dataset.openId;
       state.editingProfileId = '';
       state.drawerTab = 'overview';
+      if (state.selectedId === 'docker') loadDockerStatus(true);
       renderToolsHub();
     });
   });
@@ -383,7 +392,10 @@ function bindCardsRegionEvents(region) {
       state.selectedId = btn.dataset.openBtn;
       state.editingProfileId = '';
       const c = getSelectedConnector();
-      if (c && (c.id === 'telegram_bot' || c.id === 'telegram_mtproto' || c.id === 'gmail_mcp' || c.supports_gmail_oauth || c.profile_count > 0)) {
+      if (c && c.id === 'docker') {
+        loadDockerStatus(true);
+        state.drawerTab = c.installed ? 'overview' : 'config';
+      } else if (c && (c.id === 'telegram_bot' || c.id === 'telegram_mtproto' || c.id === 'gmail_mcp' || c.supports_gmail_oauth || c.profile_count > 0)) {
         state.drawerTab = 'profiles';
       } else {
         state.drawerTab = (c && !c.installed) ? 'config' : 'overview';
@@ -417,6 +429,13 @@ function bindCardsRegionEvents(region) {
   region.querySelectorAll('[data-quick-test]').forEach((btn) => {
     btn.addEventListener('click', () => runConnectorTest(btn.dataset.quickTest, true));
   });
+  region.querySelectorAll('[data-docker-quick]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const act = btn.dataset.dockerQuick;
+      if (act === 'start') runDockerStart();
+      else if (act === 'stop') runDockerStop();
+    });
+  });
 }
 
 function renderCardHtml(c, targetAgents) {
@@ -426,6 +445,23 @@ function renderCardHtml(c, targetAgents) {
 
   const isSelected = state.selectedId === c.id;
   const isTesting = state.testingId === c.id;
+  const dk = c.id === 'docker' ? state.docker.status : null;
+  const dkRunning = Boolean(dk && (dk.state === 'running' || dk.state === 'starting'));
+  const dkBusy = c.id === 'docker' && state.docker.busy;
+  const cardStatusDot = c.id === 'docker' && dk
+    ? (dk.state === 'running' ? 'connected' : dk.state === 'starting' ? 'warn' : 'available')
+    : c.status;
+  const cardStatusLabel = c.id === 'docker' && dk
+    ? (dk.state === 'running' ? 'Daemon Running' : dk.state === 'starting' ? 'Đang khởi động' : dk.state === 'not_installed' ? 'Chưa cài đặt' : 'Daemon Stopped')
+    : c.status_label;
+  const dkFullAccess = Boolean(dk && dk.policy && dk.policy.factory_full_access);
+  const cardStatusHint = c.id === 'docker' && dk
+    ? (dk.state === 'running'
+      ? `v${dk.server_version || '?'} · ${dk.containers_running || 0}/${dk.containers_total || 0} ctr · ${dk.mem_mb || 0} MB RAM${dkFullAccess ? ' · 🔓 Toàn quyền' : ''}`
+      : (dk.storage && !dk.storage.safe_to_start
+        ? '⚠ WD_BLACK/DockerData chưa sẵn sàng'
+        : (dkFullAccess ? '🔓 Toàn quyền SF · Tự bật khi dự án cần' : 'Bấm ▶ Bật khi dự án cần Docker')))
+    : c.status_hint;
 
   return `
     <article class="th-card ${isSelected ? 'is-selected' : ''} ${!c.enabled && c.installed ? 'is-disabled' : ''}" data-open-id="${esc(c.id)}">
@@ -448,11 +484,11 @@ function renderCardHtml(c, targetAgents) {
 
       <div class="th-card-desc">${esc(c.short_desc)}</div>
 
-      <div class="th-card-status" title="${esc(c.status_hint)}">
-        <span class="th-status-dot th-status-${esc(c.status)}"></span>
-        <span class="th-status-text">${esc(c.status_label)}</span>
+      <div class="th-card-status" title="${esc(cardStatusHint)}">
+        <span class="th-status-dot th-status-${esc(cardStatusDot)}"></span>
+        <span class="th-status-text">${esc(cardStatusLabel)}</span>
         <span>·</span>
-        <span style="overflow:hidden;text-overflow:ellipsis">${esc(c.status_hint)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis">${esc(cardStatusHint)}</span>
       </div>
 
       <div class="th-card-foot">
@@ -465,6 +501,11 @@ function renderCardHtml(c, targetAgents) {
             : `<span class="th-bound-chip is-empty">${c.mcp ? 'Chưa sync CLI' : 'Host CLI'}</span>`}
         </div>
         <div class="th-card-actions" data-stop-card="1">
+          ${c.id === 'docker' && c.installed ? `
+            <button type="button" class="btn btn-xs ${dkRunning ? '' : 'btn-primary'}" data-docker-quick="${dkRunning ? 'stop' : 'start'}" ${dkBusy ? 'disabled' : ''}>
+              ${dkBusy ? '⏳' : (dkRunning ? '⏹ Tắt' : '▶ Bật')}
+            </button>
+          ` : ''}
           <button type="button" class="btn btn-xs" data-quick-test="${esc(c.id)}" ${isTesting ? 'disabled' : ''}>
             ${isTesting ? '⏳' : 'Test'}
           </button>
@@ -490,6 +531,8 @@ function renderDrawerHtml() {
   const isTesting = state.testingId === c.id;
   const targetAgents = (state.data && state.data.target_agents) || [];
   const pCount = (c.profiles || []).length;
+  const hasMcpSync = Boolean(c.mcp && (c.mcp.command || c.mcp.url));
+  const activeDrawerTab = (!hasMcpSync && state.drawerTab === 'sync') ? 'overview' : state.drawerTab;
 
   return `
     <div class="th-drawer-head">
@@ -513,19 +556,19 @@ function renderDrawerHtml() {
     </div>
 
     <div class="th-drawer-tabs">
-      <button type="button" class="th-drawer-tab ${state.drawerTab === 'overview' ? 'is-active' : ''}" data-dtab="overview">Tổng quan</button>
-      <button type="button" class="th-drawer-tab ${state.drawerTab === 'profiles' ? 'is-active' : ''}" data-dtab="profiles">
+      <button type="button" class="th-drawer-tab ${activeDrawerTab === 'overview' ? 'is-active' : ''}" data-dtab="overview">Tổng quan</button>
+      <button type="button" class="th-drawer-tab ${activeDrawerTab === 'profiles' ? 'is-active' : ''}" data-dtab="profiles">
         ${c.id === 'telegram_bot' ? 'Danh sách Bot' : 'Tài khoản'}<span class="th-count-badge">${pCount}</span>
       </button>
-      <button type="button" class="th-drawer-tab ${state.drawerTab === 'config' ? 'is-active' : ''}" data-dtab="config">Cấu hình</button>
-      <button type="button" class="th-drawer-tab ${state.drawerTab === 'sync' ? 'is-active' : ''}" data-dtab="sync">Gắn AI CLI</button>
+      <button type="button" class="th-drawer-tab ${activeDrawerTab === 'config' ? 'is-active' : ''}" data-dtab="config">Cấu hình</button>
+      ${hasMcpSync ? `<button type="button" class="th-drawer-tab ${activeDrawerTab === 'sync' ? 'is-active' : ''}" data-dtab="sync">Gắn AI CLI</button>` : ''}
     </div>
 
     <div class="th-drawer-body">
-      ${state.drawerTab === 'overview' ? renderDrawerOverview(c, isTesting) : ''}
-      ${state.drawerTab === 'profiles' ? renderDrawerProfiles(c) : ''}
-      ${state.drawerTab === 'config' ? renderDrawerConfig(c, targetAgents) : ''}
-      ${state.drawerTab === 'sync' ? renderDrawerSync(c, targetAgents) : ''}
+      ${activeDrawerTab === 'overview' ? renderDrawerOverview(c, isTesting) : ''}
+      ${activeDrawerTab === 'profiles' ? renderDrawerProfiles(c) : ''}
+      ${activeDrawerTab === 'config' ? renderDrawerConfig(c, targetAgents) : ''}
+      ${activeDrawerTab === 'sync' ? renderDrawerSync(c, targetAgents) : ''}
     </div>
   `;
 }
@@ -643,6 +686,15 @@ function renderDrawerProfiles(c) {
   `;
 
   return `
+    ${c.id === 'docker' ? `
+      <div class="th-section-box" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-color:var(--accent)">
+        <div style="font-size:12px;line-height:1.45;flex:1;min-width:200px">
+          <strong>🐳 Nút Bật/Tắt Docker &amp; Quyền dự án</strong> nằm ở tab <strong>Tổng quan</strong>. Profile bên dưới chỉ dùng để gắn <code>DOCKER_HOST</code> mặc định.
+        </div>
+        <button type="button" class="btn btn-xs btn-primary" data-dtab="overview">Mở Tổng quan</button>
+      </div>
+    ` : ''}
+
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
       <div style="font-size:12.5px;color:var(--muted);line-height:1.45;flex:1;min-width:220px">
         ${isBotConn
@@ -954,6 +1006,166 @@ function renderDrawerProfiles(c) {
   `;
 }
 
+function renderDockerRuntimeSection() {
+  const dk = state.docker.status;
+  const busy = state.docker.busy;
+  if (!dk) {
+    return `
+      <div class="th-section-box" id="th-docker-runtime-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <h4 style="margin:0">🐳 Docker Desktop Runtime &amp; Quyền Dự Án</h4>
+          <button type="button" class="btn btn-xs" id="th-dk-refresh-btn">↻ Quét ngay</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-top:8px">Đang tải trạng thái Docker Desktop…</div>
+      </div>
+    `;
+  }
+
+  const st = dk.state || 'stopped';
+  const isRunning = st === 'running' || st === 'starting';
+  const badgeColor = st === 'running' ? 'var(--green)' : st === 'starting' ? 'var(--yellow)' : 'var(--muted)';
+  const badgeText = st === 'running'
+    ? `Running${dk.server_version ? ' · v' + dk.server_version : ''}`
+    : st === 'starting'
+      ? 'Đang khởi động…'
+      : st === 'not_installed'
+        ? 'Chưa cài đặt'
+        : 'Stopped';
+  const stor = dk.storage || {};
+  const pol = dk.policy || {};
+  const containers = dk.containers || [];
+  const projects = dk.projects || [];
+  const leases = dk.active_leases || [];
+
+  return `
+    <div class="th-section-box" id="th-docker-runtime-box" style="display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h4 style="margin:0">🐳 Docker Desktop Runtime</h4>
+          <span class="tag" style="color:${badgeColor};border-color:${badgeColor}">${esc(badgeText)}</span>
+          ${pol.factory_full_access ? '<span class="tag" style="color:var(--green);border-color:var(--green)">🔓 Toàn quyền SF</span>' : ''}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-xs btn-primary" id="th-dk-start-btn" ${busy || st === 'running' || !dk.installed ? 'disabled' : ''}>
+            ${busy && state.docker.action === 'start' ? '⏳ Đang bật…' : '▶ Khởi động'}
+          </button>
+          <button type="button" class="btn btn-xs" id="th-dk-stop-btn" ${busy || !isRunning ? 'disabled' : ''}>
+            ${busy && state.docker.action === 'stop' ? '⏳ Đang tắt…' : '⏹ Tắt Docker'}
+          </button>
+          <button type="button" class="btn btn-xs" id="th-dk-refresh-btn" ${busy ? 'disabled' : ''}>↻</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;font-size:11.5px">
+        <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+          <div style="color:var(--muted)">Containers</div>
+          <strong class="mono">${dk.containers_running || 0} đang chạy / ${dk.containers_total || 0} tổng</strong>
+        </div>
+        <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+          <div style="color:var(--muted)">RAM Docker</div>
+          <strong class="mono">${dk.mem_mb || 0} MB (${dk.procs_count || 0} proc)</strong>
+        </div>
+        <div style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg)">
+          <div style="color:var(--muted)">WD_BLACK Guard</div>
+          <strong style="color:${stor.safe_to_start ? 'var(--green)' : 'var(--red)'}">
+            ${stor.safe_to_start ? '✓ Mounted' : '✕ Chưa sẵn sàng'}
+          </strong>
+        </div>
+      </div>
+
+      <div style="font-size:11.5px;color:var(--muted);line-height:1.5">
+        VM Disk: <code class="mono">${esc(stor.data_folder_setting || stor.docker_data_dir || '/Volumes/WD_BLACK/DockerData')}</code>
+        ${stor.docker_raw_size_gb != null ? ` · Docker.raw ${esc(stor.docker_raw_size_gb)} GB` : ''}
+        ${dk.uptime_seconds > 0 ? ` · Uptime ${esc(dk.uptime_human)}` : ''}
+        ${leases.length ? ` · <strong style="color:var(--yellow)">${leases.length} Factory lease đang giữ</strong>` : ''}
+      </div>
+
+      ${containers.length ? `
+        <div style="border-top:1px solid var(--border);padding-top:8px">
+          <div style="font-size:11.5px;color:var(--muted);margin-bottom:5px">Containers (${containers.length}):</div>
+          <div style="display:flex;flex-direction:column;gap:4px;max-height:140px;overflow:auto">
+            ${containers.map((ct) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11.5px;padding:4px 8px;border:1px solid var(--border);border-radius:5px;background:var(--bg)">
+                <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(ct.name || ct.id)}</strong> <span style="color:var(--muted)">${esc(ct.image)}</span></span>
+                <span class="tag" style="color:${ct.running ? 'var(--green)' : 'var(--muted)'};flex-shrink:0">${esc(ct.state || ct.status)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <form id="th-dk-policy-form" style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;font-size:12px">
+        <div style="font-weight:600;color:var(--text)">Quyền Toàn Cục &amp; Chính Sách Tự Bật / Tự Tắt (24GB RAM)</div>
+        <label style="display:flex;align-items:flex-start;gap:7px;cursor:pointer;padding:8px 10px;border:1px solid ${pol.factory_full_access ? 'var(--green)' : 'var(--border)'};border-radius:6px;background:var(--bg)">
+          <input type="checkbox" id="th-dk-pol-full-access" ${pol.factory_full_access ? 'checked' : ''} style="margin-top:2px">
+          <span>
+            <strong>🔓 Cho SoftwareFactory toàn quyền dùng Docker (Global)</strong>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px">
+              Mọi dự án &amp; Mission (trừ dự án chọn riêng <code>verify_only</code>) được tự bật Docker on-demand và chạy Verify/Backend Docker.
+              Vẫn giữ khóa <code>WD_BLACK/DockerData</code> và chặn <code>~/.ssh</code>, <code>~/.aws</code>, secrets trong Seatbelt.
+              ${!dk.sandbox_socket_env_unlocked ? '<br><span style="color:var(--yellow)">ℹ Lưu ý P1.3: Raw Docker socket bên trong agent Seatbelt đang khoá mặc định (chỉ mở khi host đặt <code>SF_ALLOW_SANDBOX_DOCKER_SOCKET=1</code>).</span>' : '<br><span style="color:var(--green)">✓ SF_ALLOW_SANDBOX_DOCKER_SOCKET=1 đã mở cho agent Seatbelt.</span>'}
+            </div>
+          </span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer">
+          <input type="checkbox" id="th-dk-pol-factory" ${pol.auto_stop_factory_started_only !== false ? 'checked' : ''}>
+          <span>Tự tắt Docker do SoftwareFactory bật on-demand khi rỗng (0 container)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer">
+          <input type="checkbox" id="th-dk-pol-idle" ${pol.auto_stop_idle_enabled ? 'checked' : ''}>
+          <span>Tự tắt cả Docker mở thủ công khi rỗng (0 container)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer">
+          <input type="checkbox" id="th-dk-pol-wd" ${pol.require_wd_black_mount !== false ? 'checked' : ''}>
+          <span>Chặn khởi động Docker nếu <code>/Volumes/WD_BLACK/DockerData</code> chưa mount</span>
+        </label>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <label style="display:flex;align-items:center;gap:6px">
+            <span style="color:var(--muted)">Tự tắt sau idle (phút):</span>
+            <input type="number" id="th-dk-pol-mins" min="5" max="1440" value="${esc(pol.auto_stop_idle_minutes ?? 30)}" class="input-dark" style="width:74px;padding:3px 6px">
+          </label>
+          <button type="submit" class="btn btn-xs" ${state.docker.savingPolicy ? 'disabled' : ''}>
+            ${state.docker.savingPolicy ? '⏳ Đang lưu…' : '💾 Lưu chính sách'}
+          </button>
+        </div>
+      </form>
+
+      <div style="border-top:1px solid var(--border);padding-top:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <div style="font-weight:600;font-size:12px">Quyền Docker theo từng Dự Án (${projects.length})</div>
+          <span style="font-size:11px;color:var(--muted)">${pol.factory_full_access ? '🔓 Global đang BẬT (kế thừa mặc định)' : 'Mặc định chặn · Opt-in từng dự án'}</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto">
+          ${projects.map((pr) => {
+            const dp = pr.docker_policy || { access: 'disabled', auto_start: false, auto_stop_after_run: false };
+            const isSaving = state.docker.savingProject === pr.slug;
+            return `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--border);border-radius:6px;background:var(--bg);font-size:11.5px">
+                <div style="min-width:120px;flex:1">
+                  <strong>${esc(pr.slug)}</strong>
+                  ${pr.has_docker_files ? ' <span class="tag" style="color:var(--cyan)">Dockerfile</span>' : ''}
+                  <div style="font-size:10.5px;color:var(--muted)">${esc(pr.status)}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <select class="input-dark" style="font-size:11px;padding:3px 6px" data-dk-proj-access="${esc(pr.slug)}" ${isSaving ? 'disabled' : ''}>
+                    <option value="disabled" ${dp.access === 'disabled' ? 'selected' : ''}>${pol.factory_full_access ? 'default → Toàn quyền (Global)' : 'disabled (Chặn)'}</option>
+                    <option value="verify_only" ${dp.access === 'verify_only' ? 'selected' : ''}>verify_only (H1 Verify)</option>
+                    <option value="agent_allowed" ${dp.access === 'agent_allowed' ? 'selected' : ''}>agent_allowed (Agent + Verify)</option>
+                  </select>
+                  <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);cursor:pointer" title="Tự bật Docker Desktop khi dự án chạy">
+                    <input type="checkbox" data-dk-proj-autostart="${esc(pr.slug)}" ${dp.auto_start ? 'checked' : ''} ${dp.access === 'disabled' || isSaving ? 'disabled' : ''}>
+                    Auto-Start
+                  </label>
+                </div>
+              </div>
+            `;
+          }).join('') || '<div style="font-size:11.5px;color:var(--muted)">Chưa có dự án đăng ký.</div>'}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderDrawerOverview(c, isTesting) {
   const lt = c.last_test;
   const ltState = isTesting ? 'running' : ((lt && lt.status) || 'idle');
@@ -962,6 +1174,8 @@ function renderDrawerOverview(c, isTesting) {
 
   return `
     <div style="font-size:13px;line-height:1.55;color:var(--text)">${esc(c.description)}</div>
+
+    ${c.id === 'docker' ? renderDockerRuntimeSection() : ''}
 
     <section class="ac-test-card">
       <div class="ac-test-top">
@@ -1428,6 +1642,56 @@ function bindMainEvents(root) {
   // Drawer overview actions
   root.querySelector('#th-preflight-btn')?.addEventListener('click', () => runConnectorTest(state.selectedId, false));
   root.querySelector('#th-livetest-btn')?.addEventListener('click', () => runConnectorTest(state.selectedId, true));
+  root.querySelector('#th-dk-start-btn')?.addEventListener('click', () => runDockerStart());
+  root.querySelector('#th-dk-stop-btn')?.addEventListener('click', () => runDockerStop());
+  root.querySelector('#th-dk-refresh-btn')?.addEventListener('click', () => loadDockerStatus(true));
+  root.querySelector('#th-dk-policy-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    state.docker.savingPolicy = true;
+    renderToolsHub();
+    try {
+      const payload = {
+        factory_full_access: Boolean(root.querySelector('#th-dk-pol-full-access')?.checked),
+        auto_stop_factory_started_only: Boolean(root.querySelector('#th-dk-pol-factory')?.checked),
+        auto_stop_idle_enabled: Boolean(root.querySelector('#th-dk-pol-idle')?.checked),
+        require_wd_black_mount: Boolean(root.querySelector('#th-dk-pol-wd')?.checked),
+        auto_stop_idle_minutes: Number(root.querySelector('#th-dk-pol-mins')?.value || 30),
+      };
+      const res = await apiJson('/api/docker/policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        if (res.status) state.docker.status = res.status;
+        showToast('✓ Đã lưu chính sách Docker Desktop', 'var(--green)');
+      } else {
+        showToast(res.error || 'Lỗi lưu chính sách Docker', 'var(--red)');
+      }
+    } catch (err) {
+      showToast(err?.message || 'Lỗi lưu chính sách Docker', 'var(--red)');
+    } finally {
+      state.docker.savingPolicy = false;
+      renderToolsHub();
+    }
+  });
+  root.querySelectorAll('[data-dk-proj-access]').forEach((sel) => {
+    sel.addEventListener('change', () => {
+      const slug = sel.dataset.dkProjAccess;
+      const access = sel.value;
+      const autoCb = root.querySelector(`[data-dk-proj-autostart="${CSS.escape(slug)}"]`);
+      const autoStart = access === 'disabled' ? false : (autoCb ? (autoCb.disabled ? true : autoCb.checked) : true);
+      saveDockerProjectPermission(slug, { access, auto_start: autoStart });
+    });
+  });
+  root.querySelectorAll('[data-dk-proj-autostart]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const slug = cb.dataset.dkProjAutostart;
+      const sel = root.querySelector(`[data-dk-proj-access="${CSS.escape(slug)}"]`);
+      const access = sel ? sel.value : 'verify_only';
+      saveDockerProjectPermission(slug, { access, auto_start: cb.checked });
+    });
+  });
   root.querySelectorAll('[data-copy-text]').forEach((btn) => {
     btn.addEventListener('click', () => copyText(btn.dataset.copyText || ''));
   });
@@ -2183,6 +2447,112 @@ async function runConnectorTest(cid, liveProbe) {
     showToast(err?.message || 'Lỗi kiểm tra kết nối', 'var(--red)');
   } finally {
     state.testingId = '';
+    renderToolsHub();
+  }
+}
+
+async function loadDockerStatus(force = false) {
+  try {
+    const res = await apiJson(`/api/docker/status${force ? '?refresh=1' : ''}`);
+    if (res && res.ok) {
+      state.docker.status = res;
+      renderToolsHub();
+    }
+  } catch (_) {
+    // non-fatal; Docker status widget remains interactive
+  }
+}
+
+async function runDockerStart(forceRam = false) {
+  state.docker.busy = true;
+  state.docker.action = 'start';
+  renderToolsHub();
+  try {
+    const res = await apiJson('/api/docker/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wait_ready: true, force_ram: forceRam, reason: 'manual' }),
+    });
+    if (res.status) state.docker.status = res.status;
+    if (res.ok) {
+      showToast(`✓ ${res.message || 'Docker Desktop đã sẵn sàng'}`, 'var(--green)');
+      await loadToolsPage(false);
+    } else if (res.requires_force_ram && !forceRam) {
+      state.docker.busy = false;
+      state.docker.action = '';
+      renderToolsHub();
+      if (window.confirm(`${res.error}\n\nBạn vẫn muốn khởi động Docker Desktop (Force RAM)?`)) {
+        return runDockerStart(true);
+      }
+      return;
+    } else {
+      showToast(res.error || 'Không thể khởi động Docker Desktop', 'var(--red)');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Lỗi khởi động Docker Desktop', 'var(--red)');
+  } finally {
+    state.docker.busy = false;
+    state.docker.action = '';
+    renderToolsHub();
+  }
+}
+
+async function runDockerStop(stopContainers = false) {
+  state.docker.busy = true;
+  state.docker.action = 'stop';
+  renderToolsHub();
+  try {
+    const res = await apiJson('/api/docker/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stop_containers: stopContainers, reason: 'manual' }),
+    });
+    if (res.status) state.docker.status = res.status;
+    if (res.ok) {
+      showToast(`✓ ${res.message || 'Đã tắt Docker Desktop'}`, 'var(--green)');
+      await loadToolsPage(false);
+    } else if (res.requires_container_stop && !stopContainers) {
+      state.docker.busy = false;
+      state.docker.action = '';
+      renderToolsHub();
+      if (window.confirm(`${res.error}\n\nBạn có muốn dừng toàn bộ container đang chạy rồi tắt Docker Desktop?`)) {
+        return runDockerStop(true);
+      }
+      return;
+    } else {
+      showToast(res.error || 'Không thể tắt Docker Desktop', 'var(--red)');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Lỗi tắt Docker Desktop', 'var(--red)');
+  } finally {
+    state.docker.busy = false;
+    state.docker.action = '';
+    renderToolsHub();
+  }
+}
+
+async function saveDockerProjectPermission(slug, dockerPolicy) {
+  if (!slug) return;
+  state.docker.savingProject = slug;
+  renderToolsHub();
+  try {
+    const res = await apiJson('/api/docker/project-permission', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: slug, docker_policy: dockerPolicy }),
+    });
+    if (res.ok) {
+      if (state.docker.status && Array.isArray(res.projects)) {
+        state.docker.status.projects = res.projects;
+      }
+      showToast(`✓ Đã cập nhật quyền Docker cho ${slug}: ${res.docker_policy?.access}`, 'var(--green)');
+    } else {
+      showToast(res.error || 'Lỗi cập nhật quyền Docker dự án', 'var(--red)');
+    }
+  } catch (err) {
+    showToast(err?.message || 'Lỗi cập nhật quyền Docker dự án', 'var(--red)');
+  } finally {
+    state.docker.savingProject = '';
     renderToolsHub();
   }
 }

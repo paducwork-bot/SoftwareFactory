@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# SoftwareFactory Security Hook: pre-commit (P3.3)
+# Blocks committing forbidden credential files and newly added live secrets.
+# Preserves any pre-existing repo hook saved as `.git/hooks/pre-commit.local`.
+set -euo pipefail
+
+GIT_DIR="$(git rev-parse --git-dir 2>/dev/null || echo .git)"
+if [[ -x "$GIT_DIR/hooks/pre-commit.local" ]]; then
+  "$GIT_DIR/hooks/pre-commit.local" "$@"
+fi
+
+if [[ "${SF_SKIP_SECURITY_HOOKS:-0}" == "1" ]]; then
+  echo "⚠️  SF_SKIP_SECURITY_HOOKS=1 set — bypassing SoftwareFactory pre-commit secret check." >&2
+  exit 0
+fi
+
+# 1. Block forbidden credential filenames and inspect staged diff additions for live secrets
+python3 - <<'PY'
+import re, subprocess, sys
+
+FORBIDDEN_FILE_RE = re.compile(
+    r"(^|/)(?:\.env(?:\..+)?|\.dev\.vars|credentials\.json|rclone\.conf|\.npmrc|\.pypirc|\.netrc|"
+    r"dashboard-auth\.json|tool-connectors-config\.json|ai-cli-config\.json|ai-cli-runs\.json|"
+    r"web-qa-accounts\.json|application-backup\.key|id_rsa|id_ed25519|"
+    r".*\.(?:pem|key|p12|p8|pfx|jks|session|keystore))$",
+    re.IGNORECASE,
+)
+SAFE_EXAMPLE_RE = re.compile(r"\.(?:example|sample|template|dist)$", re.IGNORECASE)
+SECRET_LINE_RE = re.compile(
+    r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|"
+    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b|"
+    r"\bsk_live_[A-Za-z0-9]{16,}\b|"
+    r"\bghp_[A-Za-z0-9]{20,}\b|"
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
+    r"\bAIza[0-9A-Za-z_-]{35}\b|"
+    r"\bya29\.[A-Za-z0-9._-]{20,}\b|"
+    r"\bGOCSPX-[A-Za-z0-9._-]{12,}\b|"
+    r"\bAKIA[0-9A-Z]{16}\b|"
+    r"\b\d{8,12}:AA[A-Za-z0-9_-]{30,}\b)"
+)
+
+staged = subprocess.check_output(
+    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+    text=True,
+    errors="ignore",
+).splitlines()
+
+errors = []
+for rel in staged:
+    rel = rel.strip()
+    if not rel or SAFE_EXAMPLE_RE.search(rel):
+        continue
+    if FORBIDDEN_FILE_RE.search(rel):
+        errors.append(f"Forbidden credential file staged: {rel}")
+
+diff_txt = subprocess.check_output(
+    ["git", "diff", "--cached", "-U0", "--no-color"],
+    text=True,
+    errors="ignore",
+)
+cur_file = ""
+for line in diff_txt.splitlines():
+    if line.startswith("+++ b/"):
+        cur_file = line[6:].strip()
+        continue
+    if not line.startswith("+") or line.startswith("+++"):
+        continue
+    if "gitleaks:allow" in line or "sf-secret:allow" in line:
+        continue
+    # Skip unit test fixtures explicitly asserting secret redaction
+    base = cur_file.rsplit("/", 1)[-1].lower()
+    if base.startswith("test_") or ".test." in base or ".spec." in base:
+        continue
+    if SECRET_LINE_RE.search(line[1:]):
+        errors.append(f"Potential live secret added in staged diff: {cur_file}")
+
+if errors:
+    print("❌ SoftwareFactory pre-commit security hook BLOCKED this commit:", file=sys.stderr)
+    for e in dict.fromkeys(errors):
+        print(f"   • {e}", file=sys.stderr)
+    print("   Fix the secret/file above (or add `# gitleaks:allow` only for verified dummy fixtures).", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 2. Run gitleaks on staged diff if installed
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --no-banner --redact
+fi

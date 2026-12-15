@@ -85,7 +85,6 @@ function parseLocalPortInfo(urlStr) {
         return {
           port,
           pathWithQuery: (u.pathname || '/') + (u.search || '') + (u.hash || ''),
-          proxySrc: `/api/preview-proxy/${port}${u.pathname || '/'}${u.search || ''}${u.hash || ''}`,
         };
       }
     }
@@ -172,6 +171,7 @@ export function mountWorkspaceBrowser(hostEl, {
     project: projectSlug || '',
     engine: prefs.engine === 'chrome' ? 'chrome' : 'fast',
     url: initialUrl || prefs.url || '',
+    activePreviewOrigin: '',
     displayTitle: 'Browser Preview',
     viewportId: prefs.viewportId || 'responsive',
     customW: prefs.customW ? clampVpW(prefs.customW) : 0,
@@ -710,10 +710,10 @@ export function mountWorkspaceBrowser(hostEl, {
 
   function sendToIframe(type, payload = {}) {
     try {
-      if (el.iframe && el.iframe.contentWindow) {
+      if (el.iframe && el.iframe.contentWindow && st.activePreviewOrigin) {
         el.iframe.contentWindow.postMessage(
           { target: 'sf-preview-inspector', type, payload },
-          window.location.origin
+          st.activePreviewOrigin
         );
       }
     } catch (_) {}
@@ -1228,13 +1228,43 @@ export function mountWorkspaceBrowser(hostEl, {
       el.cdpShell.style.display = 'none';
       el.frameWrap.style.display = 'flex';
       applyViewportGeometry({ refit: !canvas.initialized });
-      setStatus(`Proxy :${localInfo.port}`, 'ok');
-      el.iframe.src = localInfo.proxySrc;
-      log(`Fast Preview → ${normalized} (via ${localInfo.proxySrc})`);
-      return;
+      setStatus(`Đang cấp vé Preview :${localInfo.port}...`, 'busy');
+      try {
+        const { data: ticketData } = await bpApi('/api/preview/ticket', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ port: localInfo.port, path: localInfo.pathWithQuery }),
+        });
+        if (st.disposed || myNav !== navToken) return;
+        if (!ticketData?.ok) {
+          st.activePreviewOrigin = '';
+          setStatus(ticketData?.error || 'Không cấp được vé Preview', 'err');
+          window.toast?.(`❌ Preview: ${ticketData?.error || 'blocked'}`, 'var(--red)');
+          return;
+        }
+        if (ticketData.mode === 'isolated_iframe' && ticketData.preview_url && ticketData.preview_origin) {
+          st.activePreviewOrigin = ticketData.preview_origin;
+          setStatus(`Isolated :${localInfo.port}`, 'ok');
+          el.iframe.src = ticketData.preview_url;
+          log(`Isolated Preview → ${normalized} (${ticketData.preview_origin})`);
+          return;
+        }
+        // Fallback cleanly to Chrome CDP Stream on remote HTTPS/Tailscale without dedicated preview domain
+        st.activePreviewOrigin = '';
+        st.engine = 'chrome';
+        syncToolbarUi();
+        window.toast?.('ℹ️ Host hiện tại chưa có domain Fast Preview — tự chuyển sang Chrome (CDP)', 'var(--yellow)');
+        log(`Preview fallback to CDP Stream: ${ticketData.fallback_reason || 'remote host'}`);
+      } catch (err) {
+        if (st.disposed || myNav !== navToken) return;
+        st.activePreviewOrigin = '';
+        setStatus(`Lỗi Preview: ${err?.message || err}`, 'err');
+        return;
+      }
     }
 
     // Real Chrome (CDP) mode
+    st.activePreviewOrigin = '';
     el.frameWrap.style.display = 'none';
     el.cdpShell.style.display = 'block';
     applyViewportGeometry({ refit: !canvas.initialized });
@@ -1243,18 +1273,37 @@ export function mountWorkspaceBrowser(hostEl, {
 
     try {
       if (!st.cdpRunning || extensionPath) {
-        const { data } = await bpApi('/api/preview/cdp/start', {
+        const startPayload = {
+          url: normalized,
+          width: vp.w,
+          height: vp.h,
+          project: st.project,
+          extension_path: extensionPath || '',
+          persistent_profile: st.extPersistentProfile,
+          force_takeover: false,
+        };
+        let resp = await bpApi('/api/preview/cdp/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: normalized,
-            width: vp.w,
-            height: vp.h,
-            project: st.project,
-            extension_path: extensionPath || '',
-            persistent_profile: st.extPersistentProfile,
-          }),
+          body: JSON.stringify(startPayload),
         });
+        if (resp?.status === 409 && resp?.data?.code === 'cdp_session_busy') {
+          const activeTask = resp.data?.active_session?.task_label || 'khác';
+          const okTakeover = window.confirm(
+            `Phiên Chrome Preview đang được sử dụng bởi tác vụ "${activeTask}". Bạn có chắc muốn chuyển quyền phiên Chrome sang đây không?`
+          );
+          if (!okTakeover) {
+            setStatus('Phiên Chrome đang bận', 'err');
+            return;
+          }
+          startPayload.force_takeover = true;
+          resp = await bpApi('/api/preview/cdp/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(startPayload),
+          });
+        }
+        const { data } = resp;
         if (st.disposed || myNav !== navToken) return;
         if (!data?.ok) {
           setStatus(data?.error || 'Không khởi chạy được Chrome', 'err');
@@ -2090,11 +2139,19 @@ export function mountWorkspaceBrowser(hostEl, {
 
   // ── Global Iframe Message Bridge ─────────────────────────────
 
+  const _ALLOWED_INBOUND_MSG_TYPES = new Set([
+    'ready',
+    'mode-changed',
+    'element-picked',
+    'pin-clicked',
+    'console-error',
+  ]);
   const onWindowMessage = (e) => {
-    if (st.disposed || e.origin !== window.location.origin) return;
+    if (st.disposed || !st.activePreviewOrigin || e.origin !== st.activePreviewOrigin) return;
     const msg = e.data;
-    if (!msg || msg.source !== 'sf-preview-inspector') return;
-    if (el.iframe && e.source !== el.iframe.contentWindow) return;
+    if (!msg || typeof msg !== 'object' || msg.source !== 'sf-preview-inspector') return;
+    if (!_ALLOWED_INBOUND_MSG_TYPES.has(msg.type)) return;
+    if (!el.iframe || e.source !== el.iframe.contentWindow) return;
 
     if (msg.type === 'ready') {
       if (msg.payload?.url && document.activeElement !== el.urlInput) {

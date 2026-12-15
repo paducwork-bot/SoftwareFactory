@@ -14,6 +14,8 @@ Orchestrates continuous 3D optimization (Space · Time · Energy) across Softwar
 
 from __future__ import annotations
 
+from . import resource_feedback
+
 import argparse
 import glob
 import inspect
@@ -103,7 +105,7 @@ SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.pare
 DEFAULT_PILOT_PROFILES: dict[str, dict[str, Any]] = {
     "factory": {
         "enabled": 1,
-        "merge_policy": "auto_merge_main",
+        "merge_policy": "auto_branch",
         "reference_urls": [],
         "axes_weights": {"space": 1.0, "time": 1.15, "energy": 1.25},
         "tolerances": {"max_space_regression_pct": 6.0, "max_time_regression_pct": 5.0, "max_energy_regression_pct": 5.0},
@@ -1097,6 +1099,24 @@ def _norm_rev_diff_path(raw_path: str) -> str:
         s = s[2:]
     s = s.lstrip("/")
     return "" if s in ("", "dev/null") else s
+
+
+def _explain_empty_diff(item: dict, verdict: dict) -> None:
+    """Explain a builder stop on the dashboard without changing the recorded verdict."""
+    if item.get("failure_reason") != "empty_diff" or not isinstance(verdict, dict):
+        return
+    turns = verdict.get("debate_transcript")
+    if not isinstance(turns, list):
+        return
+    for turn in reversed(turns):
+        if not isinstance(turn, dict) or turn.get("phase") != "builder":
+            continue
+        report = str(turn.get("summary") or "").lower()
+        if "no_change: below_threshold" in report or "no-merge / stop per acceptance gate" in report:
+            item["summary"] = "Builder báo mức cải thiện không đạt ngưỡng nghiệm thu. Không giữ bản sửa."
+        elif "no_change: present_on_base" in report or "optimization already present on current checkout" in report:
+            item["summary"] = "Builder báo mã hiện tại đã có tối ưu này. Không có bản sửa mới."
+        return
 
 
 def _is_critic_test_path(path: str) -> bool:
@@ -2495,6 +2515,11 @@ def _format_verification_receipt(
                 f"passed={int(added_tests.get('passed') or 0)}, "
                 f"failed={int(added_tests.get('failed') or 0)}"
             )
+            if added_tests.get("ok") and added_tests.get("measurements"):
+                lines.append(
+                    "- Test-reported measurements (validate the methodology against the diff): "
+                    + json.dumps(added_tests["measurements"], sort_keys=True)
+                )
         tail = str(verification_receipt.get("verify_output_tail") or "").strip()
         if tail:
             lines.append(f"- Verify Output Tail:\n```\n{tail[-1200:]}\n```")
@@ -2559,11 +2584,28 @@ def _run_added_standalone_python_tests(
         # Non-zero exit or 0 executed tests (anti-Goodhart empty test file) must count as a failure
         tf = 1
     out_raw = str(res.get("output") or "")
+    # Send bounded numeric evidence to the reviewer, never arbitrary test stdout.
+    measurements = {}
+    for line in out_raw.splitlines():
+        if not line.startswith("KAIZEN_METRICS ") or len(line) > 2400:
+            continue
+        try:
+            data = json.loads(line.removeprefix("KAIZEN_METRICS "))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if len(measurements) >= 40:
+                    break
+                if (re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.]{0,47}", key)
+                        and isinstance(value, (int, float)) and abs(value) <= 1e18):
+                    measurements[key] = value
     return {
         "ok": ok,
         "returncode": int(res.get("returncode") or 0),
         "elapsed_ms": float(res.get("elapsed_ms") or 0.0),
         "files": files,
+        "measurements": measurements,
         "passed": int(tp),
         "failed": int(tf),
         "output_tail": out_raw[-2400:] if not ok else out_raw[-600:],
@@ -2755,6 +2797,25 @@ def _is_critic_quota_or_credit_error(error_text: str, raw_text: str = "") -> boo
     if not err and raw and _classify_gateway_failure(raw, "") == "quota_exhausted":
         return True
     return False
+
+
+def _codex_uses_blocked_local_router() -> bool:
+    """The CLI Seatbelt profile denies localhost, including the local 9Router port."""
+    if os.environ.get("SF_DISABLE_CLI_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        import tomllib
+        from urllib.parse import urlsplit
+
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        with (home / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+        provider = config.get("model_provider", "openai")
+        endpoint = config.get("model_providers", {}).get(provider, {}).get("base_url", "")
+        url = urlsplit(endpoint)
+        return url.hostname in ("localhost", "127.0.0.1", "::1") and url.port == 20128
+    except (ImportError, OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 def _is_critic_gateway_failover_error(error_text: str, raw_text: str = "") -> tuple[bool, str]:
@@ -4063,7 +4124,7 @@ def _sync_live_overlay_to_worktree(
         return "", False
     entries = parse_porcelain_z(proc.stdout)
     if not entries:
-        return "", False
+        return "", True
 
     is_factory = str(project_slug or "").strip().lower() == "factory"
     changed_any = False
@@ -4102,11 +4163,13 @@ def _sync_live_overlay_to_worktree(
             continue
 
     if not changed_any:
-        return "", False
+        return "", True
 
     add_r = run_git(wt_path, ["add", "-A"])
     if add_r.returncode != 0:
         return "", False
+    if run_git(wt_path, ["diff", "--cached", "--quiet"]).returncode == 0:
+        return "", True
     c_r = run_git(
         wt_path,
         [
@@ -4201,7 +4264,13 @@ class FactoryMetaDirector:
         self.scout = scout_engine
         self.sf_root = Path(sf_root)
         self.notifier = notifier or TelegramExceptionNotifier()
-        self.compiler = ContextCompiler()
+        self.compiler = ContextCompiler(
+            resource_brief_provider=(
+                scout_engine.build_agent_tooling_brief
+                if scout_engine is not None and hasattr(scout_engine, "build_agent_tooling_brief")
+                else None
+            ),
+        )
         self.deploy_coord = deploy_coordinator or DeployCoordinator(
             barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
         )
@@ -4257,7 +4326,7 @@ class FactoryMetaDirector:
                 "conversation_title": "",
                 "prompt_preview": it.get("title") or "",
                 "execution_profile": "kaizen_optimize",
-                "execution_mode": it.get("merge_policy") or "auto_merge_main",
+                "execution_mode": it.get("merge_policy") or "auto_branch",
                 "adapter_id": it.get("adapter_id") or "kaizen_director",
                 "model": it.get("model") or "",
                 "execution_status": "cancelling" if it.get("cancelling") else "running",
@@ -4602,7 +4671,7 @@ class FactoryMetaDirector:
         return {
             "project_slug": row["project_slug"],
             "enabled": bool(row.get("enabled")),
-            "merge_policy": row.get("merge_policy") or "auto_merge_main",
+            "merge_policy": row.get("merge_policy") or "auto_branch",
             "reference_urls": _safe_json_loads(row.get("reference_urls_json"), []),
             "axes_weights": _safe_json_loads(row.get("axes_weights_json"), {"space": 1.0, "time": 1.0, "energy": 1.0}),
             "tolerances": _safe_json_loads(row.get("tolerances_json"), dict(DEFAULT_TOLERANCES)),
@@ -5154,6 +5223,24 @@ class FactoryMetaDirector:
             "fix_opportunity_id": coord.get("fix_opportunity_id", ""),
         }
 
+    def _observation_due(self, project_slug: str, frontier: dict[str, Any] | None) -> bool:
+        """Observing an unchanged revision does not promote a new Pareto frontier."""
+        if not frontier or not frontier.get("git_sha"):
+            return _is_snapshot_stale(frontier)
+        if not _is_snapshot_stale(frontier):
+            return False
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """SELECT created_at, test_failed FROM kaizen_snapshots
+                    WHERE project_slug=? AND git_sha=? AND trigger_kind='observe'
+                    ORDER BY created_at DESC LIMIT 1""",
+                (project_slug, frontier["git_sha"]),
+            ).fetchone()
+        if not row:
+            return True
+        # Retry failed observations sooner without running the suite every heartbeat.
+        return _is_snapshot_stale(dict(row), max_age_hours=5 / 60 if row["test_failed"] else 6)
+
     def get_frontier_snapshot(self, project_slug: str) -> dict[str, Any] | None:
         with self.db.connection() as conn:
             row = conn.execute(
@@ -5474,6 +5561,7 @@ class FactoryMetaDirector:
                 council_verdict=out["council_verdict"],
                 immutable_guard=out["immutable_guard"],
             )
+        _explain_empty_diff(out, out["council_verdict"])
         return out
 
     # ── Execution Lease & Active Mission Coordination Helpers ─────────────────
@@ -6330,6 +6418,7 @@ class FactoryMetaDirector:
                 reason=str(item.get("summary") or item.get("rollback_reason") or ""),
                 council_verdict=verdict,
             )
+        _explain_empty_diff(item, verdict)
         return item
 
     def get_factory_panel(self) -> dict[str, Any]:
@@ -6731,6 +6820,8 @@ class FactoryMetaDirector:
         locked: set[str],
         opportunity_id: str | None = None,
         axis: str | None = None,
+        *,
+        blocked: dict[str, str] | None = None,
     ) -> tuple[list[sqlite3.Row], str]:
         """Use one queue policy for scheduler previews and atomic worker claims."""
         now = utc_now_iso()
@@ -6853,6 +6944,7 @@ class FactoryMetaDirector:
                     """,
                     (now, project_slug, BASELINE_FIX_CATEGORY),
                 )
+        factory_cutoff = None
         filters = ["o.project_slug = ?", "o.status = 'open'", "lc.status IS NOT 'exported'"]
         params: list[Any] = [project_slug]
         if baseline_fix_only:
@@ -6868,25 +6960,26 @@ class FactoryMetaDirector:
             filters.append("o.category != ?")
             params.append(BASELINE_FIX_CATEGORY)
             if project_slug == "factory":
-                cutoff, meta, _ = self._factory_phase(conn, start_batch=True)
-                scope = f"o.created_at <= ? AND {_FACTORY_META_SQL} = ?"
-                filters.append(scope)
-                params.extend((cutoff, int(meta)))
-                counts = self._queue_counts(conn, project_slug, scope=f"AND {scope}", scope_params=(cutoff, int(meta)))
-                if counts["open_retries"] > 0 or counts["running_retries"] > 0:
-                    # Prioritize ready/active retries first while STRICTLY respecting cooldown_until on cooling tasks!
-                    # When all retries are in active cooldown (open_retries == 0 and running_retries == 0),
-                    # never wipe their cooldown_until and allow selecting another eligible open task instead.
-                    filters.append("lc.status IN ('failed','deferred')")
+                factory_cutoff, _, _ = self._factory_phase(conn, start_batch=True)
             if axis in ("space", "time", "energy"):
                 filters.append("o.axis = ?")
                 params.append(axis)
 
+        # A running phase (including its last retry) is still a barrier. A file
+        # awaiting commit or branch approval can stay locked indefinitely, so
+        # rank phases instead of filtering out all lower-priority work up front.
         running_locked = set(locked)
+        active_tier = None
         for row in conn.execute(
-            "SELECT target_paths_json FROM kaizen_opportunities WHERE project_slug = ? AND status = 'running'",
+            f"""SELECT o.target_paths_json, o.created_at, {_FACTORY_META_SQL} AS meta,
+                       EXISTS (SELECT 1 FROM kaizen_cycles c WHERE c.opportunity_id = o.id
+                               AND c.status IN ('failed', 'deferred')) AS retry
+                  FROM kaizen_opportunities o WHERE o.project_slug = ? AND o.status = 'running'""",
             (project_slug,),
         ):
+            if factory_cutoff is not None:
+                tier = (row["created_at"] > factory_cutoff, not row["meta"], not row["retry"])
+                active_tier = tier if active_tier is None else min(active_tier, tier)
             paths = _norm_rel_paths(_safe_json_loads(row["target_paths_json"], []))
             if not paths:
                 return [], "target_paths_overlap_running"
@@ -6906,14 +6999,20 @@ class FactoryMetaDirector:
 
         # Stream narrow records until all free slots are filled. The first
         # disjoint task may rank well below a cluster of overlapping tasks.
+        tier_sql = "0 AS next_batch, 0 AS core, 0 AS fresh"
+        if factory_cutoff is not None:
+            tier_sql = f"""o.created_at > ? AS next_batch, NOT {_FACTORY_META_SQL} AS core,
+                           CASE WHEN lc.status IN ('failed','deferred') THEN 0 ELSE 1 END AS fresh"""
+            params.insert(0, factory_cutoff)
         candidates = conn.execute(
             f"""
-            SELECT o.id, o.target_paths_json, o.last_cycle_id,
+            SELECT o.id, o.target_paths_json, o.last_cycle_id, {tier_sql},
                    CASE WHEN lc.failure_reason = 'lane_collision_deferred'
                         THEN lc.immutable_guard_json END AS collision_guard
               FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
              WHERE {' AND '.join(filters)}
-             ORDER BY CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+             ORDER BY next_batch, core, fresh,
+                      CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
                       {_EVIDENCE_PRIORITY_SQL},
                       o.roi_score DESC, o.attempt_count ASC, o.created_at ASC, o.id
             """,
@@ -6922,6 +7021,9 @@ class FactoryMetaDirector:
         selected = []
         reason = "no_eligible_opportunity"
         for candidate in candidates:
+            tier = (candidate["next_batch"], candidate["core"], candidate["fresh"])
+            if active_tier is not None and tier > active_tier:
+                break
             paths = _norm_rel_paths(_safe_json_loads(candidate["target_paths_json"], []))
             # A collision may involve a test or helper outside the original proposal.
             # Keep that file in the retry check until the earlier worker releases it.
@@ -6929,17 +7031,21 @@ class FactoryMetaDirector:
                 guard = _safe_json_loads(candidate["collision_guard"], {})
                 if isinstance(guard, dict):
                     paths.extend(_norm_rel_paths(guard.get("touched_paths")))
+            blocker = ""
             if running_locked and (not paths or _paths_conflict(paths, running_locked)):
-                reason = "target_paths_overlap_running"
+                blocker = "target_paths_overlap_running"
+                active_tier = tier
+            elif exported_locked and (not paths or _paths_conflict(paths, exported_locked)):
+                blocker = "target_paths_overlap_exported"
+            elif dirty_locked and (not paths or _paths_conflict(paths, dirty_locked)):
+                blocker = "target_paths_dirty_in_live_repo"
+            if blocker:
+                if blocked is not None and len(blocked) < 30:
+                    blocked[candidate["id"]] = blocker
+                if reason == "no_eligible_opportunity" or blocker == "target_paths_overlap_running":
+                    reason = blocker
                 continue
-            if exported_locked and (not paths or _paths_conflict(paths, exported_locked)):
-                if reason == "no_eligible_opportunity":
-                    reason = "target_paths_overlap_exported"
-                continue
-            if dirty_locked and (not paths or _paths_conflict(paths, dirty_locked)):
-                if reason == "no_eligible_opportunity":
-                    reason = "target_paths_dirty_in_live_repo"
-                continue
+            active_tier = tier
             selected.append(candidate)
             if len(selected) >= limit or not paths:
                 break
@@ -7077,6 +7183,10 @@ class FactoryMetaDirector:
                 self._critic_gateway_cooldown[gw] = {**entry, "_revision": current.revision}
                 return entry
         if use_live_quota_probe and gw == "codex_local":
+            # This is a CLI routing constraint, not a quota event. Re-evaluate
+            # on every live call without writing a shared gateway cooldown.
+            if _codex_uses_blocked_local_router():
+                return {"gateway": gw, "reason": "Sandbox CLI chặn kết nối tới 9Router nội bộ"}
             cq = self._get_codex_quota_snapshot()
             if cq.get("exhausted") and cq.get("primary_resets_at"):
                 rem_sec = max(15.0, float(cq["primary_resets_at"]) - time.time() + 15.0)
@@ -7419,7 +7529,7 @@ class FactoryMetaDirector:
                     call_kwargs.pop(key, None)
 
         for idx, (cand_gw, cand_model, is_fb) in enumerate(attempts):
-            if is_fb and self._is_critic_gateway_cooled_down(cand_gw) is not None:
+            if is_fb and self._is_critic_gateway_cooled_down(cand_gw, use_live_quota_probe=use_live_probe) is not None:
                 continue
             if cand_gw and cand_gw not in tried_gws:
                 tried_gws.append(cand_gw)
@@ -7489,14 +7599,29 @@ class FactoryMetaDirector:
         gw_id = str(critic_agent.get("model_gateway") or MAJOR_CRITIC_DEFAULT_GATEWAY).strip()
         model_name = str(critic_agent.get("model_name") or MAJOR_CRITIC_DEFAULT_MODEL).strip()
         stateless_or_headless_ro = _is_http_api_gateway(gw_id) or gw_id == "agy_local"
+        opp_query = " ".join(
+            str(x)
+            for x in (
+                opportunity.get("title") or "",
+                opportunity.get("rationale") or "",
+                opportunity.get("category") or "",
+                " ".join(opportunity.get("target_paths") or []),
+            )
+            if x
+        )[:600]
         compiled = self.compiler.compile_context(
             project_dir=worktree_path,
             project_slug=opportunity["project_slug"],
             execution_profile="review",
             token_budget=5500 if stateless_or_headless_ro else 4000,
             pinned_files=opportunity.get("target_paths") or None,
+            resource_query=opp_query,
         )
         ctx_limit = 14000 if stateless_or_headless_ro else 7000
+        focus = proposals.focused_context(worktree_path, opportunity, ctx_limit * 3 // 4)
+        context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:ctx_limit]
+        resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
+                                  resource_feedback.from_refs(compiled, context_pack), required=True)
         headless_ro_note = (
             "HEADLESS REVIEW NOTE: Prefer answering directly from the Context Pack & Evidence below without invoking unnecessary interactive tools.\n"
             if gw_id == "agy_local"
@@ -7547,7 +7672,7 @@ class FactoryMetaDirector:
             f"Evidence: {json.dumps(opportunity.get('evidence') or {}, ensure_ascii=False)[:1800]}\n"
             f"{headless_ro_note}"
             f"{history}"
-            f"Context Pack:\n{(compiled.get('prompt_context') or compiled.get('rendered_prompt') or '')[:ctx_limit]}\n\n"
+            f"Context Pack:\n{context_pack}\n\n"
             "Analyze & critically challenge this major optimization BEFORE the builder writes any code.\n"
             "Check for regression risks, hidden API/UI coupling, over-engineering, or false gains.\n"
             "IMMUTABLE TEST HARNESS CONSTRAINT: The builder is STRICTLY FORBIDDEN from modifying existing test files. "
@@ -7670,13 +7795,28 @@ class FactoryMetaDirector:
         eff_targets = eff_targets or None
 
         # Compile strictly budgeted context via ContextCompiler (Trục 3: Energy efficiency!)
+        exec_opp_query = " ".join(
+            str(x)
+            for x in (
+                opportunity.get("title") or "",
+                opportunity.get("rationale") or "",
+                opportunity.get("category") or "",
+                " ".join(eff_targets or []),
+            )
+            if x
+        )[:600]
         compiled = self.compiler.compile_context(
             project_dir=worktree_path,
             project_slug=opportunity["project_slug"],
             execution_profile="fix",
             token_budget=5500,
             pinned_files=eff_targets,
+            resource_query=exec_opp_query,
         )
+        focus = proposals.focused_context(worktree_path, dict(opportunity, target_paths=eff_targets), 6000, pre_critique)
+        context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:9000]
+        resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
+                                  resource_feedback.from_refs(compiled, context_pack), required=True)
         critique_section = ""
         if isinstance(pre_critique, dict) and pre_critique:
             c_model = str(pre_critique.get("model") or MAJOR_CRITIC_DEFAULT_MODEL)
@@ -7821,6 +7961,17 @@ class FactoryMetaDirector:
             f"{resumed_section}"
             f"{critique_section}"
             f"{proposals.acceptance_prompt(pre_critique)}"
+            "Run temporary probes inline in this WD_BLACK worktree. Do not write benchmark scripts, "
+            "artifacts or caches to your home or agent scratch folder. "
+            "Before a local performance optimization, measure the target's share of end-to-end cost. "
+            "If even eliminating that cost cannot meet the agreed target, stop early and report the bound. "
+            "When leaving no edits, start your report with NO_CHANGE: below_threshold for insufficient "
+            "measured gain, or NO_CHANGE: present_on_base for an existing solution. Cite observations. "
+            "Keep the new test focused and concise. Reproduce the original defect and assert the corrected "
+            "behavior. For performance work, compare identical inputs and verify output parity. "
+            "For measured acceptance criteria, print one KAIZEN_METRICS line followed by a flat JSON object "
+            "on the same line in a new standalone unittest. Report measured numbers or booleans only "
+            "(up to 40 short metric keys, e.g. typical.p95_ms, typical.equal). Never hard-code results.\n"
             f"{revision_section}\n"
             "STRICT INVARIANTS (HARD REJECT IF VIOLATED):\n"
             "1. NEVER modify, delete, rename, or weaken any EXISTING test file, verification file, standards/**, or package.json test/typecheck/lint script (adding a brand-new standalone regression test file is permitted when needed).\n"
@@ -7829,7 +7980,7 @@ class FactoryMetaDirector:
             f"4. Limit the entire patch to {MAX_ARCHITECTURE_DIFF_LINES} added + deleted lines, including new tests. "
             "Keep all coverage and scope constraints intact.\n"
             f"{sibling_lane_rule}\n"
-            f"Context Pack:\n{(compiled.get('prompt_context') or compiled.get('rendered_prompt') or '')[:9000]}"
+            f"Context Pack:\n{context_pack}"
         )
 
         # Invoke via cli_adapters.execute_prompt (shared Model Gateway engine)
@@ -9570,7 +9721,20 @@ class FactoryMetaDirector:
                     wt_path,
                     project_slug=project_slug,
                 )
-                if overlay_ok and overlay_sha:
+                if not overlay_ok:
+                    # A rejected snapshot can leave the entire live diff staged in
+                    # this worktree. Never present it as the specialist's changes.
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            """UPDATE kaizen_opportunities
+                                  SET status='open', attempt_count=MAX(0, attempt_count-1),
+                                      last_cycle_id=?, updated_at=?
+                                WHERE id=? AND status='running' AND last_cycle_id=?""",
+                            (opp["previous_cycle_id"], utc_now_iso(), opp["id"], cycle_id),
+                        )
+                    print(f"[Kaizen] {project_slug}: overlay_snapshot_failed, check Git hooks", file=sys.stderr)
+                    return {"ok": False, "deferred": True, "reason": "overlay_snapshot_failed"}
+                if overlay_sha:
                     base_sha = overlay_sha
                     overlay_applied = True
             base_tree_sha = get_worktree_tree_sha(wt_path, ref=base_sha) or base_sha
@@ -14280,8 +14444,6 @@ class FactoryMetaDirector:
             "results": [],
             "factory_signals": None,
             "factory_self_audit": None,
-            "daily_scout": None,
-            "knowledge_radar": None,
         }
 
         # 0) Factory-Wide Coordinated Deploy Rendezvous Gate:
@@ -14323,44 +14485,9 @@ class FactoryMetaDirector:
             except Exception as exc:
                 tick_summary["factory_signals"] = {"ok": False, "error": str(exc)[:200]}
 
-        # 1) 24/7 Multi-Source Knowledge Radar (GitHub + HackerNews + HuggingFace Papers + arXiv — every 6h, 0-token)
-        if self.scout is not None and hasattr(self.scout, "should_run_knowledge_radar_now"):
-            try:
-                if self.scout.should_run_knowledge_radar_now():
-                    kr_res = self.scout.refresh_multi_source_knowledge_radar()
-                    tick_summary["knowledge_radar"] = {
-                        "ok": kr_res.get("ok"),
-                        "total_items": kr_res.get("total_items", 0),
-                        "sources": kr_res.get("sources_counts") or {},
-                    }
-            except Exception as exc:
-                tick_summary["knowledge_radar"] = {"ok": False, "error": str(exc)[:200]}
-
-        # 2) Autonomous Daily GitHub Scout (Track A Arena + Track B Watchlist + Anti-Entropy Pruning — 1x/24h)
-        # Protected inside run_daily_scout() by unified SQLite lease (`global:heavy_slot` + `singleton:daily_scout`)
-        if self.scout is not None:
-            try:
-                if self.scout.should_run_daily_now():
-                    scout_admitted, _, _ = self.check_resource_admission(force_resource=force_resource)
-                    if scout_admitted:
-                        sres = self.scout.run_daily_scout(trigger_source="director_daily", dry_run=False, max_arena_trials=2)
-                        if sres.get("deferred"):
-                            tick_summary["daily_scout"] = {
-                                "ok": True,
-                                "deferred": True,
-                                "reason": sres.get("reason") or "lease_busy",
-                            }
-                        else:
-                            tick_summary["daily_scout"] = {
-                                "ok": sres.get("ok"),
-                                "status": (sres.get("run") or {}).get("status"),
-                                "arena_wins": (sres.get("run") or {}).get("arena_wins", 0),
-                                "watchlist_count": (sres.get("run") or {}).get("watchlist_count", 0),
-                            }
-            except Exception as exc:
-                tick_summary["daily_scout"] = {"ok": False, "error": str(exc)[:200]}
-
-        # 3) Periodic Autonomous Multi-Agent Factory Self-Audit (ONLY when backlog is low so prior unfinished tasks finish first!)
+        # 1) Periodic Autonomous Multi-Agent Factory Self-Audit (ONLY when backlog is low so prior unfinished tasks finish first!)
+        # Note: 24/7 Knowledge Radar (6h), Backend upstream checks, and Daily GitHub Scout (24h)
+        # run independently in ControlPlaneMaintenance (Resources domain) so pausing Kaizen never stalls Radar.
         factory_open_backlog = 0
         if factory_enabled:
             try:
@@ -14479,7 +14606,7 @@ class FactoryMetaDirector:
 
                     # Refresh stale 3D frontier ONLY when no parallel cycle is already executing on this repo
                     frontier = self.get_frontier_snapshot(slug)
-                    if cur_active == 0 and _is_snapshot_stale(frontier, max_age_hours=6.0):
+                    if cur_active == 0 and self._observation_due(slug, frontier):
                         obs_res = self.observe_project(
                             slug,
                             run_checks=True,
@@ -14497,12 +14624,15 @@ class FactoryMetaDirector:
                             break
 
                     locked = self._live_owned_paths(slug)
+                    blocked: dict[str, str] = {}
                     with self.db.transaction() as conn:
-                        planned, reason = self._plan_opportunities(conn, slug, free_slots, locked)
+                        planned, reason = self._plan_opportunities(conn, slug, free_slots, locked, blocked=blocked)
                     if not planned and reason == "baseline_needs_recheck" and cur_active == 0:
                         self.recheck_baseline_health(slug)
                         with self.db.transaction() as conn:
-                            planned, reason = self._plan_opportunities(conn, slug, free_slots, locked)
+                            planned, reason = self._plan_opportunities(conn, slug, free_slots, locked, blocked=blocked)
+                    if slug == "factory":
+                        tick_summary["blocked_opportunities"] = blocked
                     if not planned:
                         tick_summary["results"].append({
                             "project_slug": slug,
@@ -14603,7 +14733,7 @@ class FactoryMetaDirector:
                         ).start()
 
                     frontier = self.get_frontier_snapshot(slug)
-                    if _is_snapshot_stale(frontier, max_age_hours=6.0):
+                    if self._observation_due(slug, frontier):
                         obs_res = self.observe_project(
                             slug,
                             run_checks=True,

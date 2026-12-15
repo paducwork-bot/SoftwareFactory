@@ -23,6 +23,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -52,6 +53,7 @@ from connectors.mcp_probe import (  # noqa: E402, F401
     _probe_http_mcp,
     _probe_stdio_mcp,
     _probe_telegram_bot_token,
+    validate_stdio_command,
 )
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
@@ -2041,7 +2043,12 @@ def save_connector_config(body: dict[str, Any]) -> dict[str, Any]:
         if "enabled" in body:
             cur["enabled"] = bool(body["enabled"])
         if "binary_override" in body:
-            cur["binary_override"] = str(body.get("binary_override") or "").strip()
+            bo = str(body.get("binary_override") or "").strip()
+            if bo:
+                ok_cmd, err_cmd = validate_stdio_command(bo, [])
+                if not ok_cmd:
+                    return {"ok": False, "error": f"Invalid binary_override: {err_cmd}"}
+            cur["binary_override"] = bo
         if "scope" in body:
             sc = str(body.get("scope") or "global").strip()
             cur["scope"] = sc if sc in ("global", "projects") else "global"
@@ -2084,6 +2091,10 @@ def save_connector_config(body: dict[str, Any]) -> dict[str, Any]:
             if transport not in ("stdio", "streamable-http", "sse"):
                 transport = "streamable-http" if url else "stdio"
             if url or cmd:
+                if cmd:
+                    ok_cmd, err_cmd = validate_stdio_command(cmd, args)
+                    if not ok_cmd:
+                        return {"ok": False, "error": f"Disallowed MCP command: {err_cmd}"}
                 cur["mcp_override"] = {
                     "transport": transport,
                     "url": url,
@@ -2139,6 +2150,10 @@ def create_custom_connector(body: dict[str, Any]) -> dict[str, Any]:
         if transport not in ("stdio", "streamable-http", "sse"):
             transport = "streamable-http" if url else "stdio"
         if url or cmd:
+            if cmd:
+                ok_cmd, err_cmd = validate_stdio_command(cmd, args)
+                if not ok_cmd:
+                    return {"ok": False, "error": f"Disallowed MCP command: {err_cmd}"}
             mcp_obj = {
                 "transport": transport,
                 "url": url,
@@ -2673,6 +2688,10 @@ def sync_connector_to_agent(body: dict[str, Any]) -> dict[str, Any]:
             if target_path.is_file():
                 bak_path = target_path.with_name(target_path.name + ".sf-bak")
                 _write_file_0600(bak_path, target_path.read_bytes())
+                try:
+                    os.chmod(bak_path, 0o600)
+                except OSError:
+                    pass
 
             if agent_spec["format"] == "json_mcpServers":
                 cur_data: dict[str, Any] = {}
@@ -3359,25 +3378,9 @@ def resolve_factory_admin_tg_ids(*, _cfg: dict[str, Any] | None = None) -> list[
             _add(p.get("admin_user_id"))
             _add(pe.get("TELEGRAM_USER_ID"))
 
-    # 3. Existing project admin env files (read ONLY admin ID keys, never tokens)
-    known_admin_files = [
-        (SF_ROOT / "projects/automation/feedcontrolbot/app/feedcontrol-cloud/.dev.vars", ("ADMIN_USER_ID",)),
-        (SF_ROOT / "projects/automation/tg-bots/.env", ("ADMIN_TG_IDS", "ADMIN_USER_ID")),
-        (SF_ROOT / "projects/tools/system-sync/.env", ("TELE_CHAT_ID", "ADMIN_USER_ID")),
-    ]
-    for fpath, keys in known_admin_files:
-        if not fpath.is_file():
-            continue
-        try:
-            for line in fpath.read_text(encoding="utf-8", errors="ignore").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                if k.strip() in keys:
-                    _add(v.strip().strip("\"'"))
-        except OSError:
-            pass
+    # 3. Subproject .env / .dev.vars auto-scraping removed (P1.5 High #11):
+    # Admin Telegram IDs MUST come strictly from explicit SF_TELEGRAM_ADMIN_IDS / SF_TELEGRAM_CHAT_ID
+    # or the chmod-0600 central SoftwareFactory config (never from untrusted subproject workspaces).
 
     with _TG_ADMIN_CACHE_LOCK:
         _TG_ADMIN_CACHE.update({"ts": time.monotonic(), "cfg_sig": cfg_sig, "env_sig": env_sig, "ids": list(ids)})
@@ -3816,7 +3819,12 @@ def _validate_gmail_redirect_uri(redirect_uri: str) -> tuple[bool, str]:
     return False, "redirect_uri must use https:// (or http://localhost / http://127.0.0.1)"
 
 
-def start_gmail_oauth(body: dict[str, Any], *, redirect_uri: str) -> dict[str, Any]:
+def start_gmail_oauth(
+    body: dict[str, Any],
+    *,
+    redirect_uri: str,
+    session_owner_id: str = "",
+) -> dict[str, Any]:
     """Create a PKCE + CSRF-state Google OAuth2 authorization URL for adding or re-authorizing a Gmail account."""
     ok_uri, clean_uri = _validate_gmail_redirect_uri(redirect_uri)
     if not ok_uri:
@@ -3880,6 +3888,7 @@ def start_gmail_oauth(body: dict[str, Any], *, redirect_uri: str) -> dict[str, A
             "scope": scope,
             "projects": projects,
             "set_default": set_default,
+            "session_owner_id": str(session_owner_id or "").strip(),
         }
 
     qparams: dict[str, str] = {
@@ -3962,8 +3971,9 @@ def complete_gmail_oauth_callback(
     code: str = "",
     error: str = "",
     error_description: str = "",
+    session_owner_id: str = "",
 ) -> dict[str, Any]:
-    """Verify OAuth state, exchange authorization code with PKCE, fetch Gmail identity, and persist profile."""
+    """Verify OAuth state, session binding, exchange authorization code with PKCE, fetch Gmail identity, and persist profile."""
     clean_state = str(state or "").strip()
     if not clean_state:
         return {"ok": False, "error": "Thiếu tham số `state` từ Google OAuth callback."}
@@ -3976,6 +3986,14 @@ def complete_gmail_oauth_callback(
         return {
             "ok": False,
             "error": "Phiên Google OAuth không hợp lệ, đã dùng hoặc đã hết hạn (>10 phút). Hãy bấm Đăng nhập Google lại trên Dashboard.",
+        }
+
+    expected_owner = str(flow.get("session_owner_id") or "").strip()
+    actual_owner = str(session_owner_id or "").strip()
+    if expected_owner and actual_owner and not hmac.compare_digest(expected_owner, actual_owner):
+        return {
+            "ok": False,
+            "error": "Phiên Google OAuth không khớp phiên đăng nhập Dashboard hiện tại. Hãy thử kết nối lại.",
         }
 
     if error:
@@ -4222,6 +4240,26 @@ def toggle_gmail_profile_send(body: dict[str, Any]) -> dict[str, Any]:
 
 # ── Runtime Integration Helpers for AI CLI & ContextCompiler ─────────────
 
+_BLOCKED_AI_CLI_TOOL_ENV_KEYS = frozenset({
+    # Telegram MTProto / Bot secrets (High #5: MCP & Telegram Agent read from 0600 vault directly)
+    "TELEGRAM_ALLOW_WRITE",
+    "TELEGRAM_SESSION_STRING",
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_API_ID",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_SESSION_FILE",
+    # Gmail OAuth vault secrets
+    "GOOGLE_CLIENT_SECRET",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GMAIL_REFRESH_TOKEN",
+    "GMAIL_ACCESS_TOKEN",
+    "GMAIL_TOKEN_EXPIRES_AT",
+    "GMAIL_ALLOW_SEND",
+})
+# Cloudflare tokens may ONLY be injected when the connector is explicitly scoped to BOTH a bound adapter AND specific project(s)
+_STRICT_SCOPED_CLI_SECRET_KEYS = frozenset({"CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"})
+
+
 def get_enabled_tool_env(*, adapter_id: str = "", project_slug: str = "") -> dict[str, str]:
     """Return configured env overrides from enabled connectors + matching profile scoped to adapter/project."""
     with _LOCK:
@@ -4242,21 +4280,22 @@ def get_enabled_tool_env(*, adapter_id: str = "", project_slug: str = "") -> dic
         # Fail closed: project-scoped connector must NOT inject secrets when projects is empty or project_slug doesn't match
         if scope == "projects" and (not projects or not project_slug or project_slug not in projects):
             continue
+        is_strictly_scoped = (
+            bool(adapter_id)
+            and isinstance(ccfg.get("bound_adapters"), list)
+            and adapter_id in ccfg.get("bound_adapters", [])
+            and scope == "projects"
+            and bool(project_slug and project_slug in projects)
+        )
         env_map = ccfg.get("env_overrides")
         if isinstance(env_map, dict):
             for k, v in env_map.items():
                 ks = str(k).strip()
                 vs = str(v or "")
-                # Never inject per-profile MCP vault secrets / write gates globally across CLI subprocesses
-                if ks in (
-                    "TELEGRAM_ALLOW_WRITE",
-                    "GOOGLE_CLIENT_SECRET",
-                    "GOOGLE_OAUTH_CLIENT_SECRET",
-                    "GMAIL_REFRESH_TOKEN",
-                    "GMAIL_ACCESS_TOKEN",
-                    "GMAIL_TOKEN_EXPIRES_AT",
-                    "GMAIL_ALLOW_SEND",
-                ):
+                # Never inject per-profile MCP vault secrets / write gates globally across CLI subprocesses (P1.5 High #5)
+                if ks in _BLOCKED_AI_CLI_TOOL_ENV_KEYS:
+                    continue
+                if ks in _STRICT_SCOPED_CLI_SECRET_KEYS and not is_strictly_scoped:
                     continue
                 if ks and vs and vs != MASK_SENTINEL:
                     out[ks] = vs
@@ -4293,15 +4332,9 @@ def get_enabled_tool_env(*, adapter_id: str = "", project_slug: str = "") -> dic
                 for k, v in chosen["env_overrides"].items():
                     ks = str(k).strip()
                     vs = str(v or "")
-                    if ks in (
-                        "TELEGRAM_ALLOW_WRITE",
-                        "GOOGLE_CLIENT_SECRET",
-                        "GOOGLE_OAUTH_CLIENT_SECRET",
-                        "GMAIL_REFRESH_TOKEN",
-                        "GMAIL_ACCESS_TOKEN",
-                        "GMAIL_TOKEN_EXPIRES_AT",
-                        "GMAIL_ALLOW_SEND",
-                    ):
+                    if ks in _BLOCKED_AI_CLI_TOOL_ENV_KEYS:
+                        continue
+                    if ks in _STRICT_SCOPED_CLI_SECRET_KEYS and not is_strictly_scoped:
                         continue
                     if ks and vs and vs != MASK_SENTINEL:
                         out[ks] = vs

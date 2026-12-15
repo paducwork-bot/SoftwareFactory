@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -115,6 +116,93 @@ class TestResourceIntelligenceV2(unittest.TestCase):
             self.db.close_all_connections()
         finally:
             self._tmp.cleanup()
+
+    def test_blocked_champion_and_untested_resources_never_auto_selected(self):
+        self.scout.ensure_default_slots()
+        self.scout.upsert_candidate({"full_name": "Microsoft/Playwright", "stars": 9000, "language": "JS"})
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE github_candidates SET status = 'safety_failed'")
+        path = self.scout.registry_path
+        reg = json.loads(path.read_text())
+        reg["resources"].extend([
+            {"id": "pending", "name": "Playwright addon", "verdict": "not_tested"},
+            {"id": "copy", "url": "https://github.com/Microsoft/Playwright.git", "verdict": "effective",
+             "blueprint": {"repo_full_name": "Microsoft/Playwright"}},
+            {"id": "other", "url": "https://github.com/Microsoft/playwright-extra", "verdict": "effective",
+             "name": "Playwright extra"},
+        ])
+        path.write_text(json.dumps(reg))
+        sel = self.scout.select_relevant_resources(query="playwright")
+        self.assertEqual([r["id"] for r in sel["selected_resources"]], ["other"])
+        self.assertIsNone(self.scout.get_slot_champion("browser-automation"))
+        catalog = self.scout.catalog_with_safety(reg["resources"])
+        self.assertEqual(next(r["verdict"] for r in catalog if r["id"] == "copy"), "safety_failed")
+        self.scout.sync_ai_tooling_index_markdown()
+        picks, blocked = self.scout.ai_index_md_path.read_text().split("## 4.")
+        self.assertNotIn("Microsoft/Playwright", picks)
+        self.assertNotIn("Playwright addon", picks)
+        self.assertIn("Microsoft/Playwright", blocked)
+        self.assertFalse(self.scout.install_slot_wrapper("browser-automation", "microsoft/playwright")["ok"])
+
+    def test_daily_unique_velocity_slots_retry_and_dry_run(self):
+        self.scout.upsert_candidate({"full_name": "acme/test-runner", "stars": 400, "language": "Python"})
+        items = [
+            {"full_name": "Acme/test-runner", "stars": 901, "language": "Python"},
+            {"full_name": "acme/vitest", "stars": 900, "language": "JS"},
+            {"full_name": "acme/knip", "stars": 700, "language": "JS"},
+            {"full_name": "acme/video", "stars": 650, "language": "Python"},
+            {"full_name": "acme/ignored", "stars": 60, "language": "JS"},
+        ]
+        def fetch(url):
+            return items[:1] if "/user/starred" in url else {"items": items}
+
+        run = self.scout.run_daily_scout(dry_run=True, include_starred=True, fetcher_fn=fetch)["run"]
+        self.assertTrue(self.scout.should_run_daily_now())
+        self.assertEqual((run["candidates_found"], run["direct_code_count"], run["watchlist_count"]), (4, 3, 1))
+        self.assertEqual(self.scout._arena_queue()[0]["star_velocity"], 501)
+        run = self.scout.run_daily_scout(max_arena_trials=2, fetcher_fn=fetch,
+                                         clone_fn=lambda *_: (False, "timeout"))["run"]
+        slots = [a["slot_key"] for a in run["summary"]["arena_results"]]
+        self.assertEqual(len(set(slots)), 2)
+        self.assertEqual((run["status"], run["arena_losses"]), ("partial", 0))
+        self.assertEqual(len(self.scout._arena_queue()), 1)
+        self.assertFalse(self.scout.should_run_daily_now())
+
+    def test_mission_skips_blocked_wrappers(self):
+        from control_plane import mission_playbooks as playbooks
+        with mock.patch.object(playbooks.subprocess, "run") as run:
+            info = playbooks.run_rea_discovery_step(
+                resolved_url="https://example.org", artifacts_dir=self.tmp_root,
+                blocked={"morluto/rea": "morluto/rea"},
+            )
+            run.assert_not_called()
+        self.assertFalse(any(k.startswith("rea_") for k in info["commands"]))
+
+    def test_wrapper_shebang_and_prompt_budget(self):
+        scan = _load_script_module("scan_wrapper_test", SF_ROOT / "scripts" / "scan-resources.py")
+        self.tools_dir.mkdir(exist_ok=True)
+        (self.tools_dir / "sample-run.sh").write_text(
+            "#!/usr/bin/env bash\n# SoftwareFactory Slot Champion wrapper (testing-verification-harness: org/sample)\n"
+        )
+        with mock.patch.dict(os.environ, {"SF_TOOLS_DIR": str(self.tools_dir)}):
+            self.assertEqual(list(scan.scan_wd_black_system_tools()), ["org-sample"])
+        block, ids = self.scout.build_turn_resource_delta(project_slug="", query="playwright", max_chars=32)
+        self.assertEqual((block, ids), ("", []))
+        self.assertEqual(self.scout.get_auto_selection_stats()["total_count"], 0)
+
+    def test_resource_scheduler_isolates_failures_and_syncs_stars_once(self):
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        try:
+            with mock.patch.object(rt, "run_scheduled_knowledge_radar", side_effect=[
+                {"starred_sync": {"ok": True}}, RuntimeError("offline")
+            ]), mock.patch.object(rt.resources, "tick"), mock.patch.object(rt, "run_scheduled_daily_scout") as daily:
+                rt._run_resource_updates()
+                daily.assert_called_once_with(include_starred=False)
+                with self.assertLogs(level="ERROR"):
+                    rt._run_resource_updates()
+                daily.assert_called_with(include_starred=None)
+        finally:
+            rt.shutdown()
 
     def test_01_dynamic_query_templates_and_v2_profiles(self) -> None:
         fixed_now = datetime(2027, 3, 15, 12, 0, tzinfo=timezone.utc)
@@ -250,7 +338,8 @@ class TestResourceIntelligenceV2(unittest.TestCase):
             "star_velocity": 200,
             "license": {"spdx_id": "MIT"},
         })
-        res_stub = self.scout.run_head_to_head_arena(stub_cand, clone_fn=lambda _u, d: _make_stub_py(d))
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0"}):
+            res_stub = self.scout.run_head_to_head_arena(stub_cand, clone_fn=lambda _u, d: _make_stub_py(d))
         self.assertTrue(res_stub["ok"])
         self.assertFalse(res_stub["won"], "syntax_only stub MUST NOT auto-dethrone verified Champion!")
         self.assertEqual(res_stub["verdict"], "smoke_passed_needs_benchmark")
@@ -285,7 +374,8 @@ class TestResourceIntelligenceV2(unittest.TestCase):
             "star_velocity": 150,
             "license": {"spdx_id": "MIT"},
         })
-        res_prune = self.scout.run_head_to_head_arena(prune_cand, clone_fn=lambda _u, d: _make_real_pruner(d))
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0"}):
+            res_prune = self.scout.run_head_to_head_arena(prune_cand, clone_fn=lambda _u, d: _make_real_pruner(d))
         self.assertTrue(res_prune["ok"])
         self.assertEqual(res_prune["arena"]["verification_tier"], "slot_benchmark")
         self.assertTrue(res_prune["won"])
@@ -580,6 +670,8 @@ class TestResourceIntelligenceV2(unittest.TestCase):
         bp_reg = next((r for r in reg["resources"] if r["url"] == "https://github.com/paperclipai/paperclip"), None)
         self.assertIsNotNone(bp_reg)
         self.assertEqual(bp_reg["type"], "blueprint")
+        self.assertEqual(bp_reg["verdict"], "not_tested")
+        self.assertEqual(bp_reg["usage"], [])
         self.assertEqual(bp_reg["leverage_tier"], "high_leverage")
 
         # 2) Goal Finder surfaces distilled Blueprint AND filters out commodity vercel/next.js!
@@ -739,6 +831,809 @@ class TestResourceIntelligenceV2(unittest.TestCase):
                 updated_reg = json.loads(reg_path.read_text(encoding="utf-8"))
                 rec = next(r for r in updated_reg["resources"] if r["id"] == "ref-kiss-translator")
                 self.assertGreaterEqual(len(rec.get("applied_gates") or []), 2)
+        finally:
+            rt.shutdown()
+
+    def test_12_resource_drift_and_cve_matching(self) -> None:
+        import resource_drift as rd
+
+        # Semver parsing handles ranges, bare majors, scoped tags, and rejects non-version prose
+        self.assertEqual(rd.parse_semver_tuple("^4.7.0"), (4, 7, 0))
+        self.assertEqual(rd.parse_semver_tuple("^4"), (4, 0, 0))
+        self.assertEqual(rd.parse_semver_tuple("v5.0.1"), (5, 0, 1))
+        self.assertEqual(rd.parse_semver_tuple("@cloudflare/vite-plugin@1.72.2"), (1, 72, 2))
+        self.assertIsNone(rd.parse_semver_tuple("configured"))
+        self.assertIsNone(rd.parse_semver_tuple("1 artifacts"))
+        self.assertIsNone(rd.parse_semver_tuple("24 skills installed"))
+        self.assertIsNone(rd.parse_semver_tuple("D1 binding"))
+
+        # Worst-case drift across multiple projects ensures upgraded sibling never masks outdated projects
+        self.assertEqual(
+            rd.compute_version_drift(["^3.1.1", "^5.1.2"], "5.1.2"),
+            "major_behind",
+        )
+        pdrifts = rd.compute_project_drifts(
+            {"app-old": "^3.1.1", "app-mid": "^5.0.0", "app-new": "^5.1.2"},
+            "5.1.2",
+        )
+        self.assertEqual([p["project"] for p in pdrifts], ["app-old", "app-mid"])
+        self.assertEqual(pdrifts[0]["drift"], "major_behind")
+        self.assertEqual(pdrifts[1]["drift"], "minor_behind")
+
+        # Semver range matching for GitHub Security Advisories (comma-separated, space-separated, hyphen & OR)
+        self.assertTrue(rd.version_in_range("^3.1.1", ">= 3.0.0, < 3.2.4"))
+        self.assertFalse(rd.version_in_range("^5.1.2", ">= 3.0.0, < 3.2.4"))
+        self.assertTrue(rd.version_in_range("^15.3.3", ">= 10.0.0  <= 15.5.27"))
+        self.assertFalse(rd.version_in_range("^15.5.29", ">= 10.0.0  <= 15.5.27"))
+        self.assertTrue(rd.version_in_range("^4.50.0", ">=2.0.15, 3.0.0 - 3.114.16, 4.0.0 - 4.59.0"))
+        self.assertFalse(rd.version_in_range("^4.92.0", ">=2.0.15, 3.0.0 - 3.114.16, 4.0.0 - 4.59.0"))
+        self.assertTrue(rd.version_in_range("^3.100.0", ">=2.0.15, 3.0.0 - 3.114.16, 4.0.0 - 4.59.0"))
+        self.assertTrue(rd.version_in_range("1.5.0", "< 1.6.0 || >= 2.0.0, < 2.1.0"))
+        self.assertFalse(rd.version_in_range("2.1.0", "< 1.6.0 || >= 2.0.0, < 2.1.0"))
+
+        raw_advs = rd.normalize_github_advisories([
+            {
+                "ghsa_id": "GHSA-test-crit",
+                "cve_id": "CVE-2026-0001",
+                "severity": "critical",
+                "state": "published",
+                "summary": "RCE in old Vitest",
+                "html_url": "https://github.com/vitest-dev/vitest/security/advisories/GHSA-test-crit",
+                "published_at": "2026-02-01T00:00:00Z",
+                "vulnerabilities": [{
+                    "package": {"ecosystem": "npm", "name": "vitest"},
+                    "vulnerable_version_range": "< 3.2.4",
+                    "first_patched_version": "3.2.4",
+                }],
+            },
+        ])
+        # Unused repo -> 0 applicable advisories
+        ev_unused = rd.evaluate_advisories(raw_advs, package_names=["vitest"], project_versions={})
+        self.assertEqual(ev_unused["security_advisories_count"], 0)
+        self.assertEqual(ev_unused["highest_cve_severity"], "none")
+        self.assertEqual(ev_unused["repo_advisories_count"], 1)
+
+        # Already patched -> 0 applicable advisories
+        ev_patched = rd.evaluate_advisories(raw_advs, package_names=["vitest"], project_versions={"app-new": "^5.1.2"})
+        self.assertEqual(ev_patched["security_advisories_count"], 0)
+        self.assertEqual(ev_patched["highest_cve_severity"], "none")
+
+        # Mixed projects -> only vulnerable project flagged
+        ev_mixed = rd.evaluate_advisories(
+            raw_advs,
+            package_names=["vitest"],
+            project_versions={"app-old": "^3.1.1", "app-new": "^5.1.2"},
+        )
+        self.assertEqual(ev_mixed["security_advisories_count"], 1)
+        self.assertEqual(ev_mixed["highest_cve_severity"], "critical")
+        self.assertEqual(
+            [p["project"] for p in ev_mixed["applicable_advisories"][0]["affected_projects"]],
+            ["app-old"],
+        )
+
+        # Enrichable detection skips non-GitHub/npm/PyPI doc links like cloudflare-d1
+        self.assertFalse(rd.is_enrichable_resource({"id": "cloudflare-d1", "url": "https://developers.cloudflare.com/d1/"}))
+        self.assertTrue(rd.is_enrichable_resource({"id": "hono", "url": "https://github.com/honojs/hono"}))
+
+        # Stale full-enrich detector is immune to polluted last_enriched from 0-target --only-missing runs
+        stale_reg = {
+            "last_enriched": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "resources": [
+                {
+                    "id": "hono-framework",
+                    "url": "https://github.com/honojs/hono",
+                    "auto_metrics": {"fetched_at": "2026-01-01 10:00", "auto_score": 9.0, "data": {}},
+                },
+                {
+                    "id": "cloudflare-d1",
+                    "url": "https://developers.cloudflare.com/d1/",
+                    "auto_metrics": {"fetched_at": None, "auto_score": None, "data": {}},
+                },
+            ],
+        }
+        self.assertTrue(dash_server._is_full_enrich_stale(stale_reg, max_age_hours=6))
+        fresh_reg = {**stale_reg, "last_full_enriched": datetime.now().strftime("%Y-%m-%d %H:%M")}
+        self.assertFalse(dash_server._is_full_enrich_stale(fresh_reg, max_age_hours=6))
+
+    def test_13_scanner_primary_package_and_instant_drift_recompute(self) -> None:
+        import resource_drift as rd
+
+        scan_mod = _load_script_module("scan_resources_drift_test", SF_ROOT / "scripts" / "scan-resources.py")
+        proj_dir = self.tmp_root / "projects" / "web" / "demo-app"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        # Put auxiliary plugin BEFORE canonical tailwindcss, and config files alongside real semver package.json
+        (proj_dir / "package.json").write_text(
+            json.dumps({
+                "dependencies": {
+                    "@tailwindcss/typography": "^0.5.16",
+                    "tailwindcss": "^4.1.8",
+                    "hono": "^4.7.0",
+                },
+                "devDependencies": {
+                    "wrangler": "^4.10.0",
+                    "turbo": "^2.5.0",
+                },
+            }),
+            encoding="utf-8",
+        )
+        (proj_dir / "wrangler.toml").write_text("name = 'demo'\n", encoding="utf-8")
+        (proj_dir / "turbo.json").write_text('{"tasks": {}}\n', encoding="utf-8")
+        # Nested third-party cloned repo must NOT leak upstream dependencies into local project drift
+        clone_dir = proj_dir / "upstream-clone"
+        (clone_dir / ".git").mkdir(parents=True, exist_ok=True)
+        (clone_dir / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = https://github.com/example-org/upstream-tool.git\n',
+            encoding="utf-8",
+        )
+        (clone_dir / "package.json").write_text(
+            json.dumps({"devDependencies": {"@biomejs/biome": "^1.0.0", "vitest": "^1.0.0"}}),
+            encoding="utf-8",
+        )
+
+        scanned = scan_mod.scan_project_non_library(proj_dir, quick=True)
+        det = scanned["detected"]
+        self.assertEqual(det["tailwindcss"]["version"], "^4.1.8")
+        self.assertEqual(det["wrangler"]["version"], "^4.10.0")
+        self.assertEqual(det["turborepo"]["version"], "^2.5.0")
+        self.assertNotIn("biomejs", det)
+        self.assertNotIn("vitest", det)
+
+        # Instant drift recompute when project upgrades from 4.7.0 -> 5.0.1
+        res = {
+            "id": "hono-framework",
+            "package_ref": {"npm": "hono"},
+            "auto_experience": {"versions_used": ["^4.7.0"], "project_versions": {"demo-app": "^4.7.0"}},
+            "auto_metrics": {"data": {"npm_latest_version": "5.0.1", "version_drift": "unknown"}},
+        }
+        rd.recompute_resource_drift(res)
+        self.assertEqual(res["auto_metrics"]["data"]["version_drift"], "major_behind")
+        self.assertEqual(len(res["auto_metrics"]["data"]["project_drifts"]), 1)
+
+        res["auto_experience"] = {"versions_used": ["^5.0.1"], "project_versions": {"demo-app": "^5.0.1"}}
+        rd.recompute_resource_drift(res)
+        self.assertEqual(res["auto_metrics"]["data"]["version_drift"], "up_to_date")
+        self.assertEqual(res["auto_metrics"]["data"]["project_drifts"], [])
+
+    def test_14_drift_findings_sync_auto_resolve_and_remediate_api(self) -> None:
+        import resource_drift as rd
+
+        for slug in ("feedcontrolbot", "onlydict"):
+            (self.tmp_root / "projects" / "apps" / slug).mkdir(parents=True, exist_ok=True)
+        (self.tmp_root / "factory.yaml").write_text(
+            "projects:\n"
+            "  feedcontrolbot:\n"
+            "    path: projects/apps/feedcontrolbot\n"
+            "    status: active\n"
+            "  onlydict:\n"
+            "    path: projects/apps/onlydict\n"
+            "    status: active\n",
+            encoding="utf-8",
+        )
+
+        reg_path = self.tmp_root / "shared" / "resource-registry" / "registry.json"
+        adv_vitest = rd.normalize_github_advisories([{
+            "ghsa_id": "GHSA-vitest-crit",
+            "cve_id": "CVE-2026-9999",
+            "severity": "critical",
+            "state": "published",
+            "summary": "Critical arbitrary code execution in Vitest < 3.2.4",
+            "html_url": "https://github.com/vitest-dev/vitest/security/advisories/GHSA-vitest-crit",
+            "published_at": "2026-03-10T00:00:00Z",
+            "vulnerabilities": [{
+                "package": {"ecosystem": "npm", "name": "vitest"},
+                "vulnerable_version_range": "< 3.2.4",
+                "first_patched_version": "3.2.4",
+            }],
+        }])
+        hono_r = {
+            "id": "hono-framework",
+            "name": "Hono — Web Framework",
+            "type": "framework",
+            "leverage_tier": "baseline",
+            "url": "https://github.com/honojs/hono",
+            "package_ref": {"npm": "hono"},
+            "auto_experience": {
+                "projects_list": ["feedcontrolbot"],
+                "versions_used": ["^4.7.0"],
+                "project_versions": {"feedcontrolbot": "^4.7.0"},
+            },
+            "auto_metrics": {
+                "fetched_at": "2026-12-14 21:00",
+                "auto_score": 9.2,
+                "data": {"npm_latest_version": "5.0.1", "latest_release_tag": "v5.0.1", "security_advisories": []},
+            },
+        }
+        vitest_r = {
+            "id": "vitest",
+            "name": "Vitest",
+            "type": "tool",
+            "leverage_tier": "baseline",
+            "url": "https://github.com/vitest-dev/vitest",
+            "package_ref": {"npm": "vitest"},
+            "auto_experience": {
+                "projects_list": ["onlydict", "feedcontrolbot"],
+                "versions_used": ["^3.1.1", "^5.1.2"],
+                "project_versions": {"onlydict": "^3.1.1", "feedcontrolbot": "^5.1.2"},
+            },
+            "auto_metrics": {
+                "fetched_at": "2026-12-14 21:00",
+                "auto_score": 9.0,
+                "data": {
+                    "npm_latest_version": "5.1.2",
+                    "latest_release_tag": "v5.1.2",
+                    "security_advisories": adv_vitest,
+                },
+            },
+        }
+        unused_r = {
+            "id": "cloakbrowser",
+            "name": "CloakBrowser",
+            "type": "tool",
+            "leverage_tier": "high_leverage",
+            "url": "https://github.com/CloakHQ/CloakBrowser",
+            "auto_experience": {},
+            "auto_metrics": {
+                "fetched_at": "2026-12-14 21:00",
+                "auto_score": 8.0,
+                "data": {"security_advisories": adv_vitest},
+            },
+        }
+        for item in (hono_r, vitest_r, unused_r):
+            rd.recompute_resource_drift(item)
+        reg_path.write_text(json.dumps({"resources": [hono_r, vitest_r, unused_r], "trials": []}), encoding="utf-8")
+
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        secret = "drift_api_secret"
+        token = dash_server._make_session_token(secret)
+        auth_headers = {
+            "Host": "127.0.0.1:3456",
+            "Origin": "http://127.0.0.1:3456",
+            "Cookie": f"{dash_server.SESSION_COOKIE_NAME}={token}",
+            "X-SF-Requested-With": "SoftwareFactory",
+            "Content-Type": "application/json",
+        }
+        no_csrf = {k: v for k, v in auth_headers.items() if k != "X-SF-Requested-With"}
+
+        class _TestHandler(dash_server.DashboardHandler):
+            _control_plane_override = rt
+
+        try:
+            rt.ensure_initialized()
+            with (
+                mock.patch.object(dash_server, "SF_ROOT", self.tmp_root),
+                mock.patch.object(dash_server, "REGISTRY_PATH", reg_path),
+                mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)),
+            ):
+                # 1) Single-resource lookup works even for hidden baseline item
+                st_item, _, raw_item = _dispatch_handler(_TestHandler, "GET", "/api/resources?id=hono-framework", headers=auth_headers)
+                self.assertEqual(st_item, 200)
+                b_item = json.loads(raw_item)
+                self.assertTrue(b_item["ok"])
+                self.assertEqual(b_item["resource"]["id"], "hono-framework")
+
+                # 2) Sync findings creates deduplicated findings for affected projects (and 0 for unused cloakbrowser)
+                sync1 = dash_server.sync_resource_drift_findings(rt, trigger_source="schedule")
+                self.assertTrue(sync1["ok"])
+                # hono version_drift(feedcontrolbot) + vitest security_advisory(onlydict) + vitest version_drift(onlydict) = 3
+                self.assertEqual(sync1["created"], 3)
+                self.assertEqual(sync1["resolved"], 0)
+
+                # Re-sync deduplicates without creating duplicates
+                sync2 = dash_server.sync_resource_drift_findings(rt, trigger_source="schedule")
+                self.assertEqual(sync2["created"], 0)
+                self.assertEqual(sync2["deduplicated"], 3)
+
+                # 3) Upgrade feedcontrolbot hono -> auto-resolves feedcontrolbot's drift finding!
+                hono_r["auto_experience"] = {
+                    "projects_list": ["feedcontrolbot"],
+                    "versions_used": ["^5.0.1"],
+                    "project_versions": {"feedcontrolbot": "^5.0.1"},
+                }
+                rd.recompute_resource_drift(hono_r)
+                reg_path.write_text(json.dumps({"resources": [hono_r, vitest_r, unused_r], "trials": []}), encoding="utf-8")
+                sync3 = dash_server.sync_resource_drift_findings(rt, trigger_source="event")
+                self.assertEqual(sync3["resolved"], 1)
+                self.assertEqual(sync3["open_synced"], 2)
+
+                # 4) Remediation POST route rejects missing CSRF (403) and path traversal (400)
+                st_nocsrf, _, _ = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/drift/remediate",
+                    headers=no_csrf,
+                    body=json.dumps({"resource_id": "vitest", "target_project": "onlydict"}).encode(),
+                )
+                self.assertEqual(st_nocsrf, 403)
+
+                st_bad, _, _ = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/drift/remediate",
+                    headers=auth_headers,
+                    body=json.dumps({"resource_id": "vitest", "target_project": "../escape"}).encode(),
+                )
+                self.assertEqual(st_bad, 400)
+
+                # 5) Valid remediation generates CVE playbook + opens Planning Chat + records drift_remediations
+                st_rem, _, raw_rem = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/drift/remediate",
+                    headers=auth_headers,
+                    body=json.dumps({
+                        "resource_id": "vitest",
+                        "kind": "security_advisory",
+                        "target_project": "onlydict",
+                        "action": "open_agent_chat",
+                    }).encode(),
+                )
+                self.assertEqual(st_rem, 200, raw_rem)
+                b_rem = json.loads(raw_rem)
+                self.assertTrue(b_rem["ok"])
+                self.assertEqual(b_rem["current_version"], "^3.1.1")
+                self.assertEqual(b_rem["target_version"], "5.1.2")
+                pb_path = self.tmp_root / b_rem["playbook_path"]
+                self.assertTrue(pb_path.is_file())
+                pb_txt = pb_path.read_text(encoding="utf-8")
+                self.assertIn("CVE-2026-9999", pb_txt)
+                self.assertIn("3.2.4", pb_txt)
+                self.assertTrue(b_rem["conversation_id"])
+                conv = rt.chat.get_conversation_detail(b_rem["conversation_id"])
+                self.assertIsNotNone(conv)
+                self.assertGreaterEqual(len(conv.get("messages") or []), 2)
+
+                # 6) /api/resources/drift/sync route works
+                st_ds, _, raw_ds = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/drift/sync",
+                    headers=auth_headers,
+                    body=b"{}",
+                )
+                self.assertEqual(st_ds, 200)
+                self.assertTrue(json.loads(raw_ds)["ok"])
+
+                # 7) /api/resources/drift/check route works (mocking scan/enrich subprocesses)
+                with (
+                    mock.patch.object(dash_server, "api_rescan", return_value={"ok": True, "scan_info": {"projects_scanned": 2}}),
+                    mock.patch.object(dash_server, "api_enrich", return_value={"ok": True, "last_enriched": "2026-12-14 22:00"}),
+                ):
+                    st_chk, _, raw_chk = _dispatch_handler(
+                        _TestHandler,
+                        "POST",
+                        "/api/resources/drift/check",
+                        headers=auth_headers,
+                        body=json.dumps({"rescan": True, "enrich": True}).encode(),
+                    )
+                    self.assertEqual(st_chk, 200, raw_chk)
+                    b_chk = json.loads(raw_chk)
+                    self.assertTrue(b_chk["ok"])
+                    self.assertIn("drift_alerts", b_chk)
+                    self.assertTrue(b_chk["sync"]["ok"])
+        finally:
+            rt.shutdown()
+
+    def test_15_enrich_only_missing_preserves_last_full_enriched(self) -> None:
+        enrich_mod = _load_script_module("enrich_only_missing_test", SF_ROOT / "scripts" / "enrich-registry.py")
+        reg_path = self.tmp_root / "shared" / "resource-registry" / "registry.json"
+        reg_path.write_text(
+            json.dumps({
+                "last_enriched": "2026-12-12 11:02",
+                "last_full_enriched": "2026-12-12 11:02",
+                "resources": [
+                    {
+                        "id": "cloudflare-d1",
+                        "name": "Cloudflare D1",
+                        "url": "https://developers.cloudflare.com/d1/",
+                        "auto_metrics": {"fetched_at": None, "data": {}, "auto_score": None},
+                    },
+                ],
+                "trials": [],
+            }),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(enrich_mod, "REGISTRY", reg_path),
+            mock.patch.object(enrich_mod, "CACHE_PATH", self.tmp_root / "enrich-cache.json"),
+            mock.patch.object(enrich_mod, "get_github_token", return_value=""),
+            mock.patch.object(sys, "argv", ["enrich-registry.py", "--only-missing"]),
+        ):
+            enrich_mod.main()
+        after = json.loads(reg_path.read_text(encoding="utf-8"))
+        # Must NOT overwrite last_enriched / last_full_enriched when 0 enrichable targets ran!
+        self.assertEqual(after["last_enriched"], "2026-12-12 11:02")
+        self.assertEqual(after["last_full_enriched"], "2026-12-12 11:02")
+        self.assertEqual(after["last_enrich_stats"]["targets"], 0)
+        self.assertEqual(after["last_enrich_stats"]["mode"], "only_missing")
+
+    def test_16_task_aware_ai_auto_selection_and_zero_manual_apply_ui(self) -> None:
+        reg_path = self.tmp_root / "shared" / "resource-registry" / "registry.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["resources"].extend([
+            {
+                "id": "ref-kiss-translator",
+                "type": "reference",
+                "leverage_tier": "high_leverage",
+                "url": "https://github.com/fishjar/kiss-translator",
+                "name": "fishjar/kiss-translator",
+                "description": "Bilingual subtitle and web page translation Chrome extension",
+                "tags": ["subtitle", "translation", "chrome-extension", "dictionary"],
+                "verdict": "effective",
+                "deep_summary": {
+                    "tldr": "Bilingual side-by-side translation for web articles and YouTube subtitles",
+                    "how_to_apply": {"quick_start_cmd": "pnpm install && pnpm build"},
+                    "applicable_projects": [{"project": "language-extension", "status": "active", "reason": "subtitle translation"}],
+                },
+            },
+            {
+                "id": "yt-dlp",
+                "type": "cli",
+                "leverage_tier": "high_leverage",
+                "url": "https://github.com/yt-dlp/yt-dlp",
+                "name": "yt-dlp",
+                "description": "Feature-rich command-line video downloader supporting YouTube and media sites",
+                "tags": ["video", "download", "youtube", "media"],
+                "verdict": "essential",
+                "install_method": "brew install yt-dlp",
+            },
+            {
+                "id": "old-replaced-tool",
+                "type": "tool",
+                "leverage_tier": "high_leverage",
+                "url": "https://github.com/old/replaced-tool",
+                "name": "old-replaced-tool",
+                "description": "Old subtitle translation tool",
+                "tags": ["subtitle", "translation"],
+                "verdict": "replaced",
+                "replaced_by": "ref-kiss-translator",
+            },
+            {
+                "id": "tailwindcss",
+                "type": "framework",
+                "leverage_tier": "baseline",
+                "url": "https://github.com/tailwindlabs/tailwindcss",
+                "name": "Tailwind CSS",
+                "description": "Utility-first CSS framework",
+                "tags": ["css", "subtitle"],
+                "verdict": "essential",
+            },
+        ])
+        reg_path.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        try:
+            rt.ensure_initialized()
+
+            # 1) All AI orchestrators share resource_brief_provider wiring
+            self.assertIsNotNone(rt.compiler.resource_brief_provider)
+            self.assertIs(rt.review_runner.compiler, rt.compiler)
+            self.assertIsNotNone(rt.fix_runner.resource_brief_provider)
+            self.assertIsNotNone(rt.kaizen.compiler.resource_brief_provider)
+
+            # 2) Vietnamese natural-language query auto-selects matching high-leverage resource & excludes replaced/baseline
+            sel_sub = rt.scout.select_relevant_resources(
+                project_slug="factory",
+                query="thêm tính năng dịch phụ đề YouTube cho chrome extension",
+            )
+            picked_ids = [r["id"] for r in sel_sub["selected_resources"]]
+            self.assertIn("ref-kiss-translator", picked_ids)
+            self.assertNotIn("old-replaced-tool", picked_ids)
+            self.assertNotIn("tailwindcss", picked_ids)
+            self.assertTrue(sel_sub["query_active"])
+
+            # 3) Unrelated chit-chat produces zero false-positive turn deltas
+            empty_delta, empty_ids = rt.scout.build_turn_resource_delta(
+                project_slug="factory",
+                query="ok tiếp đi",
+                already_injected_ids=set(),
+            )
+            self.assertEqual(empty_delta, "")
+            self.assertEqual(empty_ids, [])
+
+            # 4) Topic shift on native_resume turn 2+ emits compact delta and deduplicates on turn 3
+            delta2, ids2 = rt.scout.build_turn_resource_delta(
+                project_slug="factory",
+                query="làm script tải video YouTube nhanh",
+                already_injected_ids=set(),
+                surface="chat_resume",
+                record_attribution=True,
+            )
+            self.assertIn("yt-dlp", delta2)
+            self.assertIn("yt-dlp", ids2)
+            delta3, ids3 = rt.scout.build_turn_resource_delta(
+                project_slug="factory",
+                query="tải video YouTube tiếp",
+                already_injected_ids=set(ids2),
+                surface="chat_resume",
+                record_attribution=True,
+            )
+            self.assertNotIn("yt-dlp", ids3)
+
+            # 5) ContextCompiler passes custom_instructions as task query & records attribution
+            compiled = rt.compiler.compile_context(
+                project_dir=self.tmp_root,
+                project_slug="factory",
+                token_budget=4500,
+                custom_instructions="Giúp tôi thiết kế cơ chế dịch phụ đề song ngữ cho extension",
+            )
+            self.assertIn("Auto-Selected Resources for This Task", compiled["prompt_context"])
+            self.assertIn("ref-kiss-translator", compiled["prompt_context"])
+            self.assertIn("AI_TOOLING_INDEX.md", compiled["prompt_context"])
+
+            stats = rt.scout.get_auto_selection_stats()
+            self.assertGreaterEqual(stats["total_count"], 2)
+            self.assertIn("ref-kiss-translator", stats["by_resource"])
+            self.assertIn("yt-dlp", stats["by_resource"])
+
+            # 6) Compact AI_TOOLING_INDEX.md generated for external IDE/CLI agents
+            idx_rel = rt.scout.sync_ai_tooling_index_markdown()
+            self.assertEqual(idx_rel, "shared/resource-registry/AI_TOOLING_INDEX.md")
+            idx_txt = (self.tmp_root / idx_rel).read_text(encoding="utf-8")
+            self.assertIn("SoftwareFactory AI Auto-Tooling Index", idx_txt)
+            self.assertIn("yt-dlp", idx_txt)
+            self.assertIn("old-replaced-tool", idx_txt)
+            self.assertNotIn("Tailwind CSS", idx_txt)
+
+            # 7) API preview endpoint & /api/resources live auto_selection enrichment
+            with mock.patch.object(dash_server, "SF_ROOT", self.tmp_root), mock.patch.object(dash_server, "REGISTRY_PATH", reg_path):
+                prev = dash_server.api_resources_auto_select(rt, {
+                    "query": "tải video youtube",
+                    "project_slug": "factory",
+                })
+                self.assertTrue(prev["ok"])
+                self.assertTrue(any(r["id"] == "yt-dlp" for r in prev["selection"]["selected_resources"]))
+
+                res_payload = dash_server.api_resources({"significant": ["all"]}, cp=rt)
+                self.assertGreaterEqual(res_payload["meta"]["auto_selections"]["total_count"], 2)
+                yt_row = next(r for r in res_payload["resources"] if r["id"] == "yt-dlp")
+                self.assertGreaterEqual(yt_row["auto_selection"]["count"], 1)
+
+            # 8) UI regression guard: zero manual Apply buttons or Apply modal remain in dashboard UI
+            idx_html = (SF_ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+            ri_js = (SF_ROOT / "dashboard" / "static" / "resource-intelligence.js").read_text(encoding="utf-8")
+            for forbidden in ("open-apply-gate", "apply-resource-modal", "openApplyModal", "🚀 Apply", "data-ri-apply-url", "data-ri-wl-apply", "data-ri-bp-apply"):
+                self.assertNotIn(forbidden, idx_html)
+                self.assertNotIn(forbidden, ri_js)
+        finally:
+            rt.shutdown()
+
+    def test_17_resources_radar_routes_and_independent_scheduler(self) -> None:
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        rt.ensure_initialized()
+        secret = "res_radar_secret"
+        token = dash_server._make_session_token(secret)
+        auth_headers = {
+            "Host": "127.0.0.1:3456",
+            "Origin": "http://127.0.0.1:3456",
+            "Cookie": f"{dash_server.SESSION_COOKIE_NAME}={token}",
+            "X-SF-Requested-With": "SoftwareFactory",
+            "Content-Type": "application/json",
+        }
+
+        class _TestHandler(dash_server.DashboardHandler):
+            _control_plane_override = rt
+
+        def _fake_http(url: str) -> str:
+            if "hn.algolia.com" in url:
+                return json.dumps({
+                    "hits": [{
+                        "objectID": "99001",
+                        "title": "Fast SQLite WAL tricks",
+                        "url": "https://example.com/sqlite-wal",
+                        "points": 140,
+                        "num_comments": 42,
+                        "created_at": "2026-12-15T01:00:00Z",
+                    }]
+                })
+            if "huggingface.co/api/daily_papers" in url:
+                return json.dumps([{
+                    "paper": {
+                        "id": "2612.00001",
+                        "title": "Compact Agent Tool Routing",
+                        "summary": "Efficient context selection for coding agents.",
+                        "upvotes": 55,
+                    },
+                    "publishedAt": "2026-12-15T00:30:00Z",
+                }])
+            if "export.arxiv.org" in url:
+                return (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom">'
+                    '<entry>'
+                    '<id>http://arxiv.org/abs/2612.12345v1</id>'
+                    '<title>Automated Software Verification</title>'
+                    '<summary>Systematic verification for autonomous agents.</summary>'
+                    '<published>2026-12-15T00:00:00Z</published>'
+                    '</entry>'
+                    '</feed>'
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        try:
+            # 1) Independent scheduled runner executes with Director disabled, checks upstreams, and skips while fresh
+            with mock.patch.dict(os.environ, {"SF_ENABLE_TEST_KNOWLEDGE_RADAR": "1"}), mock.patch.object(
+                rt.scout, "_http_get_text", side_effect=_fake_http
+            ), mock.patch.object(
+                rt.scout, "check_backend_upstreams", return_value={"checked": 0, "review": []}
+            ) as mock_upstream:
+                first = rt.run_scheduled_knowledge_radar(limit_per_source=4)
+                self.assertTrue(first["ok"])
+                self.assertGreaterEqual(first["upserted"], 3)
+                self.assertEqual(first["backend_upstream"], {"checked": 0, "review": []})
+                self.assertEqual(mock_upstream.call_count, 1)
+
+                second = rt.run_scheduled_knowledge_radar(limit_per_source=4)
+                self.assertTrue(second["ok"])
+                self.assertTrue(second.get("skipped"))
+                self.assertEqual(second.get("reason"), "fresh")
+                self.assertEqual(mock_upstream.call_count, 1)
+
+            # 2) Resources Radar HTTP endpoints (GET /api/resources/radar & POST /api/resources/radar/refresh)
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)), mock.patch.object(
+                rt.scout, "_http_get_text", side_effect=_fake_http
+            ):
+                st_get, _, raw_get = _dispatch_handler(_TestHandler, "GET", "/api/resources/radar?limit=20", headers=auth_headers)
+                self.assertEqual(st_get, 200)
+                body_get = json.loads(raw_get)
+                self.assertTrue(body_get["ok"])
+                self.assertGreaterEqual(body_get["total_items"], 3)
+                self.assertIn("hackernews", body_get["sources_counts"])
+                self.assertIn("huggingface", body_get["sources_counts"])
+                self.assertIn("arxiv", body_get["sources_counts"])
+
+                st_post, _, raw_post = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/radar/refresh",
+                    headers=auth_headers,
+                    body=json.dumps({"limit_per_source": 4}).encode("utf-8"),
+                )
+                self.assertEqual(st_post, 200)
+                body_post = json.loads(raw_post)
+                self.assertTrue(body_post["ok"])
+                self.assertGreaterEqual(body_post["upserted"], 3)
+
+            # 3) UI boundary guard: Zero-Human Resources UI (4 read-first tabs + single Drop-a-Repo bar, zero Radar duplication in Kaizen)
+            idx_html = (SF_ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+            ri_js = (SF_ROOT / "dashboard" / "static" / "resource-intelligence.js").read_text(encoding="utf-8")
+            kz_js = (SF_ROOT / "dashboard" / "static" / "kaizen-control.js").read_text(encoding="utf-8")
+            self.assertIn("ri-intake-form", idx_html)
+            self.assertIn("ri-overflow-menu", idx_html)
+            self.assertIn("Radar & Watchlist", ri_js)
+            self.assertIn("/api/resources/ingest", ri_js)
+            self.assertIn("/api/resources/radar/refresh", ri_js)
+            for removed_manual in ("data-ri-promote-repo", "data-ri-install-slot", "data-ri-wl-trial", "ri-bp-distill-btn"):
+                self.assertNotIn(removed_manual, ri_js)
+            self.assertNotIn("kz-scout-repo-input", kz_js)
+            self.assertNotIn("kz-knowledge-refresh-btn", kz_js)
+        finally:
+            rt.shutdown()
+
+    def test_18_zero_human_repo_intake_and_auto_blueprints(self) -> None:
+        rt = ControlPlaneRuntime(sf_root=self.tmp_root, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        rt.ensure_initialized()
+        secret = "res_intake_secret"
+        token = dash_server._make_session_token(secret)
+        auth_headers = {
+            "Host": "127.0.0.1:3456",
+            "Origin": "http://127.0.0.1:3456",
+            "Cookie": f"{dash_server.SESSION_COOKIE_NAME}={token}",
+            "X-SF-Requested-With": "SoftwareFactory",
+            "Content-Type": "application/json",
+        }
+
+        class _TestHandler(dash_server.DashboardHandler):
+            _control_plane_override = rt
+
+        def _fake_gh(url: str, **_kwargs):
+            if url.endswith("/commits?per_page=1"):
+                return [{"sha": "a"*40}]
+            if url.endswith("/repos/acme/clean-workflow"):
+                return {
+                    "full_name": "acme/clean-workflow",
+                    "html_url": "https://github.com/acme/clean-workflow",
+                    "description": "Local-first AI workflow orchestration engine for multi-step pipelines",
+                    "stargazers_count": 3200,
+                    "forks_count": 210,
+                    "language": "TypeScript",
+                    "license": {"spdx_id": "MIT"},
+                    "default_branch": "main",
+                    "pushed_at": "2026-12-14T10:00:00Z",
+                    "topics": ["workflow-engine", "local-first", "ai-agents"],
+                }
+            if "/repos/acme/clean-workflow/git/trees/" in url:
+                return {
+                    "tree": [
+                        {"path": "README.md", "type": "blob"},
+                        {"path": "package.json", "type": "blob"},
+                        {"path": "src/scheduler/engine.ts", "type": "blob"},
+                        {"path": "src/storage/sqlite.ts", "type": "blob"},
+                        {"path": "tests/engine.test.ts", "type": "blob"},
+                    ]
+                }
+            if "/repos/acme/clean-workflow/contents/README.md" in url:
+                import base64
+                raw = "# Clean Workflow\nLocal-first scheduler with SQLite WAL persistence and retry queues.\n"
+                return {"encoding": "base64", "content": base64.b64encode(raw.encode()).decode()}
+            if "/repos/acme/clean-workflow/contents/package.json" in url:
+                import base64
+                raw = json.dumps({"name": "clean-workflow", "scripts": {"test": "vitest"}})
+                return {"encoding": "base64", "content": base64.b64encode(raw.encode()).decode()}
+            if "/repos/acme/clean-workflow/contents/" in url:
+                raise RuntimeError("404")
+            raise AssertionError(f"Unexpected GitHub API URL: {url}")
+
+        try:
+            # 1) Single-link intake auto-distills 0-disk Blueprint, syncs Watchlist + Registry + AI Index
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("pw", secret)), mock.patch.object(
+                rt.scout, "_github_get_json", side_effect=_fake_gh
+            ):
+                st_ok, _, raw_ok = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/ingest",
+                    headers=auth_headers,
+                    body=json.dumps({"repo_url": "https://github.com/acme/clean-workflow"}).encode("utf-8"),
+                )
+                self.assertEqual(st_ok, 200, raw_ok)
+                res = json.loads(raw_ok)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["repo_full_name"], "acme/clean-workflow")
+                self.assertEqual(res["outcome"], "blueprint_and_watchlist")
+                self.assertIn("blueprint_distilled", res["actions_taken"])
+                self.assertIn("ai_index_updated", res["actions_taken"])
+                self.assertIsNotNone(res["blueprint"])
+
+                # Invalid URL -> 400
+                st_bad, _, _ = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/ingest",
+                    headers=auth_headers,
+                    body=json.dumps({"repo_url": "not-a-valid-repo"}).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400)
+
+            # 2) Auto-blueprint distillation picks up user_starred candidates lacking blueprints & skips existing ones
+            rt.scout.upsert_candidate(
+                {
+                    "full_name": "acme/starred-gem",
+                    "html_url": "https://github.com/acme/starred-gem",
+                    "description": "Zero-bloat developer studio",
+                    "stargazers_count": 120,
+                    "language": "Python",
+                    "license": {"spdx_id": "MIT"},
+                    "pushed_at": "2026-12-14T10:00:00Z",
+                    "topics": ["developer-tools"],
+                },
+                allow_low_stars=True,
+                source_tag="user_starred",
+            )
+            with mock.patch.object(
+                rt.scout,
+                "distill_repo_blueprint",
+                return_value={"ok": True, "blueprint": {"repo_full_name": "acme/starred-gem"}},
+            ) as mock_distill:
+                auto_res = rt.scout.auto_distill_top_blueprints(max_per_run=2)
+                self.assertEqual(auto_res["distilled"], ["acme/starred-gem"])
+                self.assertEqual(mock_distill.call_count, 1)
+
+            # 3) Scheduled 6h Radar triggers Stars sync + auto-distill when enabled
+            with mock.patch.dict(os.environ, {"SF_ENABLE_TEST_KNOWLEDGE_RADAR": "1"}), mock.patch.object(
+                rt.scout, "refresh_multi_source_knowledge_radar", return_value={"ok": True, "upserted": 4, "total_items": 4}
+            ), mock.patch.object(
+                rt.scout, "check_backend_upstreams", return_value={"checked": 0, "review": []}
+            ), mock.patch.object(
+                rt.scout, "sync_user_starred_repos", return_value={"ok": True, "fetched": 2, "direct_code": 0, "watchlisted": 2}
+            ) as mock_stars, mock.patch.object(
+                rt.scout, "auto_distill_top_blueprints", return_value={"ok": True, "distilled": ["acme/starred-gem"], "errors": []}
+            ) as mock_auto_bp:
+                sched = rt.run_scheduled_knowledge_radar(force=True, sync_starred=True)
+                self.assertTrue(sched["ok"])
+                self.assertEqual(mock_stars.call_count, 1)
+                self.assertEqual(mock_auto_bp.call_count, 1)
+                self.assertEqual(sched["starred_sync"]["fetched"], 2)
+                self.assertEqual(sched["auto_blueprints"]["distilled"], ["acme/starred-gem"])
         finally:
             rt.shutdown()
 

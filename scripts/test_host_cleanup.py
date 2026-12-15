@@ -506,7 +506,283 @@ class TestHostCleanupEngine(unittest.TestCase):
         self.assertIn('id="storage-cleanup-panel"', idx_html)
         self.assertIn('id="storage-cleanup-strip"', idx_html)
         self.assertIn('/static/host-cleanup.js', idx_html)
-        self.assertTrue((SF_ROOT / "dashboard" / "static" / "host-cleanup.js").is_file())
+        self.assertIn('id="chrome-live-card"', idx_html)
+        self.assertIn('id="chrome-live-table"', idx_html)
+        self.assertIn('chrome-stop-process', idx_html)
+        hc_js = (SF_ROOT / "dashboard" / "static" / "host-cleanup.js").read_text(encoding="utf-8")
+        self.assertIn("hc-live-browsers-card", hc_js)
+        self.assertIn("orphan_preview_chrome", hc_js)
+        self.assertIn("orphan_test_runners", hc_js)
+        self.assertIn("hc-pol-orphan-browser", hc_js)
+        self.assertIn("hc-pol-orphan-test", hc_js)
+
+    def test_08_live_browser_tracker_and_orphan_chrome_cleanup(self) -> None:
+        # 1) Orphaned sf-preview-chrome-* (PPID=1, 1d 2h old) + 2 helpers -> SAFE AUTO
+        self.sample_procs.extend([
+            _make_proc(
+                9501,
+                1,
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --remote-debugging-port=0 --user-data-dir=/Volumes/WD_BLACK/System/Temp/sf-preview-chrome-f1ab444c67",
+                etime="01-02:00:00",
+                mem_mb=160.0,
+            ),
+            _make_proc(
+                9502,
+                9501,
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer) --type=renderer --user-data-dir=/Volumes/WD_BLACK/System/Temp/sf-preview-chrome-f1ab444c67",
+                etime="01-02:00:00",
+                mem_mb=240.0,
+            ),
+            _make_proc(
+                9503,
+                9501,
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (GPU) --type=gpu-process --user-data-dir=/Volumes/WD_BLACK/System/Temp/sf-preview-chrome-f1ab444c67",
+                etime="01-02:00:00",
+                mem_mb=120.0,
+            ),
+            # 2) Live sf-preview-chrome owned by current Dashboard (PPID=5000) -> PROTECTED
+            _make_proc(
+                5050,
+                5000,
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --remote-debugging-port=0 --user-data-dir=/Volumes/WD_BLACK/System/Temp/sf-preview-chrome-live00001",
+                etime="01:00:00",
+                mem_mb=180.0,
+            ),
+            # 3) Active Antigravity -> agent-scroll facebook -> registered shared profile -> NOT orphan
+            _make_proc(7010, 7000, "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone", etime="00:10:00", mem_mb=200.0),
+            _make_proc(7020, 7010, "node dist/cli.js facebook --max-per-group 2", etime="00:03:00", mem_mb=90.0),
+            _make_proc(
+                7030,
+                7020,
+                f"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir={self.sf_root}/shared/chrome-profiles/shared --remote-debugging-port=9222 --new-window about:blank",
+                etime="00:03:00",
+                mem_mb=320.0,
+                ports=[9222],
+            ),
+            # 4) Orphaned Playwright Chromium test browser (PPID=1, 2h old) -> SAFE AUTO
+            _make_proc(
+                9520,
+                1,
+                "/Volumes/WD_BLACK/System/Caches/playwright/chromium-1208/chrome-mac/Chromium.app/Contents/MacOS/Chromium --user-data-dir=/Volumes/WD_BLACK/System/Temp/playwright_chromiumdev_profile-abc123",
+                etime="02:00:00",
+                mem_mb=210.0,
+            ),
+            # 5) Personal Chrome (no automation user-data-dir) -> manual_only, NEVER auto-killed
+            _make_proc(
+                9530,
+                1,
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                etime="04-00:00:00",
+                mem_mb=400.0,
+            ),
+        ])
+
+        scan = self.engine.scan(force=True)
+        by_id = {p["id"]: p for p in scan["proposals"]}
+        live_by_pid = {b["root_pid"]: b for b in scan["live_browsers"]}
+
+        # Verify live browser attribution & RAM clustering
+        self.assertIn(9501, live_by_pid)
+        self.assertEqual(live_by_pid[9501]["category"], "sf_preview_orphan")
+        self.assertTrue(live_by_pid[9501]["is_orphan"])
+        self.assertEqual(live_by_pid[9501]["procs_count"], 3)
+        self.assertEqual(live_by_pid[9501]["helper_count"], 2)
+        self.assertAlmostEqual(live_by_pid[9501]["mem_mb"], 520.0, places=1)
+        self.assertEqual(live_by_pid[9501]["stop_mode"], "sigterm")
+
+        self.assertEqual(live_by_pid[5050]["category"], "sf_preview_active")
+        self.assertFalse(live_by_pid[5050]["is_orphan"])
+        self.assertTrue(live_by_pid[5050]["protected"])
+        self.assertEqual(live_by_pid[5050]["stop_mode"], "protected")
+        self.assertIn("SoftwareFactory Dashboard", live_by_pid[5050]["caller_label"])
+
+        self.assertEqual(live_by_pid[7030]["category"], "registered_profile")
+        self.assertEqual(live_by_pid[7030]["profile"], "shared")
+        self.assertEqual(live_by_pid[7030]["stop_mode"], "profile_close")
+        self.assertIn("Antigravity Agent", live_by_pid[7030]["caller_label"])
+        self.assertIn("agent-scroll (facebook)", live_by_pid[7030]["caller_label"])
+
+        self.assertEqual(live_by_pid[9520]["category"], "playwright_test")
+        self.assertTrue(live_by_pid[9520]["is_orphan"])
+        self.assertEqual(live_by_pid[9530]["category"], "other_chrome")
+        self.assertEqual(live_by_pid[9530]["stop_mode"], "manual_only")
+
+        # Verify Tier-1 orphan_preview_chrome catches ONLY 9501 & 9520, NOT 5050/7030/9310/9530
+        orph_br = by_id["orphan_preview_chrome"]
+        self.assertEqual(orph_br["tier"], "safe_auto")
+        self.assertTrue(orph_br["actionable"])
+        self.assertEqual({x["root_pid"] for x in orph_br["evidence"]}, {9501, 9520})
+
+        # Ensure sf-preview-chrome-* is NOT duplicated in Tier-2 heavy_browsers
+        heavy_profs = {b.get("profile") for b in by_id["heavy_browsers"]["evidence"]}
+        self.assertNotIn("sf-preview-chrome-f1ab444c67", heavy_profs)
+        self.assertIn("feedcontrolbot", heavy_profs)
+
+        # Test stop_browser_process security guards
+        r_prot = self.engine.stop_browser_process(5050)
+        self.assertFalse(r_prot["ok"])
+        self.assertEqual(r_prot["status"], 403)
+
+        r_pers = self.engine.stop_browser_process(9530)
+        self.assertFalse(r_pers["ok"])
+        self.assertEqual(r_pers["status"], 403)
+
+        r_reg = self.engine.stop_browser_process(9310)
+        self.assertFalse(r_reg["ok"])
+        self.assertEqual(r_reg["status"], 400)
+
+        r_miss = self.engine.stop_browser_process(99999)
+        self.assertFalse(r_miss["ok"])
+        self.assertEqual(r_miss["status"], 404)
+
+        # Valid stop of orphan preview Chrome
+        r_ok = self.engine.stop_browser_process(9501)
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["stopped_pid"], 9501)
+        self.assertEqual(self.killed, [(9501, signal.SIGTERM)])
+
+        # Safe cleanup for orphan_preview_chrome
+        self.killed.clear()
+        res_clean = self.engine.execute_cleanup(
+            proposal_ids=["orphan_preview_chrome"],
+            trigger="auto",
+            allow_manual=False,
+        )
+        self.assertTrue(res_clean["ok"])
+        self.assertEqual({pid for pid, _ in self.killed}, {9501, 9520})
+
+    def test_09_orphan_test_runners_detection_and_safe_cleanup(self) -> None:
+        self.sample_procs.extend([
+            # Stuck orphaned Node test (PPID=1, 4h old, 0% CPU) -> CAUGHT
+            _make_proc(
+                9601,
+                1,
+                "/opt/homebrew/Cellar/node/26.0.0/bin/node --test-concurrency=0 --import ./tsx/loader.mjs tests/sprint93-round188.test.ts",
+                etime="04:10:00",
+                mem_mb=36.0,
+                cpu=0.0,
+                cwd=f"{self.sf_root}/projects/products/app-clone",
+            ),
+            # Stuck orphaned pytest (PPID=1, 2h old, 0.1% CPU) -> CAUGHT
+            _make_proc(
+                9602,
+                1,
+                "/Volumes/WD_BLACK/System/Environments/venv/bin/pytest tests/test_api.py",
+                etime="02:00:00",
+                mem_mb=85.0,
+                cpu=0.1,
+                cwd=f"{self.sf_root}/projects/automation/feedcontrolbot",
+            ),
+            # Active child test under Antigravity (PPID=7000) -> PROTECTED
+            _make_proc(
+                7040,
+                7000,
+                "node --test .test-dist/tests/crawler.test.js",
+                etime="01:00:00",
+                mem_mb=60.0,
+                cpu=0.0,
+            ),
+            # High-CPU orphan test -> SKIPPED (actively running)
+            _make_proc(
+                9603,
+                1,
+                "node --test tests/heavy-bench.test.ts",
+                etime="01:00:00",
+                mem_mb=120.0,
+                cpu=45.0,
+            ),
+            # Fresh orphan test (<30 min) -> SKIPPED
+            _make_proc(
+                9604,
+                1,
+                "node --test tests/fresh.test.ts",
+                etime="00:05:00",
+                mem_mb=40.0,
+                cpu=0.0,
+            ),
+            # Standalone dev server -> MUST NOT be classified as orphan test runner
+            _make_proc(
+                9605,
+                1,
+                "/opt/homebrew/bin/python3 tools/dashboard_server.py --host 127.0.0.1 --port 8787",
+                etime="02-00:00:00",
+                mem_mb=155.0,
+                cpu=0.0,
+            ),
+        ])
+
+        scan = self.engine.scan(force=True)
+        by_id = {p["id"]: p for p in scan["proposals"]}
+        ot = by_id["orphan_test_runners"]
+        self.assertEqual(ot["tier"], "safe_auto")
+        self.assertTrue(ot["actionable"])
+        self.assertEqual({t["root_pid"] for t in ot["evidence"]}, {9601, 9602})
+
+        res = self.engine.execute_cleanup(
+            proposal_ids=["orphan_test_runners"],
+            trigger="auto",
+            allow_manual=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual({pid for pid, _ in self.killed}, {9601, 9602})
+
+    def test_10_chrome_live_tracker_http_endpoints(self) -> None:
+        self.sample_procs.append(
+            _make_proc(
+                9710,
+                1,
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new --remote-debugging-port=0 --user-data-dir=/Volumes/WD_BLACK/System/Temp/sf-preview-chrome-api9710",
+                etime="03:00:00",
+                mem_mb=300.0,
+            )
+        )
+        fake_cp = mock.MagicMock()
+        fake_cp.host_cleanup = self.engine
+        fake_cp.ensure_initialized.return_value = {"ok": True}
+        csrf_hdrs = {
+            "Host": "127.0.0.1:3456",
+            "Origin": "http://127.0.0.1:3456",
+            "X-SF-Requested-With": "SoftwareFactory",
+            "Content-Type": "application/json",
+        }
+        with (
+            mock.patch.object(dash_server, "get_control_plane", return_value=fake_cp),
+            mock.patch.object(dash_server, "_load_auth_config", return_value=("", "test-secret")),
+        ):
+            st1, _, raw1 = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                "/api/chrome-profiles/processes",
+                headers=csrf_hdrs,
+            )
+            b1 = json.loads(raw1.decode("utf-8"))
+            self.assertEqual(st1, 200)
+            self.assertTrue(b1["ok"])
+            self.assertIn(9710, {x["root_pid"] for x in b1["live_browsers"]})
+            self.assertEqual(b1["live_summary"]["orphan_count"], 1)
+
+            st2, _, raw2 = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/chrome-profiles/processes/stop",
+                headers=csrf_hdrs,
+                body=json.dumps({"pid": 9710}).encode("utf-8"),
+            )
+            b2 = json.loads(raw2.decode("utf-8"))
+            self.assertEqual(st2, 200)
+            self.assertTrue(b2["ok"])
+            self.assertEqual(b2["stopped_pid"], 9710)
+            self.assertIn("overview", b2)
+            self.assertEqual(self.killed, [(9710, signal.SIGTERM)])
+
+            st3, _, raw3 = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/chrome-profiles/processes/stop",
+                headers=csrf_hdrs,
+                body=json.dumps({"pid": "not-a-pid"}).encode("utf-8"),
+            )
+            self.assertEqual(st3, 400)
 
 
 if __name__ == "__main__":

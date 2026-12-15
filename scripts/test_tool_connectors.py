@@ -289,11 +289,14 @@ class TestToolConnectorsEngine(unittest.TestCase):
         self.assertNotIn("AAA_FEED_SECRET_TOKEN", json.dumps(conn))
         self.assertNotIn("BBB_ONLYDICT_SECRET", json.dumps(conn))
 
-        # Project-specific env resolution picks the matching profile!
+        # Project-specific env resolution picks matching non-secret metadata,
+        # while NEVER leaking TELEGRAM_BOT_TOKEN into AI CLI subprocesses (P1.5 High #5)!
         env_feed = tc.get_enabled_tool_env(project_slug="feedcontrolbot")
-        self.assertEqual(env_feed["TELEGRAM_BOT_TOKEN"], "1111111:AAA_FEED_SECRET_TOKEN")
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", env_feed)
+        self.assertEqual(env_feed["TELEGRAM_CHAT_ID"], "-1001111")
         env_od = tc.get_enabled_tool_env(project_slug="onlydict")
-        self.assertEqual(env_od["TELEGRAM_BOT_TOKEN"], "2222222:BBB_ONLYDICT_SECRET")
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", env_od)
+        self.assertEqual(env_od["TELEGRAM_CHAT_ID"], "-1002222")
 
         # Switch default profile and delete
         r_def = tc.set_default_profile("telegram_bot", "onlydict_bot")

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+from functools import lru_cache
 import sqlite3
 import sys
 import tempfile
@@ -52,6 +54,19 @@ class _FakeUsage:
     total: int
     used: int
     free: int
+
+
+@lru_cache(maxsize=1)
+def _inside_benchmark_sandbox() -> bool:
+    """macOS cannot start another Seatbelt profile inside a benchmark."""
+    scratch = Path(os.environ.get("TMPDIR", "")).resolve()
+    if not scratch.is_relative_to("/Volumes/WD_BLACK/System/Temp") or not scratch.name.startswith("sf_kb_sb_"):
+        return False
+    probe = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+        capture_output=True, timeout=5,
+    )
+    return probe.returncode != 0 and b"sandbox_apply: Operation not permitted" in probe.stderr
 
 
 def _make_test_guard(
@@ -564,7 +579,13 @@ class TestControlPlaneDBAndLocks(unittest.TestCase):
         slugs = {r["slug"]: r for r in rows}
         self.assertIn("language-extension", slugs)
         self.assertEqual(slugs["language-extension"]["project_id"], "proj_language_extension")
-        self.assertEqual(slugs["language-extension"]["status"], "active")
+        # Project lifecycle changes independently of sync. Compare every configured status.
+        from factory_health import parse_factory_manifest
+        projects = parse_factory_manifest(SF_ROOT)["projects"]
+        self.assertIn("language-extension", projects)
+        for slug, meta in projects.items():
+            if slug != "factory" and meta.get("status"):
+                self.assertEqual(slugs[slug]["status"], meta["status"], slug)
         # Sync again -> project_id remains identical
         rows2 = self.db.sync_projects_from_manifest(SF_ROOT)
         slugs2 = {r["slug"]: r for r in rows2}

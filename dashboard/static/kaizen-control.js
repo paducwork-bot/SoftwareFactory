@@ -1,6 +1,9 @@
 // Phase 10: Zero-Human Autonomous Kaizen Factory UI (ES Module, Zero-Build)
-// Renders Global Meta-Director Kill-Switch, Daily Energy Budget, 3D Space/Time/Energy
-// Frontier Scorecard, Top-ROI Opportunities Queue, and Autonomous Cycle Audit Trail.
+// Streamlined, zero-duplication operations deck:
+//   - Compact Header & 4-Cell Hairline Telemetry Strip
+//   - 1-Line Git Sync Action Bar (auto-expands only on pending merges / conflicts)
+//   - Single Live Active Workers Strip (with direct Detail & Stop actions)
+//   - Unified Full-Width Tabbed Workspace: Chu kỳ | Hàng đợi | Hệ thống
 
 import { apiJson as kzApi } from './api-json.js?v=1';
 
@@ -13,8 +16,9 @@ function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
-function kzPill(label, tone = '') {
-  return `<span class="kz-pill ${tone}">${esc(label)}</span>`;
+function kzPill(label, tone = '', title = '') {
+  const titleAttr = title ? ` title="${esc(title)}"` : '';
+  return `<span class="kz-pill ${tone}"${titleAttr}>${esc(label)}</span>`;
 }
 
 function pill(label, colorVar = 'var(--muted)') {
@@ -29,9 +33,21 @@ function pill(label, colorVar = 'var(--muted)') {
 function fmtTokens(n) {
   if (n == null) return '—';
   const v = Number(n);
+  if (Number.isNaN(v)) return '—';
   if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
   if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
   return String(v);
+}
+
+function fmtElapsed(ms) {
+  if (ms == null || Number.isNaN(Number(ms))) return '—';
+  const totalSec = Math.max(0, Math.floor(Number(ms) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${String(mins % 60).padStart(2, '0')}m`;
 }
 
 function axisBadge(axis) {
@@ -42,6 +58,49 @@ function axisBadge(axis) {
   };
   const m = map[String(axis || '').toLowerCase()] || { label: axis || '3D', tone: '' };
   return kzPill(m.label, m.tone);
+}
+
+// Extracts leading [bracket] prefixes (model critique, Meta-Kaizen, Self-Audit)
+// into subtle micro-tags so human-readable task copy leads every row.
+function parseTaskTitle(raw) {
+  let text = String(raw || '').trim();
+  const tags = [];
+  const seen = new Set();
+  while (text.startsWith('[')) {
+    const closeIdx = text.indexOf(']');
+    if (closeIdx <= 1 || closeIdx > 72) break;
+    const rawTag = text.slice(1, closeIdx).trim();
+    const rest = text.slice(closeIdx + 1).replace(/^\s*[:\-–—]\s*/, '').trim();
+    if (!rest) break;
+    let label = rawTag;
+    let tone = '';
+    if (/^meta-kaizen$/i.test(rawTag)) {
+      label = 'Meta-Kaizen';
+      tone = 'is-cyan';
+    } else if (/^self-audit/i.test(rawTag)) {
+      label = rawTag;
+      tone = 'is-warn';
+    } else if (rawTag.includes('/') || /critique|critic/i.test(rawTag)) {
+      const cleaned = rawTag.replace(/\s+(critique|critic)$/i, '').trim();
+      const parts = cleaned.split('/');
+      label = parts[parts.length - 1] || cleaned;
+      tone = 'is-subtle';
+    } else {
+      tone = 'is-subtle';
+    }
+    const key = label.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      tags.push({ label, title: rawTag, tone });
+    }
+    text = rest;
+  }
+  return { title: text || String(raw || '').trim(), tags };
+}
+
+function renderTaskTags(tags) {
+  if (!Array.isArray(tags) || !tags.length) return '';
+  return tags.map((t) => `<span class="kz-tag ${t.tone || ''}" title="${esc(t.title)}">${esc(t.label)}</span>`).join('');
 }
 
 function resolveOutcomeClass(cycleOrStatus, explicitOutcome = '') {
@@ -68,10 +127,10 @@ function cycleBadge(status, outcomeClass = '') {
     MERGED: { label: '✓ Merged', tone: 'is-ok' },
     VERIFIED: { label: '✓ Verified', tone: 'is-cyan' },
     REJECTED: { label: '✕ Rejected', tone: 'is-err' },
-    NEEDS_REVISION: { label: '↻ Needs Revision', tone: 'is-warn' },
-    BASELINE_FAILED: { label: '⚠ Baseline Failed', tone: 'is-warn' },
-    INFRA_ERROR: { label: '⚡ Infra Error', tone: 'is-warn' },
-    GATEWAY_UNAVAILABLE: { label: '🔌 Gateway Unavail', tone: 'is-warn' },
+    NEEDS_REVISION: { label: '↻ Revise', tone: 'is-warn' },
+    BASELINE_FAILED: { label: '⚠ Baseline', tone: 'is-warn' },
+    INFRA_ERROR: { label: '⚡ Infra', tone: 'is-warn' },
+    GATEWAY_UNAVAILABLE: { label: '🔌 Gateway', tone: 'is-warn' },
     CANCELLED: { label: '■ Cancelled', tone: '' },
     ROLLED_BACK: { label: '↩ Rollback', tone: 'is-err' },
     DRY_RUN_PASSED: { label: '✓ Dry-Run', tone: 'is-cyan' },
@@ -89,14 +148,15 @@ const kzState = {
   statusData: null,
   projectData: null,
   scoutData: null,
+  activeTab: 'cycles',
   cycleFilter: 'all',
-  openFolds: { goal: false, frontier: false, scout: false },
   busy: false,
   onMutated: null,
   pollTimer: null,
+  elapsedTimer: null,
+  liveFetchedAt: 0,
   refresh: null,
   detail: null,
-  repoInput: '',
 };
 
 function openCycleDetailModal(cycle, live) {
@@ -128,9 +188,12 @@ function openCycleDetailModal(cycle, live) {
   const awaitingMerge = cycle.status === 'exported' && cycle.exported_branch && cycle.approval_status !== 'approved_merged' && cycle.approval_status !== 'rejected';
   const modal = document.createElement('div');
   modal.id = 'kz-cycle-detail-modal';
-  modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.72);display:flex;align-items:center;justify-content:center;padding:18px';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-label', `Chi tiết chu kỳ ${cycle.id || ''}`);
+  modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:var(--overlay, rgba(0,0,0,0.68));display:flex;align-items:center;justify-content:center;padding:18px';
   modal.innerHTML = `
-    <div style="background:var(--card, #111827);border:1px solid var(--border);border-radius:10px;max-width:860px;width:100%;max-height:86vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,0.5)">
+    <div style="background:var(--bg2, #111827);border:1px solid var(--border);border-radius:10px;max-width:860px;width:100%;max-height:86vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:var(--shadow, 0 20px 50px rgba(0,0,0,0.45))">
       <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           ${cycleBadge(cycle.status, cycle.outcome_class)}
@@ -143,8 +206,8 @@ function openCycleDetailModal(cycle, live) {
           ${cycle.resumed_from_cycle_id ? pill(`↩ Resumed ${String(cycle.resumed_from_cycle_id).slice(-7)}`, 'var(--cyan)') : ''}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
-          ${awaitingMerge ? `<button class="btn btn-xs" id="kz-modal-reject-branch-btn" style="color:var(--red);border-color:rgba(241,91,88,.45)">Bỏ nhánh này</button>` : ''}
-          <button class="btn btn-xs" id="kz-modal-close-btn">✕ Đóng</button>
+          ${awaitingMerge ? `<button type="button" class="btn btn-xs" id="kz-modal-reject-branch-btn" style="color:var(--red);border-color:rgba(241,91,88,.45)">Bỏ nhánh này</button>` : ''}
+          <button type="button" class="btn btn-xs" id="kz-modal-close-btn">✕ Đóng</button>
         </div>
       </div>
       <div style="padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;font-size:12px">
@@ -189,7 +252,7 @@ function openCycleDetailModal(cycle, live) {
 
         ${transcript.length ? `
           <div style="padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg)">
-            <div style="font-size:11.5px;font-weight:700;color:var(--accent);margin-bottom:8px">💬 DIỄN BIẾN PHẢN BIỆN & CHỈNH SỬA QUA LẠI (${transcript.length} lượt)</div>
+            <div style="font-size:11.5px;font-weight:700;color:var(--accent);margin-bottom:8px">💬 DIỄN BIẾN PHẢN BIỆN &amp; CHỈNH SỬA QUA LẠI (${transcript.length} lượt)</div>
             <div style="display:flex;flex-direction:column;gap:8px">
               ${transcript.map((turn) => {
                 const ph = String(turn.phase || '');
@@ -207,7 +270,7 @@ function openCycleDetailModal(cycle, live) {
                     ${turn.analysis ? `<div style="white-space:pre-wrap;line-height:1.45;font-size:11.5px">${esc(turn.analysis)}</div>` : ''}
                     ${turn.summary ? `<div style="white-space:pre-wrap;line-height:1.45;font-size:11.5px;color:var(--muted)">${esc(turn.summary)}</div>` : ''}
                     ${renderList('Lỗi kiểm chứng', turn.reasons, 'var(--red)')}
-                    ${turn.test_tail ? `<pre class="mono" style="margin:6px 0 0;padding:6px;background:rgba(0,0,0,0.35);border-radius:4px;font-size:10.5px;overflow:auto;max-height:140px;white-space:pre-wrap">${esc(turn.test_tail)}</pre>` : ''}
+                    ${turn.test_tail ? `<pre class="mono" style="margin:6px 0 0;padding:6px;background:var(--code-bg, rgba(0,0,0,0.35));color:var(--code-text, var(--text));border-radius:4px;font-size:10.5px;overflow:auto;max-height:140px;white-space:pre-wrap">${esc(turn.test_tail)}</pre>` : ''}
                     ${Array.isArray(turn.votes) ? turn.votes.map((vt) => `
                       <div style="margin-top:5px;padding-top:5px;border-top:1px dashed var(--border);font-size:11.5px">
                         <span class="mono" style="font-weight:700;color:${vt.vote === 'approve' ? 'var(--green)' : (vt.vote === 'revise' ? 'var(--yellow)' : 'var(--red)')}">[${esc(String(vt.vote || '').toUpperCase())} · w=${esc(vt.weight ?? 1)}] ${esc(vt.model_name || vt.role_key)}</span>${vt.failover_from ? ` <span class="mono" style="font-size:10px;color:var(--yellow)">(↪ fallback từ ${esc(vt.failover_from)})</span>` : ''}:
@@ -237,11 +300,20 @@ function openCycleDetailModal(cycle, live) {
       </div>
     </div>
   `;
-  const close = () => modal.remove();
+
+  const onKeyDown = (ev) => {
+    if (ev.key === 'Escape') close();
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKeyDown);
+    modal.remove();
+  };
+  document.addEventListener('keydown', onKeyDown);
   modal.addEventListener('click', (ev) => {
     if (ev.target === modal) close();
   });
-  modal.querySelector('#kz-modal-close-btn')?.addEventListener('click', close);
+  const closeBtn = modal.querySelector('#kz-modal-close-btn');
+  closeBtn?.addEventListener('click', close);
   modal.querySelector('#kz-modal-reject-branch-btn')?.addEventListener('click', async () => {
     const cid = String(cycle.id || '');
     if (!cid) return;
@@ -263,6 +335,7 @@ function openCycleDetailModal(cycle, live) {
     }
   });
   document.body.appendChild(modal);
+  closeBtn?.focus();
 }
 
 function fmtRamGb(mb) {
@@ -292,10 +365,34 @@ function fmtTickReason(reason) {
   if (r === 'target_paths_overlap_exported') return 'chờ gộp nhánh trùng file';
   if (r === 'target_paths_dirty_in_live_repo') return 'chờ commit file đang sửa trên main';
   if (r === 'baseline_fix_in_progress') return 'đang xử lý tác vụ sửa lỗi nền duy nhất';
-  if (r === 'baseline_failed_awaiting_manual_fix') return 'tạm dừng do lỗi kiểm thử nền (cần xử lý lỗi nền trước)';
+  if (r === 'baseline_failed_awaiting_manual_fix') return 'tạm dừng do lỗi kiểm thử nền';
   if (r === 'draining_for_auto_deploy' || r === 'draining_for_coordinated_deploy') return 'đang hẹn các bên chốt lượt để cùng Deploy';
   if (r.startsWith('parallel_dispatched')) return r.replace('parallel_dispatched', 'đã kích hoạt song song');
   return r;
+}
+
+function syncKzElapsedTick() {
+  if (kzState.elapsedTimer) {
+    clearInterval(kzState.elapsedTimer);
+    kzState.elapsedTimer = null;
+  }
+  const el = kzState.rootEl;
+  if (!el?.isConnected) return;
+  const liveNodes = el.querySelectorAll('[data-kz-elapsed]');
+  if (!liveNodes.length) return;
+  kzState.elapsedTimer = setInterval(() => {
+    if (!kzState.rootEl?.isConnected) {
+      clearInterval(kzState.elapsedTimer);
+      kzState.elapsedTimer = null;
+      return;
+    }
+    if (document.hidden) return;
+    const delta = Math.max(0, Date.now() - kzState.liveFetchedAt);
+    kzState.rootEl.querySelectorAll('[data-kz-elapsed]').forEach((node) => {
+      const base = Number(node.dataset.baseMs || 0);
+      node.textContent = fmtElapsed(base + delta);
+    });
+  }, 1000);
 }
 
 async function refreshKaizen() {
@@ -309,18 +406,18 @@ async function refreshKaizen() {
     let { status, data } = await kzApi('/api/kaizen/panel', { signal });
     // Static modules can be updated before the running Python process reloads.
     if (status === 404) {
-      const [state, project, scout] = await Promise.all([
+      const [state, project] = await Promise.all([
         kzApi('/api/kaizen/status', { signal }),
         kzApi('/api/kaizen/projects/factory', { signal }),
-        kzApi('/api/kaizen/scout/status', { signal }),
       ]);
-      data = { ...state.data, project: project.data, scout: scout.data };
+      data = { ...state.data, project: project.data };
     }
     if (signal.aborted || !root.isConnected || kzState.busy) return;
     if (!data?.ok) throw new Error(data?.error || 'Không lấy được trạng thái Director');
     kzState.statusData = data;
     kzState.scoutData = data.scout;
     kzState.projectData = data.project;
+    kzState.liveFetchedAt = Date.now();
     renderKaizenPanel();
   } catch (err) {
     if (!signal.aborted && root.isConnected) {
@@ -331,17 +428,427 @@ async function refreshKaizen() {
   }
 }
 
+function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk }) {
+  if (!liveCycles.length) {
+    return `
+      <div class="kz-heartbeat-line">
+        <div class="kz-heartbeat-left">
+          <span class="kz-dot ${dir.enabled ? 'is-idle' : 'is-paused'}"></span>
+          <span class="mono">Nhịp ${esc(fmtShortTime(dir.last_tick_at))}</span>
+          <span class="kz-sep">·</span>
+          <span class="kz-ellipsis" title="${esc(tickNote)}">${esc(tickNote)}</span>
+        </div>
+        ${!ramOk && availRamMb != null ? kzPill(`RAM ${fmtRamGb(availRamMb)}`, 'is-err') : ''}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="kz-live-section" aria-label="Các luồng đang chạy">
+      <div class="kz-live-head">
+        <div class="kz-live-head-left">
+          <span class="cp-live-dot is-live"></span>
+          <span class="kz-section-k">Đang chạy (${liveCycles.length}/${maxParallel})</span>
+        </div>
+        <div class="kz-live-head-right mono">
+          ${!ramOk && availRamMb != null ? kzPill(`RAM ${fmtRamGb(availRamMb)}`, 'is-err') : ''}
+          <span>Tick ${esc(fmtShortTime(dir.last_tick_at))}</span>
+          ${tickNote ? `<span class="kz-sep">·</span><span class="kz-ellipsis" title="${esc(tickNote)}">${esc(tickNote)}</span>` : ''}
+        </div>
+      </div>
+      <div class="kz-list kz-live-list">
+        ${liveCycles.map((lc, idx) => {
+          const exactTok = Number(lc.tokens_used || 0);
+          const estTok = Number(lc.estimated_stream_tokens || 0);
+          const dispTok = Math.max(exactTok, estTok);
+          const tokLabel = dispTok > 0 ? `${exactTok >= estTok ? '' : '~'}${fmtTokens(dispTok)} tok` : '...';
+          const parsed = parseTaskTitle(lc.prompt_preview || lc.project_slug || lc.id);
+          const isCancelling = String(lc.execution_status || '').toLowerCase() === 'cancelling';
+          return `
+            <div class="kz-row is-running kz-row-clickable" data-row-cycle-id="${esc(lc.id)}">
+              <div class="kz-row-main">
+                <div class="kz-row-line">
+                  <span class="kz-badges">${kzPill(`#${idx + 1}`, 'is-accent')}${axisBadge(lc.planning_phase || 'energy')}</span>
+                  <span class="kz-row-title" title="${esc(lc.prompt_preview || '')}">${esc(parsed.title)}</span>
+                </div>
+                <div class="kz-row-meta-line">
+                  ${renderTaskTags(parsed.tags)}
+                  ${lc.stage ? `<span class="kz-row-sub kz-ellipsis" title="${esc(lc.stage)}">${esc(lc.stage)}</span>` : ''}
+                </div>
+              </div>
+              <div class="kz-row-end">
+                <span class="mono kz-metric-tok">${esc(tokLabel)}</span>
+                <span class="mono kz-metric-time" data-kz-elapsed="${esc(lc.id)}" data-base-ms="${Number(lc.elapsed_ms || 0)}">${esc(fmtElapsed(lc.elapsed_ms || 0))}</span>
+                <button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(lc.id)}">Chi tiết</button>
+                ${lc.cancellable !== false ? `
+                  <button type="button" class="btn btn-xs kz-stop-live-btn" data-live-id="${esc(lc.id)}" ${isCancelling || kzState.busy ? 'disabled' : ''} title="Dừng luồng tối ưu này">
+                    ${isCancelling ? 'Đang dừng...' : 'Dừng'}
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderGitSyncBar({
+  showSyncBox,
+  hasOrigin,
+  kaizenBranchLabel,
+  kaizenAheadCnt,
+  mainAheadCnt,
+  gitSync,
+  pendingExportedCnt,
+  conflictExportedCnt,
+  canBatchMergeMain,
+  isDrainingMain,
+  deployCoord,
+  deploySyncTarget,
+  deployWaiting,
+  dirtyCnt,
+  lastDep,
+  lastPush,
+  successfulCycles,
+  actionableSyncCycles,
+}) {
+  if (!showSyncBox) return '';
+  const hasAttention = Boolean(
+    conflictExportedCnt > 0 || pendingExportedCnt > 0 || deployCoord.active || actionableSyncCycles.length > 0 || (lastPush && lastPush.error)
+  );
+  const mergedCount = successfulCycles.filter((c) => c.status === 'merged').length;
+  const hasBlockingField = gitSync.blocking_dirty_count !== undefined || Array.isArray(gitSync.blocking_dirty_paths);
+  const blockingDirtyPaths = Array.isArray(gitSync.blocking_dirty_paths)
+    ? gitSync.blocking_dirty_paths
+    : (hasBlockingField ? [] : (gitSync.dirty_paths || []));
+  const blockingDirtyCnt = gitSync.blocking_dirty_count !== undefined
+    ? Number(gitSync.blocking_dirty_count || 0)
+    : blockingDirtyPaths.length;
+
+  return `
+    <div class="kz-sync-bar ${conflictExportedCnt > 0 ? 'is-err' : (hasAttention ? 'is-attention' : '')}">
+      <div class="kz-sync-head">
+        <div class="kz-sync-left">
+          <span class="kz-sync-label">Git Sync</span>
+          ${hasOrigin ? (
+            kaizenAheadCnt === 0 && gitSync.kaizen_remote_exists
+              ? kzPill(`${kaizenBranchLabel} ✓`, 'is-ok')
+              : kzPill(`${kaizenBranchLabel} +${Math.max(1, kaizenAheadCnt)}`, 'is-cyan')
+          ) : ''}
+          ${hasOrigin || pendingExportedCnt > 0 ? (
+            !canBatchMergeMain && gitSync.main_remote_exists
+              ? kzPill('main ✓', 'is-ok')
+              : kzPill(
+                  `main: ${[
+                    pendingExportedCnt > 0 ? `${pendingExportedCnt} chờ gộp` : '',
+                    mainAheadCnt > 0 ? `+${mainAheadCnt} commit` : '',
+                  ].filter(Boolean).join(' · ') || 'chờ sync'}`,
+                  'is-warn'
+                )
+          ) : ''}
+          ${conflictExportedCnt > 0 ? kzPill(`⚠ ${conflictExportedCnt} xung đột`, 'is-err') : ''}
+          ${lastDep ? `
+            <span class="mono kz-sync-meta">
+              Gần nhất ${esc(String(lastDep.sha || '').slice(0, 7) || '—')} · ${esc(lastPush?.pushed_remote || (lastDep.sync_target === 'main' ? 'main' : 'kaizen'))} · ${esc(fmtShortTime(lastDep.deployed_at))}
+              ${lastPush && lastPush.error ? ` · <span style="color:var(--red)">Push lỗi: ${esc(lastPush.error)}</span>` : ''}
+            </span>
+          ` : ''}
+        </div>
+        <div class="kz-sync-right">
+          ${mergedCount > 0 ? `
+            <button type="button" class="kz-link-btn" id="kz-jump-merged-btn" title="Xem danh sách các chu kỳ tối ưu thành công">
+              ${mergedCount} đã gộp →
+            </button>
+          ` : ''}
+          ${(canBatchMergeMain || isDrainingMain) ? `
+            <button
+              type="button"
+              class="btn btn-xs btn-primary"
+              id="kz-sync-merge-main-btn"
+              ${(kzState.busy || isDrainingMain) ? 'disabled' : ''}
+              title="Mở lượt nghỉ đồng bộ: đợi các luồng đang chạy chốt xong → gộp tổng vào main → Deploy &amp; Push origin/main 1 lượt"
+            >
+              ${isDrainingMain
+                ? 'Đang nghỉ đồng bộ main...'
+                : (pendingExportedCnt > 0
+                  ? `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`
+                  : `Merge tổng &amp; Push → main (${mainAheadCnt})`)}
+            </button>
+          ` : ''}
+        </div>
+      </div>
+
+      ${deployCoord.active ? `
+        <div class="kz-sync-notice is-cyan mono">
+          🚦 Lượt nghỉ đồng bộ (${deploySyncTarget === 'main' ? 'Merge tổng → main · Deploy · Push GitHub' : 'Deploy · Push origin/kaizen'}) — ${deployWaiting.length ? `chờ ${esc(deployWaiting.join(', '))} chốt lượt` : 'tất cả đã nghỉ, đang đồng bộ...'}
+        </div>
+      ` : ''}
+
+      ${blockingDirtyCnt > 0 && pendingExportedCnt > 0 ? `
+        <div class="kz-sync-notice is-warn mono">
+          ⚠ Trùng ${blockingDirtyCnt} file chưa commit với nhánh chờ gộp (${esc(blockingDirtyPaths.slice(0, 3).join(', '))}) — cần commit/stash các file trùng này trước khi gộp vào main.
+        </div>
+      ` : (dirtyCnt > 0 && pendingExportedCnt > 0 ? `
+        <div class="kz-sync-notice is-cyan mono">
+          ℹ Repo có ${dirtyCnt} file WIP chưa commit (${esc((gitSync.dirty_paths || []).slice(0, 3).join(', '))}) không trùng nhánh Kaizen — có thể bấm Merge tổng → main an toàn (giữ nguyên WIP).
+        </div>
+      ` : '')}
+
+      ${actionableSyncCycles.length ? `
+        <div class="kz-list kz-sync-list">
+          ${actionableSyncCycles.map((c) => {
+            const isConflict = c.status === 'exported' && c.approval_status === 'merge_conflict';
+            const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
+            const parsed = parseTaskTitle(c.summary || '—');
+            return `
+              <div class="kz-row ${isConflict ? 'is-err' : 'is-awaiting'} kz-row-clickable" data-row-cycle-id="${esc(c.id)}">
+                <div class="kz-row-main">
+                  <div class="kz-row-top">
+                    ${isConflict ? kzPill('⚠ Conflict', 'is-err') : cycleBadge(c.status, c.outcome_class)}
+                    ${axisBadge(c.axis)}
+                    ${roundsDone > 1 ? kzPill(`${roundsDone} vòng`, 'is-cyan') : ''}
+                    ${c.exported_branch ? `<span class="mono kz-branch-tag">${esc(c.exported_branch)}</span>` : ''}
+                    ${c.pr_url ? `<a href="${esc(c.pr_url)}" target="_blank" rel="noopener noreferrer" class="mono kz-branch-link">PR ↗</a>` : ''}
+                  </div>
+                  <div class="kz-row-sub">${esc(parsed.title)}</div>
+                </div>
+                <div class="kz-row-end">
+                  <span class="mono kz-metric-tok">${fmtTokens(c.tokens_used)} tok</span>
+                  ${isConflict ? `
+                    <button type="button" class="btn btn-xs btn-primary kz-requeue-conflict-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''} title="Xóa nhánh cũ bị conflict và mở lại cơ hội chạy sạch trên HEAD mới">Chạy lại</button>
+                    <button type="button" class="btn btn-xs kz-reject-conflict-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''} title="Bỏ qua nhánh bị conflict">Bỏ qua</button>
+                  ` : ''}
+                  <button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderCyclesTab({ completedCycles, successfulCycles, liveById }) {
+  const counts = {
+    all: completedCycles.length,
+    success: successfulCycles.length,
+    needs_revision: completedCycles.filter((c) => resolveOutcomeClass(c) === 'NEEDS_REVISION').length,
+    rejected: completedCycles.filter((c) => ['REJECTED', 'ROLLED_BACK'].includes(resolveOutcomeClass(c))).length,
+    infra: completedCycles.filter((c) => ['INFRA_ERROR', 'GATEWAY_UNAVAILABLE', 'BASELINE_FAILED', 'DEFERRED'].includes(resolveOutcomeClass(c))).length,
+    cancelled: completedCycles.filter((c) => resolveOutcomeClass(c) === 'CANCELLED').length,
+  };
+
+  // Keep active filter valid; if user had old 'running' filter, reset cleanly to 'all'.
+  if (!Object.prototype.hasOwnProperty.call(counts, kzState.cycleFilter)) {
+    kzState.cycleFilter = 'all';
+  }
+
+  const filtered = (() => {
+    if (kzState.cycleFilter === 'success') return successfulCycles;
+    if (kzState.cycleFilter === 'needs_revision') return completedCycles.filter((c) => resolveOutcomeClass(c) === 'NEEDS_REVISION');
+    if (kzState.cycleFilter === 'rejected') return completedCycles.filter((c) => ['REJECTED', 'ROLLED_BACK'].includes(resolveOutcomeClass(c)));
+    if (kzState.cycleFilter === 'infra') return completedCycles.filter((c) => ['INFRA_ERROR', 'GATEWAY_UNAVAILABLE', 'BASELINE_FAILED', 'DEFERRED'].includes(resolveOutcomeClass(c)));
+    if (kzState.cycleFilter === 'cancelled') return completedCycles.filter((c) => resolveOutcomeClass(c) === 'CANCELLED');
+    return completedCycles;
+  })();
+
+  const filterDefs = [
+    { k: 'all', label: 'Tất cả', count: counts.all, always: true },
+    { k: 'success', label: 'Thành công', count: counts.success, always: true },
+    { k: 'needs_revision', label: 'Cần sửa', count: counts.needs_revision, always: false },
+    { k: 'rejected', label: 'Từ chối', count: counts.rejected, always: false },
+    { k: 'infra', label: 'Lỗi HT', count: counts.infra, always: false },
+    { k: 'cancelled', label: 'Đã hủy', count: counts.cancelled, always: false },
+  ].filter((f) => f.always || f.count > 0 || kzState.cycleFilter === f.k);
+
+  return `
+    <div class="kz-subbar">
+      <div class="kz-filter-group" role="group" aria-label="Lọc trạng thái chu kỳ">
+        ${filterDefs.map((f) => `
+          <button
+            type="button"
+            class="kz-filter-chip ${kzState.cycleFilter === f.k ? 'is-active' : ''}"
+            data-filter="${f.k}"
+            aria-pressed="${kzState.cycleFilter === f.k ? 'true' : 'false'}"
+          >${esc(f.label)} <span class="mono">${f.count}</span></button>
+        `).join('')}
+      </div>
+      <span class="mono kz-subbar-hint">Hiển thị ${filtered.length} chu kỳ</span>
+    </div>
+    <div class="kz-scroll-list kz-list" data-kz-scroll="cycles">
+      ${filtered.map((c) => {
+        const live = liveById.get(String(c.id || ''));
+        const cTok = live
+          ? Math.max(Number(c.tokens_used || 0), Number(live.tokens_used || 0), Number(live.estimated_stream_tokens || 0))
+          : Number(c.tokens_used || 0);
+        const cSummaryRaw = c.summary || c.rollback_reason || '—';
+        const parsed = parseTaskTitle(cSummaryRaw);
+        const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
+        const hasDetail = Boolean(
+          c.has_review || c.council_verdict?.pre_critique
+          || (Array.isArray(c.council_verdict?.debate_transcript) && c.council_verdict.debate_transcript.length)
+          || (Array.isArray(c.council_verdict?.votes) && c.council_verdict.votes.length)
+          || (cSummaryRaw && cSummaryRaw.length > 100)
+          || c.exported_branch
+        );
+        const isConflict = c.status === 'exported' && c.approval_status === 'merge_conflict';
+        const awaitingMerge = c.status === 'exported' && c.exported_branch && !['approved_merged', 'rejected', 'merge_conflict', 'requeued_after_conflict'].includes(c.approval_status);
+        const rowCls = isConflict ? 'is-err' : (awaitingMerge ? 'is-awaiting' : (c.status === 'merged' ? 'is-merged' : ''));
+        const shaLabel = c.merged_sha ? String(c.merged_sha).slice(0, 7) : String(c.id || '').slice(-7);
+        const durLabel = c.duration_ms ? fmtElapsed(c.duration_ms) : '';
+        return `
+          <div class="kz-row ${rowCls} ${hasDetail ? 'kz-row-clickable' : ''}" ${hasDetail ? `data-row-cycle-id="${esc(c.id)}"` : ''}>
+            <div class="kz-row-main">
+              <div class="kz-row-top">
+                ${isConflict ? kzPill('⚠ Conflict', 'is-err') : cycleBadge(c.status, c.outcome_class)}
+                ${axisBadge(c.axis)}
+                ${roundsDone > 1 ? kzPill(`${roundsDone}v`, 'is-cyan') : ''}
+                ${c.checkpoint_path ? kzPill('ckpt', 'is-warn', 'Checkpoint saved') : ''}
+                ${c.resumed_from_cycle_id ? kzPill('resumed', 'is-cyan') : ''}
+                ${c.pushed_remote ? kzPill(`↑ ${c.pushed_remote}`, c.pushed_remote === 'origin/main' ? 'is-ok' : 'is-cyan') : ''}
+                ${c.exported_branch ? `<span class="mono kz-branch-tag" title="${esc(c.exported_branch)}">${esc(c.exported_branch)}</span>` : ''}
+                ${c.pr_url ? `<a href="${esc(c.pr_url)}" target="_blank" rel="noopener noreferrer" class="mono kz-branch-link">PR ↗</a>` : ''}
+                ${renderTaskTags(parsed.tags)}
+              </div>
+              <div class="kz-row-summary">${esc(parsed.title)}</div>
+            </div>
+            <div class="kz-row-end">
+              <span class="mono kz-metric-meta">${fmtTokens(cTok)} tok${durLabel ? ` · ${durLabel}` : ''} · ${esc(shaLabel)}</span>
+              ${hasDetail ? `<button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="kz-empty">Không có chu kỳ nào trong bộ lọc này.</div>'}
+    </div>
+  `;
+}
+
+function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total }) {
+  const waitLabels = {
+    target_paths_dirty_in_live_repo: 'Chờ commit',
+    target_paths_overlap_exported: 'Chờ duyệt nhánh',
+    target_paths_overlap_running: 'Trùng file đang chạy',
+  };
+  let openRank = 0;
+  return `
+    <div class="kz-subbar">
+      <span class="kz-subbar-hint">
+        ${liveCycles.length > 0
+          ? `Đang thực thi ${liveCycles.length} tác vụ ở mục Đang chạy phía trên · Xếp hạng kế tiếp theo ưu tiên &amp; ROI`
+          : 'Sắp xếp tự động theo pha ưu tiên, retry tier và ROI dự kiến'}
+      </span>
+      <span class="mono kz-subbar-hint">${queuedOpps.length < total ? `Hiển thị ${queuedOpps.length}/${total}` : total} tác vụ chờ</span>
+    </div>
+    <div class="kz-scroll-list kz-list" data-kz-scroll="queue">
+      ${queuedOpps.map((o) => {
+        let queuePill = '';
+        const reason = blocked[o.id];
+        if (waitLabels[reason]) {
+          queuePill = kzPill(waitLabels[reason], 'is-warn', fmtTickReason(reason));
+        } else if (o.next_batch) {
+          queuePill = kzPill('Đợt sau');
+        } else if (backlogStatus.phase === 'meta_kaizen' && !o.meta_kaizen) {
+          queuePill = kzPill('Factory');
+        } else {
+          openRank += 1;
+          queuePill = kzPill(openRank === 1 ? 'Next #1' : `#${openRank}`, openRank === 1 ? 'is-ok' : '');
+        }
+        const parsed = parseTaskTitle(o.title || '');
+        const paths = Array.isArray(o.target_paths) ? o.target_paths : [];
+        const pathLabel = paths.length ? `${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ''}` : '';
+        return `
+          <div class="kz-row">
+            <div class="kz-row-main">
+              <div class="kz-row-line">
+                <span class="kz-badges">${queuePill}${axisBadge(o.axis)}</span>
+                <span class="kz-row-title" title="${esc(o.title || '')}">${esc(parsed.title)}</span>
+              </div>
+              <div class="kz-row-meta-line">
+                ${renderTaskTags(parsed.tags)}
+                <span class="kz-row-sub mono">ROI ${Number(o.roi_score || 0).toFixed(1)} · +${Number(o.expected_gain_pct || 0).toFixed(1)}% · ~${fmtTokens(o.estimated_tokens)} tok${pathLabel ? ` · ${esc(pathLabel)}` : ''}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="kz-empty">Hàng đợi sắp chạy hiện trống.</div>'}
+    </div>
+  `;
+}
+
+function renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems }) {
+  const watchlistCount = Number(scout.watchlist_count ?? watchlist.length ?? 0);
+  const knowledgeTotal = Number(knowledgeRadar.total_items || knowledgeItems.length || 0);
+  return `
+    <div class="kz-system-body">
+      <div class="kz-system-block">
+        <div class="kz-col-head">
+          <span class="kz-col-title">3D Frontier &amp; Tín hiệu nguồn</span>
+          <span class="mono kz-subbar-hint">Last Audit: ${esc(dir.last_self_audit_at ? fmtShortTime(dir.last_self_audit_at) : 'chưa chạy')}</span>
+        </div>
+        <div class="kz-goal-text">${esc(missionGoal)}</div>
+        <div class="kz-signal-row">
+          ${kzPill(`Sessions: ${Number(sigCounts.sessions_total || 0)} (${Number(sigCounts.factory_plans_count || 0)} plans)`, 'is-cyan')}
+          ${kzPill(`Feedback: ${Number(sigCounts.human_feedback_count || 0) + Number(sigCounts.human_friction_count || 0)}`, 'is-accent')}
+          ${kzPill(`Errors: ${Number(sigCounts.failed_runs_count || 0)} runs · ${Number(sigCounts.open_findings_count || 0)} findings`, Number(sigCounts.failed_runs_count || 0) > 0 ? 'is-warn' : '')}
+          ${kzPill(`Missions: ${Number(sigCounts.website_missions_count || 0)}`, 'is-ok')}
+          ${scout.backend_metrics?.missions ? kzPill(`Backend · ${Number(scout.backend_metrics.integrated)}/${Number(scout.backend_metrics.missions)} Mission tích hợp · ${Number(scout.backend_metrics.coverage_pct)}% yêu cầu · ${Number(scout.backend_metrics.cache_hits || 0)} lượt dùng lại kết quả`, '') : ''}
+        </div>
+        ${snap ? `
+          <div class="kz-axis-grid">
+            <div class="kz-item">
+              <div style="margin-bottom:4px">${axisBadge('space')}</div>
+              <div class="mono" style="font-size:11.5px">LOC: <strong>${snap.effective_loc}</strong> (${snap.source_files_count} files)</div>
+              <div class="mono" style="font-size:11px;color:var(--muted)">Bundle: ${Number(snap.bundle_size_kb || 0).toFixed(1)} KB · Deps: ${snap.dependency_count}</div>
+            </div>
+            <div class="kz-item">
+              <div style="margin-bottom:4px">${axisBadge('time')}</div>
+              <div class="mono" style="font-size:11.5px">Test: <strong>${snap.test_ms != null ? snap.test_ms + 'ms' : '—'}</strong> · P95: ${snap.http_p95_ms != null ? snap.http_p95_ms + 'ms' : '—'}</div>
+              <div class="mono" style="font-size:11px;color:var(--muted)">Hotspots: <strong>${snap.perf_hotspots_count}</strong></div>
+            </div>
+            <div class="kz-item">
+              <div style="margin-bottom:4px">${axisBadge('energy')}</div>
+              <div class="mono" style="font-size:11.5px">Context: <strong>${fmtTokens(snap.context_tokens_est)}</strong> tok</div>
+              <div class="mono" style="font-size:11px;color:var(--muted)">Tests: <span style="color:var(--green)">${snap.test_passed} pass</span> / ${snap.test_failed} fail</div>
+            </div>
+          </div>
+        ` : '<div class="kz-empty">Chưa có 3D Baseline Snapshot.</div>'}
+      </div>
+
+      <div class="kz-resource-link-bar">
+        <div class="kz-resource-link-meta">
+          <strong style="font-size:12px">Resources &amp; Tech Radar</strong>
+          <span class="mono kz-subbar-hint">
+            ${slotMatrix.length} Capability Slots · ${watchlistCount} Watchlist · ${knowledgeTotal} Knowledge Radar${scoutRuns.length ? ` · Scout: ${esc(scoutRuns[0].status)}` : ''}
+          </span>
+        </div>
+        <div class="kz-resource-link-actions">
+          <button type="button" class="btn btn-xs" data-kz-open-resources="discovery">Discovery &amp; Radar ↗</button>
+          <button type="button" class="btn btn-xs" data-kz-open-resources="slots">Capability Slots ↗</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderKaizenPanel() {
   const el = kzState.rootEl;
   if (!el || !kzState.statusData) return;
-  const scrollOffsets = Array.from(el.querySelectorAll('.kz-scroll-list'), list => list.scrollTop);
+
+  const scrollMap = new Map();
+  el.querySelectorAll('[data-kz-scroll]').forEach((node) => {
+    scrollMap.set(node.getAttribute('data-kz-scroll'), node.scrollTop);
+  });
+
   const dir = kzState.statusData.director || {};
   const pdata = kzState.projectData || {};
-  const prof = pdata.profile || {};
   const snap = pdata.frontier_snapshot || null;
   const opps = Array.isArray(pdata.opportunities) ? pdata.opportunities : [];
-  // The server orders the active batch by phase, retry tier and ROI.
-  const activeOpps = opps.filter(o => ['running', 'open'].includes(o.status));
+  const activeOpps = opps.filter((o) => ['running', 'open'].includes(o.status));
+  const queuedOpps = activeOpps.filter((o) => String(o.status || 'open').toLowerCase() !== 'running');
+
   const cycles = Array.isArray(pdata.cycles) ? pdata.cycles : [];
   const successfulCycles = Array.isArray(pdata.successful_cycles)
     ? pdata.successful_cycles
@@ -351,10 +858,6 @@ function renderKaizenPanel() {
   const hasOutcomeCounts = Object.values(outcomeCounts).some((v) => Number(v || 0) > 0);
   const countMerged = hasOutcomeCounts ? Number(outcomeCounts.MERGED || 0) : Number(statusCounts.merged || 0);
   const countVerified = hasOutcomeCounts ? Number(outcomeCounts.VERIFIED || 0) : Number(statusCounts.exported || 0);
-  const countSuccess = (countMerged + countVerified) || successfulCycles.length;
-  const countRunning = hasOutcomeCounts
-    ? Number(outcomeCounts.RUNNING || 0)
-    : Number(statusCounts.running || cycles.filter((c) => c.status === 'running').length);
   const countTrueRejected = hasOutcomeCounts
     ? Number((outcomeCounts.REJECTED || 0) + (outcomeCounts.ROLLED_BACK || 0))
     : Number((statusCounts.discarded || 0) + (statusCounts.rolled_back || 0));
@@ -362,26 +865,17 @@ function renderKaizenPanel() {
   const countInfraOrGateway = hasOutcomeCounts
     ? Number((outcomeCounts.INFRA_ERROR || 0) + (outcomeCounts.GATEWAY_UNAVAILABLE || 0) + (outcomeCounts.BASELINE_FAILED || 0))
     : Number(statusCounts.failed || 0);
-  const countDeferredOnly = hasOutcomeCounts ? Number(outcomeCounts.DEFERRED || 0) : Number(statusCounts.deferred || 0);
-  const countInfraTab = countInfraOrGateway + countDeferredOnly;
-  const countCancelled = hasOutcomeCounts ? Number(outcomeCounts.CANCELLED || 0) : 0;
   const directResolvedCnt = Number(pdata.direct_resolved_count ?? kzState.statusData.direct_resolved_count ?? 0);
   const baselineHealth = pdata.baseline_health || kzState.statusData.baseline_health || {};
   const baselineFailed = String(baselineHealth.status || '').toLowerCase() === 'failed';
-  const filteredCycles = (() => {
-    if (kzState.cycleFilter === 'success') return successfulCycles;
-    if (kzState.cycleFilter === 'running') return cycles.filter((c) => resolveOutcomeClass(c) === 'RUNNING');
-    if (kzState.cycleFilter === 'needs_revision') return cycles.filter((c) => resolveOutcomeClass(c) === 'NEEDS_REVISION');
-    if (kzState.cycleFilter === 'rejected' || kzState.cycleFilter === 'discarded') {
-      return cycles.filter((c) => ['REJECTED', 'ROLLED_BACK'].includes(resolveOutcomeClass(c)));
-    }
-    if (kzState.cycleFilter === 'infra' || kzState.cycleFilter === 'retryable' || kzState.cycleFilter === 'deferred') {
-      return cycles.filter((c) => ['INFRA_ERROR', 'GATEWAY_UNAVAILABLE', 'BASELINE_FAILED', 'DEFERRED'].includes(resolveOutcomeClass(c)));
-    }
-    if (kzState.cycleFilter === 'cancelled') return cycles.filter((c) => resolveOutcomeClass(c) === 'CANCELLED');
-    return cycles;
-  })();
+
+  const liveCycles = Array.isArray(kzState.statusData.live_cycles) ? kzState.statusData.live_cycles : [];
+  const liveById = new Map(liveCycles.map((lc) => [String(lc.id || ''), lc]));
+
+  // Deduplicate: exclude currently-live cycles from the history list since they are pinned right above.
+  const completedCycles = cycles.filter((c) => !liveById.has(String(c.id || '')) && resolveOutcomeClass(c) !== 'RUNNING');
   const cycleById = new Map([...cycles, ...successfulCycles].map((c) => [String(c.id || ''), c]));
+
   const scout = kzState.scoutData || {};
   const slotMatrix = Array.isArray(scout.slot_matrix) ? scout.slot_matrix : [];
   const watchlist = Array.isArray(scout.watchlist) ? scout.watchlist : [];
@@ -391,30 +885,47 @@ function renderKaizenPanel() {
   const pendingApprovals = Array.isArray(kzState.statusData.pending_merge_approvals)
     ? kzState.statusData.pending_merge_approvals
     : [];
+
   const routing = kzState.statusData.gateway_routing || {};
   const execGw = routing.execution_gateway || 'agy_local';
   const extCritics = routing.has_external_critics ? (routing.critic_gateways || []) : [];
-  const majorCriticGw = routing.major_critic_gateway || '';
   const majorCriticModel = routing.major_critic_model || '';
   const hasAstraMajor = Boolean(routing.has_astra_major_critic && majorCriticModel);
   const criticFailover = kzState.statusData.critic_failover || {};
   const criticFailoverActive = Boolean(criticFailover.active);
-  const codexResetLabel = criticFailover.resets_at ? fmtShortTime(criticFailover.resets_at) : (criticFailover.cooldown_until ? fmtShortTime(criticFailover.cooldown_until) : '');
-  const codexQuotaNote = criticFailover.primary_used_pct != null
+  const codexResetLabel = criticFailover.resets_at
+    ? fmtShortTime(criticFailover.resets_at)
+    : (criticFailover.cooldown_until ? fmtShortTime(criticFailover.cooldown_until) : '');
+  const codexQuotaNote = criticFailover.reason || (criticFailover.primary_used_pct != null
     ? `Codex 5h ${Math.round(Number(criticFailover.primary_used_pct))}%${criticFailover.secondary_used_pct != null ? ` (tuần ${Math.round(Number(criticFailover.secondary_used_pct))}%)` : ''}${codexResetLabel ? ` · hồi ${codexResetLabel}` : ''}`
-    : `${criticFailover.primary_gateway || 'codex_local'} hết quota${codexResetLabel ? ` · hồi ${codexResetLabel}` : ''}`;
+    : `${criticFailover.primary_gateway || 'codex_local'} hết quota${codexResetLabel ? ` · hồi ${codexResetLabel}` : ''}`);
+
   const gov = kzState.statusData.governor || {};
   const minRamMb = Number(kzState.statusData.min_free_ram_mb || 4096);
   const availRamMb = gov.ram_available_mb != null ? Number(gov.ram_available_mb) : null;
   const ramOk = gov.ram_pressure_level !== 'critical' && availRamMb != null && availRamMb > minRamMb;
-  const liveCycles = Array.isArray(kzState.statusData.live_cycles) ? kzState.statusData.live_cycles : [];
-  const liveById = new Map(liveCycles.map((lc) => [String(lc.id || ''), lc]));
   const maxParallel = Number(kzState.statusData.max_parallel_cycles || dir.max_parallel_cycles || 4);
   const activeParallel = Math.max(Number(kzState.statusData.active_parallel_cycles || 0), liveCycles.length);
+
   const tokTel = kzState.statusData.token_telemetry || {};
   const tickSummary = dir.last_tick_summary || {};
   const tickResults = Array.isArray(tickSummary.results) ? tickSummary.results : [];
   const lastManual = kzState.statusData.last_manual_dispatch || null;
+  const tickNoteParts = [];
+  if (tickResults.length) {
+    tickNoteParts.push(
+      tickResults
+        .slice(0, 2)
+        .map((r) => `${r.project_slug}: ${r.error ? 'err: ' + r.error : (r.spawned ? `+${r.spawned} (${r.active_parallel || liveCycles.length}/${r.max_parallel || maxParallel})` : (r.deferred ? fmtTickReason(r.reason) : (r.merged ? 'merged' : fmtTickReason(r.reason))))}`)
+        .join(' · ')
+    );
+  } else {
+    tickNoteParts.push(dir.enabled ? 'Chờ heartbeat kế tiếp...' : `Paused: ${dir.paused_reason || 'manual'}`);
+  }
+  if (lastManual && (lastManual.deferred || lastManual.status === 'error')) {
+    tickNoteParts.push(fmtTickReason(lastManual.reason));
+  }
+  const tickNote = tickNoteParts.filter(Boolean).join(' · ');
 
   const tokCapRaw = Number(dir.daily_token_cap ?? 0);
   const tokUnlimited = Boolean(dir.token_limit_unlimited) || tokCapRaw <= 0;
@@ -422,16 +933,16 @@ function renderKaizenPanel() {
   const tokInFlight = Number(tokTel.tokens_in_flight || 0);
   const tokTodayEff = Number(tokTel.effective_tokens_today ?? (tokCompletedToday + tokInFlight));
   const tok24h = Number(tokTel.tokens_last_24h ?? tokTodayEff);
-  const tokBillableAll = Number(tokTel.billable_tokens_all_time ?? tokTel.tokens_all_time ?? tokTodayEff);
   const tokCachedAll = Number(tokTel.cached_input_tokens_all_time || 0);
   const tokCacheHitPct = Number(tokTel.cache_hit_rate_pct || 0);
-  const tokAllTime = Number(tokTel.tokens_all_time ?? tokTodayEff);
   const tokAvgCycle = Number(tokTel.avg_tokens_per_cycle || 0);
-  const recentTokList = Array.isArray(tokTel.recent_cycle_tokens) ? tokTel.recent_cycle_tokens : [];
-  const maxRecentTok = Math.max(1, ...recentTokList.map((x) => Number(x.tokens_used || 0)));
   const cycCapRaw = Number(dir.max_cycles_per_day ?? 0);
   const cycUnlimited = Boolean(dir.cycle_limit_unlimited) || cycCapRaw <= 0;
-  const missionGoal = String(dir.mission_goal || 'Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session chat/planning, human feedback, lỗi thực tế và luồng làm lại website theo link để chuẩn hóa mọi luồng build app web, check lỗi và tự tối ưu.');
+
+  const missionGoal = String(
+    dir.mission_goal
+    || 'Ưu tiên 24/7 tối ưu chính SoftwareFactory trước: tổng hợp tín hiệu từ nhiều session chat/planning, human feedback, lỗi thực tế và luồng làm lại website theo link để chuẩn hóa mọi luồng build app web, check lỗi và tự tối ưu.'
+  );
   const sigCounts = kzState.statusData.signal_counts || (dir.last_signal_digest && dir.last_signal_digest.summary_counts) || {};
   const autoDeploy = kzState.statusData.auto_deploy || {};
   const deployCoord = kzState.statusData.deploy_coordination || {};
@@ -439,6 +950,7 @@ function renderKaizenPanel() {
   const deployWaiting = Array.isArray(deployCoord.waiting_on) ? deployCoord.waiting_on : [];
   const deploySyncTarget = String(deployCoord.sync_target || (pendingDeploy && pendingDeploy.sync_target) || 'kaizen');
   const isDrainingMain = Boolean(deployCoord.active && deploySyncTarget === 'main');
+
   const gitSync = pdata.git_sync || kzState.statusData.git_sync || {};
   const pendingExportedCnt = Math.max(pendingApprovals.length, Number(gitSync.pending_exported_count || 0));
   const conflictExportedCnt = Math.max(
@@ -453,10 +965,25 @@ function renderKaizenPanel() {
   const canBatchMergeMain = Boolean(pendingExportedCnt > 0 || (hasOrigin && mainAheadCnt > 0));
   const lastDep = deployCoord.last_deployed || autoDeploy.last_deploy || null;
   const lastPush = lastDep?.git_push || null;
+
+  // Only show branches that genuinely require user attention (conflict or awaiting merge).
+  // Already-merged cycles are accessible directly in the Chu kỳ → Thành công view without duplication.
+  const actionableSyncCycles = successfulCycles.filter((c) => {
+    if (c.status !== 'exported') return false;
+    if (c.approval_status === 'merge_conflict') return true;
+    return Boolean(c.exported_branch && !['approved_merged', 'rejected', 'requeued_after_conflict'].includes(c.approval_status));
+  });
   const showSyncBox = Boolean(
     successfulCycles.length || pendingExportedCnt > 0 || conflictExportedCnt > 0 || mainAheadCnt > 0 || kaizenAheadCnt > 0 || deployCoord.active
   );
   const backlogStatus = kzState.statusData.backlog_status || {};
+
+  const queueTotal = Number(kzState.statusData.factory_open_opportunities_count ?? queuedOpps.length);
+  const tabBodyHtml = kzState.activeTab === 'queue'
+    ? renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked: tickSummary.blocked_opportunities || {}, total: queueTotal })
+    : (kzState.activeTab === 'system'
+      ? renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems })
+      : renderCyclesTab({ completedCycles, successfulCycles, liveById }));
 
   el.innerHTML = `
     <div class="card kz-card ${dir.enabled ? 'is-active-loop' : ''}">
@@ -464,56 +991,51 @@ function renderKaizenPanel() {
         <div class="kz-head-left">
           <h3 class="kz-title">Autonomous Kaizen</h3>
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
-          ${kzPill(`${activeParallel}/${maxParallel} slots`, activeParallel > 0 ? 'is-cyan' : '')}
-          ${prof.merge_policy === 'auto_merge_main' ? kzPill('Auto Deploy + Push kaizen', 'is-ok') : ''}
-          ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`1 · Tự tối ưu Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
-          ${backlogStatus.phase === 'factory' ? kzPill(`2 · Tối ưu Factory (${backlogStatus.phase_remaining})`, 'is-accent') : ''}
-          ${backlogStatus.backlog_drain_mode ? kzPill(`🔁 Chạy lại lỗi/tạm dừng: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
-          ${baselineFailed ? kzPill(`⚠ Baseline Failed (${String(baselineHealth.failure_signature || 'verify').slice(0, 28)})`, 'is-err') : ''}
-          ${pendingDeploy ? kzPill(`🚦 Lượt nghỉ (${deploySyncTarget === 'main' ? 'Merge + Push main' : 'Deploy + Push kaizen'})${deployWaiting.length ? ` · chờ ${deployWaiting.join(', ')}` : ''}`, 'is-cyan') : ''}
-          ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn') : ''}
-          ${pendingExportedCnt > 0 ? kzPill(`${pendingExportedCnt} chờ gộp`, 'is-warn') : ''}
-          ${conflictExportedCnt > 0 ? kzPill(`⚠ ${conflictExportedCnt} xung đột`, 'is-err') : ''}
+          ${kzPill(`${activeParallel}/${maxParallel} luồng`, activeParallel > 0 ? 'is-cyan' : '')}
+          ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`P1 · Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
+          ${backlogStatus.phase === 'factory' ? kzPill(`P2 · Factory (${backlogStatus.phase_remaining})`, 'is-accent') : ''}
+          ${backlogStatus.backlog_drain_mode ? kzPill(`Chạy lại: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
+          ${baselineFailed ? kzPill('⚠ Baseline Failed', 'is-err', baselineHealth.failure_signature || '') : ''}
+          ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn', codexQuotaNote) : ''}
         </div>
         <div class="cp-inline-controls">
-          <select id="kz-parallel-select" class="input-dark" style="min-width:104px" title="Số vòng tối ưu chạy song song đồng thời">
+          <select id="kz-parallel-select" class="input-dark" style="min-width:100px" aria-label="Số luồng tối ưu song song" title="Số vòng tối ưu chạy song song đồng thời">
             ${[1, 2, 3, 4, 5, 6].map((n) => `<option value="${n}" ${n === maxParallel ? 'selected' : ''}>${n} luồng</option>`).join('')}
           </select>
-          <button class="btn btn-xs" id="kz-self-audit-btn" ${kzState.busy ? 'disabled' : ''} title="Chạy Multi-Agent Self-Audit từ sessions, feedback, lỗi &amp; missions">
+          <button type="button" class="btn btn-xs" id="kz-self-audit-btn" ${kzState.busy ? 'disabled' : ''} title="Chạy Multi-Agent Self-Audit từ sessions, feedback, lỗi &amp; missions">
             Self-Audit
           </button>
-          <button class="btn btn-xs ${dir.enabled ? '' : 'btn-primary'}" id="kz-toggle-director-btn" style="${dir.enabled ? 'border-color:rgba(241,91,88,.45);color:var(--red)' : ''}">
+          <button type="button" class="btn btn-xs ${dir.enabled ? '' : 'btn-primary'}" id="kz-toggle-director-btn" style="${dir.enabled ? 'border-color:rgba(241,91,88,.45);color:var(--red)' : ''}">
             ${dir.enabled ? 'Pause' : 'Activate 24/7'}
           </button>
         </div>
       </div>
 
-      <!-- Compact 4-Column Responsive Telemetry Strip -->
-      <div class="kz-kpi-grid">
-        <div class="kz-kpi-tile">
+      <!-- Flat 4-Cell Telemetry Strip -->
+      <div class="kz-kpi-strip">
+        <div class="kz-kpi-cell">
           <div class="kz-kpi-k">
             <span>Tokens hôm nay</span>
             <span class="mono" style="color:var(--green)">${tokUnlimited ? '∞' : fmtTokens(tokCapRaw)}</span>
           </div>
           <div class="kz-kpi-v mono">
-            ${fmtTokens(tokTodayEff)}
-            ${tokInFlight > 0 ? `<span style="font-size:11px;color:var(--cyan);font-weight:500"> +${fmtTokens(tokInFlight)}</span>` : ''}
+            ${fmtTokens(tokTodayEff)}${tokInFlight > 0 ? `<span class="kz-kpi-accent"> +${fmtTokens(tokInFlight)}</span>` : ''}
           </div>
           <div class="kz-kpi-sub mono">24h ${fmtTokens(tok24h)}${tokCachedAll > 0 ? ` · Cache ${tokCacheHitPct.toFixed(0)}%` : ''} · TB ${fmtTokens(tokAvgCycle)}/vòng</div>
         </div>
 
-        <div class="kz-kpi-tile">
+        <div class="kz-kpi-cell">
           <div class="kz-kpi-k">
-            <span>Cycles</span>
-            <span class="mono">${dir.cycles_today || 0}/${cycUnlimited ? '∞' : cycCapRaw}</span>
+            <span>Chu kỳ tổng</span>
+            <span class="mono">${dir.cycles_today || 0}/${cycUnlimited ? '∞' : cycCapRaw} hôm nay</span>
           </div>
           <div class="kz-kpi-v mono">
-            <span style="color:var(--green)">${countMerged}</span> merged${countVerified > 0 ? ` <span style="font-size:11px;color:var(--cyan)">· ${countVerified} verified</span>` : ''}${directResolvedCnt > 0 ? ` <span style="font-size:11px;color:var(--muted)">(+${directResolvedCnt} direct)</span>` : ''}
+            <span style="color:var(--green)">${countMerged}</span> merged${countVerified > 0 ? `<span class="kz-kpi-accent"> · ${countVerified} verified</span>` : ''}${directResolvedCnt > 0 ? `<span class="kz-kpi-muted"> (+${directResolvedCnt})</span>` : ''}
           </div>
-          <div class="kz-kpi-sub mono">Rejected ${countTrueRejected} · Revise ${countNeedsRevision} · Infra ${countInfraOrGateway}</div>
+          <div class="kz-kpi-sub mono">Revise ${countNeedsRevision} · Reject ${countTrueRejected} · Infra ${countInfraOrGateway}</div>
         </div>
 
-        <div class="kz-kpi-tile">
+        <div class="kz-kpi-cell">
           <div class="kz-kpi-k">
             <span>3D Frontier</span>
             <span class="mono">${snap?.git_sha ? esc(snap.git_sha.slice(0, 7)) : '—'}</span>
@@ -524,10 +1046,10 @@ function renderKaizenPanel() {
           <div class="kz-kpi-sub mono">S:${snap ? Number(snap.space_score).toFixed(0) : '—'} · T:${snap ? Number(snap.time_score).toFixed(0) : '—'} · E:${snap ? Number(snap.energy_score).toFixed(0) : '—'}</div>
         </div>
 
-        <div class="kz-kpi-tile ${criticFailoverActive ? 'is-warn' : ''}">
+        <div class="kz-kpi-cell ${criticFailoverActive ? 'is-warn' : ''}">
           <div class="kz-kpi-k">
             <span>Routing</span>
-            <span class="mono" style="color:var(--muted)">kaizen auto · main 1-click</span>
+            <span class="mono">kaizen auto</span>
           </div>
           <div class="kz-kpi-v mono" style="font-size:12.5px">${esc(execGw)}</div>
           <div class="kz-kpi-sub mono" title="${esc(criticFailoverActive ? `${codexQuotaNote} → ${criticFailover.fallback_model || criticFailover.fallback_gateway}` : (hasAstraMajor ? `Major Critic: ${majorCriticModel}` : extCritics.join(', ')))}">
@@ -538,383 +1060,190 @@ function renderKaizenPanel() {
         </div>
       </div>
 
-      <!-- Quiet Live Heartbeat & Active Workers Bar -->
-      <div class="kz-status-bar ${liveCycles.length ? 'is-live' : ''}">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          ${kzPill(`RAM ${fmtRamGb(availRamMb)}`, ramOk ? 'is-ok' : 'is-err')}
-          <span class="mono" style="color:var(--muted);font-size:11px">Tick: ${esc(fmtShortTime(dir.last_tick_at))}</span>
-        </div>
-        <div class="mono" style="color:var(--muted);font-size:11px;max-width:100%;overflow:hidden;text-overflow:ellipsis">
-          ${tickResults.length
-            ? tickResults.slice(0, 2).map((r) => `${r.project_slug}: ${r.error ? 'err: ' + r.error : (r.spawned ? `+${r.spawned} (${r.active_parallel || liveCycles.length}/${r.max_parallel || maxParallel})` : (r.deferred ? fmtTickReason(r.reason) : (r.merged ? 'merged' : fmtTickReason(r.reason))))}`).join(' · ')
-            : (dir.enabled ? 'Chờ heartbeat kế tiếp...' : `Paused: ${dir.paused_reason || 'manual'}`)}
-          ${lastManual && (lastManual.deferred || lastManual.status === 'error')
-            ? ` · ${fmtTickReason(lastManual.reason)}`
-            : ''}
-        </div>
-        ${liveCycles.length ? `
-          <div style="width:100%;display:flex;flex-direction:column;gap:5px;padding-top:7px;border-top:1px solid var(--border)">
-            ${liveCycles.map((lc, idx) => {
-              const exactTok = Number(lc.tokens_used || 0);
-              const estTok = Number(lc.estimated_stream_tokens || 0);
-              const dispTok = Math.max(exactTok, estTok);
-              const tokLabel = dispTok > 0 ? `${exactTok >= estTok ? '' : '~'}${fmtTokens(dispTok)} tok` : '...';
-              return `
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px">
-                  <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1">
-                    ${kzPill(`#${idx + 1}`, 'is-accent')}
-                    ${axisBadge(lc.planning_phase || 'energy')}
-                    <span class="mono" style="color:var(--text);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(lc.prompt_preview || '')}">${esc(lc.prompt_preview || lc.project_slug)}</span>
-                  </div>
-                  <div class="mono" style="display:flex;align-items:center;gap:8px;white-space:nowrap;font-size:11px;color:var(--muted)">
-                    <span style="color:var(--green)">${esc(tokLabel)}</span>
-                    <span>${Math.round((lc.elapsed_ms || 0) / 1000)}s</span>
-                  </div>
-                </div>
-              `;
-            }).join('')}
-          </div>
-        ` : ''}
-      </div>
-
       ${baselineFailed ? `
-        <div class="kz-item" style="margin-bottom:10px;border-color:rgba(241,91,88,.45);background:rgba(241,91,88,.07)">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong style="font-size:12px;color:var(--red)">⚠ Lỗi kiểm thử nền (BASELINE_FAILED) — Đã tạm dừng các tác vụ khác</strong>
-            <span class="mono" style="font-size:10.5px;color:var(--muted)">${esc(baselineHealth.failure_signature || '')}${baselineHealth.affected_cycles_count ? ` · chặn ${baselineHealth.affected_cycles_count} lượt` : ''}</span>
+        <div class="kz-alert-err">
+          <div class="kz-alert-head">
+            <strong>⚠ Lỗi kiểm thử nền (BASELINE_FAILED) — Đã tạm dừng các tác vụ khác</strong>
+            <span class="mono kz-subbar-hint">${esc(baselineHealth.failure_signature || '')}${baselineHealth.affected_cycles_count ? ` · chặn ${baselineHealth.affected_cycles_count} lượt` : ''}</span>
           </div>
-          <div class="mono" style="font-size:11px;color:var(--text);margin-top:4px">${esc(baselineHealth.error_summary || 'Kiểm thử nền thất bại trước khi sửa code.')}</div>
+          <div class="mono" style="font-size:11px;margin-top:4px">${esc(baselineHealth.error_summary || 'Kiểm thử nền thất bại trước khi sửa code.')}</div>
           ${baselineHealth.fix_opportunity_id ? `<div class="mono" style="font-size:10.5px;color:var(--cyan);margin-top:3px">Đang gom vào duy nhất 1 tác vụ sửa lỗi nền: ${esc(baselineHealth.fix_opportunity_id)}</div>` : ''}
         </div>
       ` : ''}
 
-      <!-- Synchronized Batch Merge, Rest-Round Deploy & GitHub Push Box -->
-      ${showSyncBox ? `
-        <div class="kz-approvals-box">
-          <div class="kz-col-head" style="margin-bottom:6px">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="kz-col-title" style="color:var(--green)">Tối ưu thành công &amp; đồng bộ GitHub (${countSuccess})</span>
-              ${hasOrigin ? (
-                kaizenAheadCnt === 0 && gitSync.kaizen_remote_exists
-                  ? kzPill(`${kaizenBranchLabel} ✓`, 'is-ok')
-                  : kzPill(`${kaizenBranchLabel} +${Math.max(1, kaizenAheadCnt)}`, 'is-cyan')
-              ) : ''}
-              ${hasOrigin || pendingExportedCnt > 0 ? (
-                !canBatchMergeMain && gitSync.main_remote_exists
-                  ? kzPill('main ✓', 'is-ok')
-                  : kzPill(
-                      `main: ${[
-                        pendingExportedCnt > 0 ? `${pendingExportedCnt} nhánh` : '',
-                        mainAheadCnt > 0 ? `+${mainAheadCnt} commit` : '',
-                      ].filter(Boolean).join(' · ') || 'chờ sync'}`,
-                      'is-warn'
-                    )
-              ) : ''}
-            </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="mono" style="font-size:10.5px;color:var(--muted)">Merged: ${Number(statusCounts.merged || 0)} · Chờ gộp: ${pendingExportedCnt}${conflictExportedCnt > 0 ? ` · <span style="color:var(--red)">Xung đột: ${conflictExportedCnt}</span>` : ''}</span>
-              ${(canBatchMergeMain || isDrainingMain) ? `
-                <button
-                  class="btn btn-xs btn-primary"
-                  id="kz-sync-merge-main-btn"
-                  ${(kzState.busy || isDrainingMain) ? 'disabled' : ''}
-                  title="Mở lượt nghỉ đồng bộ: đợi các luồng đang chạy chốt xong → gộp tổng vào main → Deploy &amp; Push origin/main 1 lượt"
-                >
-                  ${isDrainingMain
-                    ? 'Đang nghỉ đồng bộ main...'
-                    : (pendingExportedCnt > 0
-                      ? `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`
-                      : `Merge tổng &amp; Push → main (${mainAheadCnt})`)}
-                </button>
-              ` : ''}
-            </div>
-          </div>
-          ${deployCoord.active ? `
-            <div class="mono" style="font-size:11px;color:var(--cyan);margin-bottom:6px;padding:6px 8px;border:1px solid rgba(56,189,248,0.28);border-radius:6px;background:rgba(56,189,248,0.06)">
-              🚦 Lượt nghỉ đồng bộ (${deploySyncTarget === 'main' ? 'Merge tổng → main · Deploy · Push GitHub' : 'Deploy · Push origin/kaizen'}) — ${deployWaiting.length ? `chờ ${esc(deployWaiting.join(', '))} chốt lượt` : 'tất cả đã nghỉ, đang đồng bộ...'}
-            </div>
-          ` : ''}
-          ${dirtyCnt > 0 && pendingExportedCnt > 0 ? `
-            <div class="mono" style="font-size:10.5px;color:var(--yellow);margin-bottom:6px">
-              ⚠️ Repo đang có ${dirtyCnt} file chưa commit (${esc((gitSync.dirty_paths || []).slice(0, 3).join(', '))}) — cần commit/stash trước khi gộp nhánh vào main.
-            </div>
-          ` : ''}
-          ${lastDep ? `
-            <div class="mono" style="font-size:10.5px;color:var(--muted);margin-bottom:${successfulCycles.length ? '6px' : '0'}">
-              Đồng bộ gần nhất: ${esc(String(lastDep.sha || '').slice(0, 7) || '—')} · ${esc(lastPush?.pushed_remote || (lastDep.sync_target === 'main' ? 'main' : 'kaizen'))} · ${esc(fmtShortTime(lastDep.deployed_at))}
-              ${lastPush && lastPush.error ? ` · <span style="color:var(--red)">Push lỗi: ${esc(lastPush.error)}</span>` : ''}
-            </div>
-          ` : ''}
-          ${successfulCycles.length ? `
-            <div style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow-y:auto">
-              ${successfulCycles.map((c) => {
-                const isConflict = c.status === 'exported' && c.approval_status === 'merge_conflict';
-                const awaitingMerge = c.status === 'exported' && c.exported_branch && !['approved_merged', 'rejected', 'merge_conflict', 'requeued_after_conflict'].includes(c.approval_status);
-                const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
-                return `
-                  <div class="kz-item ${isConflict ? 'is-err' : (awaitingMerge ? 'is-awaiting' : 'is-merged')}" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap${isConflict ? ';border-color:rgba(241,91,88,.45);background:rgba(241,91,88,.06)' : ''}">
-                    <div style="min-width:0;flex:1">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                        ${isConflict ? kzPill('⚠ Conflict', 'is-err') : cycleBadge(c.status, c.outcome_class)} ${axisBadge(c.axis)}
-                        ${roundsDone > 1 ? kzPill(`${roundsDone} vòng`, 'is-cyan') : ''}
-                        <span class="mono" style="font-size:10.5px;color:var(--muted)">${fmtTokens(c.tokens_used)} tok</span>
-                        ${c.pushed_remote ? kzPill(`↑ ${c.pushed_remote}`, c.pushed_remote === 'origin/main' ? 'is-ok' : 'is-cyan') : ''}
-                        ${c.exported_branch ? `<span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(c.exported_branch)}</span>` : ''}
-                        ${c.pr_url ? `<a href="${esc(c.pr_url)}" target="_blank" rel="noopener noreferrer" class="mono" style="font-size:10.5px;text-decoration:underline">PR ↗</a>` : ''}
-                      </div>
-                      <div style="font-size:11.5px;color:var(--text);margin-top:3px">${esc(c.summary || '—')}</div>
-                    </div>
-                    <div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap">
-                      ${isConflict ? `
-                        <button class="btn btn-xs btn-primary kz-requeue-conflict-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''} title="Xóa nhánh cũ bị conflict và mở lại cơ hội chạy sạch trên HEAD mới">Chạy lại</button>
-                        <button class="btn btn-xs kz-reject-conflict-btn" data-cycle-id="${esc(c.id)}" ${kzState.busy ? 'disabled' : ''} title="Bỏ qua nhánh bị conflict">Bỏ qua</button>
-                      ` : ''}
-                      <button class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          ` : ''}
-        </div>
-      ` : ''}
+      <!-- Compact 1-Line Git Sync Action Bar -->
+      ${renderGitSyncBar({
+        showSyncBox,
+        hasOrigin,
+        kaizenBranchLabel,
+        kaizenAheadCnt,
+        mainAheadCnt,
+        gitSync,
+        pendingExportedCnt,
+        conflictExportedCnt,
+        canBatchMergeMain,
+        isDrainingMain,
+        deployCoord,
+        deploySyncTarget,
+        deployWaiting,
+        dirtyCnt,
+        lastDep,
+        lastPush,
+        successfulCycles,
+        actionableSyncCycles,
+      })}
 
-      <!-- Primary Workspace: Top-ROI Queue & Recent Cycles -->
-      <div class="kz-split-grid">
-        <div>
-          <div class="kz-col-head">
-            <span class="kz-col-title">Auto-Queue (${activeOpps.length})</span>
-          </div>
-          <div class="kz-scroll-list">
-            ${(() => {
-              let openRank = 0;
-              return activeOpps.map((o) => {
-                const st = String(o.status || 'open').toLowerCase();
-                let queuePill = kzPill('Running', 'is-accent');
-                if (o.next_batch && st === 'open') {
-                  queuePill = kzPill('Đợt sau');
-                } else if (st === 'open' && backlogStatus.phase === 'meta_kaizen' && !o.meta_kaizen) {
-                  queuePill = kzPill('Chờ Director');
-                } else if (st === 'open') {
-                  openRank += 1;
-                  queuePill = kzPill(openRank === 1 ? 'Next #1' : `#${openRank}`, openRank === 1 ? 'is-ok' : '');
-                }
-                return `
-                  <div class="kz-item ${st === 'running' ? 'is-running' : ''}" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                    <div style="min-width:0;flex:1">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                        ${axisBadge(o.axis)}
-                        <strong style="font-size:12px;font-weight:600">${esc(o.title)}</strong>
-                      </div>
-                      <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:3px">
-                        ROI ${Number(o.roi_score || 0).toFixed(1)} · +${Number(o.expected_gain_pct || 0).toFixed(1)}% · ~${fmtTokens(o.estimated_tokens)} tok
-                        ${Array.isArray(o.target_paths) && o.target_paths.length ? ` · ${esc(o.target_paths[0])}${o.target_paths.length > 1 ? ` +${o.target_paths.length - 1}` : ''}` : ''}
-                      </div>
-                    </div>
-                    ${queuePill}
-                  </div>
-                `;
-              }).join('');
-            })() || '<div style="font-size:12px;color:var(--muted);padding:6px 2px">Hàng đợi hiện trống.</div>'}
-          </div>
-        </div>
+      <!-- Single Live Active Workers Strip (or 1-Line Heartbeat when idle) -->
+      ${renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk })}
 
-        <div>
-          <div class="kz-col-head">
-            <span class="kz-col-title">Recent Cycles (${filteredCycles.length}/${cycles.length})</span>
-            <div style="display:flex;gap:4px;flex-wrap:wrap">
-              ${[
-                { k: 'all', label: `All (${cycles.length})` },
-                { k: 'success', label: `Success (${countSuccess})` },
-                { k: 'running', label: `Run (${countRunning})` },
-                { k: 'needs_revision', label: `Revise (${countNeedsRevision})` },
-                { k: 'infra', label: `Infra (${countInfraTab})` },
-                { k: 'rejected', label: `Rejected (${countTrueRejected})` },
-                ...(countCancelled > 0 ? [{ k: 'cancelled', label: `Cancel (${countCancelled})` }] : []),
-              ].map((t) => `<button class="btn btn-xs kz-cycle-filter-btn ${kzState.cycleFilter === t.k ? 'btn-primary' : ''}" data-filter="${t.k}" style="padding:2px 7px;font-size:10.5px">${esc(t.label)}</button>`).join('')}
-            </div>
-          </div>
-          <div class="kz-scroll-list">
-            ${filteredCycles.map((c) => {
-              const live = liveById.get(String(c.id || ''));
-              const cTok = live
-                ? Math.max(Number(c.tokens_used || 0), Number(live.tokens_used || 0), Number(live.estimated_stream_tokens || 0))
-                : Number(c.tokens_used || 0);
-              const isEstLive = Boolean(live && Number(live.estimated_stream_tokens || 0) > Number(live.tokens_used || 0));
-              const cSummary = (c.status === 'running' && live?.stage)
-                ? `${live.prompt_preview ? live.prompt_preview + ' — ' : ''}${live.stage}`
-                : (c.summary || c.rollback_reason || '—');
-              const roundsDone = Number(c.rounds_completed ?? c.council_verdict?.rounds_completed ?? 0);
-              const hasDetail = Boolean(
-                c.has_review || c.council_verdict?.pre_critique
-                || (Array.isArray(c.council_verdict?.debate_transcript) && c.council_verdict.debate_transcript.length)
-                || (Array.isArray(c.council_verdict?.votes) && c.council_verdict.votes.length)
-                || (cSummary && cSummary.length > 140)
-              );
-              const isConflict = c.status === 'exported' && c.approval_status === 'merge_conflict';
-              const awaitingMerge = c.status === 'exported' && c.exported_branch && !['approved_merged', 'rejected', 'merge_conflict', 'requeued_after_conflict'].includes(c.approval_status);
-              const rowCls = isConflict ? 'is-err' : (awaitingMerge ? 'is-awaiting' : (c.status === 'merged' ? 'is-merged' : (c.status === 'running' ? 'is-running' : '')));
-              return `
-                <div class="kz-item ${rowCls}">
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-                    <span style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                      ${cycleBadge(c.status, c.outcome_class)} ${axisBadge(c.axis)}
-                      ${roundsDone > 1 ? kzPill(`${roundsDone}v`, 'is-cyan') : ''}
-                      ${c.checkpoint_path ? kzPill('💾 ckpt', 'is-warn') : ''}
-                      ${c.resumed_from_cycle_id ? kzPill('↩ resumed', 'is-cyan') : ''}
-                    </span>
-                    <span style="display:flex;align-items:center;gap:6px">
-                      <span class="mono" style="font-size:10.5px;color:var(--muted)">${isEstLive ? '~' : ''}${fmtTokens(cTok)} · ${c.merged_sha ? esc(c.merged_sha.slice(0, 7)) : esc(c.id.slice(-7))}</span>
-                      ${hasDetail ? `<button class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}" style="padding:1px 7px;font-size:10.5px">Chi tiết</button>` : ''}
-                    </span>
-                  </div>
-                  <div style="font-size:11.5px;color:var(--muted);margin-top:4px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(cSummary)}</div>
-                  ${awaitingMerge ? `
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;flex-wrap:wrap">
-                      <span class="mono" style="font-size:10.5px;color:var(--cyan)">${esc(c.exported_branch)}</span>
-                      <span class="mono" style="font-size:10.5px;color:var(--muted)">Đã gom — chờ Merge tổng</span>
-                    </div>
-                  ` : ''}
-                </div>
-              `;
-            }).join('') || '<div style="font-size:12px;color:var(--muted);padding:6px 2px">Không có vòng nào trong bộ lọc này.</div>'}
-          </div>
+      <!-- Unified Full-Width Tabbed Workspace -->
+      <div class="kz-workspace">
+        <div class="kz-tabs" role="tablist" aria-label="Khu vực dữ liệu Autonomous Kaizen">
+          <button
+            type="button"
+            role="tab"
+            class="kz-tab ${kzState.activeTab === 'cycles' ? 'is-active' : ''}"
+            data-kz-tab="cycles"
+            aria-selected="${kzState.activeTab === 'cycles' ? 'true' : 'false'}"
+          >Chu kỳ <span class="kz-tab-count mono">${completedCycles.length}</span></button>
+          <button
+            type="button"
+            role="tab"
+            class="kz-tab ${kzState.activeTab === 'queue' ? 'is-active' : ''}"
+            data-kz-tab="queue"
+            aria-selected="${kzState.activeTab === 'queue' ? 'true' : 'false'}"
+          >Hàng đợi <span class="kz-tab-count mono">${queueTotal}</span></button>
+          <button
+            type="button"
+            role="tab"
+            class="kz-tab ${kzState.activeTab === 'system' ? 'is-active' : ''}"
+            data-kz-tab="system"
+            aria-selected="${kzState.activeTab === 'system' ? 'true' : 'false'}"
+          >Hệ thống</button>
+        </div>
+        <div class="kz-tab-panel" role="tabpanel">
+          ${tabBodyHtml}
         </div>
       </div>
-
-      <!-- Progressive Disclosure: 3D Frontier Breakdown & Strategic Goal -->
-      <details class="kz-fold" data-kz-fold="frontier" ${kzState.openFolds?.frontier ? 'open' : ''}>
-        <summary>
-          <span>3D Frontier &amp; Tín hiệu nguồn (${Number(sigCounts.sessions_total || 0)} sessions · ${Number(sigCounts.open_findings_count || 0)} findings)</span>
-          <span class="mono" style="font-size:11px;color:var(--muted)">Last Audit: ${esc(dir.last_self_audit_at ? fmtShortTime(dir.last_self_audit_at) : 'chưa chạy')} ▾</span>
-        </summary>
-        <div class="kz-fold-body">
-          <div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5">${esc(missionGoal)}</div>
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">
-            ${kzPill(`Sessions: ${Number(sigCounts.sessions_total || 0)} (${Number(sigCounts.factory_plans_count || 0)} plans)`, 'is-cyan')}
-            ${kzPill(`Feedback: ${Number(sigCounts.human_feedback_count || 0) + Number(sigCounts.human_friction_count || 0)}`, 'is-accent')}
-            ${kzPill(`Errors: ${Number(sigCounts.failed_runs_count || 0)} runs · ${Number(sigCounts.open_findings_count || 0)} findings`, Number(sigCounts.failed_runs_count || 0) > 0 ? 'is-warn' : '')}
-            ${kzPill(`Missions: ${Number(sigCounts.website_missions_count || 0)}`, 'is-ok')}
-          </div>
-          ${snap ? `
-            <div class="kz-axis-grid">
-              <div class="kz-item">
-                <div style="margin-bottom:4px">${axisBadge('space')}</div>
-                <div class="mono" style="font-size:11.5px">LOC: <strong>${snap.effective_loc}</strong> (${snap.source_files_count} files)</div>
-                <div class="mono" style="font-size:11px;color:var(--muted)">Bundle: ${Number(snap.bundle_size_kb || 0).toFixed(1)} KB · Deps: ${snap.dependency_count}</div>
-              </div>
-              <div class="kz-item">
-                <div style="margin-bottom:4px">${axisBadge('time')}</div>
-                <div class="mono" style="font-size:11.5px">Test: <strong>${snap.test_ms != null ? snap.test_ms + 'ms' : '—'}</strong> · P95: ${snap.http_p95_ms != null ? snap.http_p95_ms + 'ms' : '—'}</div>
-                <div class="mono" style="font-size:11px;color:var(--muted)">Hotspots: <strong>${snap.perf_hotspots_count}</strong></div>
-              </div>
-              <div class="kz-item">
-                <div style="margin-bottom:4px">${axisBadge('energy')}</div>
-                <div class="mono" style="font-size:11.5px">Context: <strong>${fmtTokens(snap.context_tokens_est)}</strong> tok</div>
-                <div class="mono" style="font-size:11px;color:var(--muted)">Tests: <span style="color:var(--green)">${snap.test_passed} pass</span> / ${snap.test_failed} fail</div>
-              </div>
-            </div>
-          ` : '<div style="font-size:12px;color:var(--muted)">Chưa có 3D Baseline Snapshot.</div>'}
-        </div>
-      </details>
-
-      <!-- Progressive Disclosure: Capability Slot Matrix & Knowledge Radar -->
-      <details class="kz-fold" data-kz-fold="scout" ${kzState.openFolds?.scout ? 'open' : ''}>
-        <summary>
-          <span>Capability Slots (${slotMatrix.length}) · Watchlist (${scout.watchlist_count ?? watchlist.length}) · Knowledge Radar (${Number(knowledgeRadar.total_items || knowledgeItems.length || 0)})</span>
-          <span class="mono" style="font-size:11px;color:var(--muted)">Mở rộng ▾</span>
-        </summary>
-        <div class="kz-fold-body">
-          <div class="kz-scout-toolbar">
-            <input id="kz-scout-repo-input" class="input-dark kz-scout-input" placeholder="owner/repo hoặc GitHub URL..." />
-            <button class="btn btn-xs btn-primary" id="kz-scout-eval-btn" ${kzState.busy ? 'disabled' : ''}>Test &amp; So sánh</button>
-            <button class="btn btn-xs" id="kz-scout-dry-btn" ${kzState.busy ? 'disabled' : ''}>Scout Dry-Run</button>
-            <button class="btn btn-xs" id="kz-scout-run-btn" ${kzState.busy ? 'disabled' : ''}>Daily Scout</button>
-            <button class="btn btn-xs" id="kz-knowledge-refresh-btn" ${kzState.busy ? 'disabled' : ''}>Refresh Radar</button>
-            <button class="btn btn-xs" id="kz-scout-prune-btn" ${kzState.busy ? 'disabled' : ''}>Prune</button>
-          </div>
-          <div class="kz-scout-grid">
-            <div style="display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto">
-              ${slotMatrix.map((s) => {
-                const p = s.primary || {};
-                const fb = (s.fallbacks || [])[0];
-                return `
-                  <div class="kz-item">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      ${axisBadge(s.axis_focus)}
-                      <strong class="mono" style="font-size:11px">${esc(s.slot_key)}</strong>
-                      <span style="color:var(--green);font-weight:600;font-size:11.5px">→ ${esc(p.resource_id || 'empty')}</span>
-                    </div>
-                    <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:2px">
-                      Arena ${Number(p.arena_score || 0).toFixed(1)} · ${p.execution_ms != null ? p.execution_ms + 'ms' : '—'} · ${Number(p.footprint_kb || 0).toFixed(0)}KB${fb ? ' · fb: ' + esc(fb.resource_id) : ''}
-                    </div>
-                  </div>
-                `;
-              }).join('') || '<div style="font-size:11.5px;color:var(--muted)">Chưa có Capability Slot nào.</div>'}
-            </div>
-            <div>
-              <div class="kz-col-title" style="margin-bottom:5px">Idea Watchlist ${scoutRuns.length ? `· ${esc(scoutRuns[0].status)}` : ''}</div>
-              <div style="display:flex;flex-direction:column;gap:5px;max-height:200px;overflow-y:auto">
-                ${watchlist.slice(0, 8).map((w) => `
-                  <div class="kz-item" style="font-size:11.5px">
-                    <div style="display:flex;justify-content:space-between;gap:6px">
-                      <a href="${esc(w.repo_url)}" target="_blank" rel="noopener noreferrer" class="mono" style="color:var(--cyan);font-weight:600">${esc(w.repo_full_name)}</a>
-                      <span class="mono" style="color:var(--muted)">★ ${w.stars}</span>
-                    </div>
-                    <div style="color:var(--muted);margin-top:2px;font-size:11px">${esc(w.why_useful || '—')}</div>
-                  </div>
-                `).join('') || '<div style="font-size:11.5px;color:var(--muted)">Chưa có repo nào trong watchlist.</div>'}
-              </div>
-            </div>
-          </div>
-        </div>
-      </details>
     </div>
   `;
 
-  el.querySelectorAll('.kz-scroll-list').forEach((list, index) => {
-    list.scrollTop = scrollOffsets[index] || 0;
+  el.querySelectorAll('[data-kz-scroll]').forEach((node) => {
+    const key = node.getAttribute('data-kz-scroll');
+    if (scrollMap.has(key)) node.scrollTop = scrollMap.get(key) || 0;
   });
-  const input = el.querySelector('#kz-scout-repo-input');
-  if (input) {
-    input.value = kzState.repoInput;
-    input.addEventListener('input', () => { kzState.repoInput = input.value; });
-  }
 
-  el.querySelectorAll('details[data-kz-fold]').forEach((det) => {
-    det.addEventListener('toggle', () => {
-      const key = det.getAttribute('data-kz-fold');
-      if (key && kzState.openFolds) kzState.openFolds[key] = det.open;
+  // Tab switching (click + Left/Right arrow keyboard navigation)
+  const tabBtns = Array.from(el.querySelectorAll('[data-kz-tab]'));
+  tabBtns.forEach((tabBtn, idx) => {
+    tabBtn.addEventListener('click', () => {
+      const nextTab = tabBtn.getAttribute('data-kz-tab') || 'cycles';
+      if (kzState.activeTab === nextTab) return;
+      kzState.activeTab = nextTab;
+      renderKaizenPanel();
+    });
+    tabBtn.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+      ev.preventDefault();
+      const nextIdx = (idx + (ev.key === 'ArrowRight' ? 1 : -1) + tabBtns.length) % tabBtns.length;
+      const targetTab = tabBtns[nextIdx]?.getAttribute('data-kz-tab');
+      if (targetTab) {
+        kzState.activeTab = targetTab;
+        renderKaizenPanel();
+        el.querySelector(`[data-kz-tab="${targetTab}"]`)?.focus();
+      }
     });
   });
 
-  el.querySelectorAll('.kz-cycle-filter-btn').forEach((btn) => {
+  // Jump from Git Sync bar straight to Chu kỳ → Thành công
+  el.querySelector('#kz-jump-merged-btn')?.addEventListener('click', () => {
+    kzState.activeTab = 'cycles';
+    kzState.cycleFilter = 'success';
+    renderKaizenPanel();
+  });
+
+  // Cycle status filter chips
+  el.querySelectorAll('.kz-filter-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
       kzState.cycleFilter = btn.getAttribute('data-filter') || 'all';
       renderKaizenPanel();
     });
   });
 
+  // Open detail modal helper (shared by explicit Chi tiết button & row click)
+  const openCycleById = async (cid, triggerBtn = null) => {
+    if (!cid) return;
+    const cyc = cycleById.get(cid);
+    const live = liveById.get(cid);
+    if (cyc && cyc.council_verdict) {
+      openCycleDetailModal(cyc, live);
+      return;
+    }
+    kzState.detail?.abort();
+    const controller = new AbortController();
+    kzState.detail = controller;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}`, { signal: controller.signal });
+      if (controller.signal.aborted || !el.isConnected) return;
+      if (data?.cycle) {
+        openCycleDetailModal(data.cycle, live);
+      } else if (live) {
+        openCycleDetailModal({
+          id: live.id,
+          status: 'running',
+          outcome_class: 'RUNNING',
+          axis: live.planning_phase || 'energy',
+          summary: `${live.prompt_preview || ''}${live.stage ? `\n\nTiến độ hiện tại: ${live.stage}` : ''}`,
+          tokens_used: live.tokens_used || 0,
+          duration_ms: live.elapsed_ms || 0,
+        }, live);
+      } else {
+        throw new Error(data?.error || 'Không tải được chi tiết chu kỳ');
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) window.toast?.(err.message);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+      if (kzState.detail === controller) kzState.detail = null;
+    }
+  };
+
   el.querySelectorAll('.kz-view-cycle-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const cid = btn.getAttribute('data-cycle-id') || '';
-      const cyc = cycleById.get(cid);
-      if (!cyc) return;
-      if (cyc.council_verdict) return openCycleDetailModal(cyc, liveById.get(cid));
-      kzState.detail?.abort();
-      const controller = new AbortController();
-      kzState.detail = controller;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openCycleById(btn.getAttribute('data-cycle-id') || '', btn);
+    });
+  });
+
+  el.querySelectorAll('.kz-row-clickable[data-row-cycle-id]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('button, a, input, select')) return;
+      const cid = row.getAttribute('data-row-cycle-id') || '';
+      const btn = row.querySelector('.kz-view-cycle-btn');
+      openCycleById(cid, btn);
+    });
+  });
+
+  // Stop live worker directly from Live Active Workers strip
+  el.querySelectorAll('.kz-stop-live-btn').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const lid = btn.getAttribute('data-live-id') || '';
+      if (!lid) return;
       btn.disabled = true;
+      btn.textContent = 'Đang dừng...';
       try {
-        const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}`, { signal: controller.signal });
-        if (controller.signal.aborted || !el.isConnected) return;
-        if (!data?.cycle) throw new Error(data?.error || 'Không tải được chi tiết chu kỳ');
-        openCycleDetailModal(data.cycle, liveById.get(cid));
-      } catch (err) {
-        if (!controller.signal.aborted) window.toast?.(err.message);
+        const { data } = await kzApi(`/api/runs/active/${encodeURIComponent(lid)}/cancel`, {
+          method: 'POST',
+          body: '{}',
+        });
+        if (typeof window.toast === 'function') {
+          window.toast(data?.ok ? '⏹ Đã gửi lệnh dừng luồng Kaizen' : `⚠️ ${data?.error || 'Không thể dừng'}`);
+        }
+        if (typeof kzState.onMutated === 'function') kzState.onMutated();
       } finally {
-        btn.disabled = false;
-        if (kzState.detail === controller) kzState.detail = null;
+        await refreshKaizen();
       }
     });
   });
@@ -1011,7 +1340,8 @@ function renderKaizenPanel() {
   });
 
   el.querySelectorAll('.kz-requeue-conflict-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
       const cid = btn.getAttribute('data-cycle-id') || '';
       if (!cid || kzState.busy) return;
       kzState.busy = true;
@@ -1038,7 +1368,8 @@ function renderKaizenPanel() {
   });
 
   el.querySelectorAll('.kz-reject-conflict-btn').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
       const cid = btn.getAttribute('data-cycle-id') || '';
       if (!cid || kzState.busy) return;
       kzState.busy = true;
@@ -1064,102 +1395,23 @@ function renderKaizenPanel() {
     });
   });
 
-  el.querySelector('#kz-knowledge-refresh-btn')?.addEventListener('click', async () => {
-    kzState.busy = true;
-    renderKaizenPanel();
-    try {
-      const { data } = await kzApi('/api/kaizen/knowledge/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ limit_per_source: 8 }),
-      });
-      if (typeof window.toast === 'function') {
-        window.toast(
-          data?.ok
-            ? `🌐 Đã cập nhật ${data.upserted || 0} tín hiệu tri thức mới (tổng ${data.total_items || 0})`
-            : `❌ ${data?.error || 'Refresh failed'}`
-        );
+  el.querySelectorAll('[data-kz-open-resources]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tab = btn.getAttribute('data-kz-open-resources') || 'discovery';
+      if (typeof window.navigateTo === 'function') {
+        window.navigateTo('resources', { tab });
       }
-    } finally {
-      kzState.busy = false;
-      await refreshKaizen();
-    }
+    });
   });
 
-  const runScout = async (dryRun) => {
-    kzState.busy = true;
-    renderKaizenPanel();
-    try {
-      const { data } = await kzApi('/api/kaizen/scout/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dry_run: dryRun, max_arena_trials: dryRun ? 0 : 3 }),
-      });
-      const r = data?.run || {};
-      if (typeof window.toast === 'function') {
-        window.toast(
-          data?.ok
-            ? `🔎 GitHub Scout (${r.status}): ${r.direct_code_count || 0} Track A, ${r.watchlist_count || 0} Watchlist, ${r.arena_wins || 0} wins`
-            : `⚠️ ${data?.error || r.error || 'Scout error'}`
-        );
-      }
-    } finally {
-      kzState.busy = false;
-      await refreshKaizen();
-    }
-  };
-
-  el.querySelector('#kz-scout-dry-btn')?.addEventListener('click', () => runScout(true));
-  el.querySelector('#kz-scout-run-btn')?.addEventListener('click', () => runScout(false));
-
-  el.querySelector('#kz-scout-eval-btn')?.addEventListener('click', async () => {
-    const repoUrl = el.querySelector('#kz-scout-repo-input')?.value.trim();
-    if (!repoUrl) return;
-    kzState.busy = true;
-    renderKaizenPanel();
-    try {
-      const { data } = await kzApi('/api/kaizen/scout/evaluate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repo_url: repoUrl, run_arena: true }),
-      });
-      if (typeof window.toast === 'function') {
-        const track = data?.candidate?.track || 'unknown';
-        const verdict = data?.arena?.verdict || track;
-        window.toast(data?.ok ? `⚔️ ${repoUrl}: track=${track}, verdict=${verdict}` : `❌ ${data?.error}`);
-      }
-    } finally {
-      kzState.busy = false;
-      await refreshKaizen();
-    }
-  });
-
-  el.querySelector('#kz-scout-prune-btn')?.addEventListener('click', async () => {
-    kzState.busy = true;
-    renderKaizenPanel();
-    try {
-      const { data } = await kzApi('/api/kaizen/scout/prune', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      if (typeof window.toast === 'function') {
-        window.toast(
-          data?.ok
-            ? `🧹 Anti-Entropy: retired ${data.retired_overflow?.length || 0}, swept ${data.sandbox_clones_swept || 0} clones`
-            : `❌ ${data?.error}`
-        );
-      }
-    } finally {
-      kzState.busy = false;
-      await refreshKaizen();
-    }
-  });
+  syncKzElapsedTick();
 }
 
 export function stopKaizenPolling() {
   clearInterval(kzState.pollTimer);
   kzState.pollTimer = null;
+  clearInterval(kzState.elapsedTimer);
+  kzState.elapsedTimer = null;
   kzState.refresh?.abort();
   kzState.detail?.abort();
   kzState.rootEl = null;

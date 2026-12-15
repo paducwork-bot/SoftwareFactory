@@ -12,6 +12,8 @@ Handles:
 
 from __future__ import annotations
 
+from . import resource_feedback
+
 import hashlib
 import json
 import logging
@@ -535,6 +537,7 @@ class RunManager:
         max_attempts: int = 3,
         context_tokens_est: int | None = None,
         sandbox_network_policy: str = "adapter_only",
+        sandbox_allow_docker_socket: bool = False,
         dispatch_immediately: bool = True,
     ) -> dict[str, Any]:
         """Create Work Item (if needed), persist Run + Replay Snapshot, and trigger dispatch."""
@@ -611,6 +614,12 @@ class RunManager:
             pre_snapshot_digest=pre_snapshot_digest,
         )
 
+        if execution_profile in ("review", "build", "fix"):
+            ids = resource_feedback.from_refs({"injected_context_refs": injected_context_refs or []}, rendered_prompt)
+            project = self.db.get_project_by_id(project_id) or {}
+            resource_feedback.observe(self.db, work_item_id, project.get("slug", project_id),
+                                      execution_profile, ids, required=True)
+
         # Persist launch parameters into log_dir/launch_params.json (never includes secret values outside spec.json)
         launch_cfg = {
             "run_id": run_id,
@@ -629,6 +638,7 @@ class RunManager:
             "sandbox_extra_write_paths": list(sandbox_extra_write_paths or []),
             "sandbox_extra_deny_paths": list(sandbox_extra_deny_paths or []),
             "sandbox_network_policy": sandbox_network_policy,
+            "sandbox_allow_docker_socket": bool(sandbox_allow_docker_socket),
             "repo_root": repo_root,
         }
         self._launch_specs[run_id] = launch_cfg
@@ -783,6 +793,7 @@ class RunManager:
                 extra_read_paths=cfg["sandbox_extra_read_paths"],
                 extra_write_paths=cfg["sandbox_extra_write_paths"],
                 extra_deny_paths=cfg["sandbox_extra_deny_paths"],
+                allow_docker_socket=bool(cfg.get("sandbox_allow_docker_socket", False)),
             )
             final_cmd = self.sandbox.wrap_command(final_cmd, profile_path=profile_path)
 

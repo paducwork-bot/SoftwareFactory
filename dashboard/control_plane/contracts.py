@@ -12,6 +12,9 @@ from enum import Enum
 from typing import Any, Protocol
 
 
+MISSION_ITERATION_BATCH = 100
+
+
 class ExecutionStatus(str, Enum):
     QUEUED = "queued"
     CLAIMED = "claimed"

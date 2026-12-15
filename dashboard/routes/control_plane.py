@@ -2,18 +2,33 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 import traceback
 from typing import Any
 from urllib.parse import unquote
 
 from control_plane.contracts import (
+    MISSION_ITERATION_BATCH,
     ApprovalStaleError,
     CycleDetectedError,
     DirtyRepoError,
     MergeConflictError,
     StorageGuardError,
 )
+
+
+def _send_internal_error(handler: Any, exc: Exception) -> None:
+    """Log exception details server-side and return a safe generic 500 response without raw trace/exception leakage (P1.5)."""
+    err_id = f"err_{secrets.token_hex(4)}"
+    try:
+        print(f"[control_plane_route] {err_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    except Exception:
+        pass
+    handler._json_response(
+        {"ok": False, "error": f"Internal server error (ref: {err_id})", "error_id": err_id},
+        status=500,
+    )
 
 
 def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) -> bool:
@@ -221,7 +236,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/missions":
@@ -249,7 +264,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path.startswith("/api/missions/"):
@@ -268,7 +283,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
                 handler._json_response({"ok": False, "error": str(exc)}, status=503)
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
-                handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+                _send_internal_error(handler, exc)
         else:
             handler._json_response({"ok": False, "error": "Not found"}, status=404)
         return True
@@ -283,7 +298,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/knowledge":
@@ -295,7 +310,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path in ("/api/kaizen/status", "/api/kaizen/panel") or path.startswith("/api/kaizen/cycles/"):
@@ -316,7 +331,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/signals":
@@ -336,7 +351,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path.startswith("/api/kaizen/projects/"):
@@ -353,7 +368,7 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
                 handler._json_response({"ok": False, "error": str(exc)}, status=503)
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
-                handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+                _send_internal_error(handler, exc)
         else:
             handler._json_response({"ok": False, "error": "Not found"}, status=404)
         return True
@@ -544,7 +559,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 body.get("horizon_hours"), 168, min_val=1, max_val=720, name="horizon_hours"
             )
             max_iterations = srv._parse_int_param(
-                body.get("max_iterations"), 120, min_val=1, max_val=1000, name="max_iterations"
+                body.get("max_iterations"), MISSION_ITERATION_BATCH, min_val=1, name="max_iterations"
             )
             detail = cp.missions.create_mission(
                 target_url=str(body.get("target_url") or "").strip(),
@@ -565,7 +580,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path.startswith("/api/missions/"):
@@ -595,12 +610,12 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 handler._json_response({"ok": True, **detail})
             elif len(parts) == 2 and action == "resume":
                 max_iter_arg = (
-                    srv._parse_int_param(body.get("max_iterations"), 120, min_val=1, max_val=1000, name="max_iterations")
+                    srv._parse_int_param(body.get("max_iterations"), MISSION_ITERATION_BATCH, min_val=1, name="max_iterations")
                     if body.get("max_iterations") is not None and str(body.get("max_iterations")).strip() != ""
                     else None
                 )
                 extra_iter_arg = (
-                    srv._parse_int_param(body.get("extra_iterations"), 40, min_val=1, max_val=500, name="extra_iterations")
+                    srv._parse_int_param(body.get("extra_iterations"), MISSION_ITERATION_BATCH, min_val=1, max_val=500, name="extra_iterations")
                     if body.get("extra_iterations") is not None and str(body.get("extra_iterations")).strip() != ""
                     else None
                 )
@@ -668,7 +683,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                     mission_id,
                     subdomain=str(body.get("subdomain") or "").strip(),
                     port=srv._parse_int_param(body.get("port"), 0, min_val=0, max_val=65535, name="port"),
-                    attach_mexxai_tunnel=bool(body.get("attach_mexxai_tunnel", True)),
+                    attach_mexxai_tunnel=bool(body.get("attach_mexxai_tunnel", False)),
                     dry_run=bool(body.get("dry_run", False)),
                 )
                 handler._json_response(res)
@@ -691,7 +706,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     # ── Phase 10: Zero-Human Autonomous Kaizen Director (POST) ────────────────
@@ -712,7 +727,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/scout/evaluate":
@@ -733,7 +748,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/scout/prune":
@@ -745,7 +760,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/director":
@@ -794,7 +809,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path.startswith("/api/kaizen/profiles/"):
@@ -840,7 +855,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/cycle":
@@ -904,7 +919,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/knowledge/refresh":
@@ -917,7 +932,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path == "/api/kaizen/sync-merge-deploy":
@@ -940,7 +955,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+            _send_internal_error(handler, exc)
         return True
 
     if path.startswith("/api/kaizen/cycles/"):
@@ -975,7 +990,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 handler._json_response({"ok": False, "error": str(exc)}, status=503)
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
-                handler._json_response({"ok": False, "error": f"Internal server error: {type(exc).__name__}: {exc}"}, status=500)
+                _send_internal_error(handler, exc)
             return True
 
     return False

@@ -57,6 +57,67 @@ GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1/users/me"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MB raw (< 25 MB base64 Gmail cap)
+_BLOCKED_ATTACHMENT_PARTS = frozenset({
+    ".ssh", ".cloudflared", ".gnupg", ".aws", ".kube", "credentials", "chrome-profiles", "Backups",
+})
+_BLOCKED_ATTACHMENT_NAMES = frozenset({
+    "dashboard-auth.json",
+    "tool-connectors-config.json",
+    "ai-cli-config.json",
+    "ai-cli-runs.json",
+    "web-qa-accounts.json",
+    "credentials.json",
+    "rclone.conf",
+    "id_rsa",
+    "id_ed25519",
+})
+_BLOCKED_ATTACHMENT_SUFFIXES = frozenset({
+    ".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".session", ".enc", ".keystore",
+})
+
+
+def _get_attachment_staging_root() -> Path:
+    raw = (os.environ.get("GMAIL_ATTACHMENT_ROOT") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (SF_ROOT / "shared" / "mail-attachments").resolve()
+
+
+def _validate_attachment_path(raw_path: str) -> Path:
+    """Strictly confine Gmail attachments to `shared/mail-attachments/` and reject sensitive files (P1.5 High #6)."""
+    s = str(raw_path or "").strip()
+    if not s or "\x00" in s:
+        raise ValueError("Đường dẫn tệp đính kèm không hợp lệ.")
+    staging_root = _get_attachment_staging_root()
+    cand = Path(s).expanduser()
+    if not cand.is_absolute():
+        cand = staging_root / cand
+    try:
+        resolved = cand.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Không tìm thấy tệp đính kèm trong thư mục staging: {raw_path}") from exc
+    try:
+        rel = resolved.relative_to(staging_root)
+    except ValueError as exc:
+        raise PermissionError(
+            f"Từ chối đính kèm tệp ngoài thư mục staging được phép ({staging_root}). "
+            "Hãy copy tệp cần gửi vào `shared/mail-attachments/` trước."
+        ) from exc
+    if not resolved.is_file():
+        raise ValueError(f"Tệp đính kèm không phải regular file: {raw_path}")
+    for part in rel.parts:
+        low_p = part.lower()
+        if part.startswith(".") or low_p in _BLOCKED_ATTACHMENT_PARTS or low_p.startswith(".chrome-"):
+            raise PermissionError(f"Từ chối đính kèm đường dẫn nhạy cảm / tệp ẩn: {part}")
+    name_l = resolved.name.lower()
+    if (
+        name_l in _BLOCKED_ATTACHMENT_NAMES
+        or name_l == ".env"
+        or name_l.startswith(".env.")
+        or resolved.suffix.lower() in _BLOCKED_ATTACHMENT_SUFFIXES
+    ):
+        raise PermissionError(f"Từ chối đính kèm tệp nhạy cảm: {resolved.name}")
+    return resolved
 
 _SECRET_PATTERNS = [
     re.compile(r"Bearer\s+[A-Za-z0-9._\-/+=]+", re.IGNORECASE),
@@ -359,6 +420,7 @@ def _resolve_account_context(account: str = "") -> dict[str, Any]:
             "expires_at": expires_at,
             "scopes": scopes,
             "allow_send": allow_send,
+            "allow_draft_attachments": _truthy(pe.get("GMAIL_ALLOW_DRAFT_ATTACHMENTS")),
             "is_default": str(chosen.get("id") or "") == default_id,
         }
 
@@ -382,6 +444,7 @@ def _resolve_account_context(account: str = "") -> dict[str, Any]:
             "expires_at": expires_at,
             "scopes": str(os.environ.get("GMAIL_SCOPES") or "").strip(),
             "allow_send": _truthy(os.environ.get("GMAIL_ALLOW_SEND")),
+            "allow_draft_attachments": _truthy(os.environ.get("GMAIL_ALLOW_DRAFT_ATTACHMENTS")),
             "is_default": True,
         }
 
@@ -656,9 +719,10 @@ def _build_raw_mime(
 
     total_bytes = 0
     for raw_p in (attachment_paths or []):
-        p = Path(str(raw_p)).expanduser().resolve()
-        if not p.is_file():
-            raise ValueError(f"Không tìm thấy tệp đính kèm: {raw_p}")
+        p = _validate_attachment_path(str(raw_p))
+        st_size = p.stat().st_size
+        if st_size > MAX_ATTACHMENT_TOTAL_BYTES:
+            raise ValueError("Tổng dung lượng tệp đính kèm vượt quá giới hạn 20MB.")
         data = p.read_bytes()
         total_bytes += len(data)
         if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES:
@@ -929,6 +993,16 @@ def _tool_list_drafts(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_create_draft(args: dict[str, Any]) -> dict[str, Any]:
     ctx = _resolve_account_context(str(args.get("account") or args.get("profile_id") or ""))
+    raw_atts = args.get("attachment_paths") if isinstance(args.get("attachment_paths"), list) else None
+    if raw_atts:
+        allow_draft_att = bool(ctx.get("allow_draft_attachments")) or _truthy(
+            os.environ.get("GMAIL_ALLOW_DRAFT_ATTACHMENTS")
+        )
+        if not allow_draft_att:
+            raise PermissionError(
+                "Đính kèm tệp qua `gmail_create_draft` đang bị khoá mặc định để chống rò rỉ tệp cục bộ (P1.5). "
+                "Đặt `GMAIL_ALLOW_DRAFT_ATTACHMENTS=true` và chỉ dùng tệp trong `shared/mail-attachments/` nếu thật sự cần."
+            )
     raw_mime = _build_raw_mime(
         to=str(args.get("to") or ""),
         subject=str(args.get("subject") or ""),
@@ -936,7 +1010,7 @@ def _tool_create_draft(args: dict[str, Any]) -> dict[str, Any]:
         cc=str(args.get("cc") or ""),
         bcc=str(args.get("bcc") or ""),
         is_html=bool(args.get("html")),
-        attachment_paths=args.get("attachment_paths") if isinstance(args.get("attachment_paths"), list) else None,
+        attachment_paths=raw_atts,
     )
     msg_obj: dict[str, Any] = {"raw": raw_mime}
     if args.get("thread_id"):

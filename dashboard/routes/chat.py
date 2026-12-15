@@ -462,13 +462,51 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             if not det:
                 handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
                 return True
-            filename = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(body.get("filename") or "attachment.png"))[:80]
+            filename = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(body.get("filename") or "attachment.png")).lstrip(".")[:80]
+            if not filename:
+                filename = "attachment.png"
+            ext = os.path.splitext(filename)[1].lower()
+            _ALLOWED_UPLOAD_EXTS = {
+                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf",
+                ".txt", ".md", ".json", ".csv", ".log",
+            }
+            if ext not in _ALLOWED_UPLOAD_EXTS:
+                handler._json_response(
+                    {
+                        "ok": False,
+                        "error": f"Disallowed attachment file type '{ext or '(none)'}'. Allowed: {', '.join(sorted(_ALLOWED_UPLOAD_EXTS))}",
+                    },
+                    status=415,
+                )
+                return True
             raw_b64 = str(body.get("data_base64") or "").strip()
             if "," in raw_b64 and raw_b64.startswith("data:"):
                 raw_b64 = raw_b64.split(",", 1)[1]
-            raw_bytes = base64.b64decode(raw_b64)
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+            if not raw_bytes:
+                handler._json_response({"ok": False, "error": "Attachment is empty"}, status=400)
+                return True
             if len(raw_bytes) > 6 * 1024 * 1024:
                 handler._json_response({"ok": False, "error": "Attachment exceeds 6 MiB limit"}, status=413)
+                return True
+            # Verify magic bytes for binary formats & reject NUL bytes in text uploads (P1.5 Medium #16)
+            if ext == ".png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                handler._json_response({"ok": False, "error": "Invalid PNG signature"}, status=415)
+                return True
+            if ext in (".jpg", ".jpeg") and not raw_bytes.startswith(b"\xff\xd8\xff"):
+                handler._json_response({"ok": False, "error": "Invalid JPEG signature"}, status=415)
+                return True
+            if ext == ".gif" and not (raw_bytes.startswith(b"GIF87a") or raw_bytes.startswith(b"GIF89a")):
+                handler._json_response({"ok": False, "error": "Invalid GIF signature"}, status=415)
+                return True
+            if ext == ".webp" and not (len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"):
+                handler._json_response({"ok": False, "error": "Invalid WEBP signature"}, status=415)
+                return True
+            if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
+                handler._json_response({"ok": False, "error": "Invalid PDF signature"}, status=415)
+                return True
+            if ext in (".txt", ".md", ".json", ".csv", ".log") and b"\x00" in raw_bytes:
+                handler._json_response({"ok": False, "error": "Binary NUL bytes not allowed in text attachment"}, status=415)
                 return True
             att_root = (cp.guard.config.review_snapshots_dir / "chat-attachments").resolve()
             att_dir = (att_root / parts[0]).resolve()
@@ -481,9 +519,13 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                 handler._json_response({"ok": False, "error": "Invalid conversation path"}, status=400)
                 return True
             cp.guard.assert_volume_identity(att_root, require_writable=True)
-            att_dir.mkdir(parents=True, exist_ok=True)
+            att_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             dest = att_dir / f"{int(time.time() * 1000)}_{filename}"
             dest.write_bytes(raw_bytes)
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
             handler._json_response(
                 {"ok": True, "path": str(dest), "filename": filename, "size_bytes": len(raw_bytes)},
                 status=201,

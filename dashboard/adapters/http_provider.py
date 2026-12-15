@@ -37,6 +37,11 @@ from .http_agent_tools import (
     format_tool_progress_labels,
 )
 
+try:
+    import ssrf_policy  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    from .. import ssrf_policy  # type: ignore[no-redef]
+
 SUPPORTED_PROTOCOLS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
@@ -62,28 +67,16 @@ _MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 def validate_base_url(raw_url: str | None) -> str:
-    """Validate and normalize an HTTP(S) base URL (strips trailing slash)."""
+    """Validate and normalize an HTTP(S) base URL (strips trailing slash, enforces SSRF policy)."""
     url = str(raw_url or "").strip().rstrip("/")
     if not url:
         raise ValueError("Base URL không được để trống")
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("Base URL chỉ hỗ trợ giao thức http:// hoặc https://")
-    if not parsed.netloc:
-        raise ValueError("Base URL thiếu hostname hợp lệ")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise ValueError("Base URL thiếu hostname hợp lệ")
-    if host in _BLOCKED_METADATA_HOSTS:
-        raise ValueError(f"Base URL không được trỏ tới cloud metadata host ({host})")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        mapped = getattr(ip_obj, "ipv4_mapped", None)
-        if ip_obj.is_link_local or (mapped is not None and mapped.is_link_local):
-            raise ValueError(f"Base URL không được trỏ tới địa chỉ link-local/metadata ({host})")
-    except ValueError as exc:
-        if "link-local" in str(exc) or "metadata" in str(exc):
-            raise
+    ssrf_policy.validate_outbound_url(
+        url,
+        allow_loopback=is_local_base_url(url),
+        resolve_dns=False,
+        block_reserved_ports=True,
+    )
     return url
 
 
@@ -129,29 +122,18 @@ def _ssl_context_for_url(url: str) -> ssl.SSLContext | None:
 
 
 def _urlopen_for_url(req: urllib.request.Request, url: str, timeout: float):
-    """Open URL with cached SSL context, bypassing system HTTP proxies for local loopback endpoints."""
-    global _LOCAL_HTTP_OPENER, _LOCAL_HTTPS_OPENER
+    """Open URL with SSRF DNS/IP/port validation, redirect blocking, and cached SSL context."""
     ctx = _ssl_context_for_url(url)
-    if is_local_base_url(url):
-        if ctx is not None:
-            opener = _LOCAL_HTTPS_OPENER
-            if opener is None:
-                with _SSL_CTX_LOCK:
-                    if _LOCAL_HTTPS_OPENER is None:
-                        _LOCAL_HTTPS_OPENER = urllib.request.build_opener(
-                            urllib.request.ProxyHandler({}),
-                            urllib.request.HTTPSHandler(context=ctx),
-                        )
-                    opener = _LOCAL_HTTPS_OPENER
-            return opener.open(req, timeout=timeout)
-        opener = _LOCAL_HTTP_OPENER
-        if opener is None:
-            with _SSL_CTX_LOCK:
-                if _LOCAL_HTTP_OPENER is None:
-                    _LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                opener = _LOCAL_HTTP_OPENER
-        return opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    allow_local = is_local_base_url(url)
+    return ssrf_policy.open_safe_url(
+        req,
+        timeout=timeout,
+        allow_loopback=allow_local,
+        max_redirects=0,
+        block_reserved_ports=True,
+        ssl_context=ctx,
+        bypass_proxy_for_loopback=allow_local,
+    )
 
 
 def _parse_extra_headers(raw_headers: dict[str, str] | str | None) -> dict[str, str]:
@@ -1444,6 +1426,12 @@ def execute_http_prompt(
                 "label": fin_lbl,
                 "detail": fin_det,
             }
+            if t_ok and tname == "run_command":
+                # Only attach the recognized tool ID. Never infer execution from a truncated display label.
+                from control_plane.resource_feedback import command_id
+                rid = command_id((parsed_args or {}).get("command"))
+                if rid:
+                    te_done["resource_id"] = rid
             tool_events_log.append(te_done)
             _emit_progress(
                 on_progress,

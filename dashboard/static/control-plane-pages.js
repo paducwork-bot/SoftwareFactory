@@ -2,9 +2,9 @@
 // Zero build tooling; consumes verified Control Plane APIs with Auth + CSRF headers.
 
 import { openDiffApprovalModal } from './diff-approval.js?v=4';
-import { renderAntigravityChat } from './agent-chat.js?v=32';
-import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=9';
-import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=24';
+import { renderAntigravityChat } from './agent-chat.js?v=33';
+import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=17';
+import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=28';
 import { apiJson as cpApi } from './api-json.js?v=1';
 
 function esc(s) {
@@ -190,14 +190,23 @@ export async function renderDashboardControlPlaneStrip() {
   return _cpStripInFlight;
 }
 
+function partitionActiveRuns(activeRuns) {
+  const list = Array.isArray(activeRuns) ? activeRuns : [];
+  const other = [];
+  let kaizenCount = 0;
+  for (const r of list) {
+    if (r?.source === 'kaizen_director' || String(r?.kind || '').toLowerCase() === 'kaizen') {
+      kaizenCount += 1;
+    } else {
+      other.push(r);
+    }
+  }
+  return { other, kaizenCount };
+}
+
 function renderActiveRunsListHtml(activeRuns) {
   if (!activeRuns.length) {
-    return `
-      <div class="cp-live-empty">
-        <span style="color:var(--green);font-weight:700">✓</span>
-        <span>Hiện không có lượt nào đang chạy. Mọi tiến trình AI (Chat, Planning, AI CLI, Control Plane) đang hoạt động sẽ xuất hiện trực tiếp tại đây.</span>
-      </div>
-    `;
+    return '';
   }
   return `
     <div class="cp-live-list">
@@ -399,22 +408,30 @@ function syncLiveElapsedTick() {
 let _cpLastActiveRunsSig = null;
 
 function patchActiveRunsDom(activeRuns) {
-  cpLiveRunsSnapshot = activeRuns;
+  const { other: otherRuns, kaizenCount } = partitionActiveRuns(activeRuns);
+  cpLiveRunsSnapshot = otherRuns;
   cpLiveFetchedAt = Date.now();
   updateNavCpBadge(activeRuns.length, cpCachedOpenFindings);
 
+  const cardEl = document.getElementById('cp-active-runs-card');
   const countEl = document.getElementById('cp-live-count');
   const dotEl = document.getElementById('cp-live-dot');
+  const kzNoteEl = document.getElementById('cp-live-kaizen-note');
   const bodyEl = document.getElementById('cp-active-runs-body');
-  if (countEl) countEl.textContent = String(activeRuns.length);
-  if (dotEl) dotEl.classList.toggle('is-live', activeRuns.length > 0);
-  const nextSig = JSON.stringify(activeRuns.map((r) => [
+  if (cardEl) cardEl.classList.toggle('cp-active-quiet', otherRuns.length === 0);
+  if (countEl) countEl.textContent = String(otherRuns.length);
+  if (dotEl) dotEl.classList.toggle('is-live', otherRuns.length > 0);
+  if (kzNoteEl) {
+    kzNoteEl.textContent = kaizenCount > 0 ? `Kaizen: ${kaizenCount} đang chạy ở trên` : '';
+    kzNoteEl.style.display = kaizenCount > 0 ? '' : 'none';
+  }
+  const nextSig = JSON.stringify(otherRuns.map((r) => [
     r.id, r.execution_status, r.stage, r.steps, r.queued_followups, r.planning_phase, r.planning_round,
     (r.participants_status || []).map((p) => `${p.name}:${p.status}`).join(','),
   ]));
-  if (bodyEl && (nextSig !== _cpLastActiveRunsSig || !bodyEl.childElementCount)) {
+  if (bodyEl && (nextSig !== _cpLastActiveRunsSig || (otherRuns.length > 0 && !bodyEl.childElementCount))) {
     _cpLastActiveRunsSig = nextSig;
-    bodyEl.innerHTML = renderActiveRunsListHtml(activeRuns);
+    bodyEl.innerHTML = renderActiveRunsListHtml(otherRuns);
     bindActiveRunsActions(bodyEl);
   }
   syncLiveElapsedTick();
@@ -505,11 +522,13 @@ export async function loadControlPlanePage() {
           : rawRuns.filter((r) => ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase())));
     const historyRuns = rawRuns.filter((r) => !ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase()));
     const findings = (fndR.data && fndR.data.findings) || [];
+    const { other: otherActiveRuns, kaizenCount: kaizenActiveCount } = partitionActiveRuns(activeRuns);
     cpCachedOpenFindings = st.open_findings_count ?? findings.filter((f) => f.status === 'open').length;
     cpCachedHistoryRuns = historyRuns;
-    cpLiveRunsSnapshot = activeRuns;
+    cpLiveRunsSnapshot = otherActiveRuns;
     cpLiveFetchedAt = Date.now();
     cpLastActiveIds = new Set(activeRuns.map((r) => r.id));
+    _cpLastActiveRunsSig = null;
     updateNavCpBadge(activeRuns.length, cpCachedOpenFindings);
     ensureSidebarLiveBadgePolling();
 
@@ -550,43 +569,59 @@ export async function loadControlPlanePage() {
     ].filter(Boolean);
     const govReasonTitle = govReasons.length ? govReasons.join(' · ') : 'Resource Governor healthy';
 
+    const ramGb = gov.ram_available_mb != null && !Number.isNaN(Number(gov.ram_available_mb))
+      ? (Number(gov.ram_available_mb) / 1024).toFixed(1) + ' GB'
+      : '—';
+    const govCompactParts = [
+      `Load ${gov.cpu_load_1m ?? '—'}`,
+      Number(gov.swap_used_mb || 0) > 0 ? `Swap ${gov.swap_used_mb} MB` : '',
+      govInterActive > 0 ? `Chat ${govInterActive}` : '',
+      govPendingBg > 0 ? `Queue ${govPendingBg}` : '',
+      govPlanSeq ? 'Plan: Seq' : '',
+    ].filter(Boolean);
+    const dbBaseName = String(st.volume?.db_path || 'factory.db').split('/').pop() || 'factory.db';
+    const verifiedGateways = Array.isArray(st.verified_adapters) ? st.verified_adapters : [];
+
     const projOpts = projects.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.status)})</option>`).join('');
 
     root.innerHTML = `
-      <div class="cp-kpi-grid">
-        <div class="card cp-kpi-card">
-          <h3>Canonical DB (WD_BLACK)</h3>
-          <div class="cp-kpi-val">
-            <span class="cp-kpi-metric" style="color:var(--green)">${esc(st.volume?.name || 'WD_BLACK')} · ${esc(st.volume?.free_gib ?? '—')} GiB</span>
+      <div class="cp-sys-strip">
+        <div class="cp-sys-cell" title="${esc(st.volume?.db_path || '')}">
+          <div class="kz-kpi-k">
+            <span>Storage</span>
+            <span class="mono">${esc(st.volume?.name || 'WD_BLACK')}</span>
           </div>
-          <div class="cp-kpi-sub cp-kpi-sub-ellipsis mono" title="${esc(st.volume?.db_path || '')}">${esc(st.volume?.db_path || '')}</div>
+          <div class="kz-kpi-v mono" style="color:var(--green)">${esc(st.volume?.free_gib ?? '—')} GiB trống</div>
+          <div class="kz-kpi-sub mono">${esc(dbBaseName)}</div>
         </div>
-        <div class="card cp-kpi-card" title="${esc(govReasonTitle)}">
-          <h3>Resource Governor</h3>
-          <div class="cp-kpi-val">
-            <span class="cp-kpi-metric" style="color:${statusColor(gov.ram_pressure_level)}">${esc((gov.ram_pressure_level || 'normal').toUpperCase())} · ${esc(govSlotLabel)}</span>
+        <div class="cp-sys-cell" title="${esc([govReasonTitle, ...govDetailParts].join(' · '))}">
+          <div class="kz-kpi-k">
+            <span>Governor</span>
+            <span class="mono">${esc(govSlotLabel)}</span>
           </div>
-          <div class="cp-kpi-sub">
-            ${govDetailParts.map((part) => `<span class="cp-nowrap">${esc(part)}</span>`).join(' · ')}
-            ${govReasons.length ? `<div class="cp-kpi-sub-ellipsis" style="color:${statusColor(gov.ram_pressure_level)};margin-top:2px" title="${esc(govReasonTitle)}">${esc(govReasons[0])}</div>` : ''}
+          <div class="kz-kpi-v mono">
+            <span style="color:${statusColor(gov.ram_pressure_level)}">${esc((gov.ram_pressure_level || 'normal').toUpperCase())}</span>
+            <span class="kz-kpi-muted"> · RAM ${esc(ramGb)}</span>
+          </div>
+          <div class="kz-kpi-sub mono">
+            ${govReasons.length ? `<span style="color:${statusColor(gov.ram_pressure_level)}">${esc(govReasons[0])}</span>` : esc(govCompactParts.join(' · '))}
           </div>
         </div>
-        <div class="card cp-kpi-card">
-          <h3>Sandbox Gate</h3>
-          <div class="cp-kpi-val">
-            <span class="cp-kpi-metric" style="color:${sg.sandbox_verified ? 'var(--green)' : 'var(--yellow)'}">${sg.sandbox_verified ? 'Verified' : 'Unverified'}</span>
-            <button class="btn btn-xs btn-primary" id="cp-pg-verify-sb">Verify</button>
+        <div class="cp-sys-cell">
+          <div class="kz-kpi-k">
+            <span>Sandbox Gate</span>
+            <button type="button" class="btn btn-xs ${sg.sandbox_verified ? '' : 'btn-primary'}" id="cp-pg-verify-sb" style="padding:1px 7px;font-size:10.5px">Verify</button>
           </div>
-          <div class="cp-kpi-sub">Unattended repair: ${sg.unattended_repair_gate_open ? 'Gate Open' : 'Hard-Blocked'}</div>
+          <div class="kz-kpi-v mono" style="color:${sg.sandbox_verified ? 'var(--green)' : 'var(--yellow)'}">${sg.sandbox_verified ? 'Verified' : 'Unverified'}</div>
+          <div class="kz-kpi-sub">Auto-repair: ${sg.unattended_repair_gate_open ? 'Gate Open' : 'Blocked'}</div>
         </div>
-        <div class="card cp-kpi-card">
-          <h3>Autonomous Missions</h3>
-          <div class="cp-kpi-val">
-            <span class="cp-kpi-metric" style="color:var(--accent)">${mStats.active_missions || 0} active · ${Number(mStats.best_parity_pct || 0).toFixed(1)}% max</span>
+        <div class="cp-sys-cell" title="${esc(verifiedGateways.length ? 'Gateways: ' + verifiedGateways.join(', ') : 'No verified gateways')}">
+          <div class="kz-kpi-k">
+            <span>Missions &amp; Gateways</span>
+            <span class="mono">${verifiedGateways.length} gateways</span>
           </div>
-          <div class="cp-kpi-sub">
-            <span class="cp-nowrap">${mStats.total_missions || 0} missions (${mStats.total_iterations || 0} vòng)</span> · <span class="cp-nowrap">${tc.all_core_ready ? (tc.blackbox_login?.installed ? 'Auth+REA+PC+Dittu ✓' : 'REA+PC+Dittu ✓') : 'Check toolchain'}</span> · <span class="cp-nowrap">${fmtTokens(tot.all_runs_tokens || 0)} tok</span>
-          </div>
+          <div class="kz-kpi-v mono" style="color:var(--accent)">${mStats.active_missions || 0} active <span class="kz-kpi-muted">/ ${mStats.total_missions || 0} tổng</span></div>
+          <div class="kz-kpi-sub mono">Max ${Number(mStats.best_parity_pct || 0).toFixed(1)}% · ${fmtTokens(tot.all_runs_tokens || 0)} tok</div>
         </div>
       </div>
 
@@ -597,22 +632,23 @@ export async function loadControlPlanePage() {
 
       <!-- Phase 8: Long-Horizon Autonomous Mission Control -->
       <div id="cp-mission-control-root">
-        <div class="card" style="margin-bottom:12px"><div class="loading"><span class="spinner"></span> Đang tải Long-Horizon Mission Control...</div></div>
+        <div class="card" style="margin-bottom:12px"><div class="loading"><span class="spinner"></span> Đang tải Mission Control...</div></div>
       </div>
 
-      <!-- Live Active Runs (Always visible, mixed with Mission Agents, Chat, Planning, AI CLI, CP Runs) -->
-      <div class="card" style="margin-bottom:12px" id="cp-active-runs-card">
+      <!-- Live Active Runs (Non-Kaizen: Chat, Planning, AI CLI, Mission Agents, CP Runs) -->
+      <div class="card ${otherActiveRuns.length === 0 ? 'cp-active-quiet' : ''}" style="margin-bottom:12px" id="cp-active-runs-card">
         <div class="cp-card-head">
           <h3>
-            <span class="cp-live-dot ${activeRuns.length ? 'is-live' : ''}" id="cp-live-dot"></span>
-            Đang chạy hiện tại (<span id="cp-live-count">${activeRuns.length}</span>)
+            <span class="cp-live-dot ${otherActiveRuns.length ? 'is-live' : ''}" id="cp-live-dot"></span>
+            Tiến trình khác đang chạy (<span id="cp-live-count">${otherActiveRuns.length}</span>)
           </h3>
           <div class="cp-inline-controls">
-            <span class="mono" style="font-size:11px;color:var(--muted)">Tự cập nhật · Model Gateways: ${esc((st.verified_adapters || []).join(', ') || 'none')}</span>
+            <span id="cp-live-kaizen-note" class="kz-pill is-accent" style="${kaizenActiveCount > 0 ? '' : 'display:none'}">${kaizenActiveCount > 0 ? `Kaizen: ${kaizenActiveCount} đang chạy ở trên` : ''}</span>
+            <span class="mono" style="font-size:11px;color:var(--muted)">Chat · Planning · CLI · Missions</span>
           </div>
         </div>
         <div id="cp-active-runs-body">
-          ${renderActiveRunsListHtml(activeRuns)}
+          ${renderActiveRunsListHtml(otherActiveRuns)}
         </div>
       </div>
 
@@ -821,6 +857,7 @@ export async function mountProjectGovernanceTab(projectSlug) {
   if (container._cpGovGen !== gen || !container.isConnected) return;
 
   const p = (polR && polR.policy) || {};
+  const dp = p.docker_policy || { access: 'disabled', auto_start: false, auto_stop_after_run: false };
   const findings = (fndR && fndR.findings) || [];
   const ns = (kpiR && kpiR.north_star_kpis) || {};
   const adapters = ((capsR && capsR.adapters) || []).filter((a) => Number(a.production_enabled) === 1);
@@ -872,6 +909,29 @@ export async function mountProjectGovernanceTab(projectSlug) {
             <input id="gov-tok-budget" type="number" class="input-dark" style="width:100%" value="${p.daily_token_budget != null ? esc(p.daily_token_budget) : ''}">
           </div>
         </div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);font-size:12px">
+          <div style="font-weight:600;margin-bottom:8px">🐳 Docker Access Policy (Per-Project)</div>
+          <div class="form-grid-2" style="gap:10px;align-items:center">
+            <div>
+              <label style="display:block;color:var(--muted);margin-bottom:4px">Mức cấp quyền Docker</label>
+              <select id="gov-docker-access" class="input-dark" style="width:100%">
+                <option value="disabled" ${dp.access === 'disabled' ? 'selected' : ''}>disabled — Chặn mặc định (An toàn nhất)</option>
+                <option value="verify_only" ${dp.access === 'verify_only' ? 'selected' : ''}>verify_only — Chỉ H1 Verify &amp; Preflight (Khuyến nghị)</option>
+                <option value="agent_allowed" ${dp.access === 'agent_allowed' ? 'selected' : ''}>agent_allowed — Mở Docker socket trong Seatbelt</option>
+              </select>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <label style="display:flex;align-items:center;gap:6px">
+                <input type="checkbox" id="gov-docker-autostart" ${dp.auto_start ? 'checked' : ''} ${dp.access === 'disabled' ? 'disabled' : ''}>
+                Tự khởi động Docker on-demand (Auto-Start)
+              </label>
+              <label style="display:flex;align-items:center;gap:6px">
+                <input type="checkbox" id="gov-docker-autostop" ${dp.auto_stop_after_run ? 'checked' : ''} ${dp.access === 'disabled' ? 'disabled' : ''}>
+                Tự tắt Docker sau khi chạy xong (nếu 0 container)
+              </label>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -909,8 +969,22 @@ export async function mountProjectGovernanceTab(projectSlug) {
     </div>
   `;
 
+  container.querySelector('#gov-docker-access')?.addEventListener('change', (ev) => {
+    const mode = ev.target.value;
+    const asEl = container.querySelector('#gov-docker-autostart');
+    const stEl = container.querySelector('#gov-docker-autostop');
+    if (mode === 'disabled') {
+      if (asEl) { asEl.checked = false; asEl.disabled = true; }
+      if (stEl) { stEl.checked = false; stEl.disabled = true; }
+    } else {
+      if (asEl) { if (asEl.disabled) asEl.checked = true; asEl.disabled = false; }
+      if (stEl) { stEl.disabled = false; }
+    }
+  });
+
   container.querySelector('#gov-save-btn')?.addEventListener('click', async () => {
     const tokRaw = container.querySelector('#gov-tok-budget')?.value.trim();
+    const dockerAccess = container.querySelector('#gov-docker-access')?.value || 'disabled';
     const patch = {
       autonomy_observe: container.querySelector('#gov-obs')?.checked ? 1 : 0,
       autonomy_diagnose: container.querySelector('#gov-diag')?.checked ? 1 : 0,
@@ -922,6 +996,11 @@ export async function mountProjectGovernanceTab(projectSlug) {
       max_auto_merge_lines: Number(container.querySelector('#gov-max-lines')?.value || 250),
       max_repair_attempts: Number(container.querySelector('#gov-max-att')?.value || 3),
       daily_token_budget: tokRaw ? Number(tokRaw) : null,
+      docker_policy: {
+        access: dockerAccess,
+        auto_start: dockerAccess !== 'disabled' && Boolean(container.querySelector('#gov-docker-autostart')?.checked),
+        auto_stop_after_run: dockerAccess !== 'disabled' && Boolean(container.querySelector('#gov-docker-autostop')?.checked),
+      },
     };
     const { data } = await cpApi(`/api/projects/${encodeURIComponent(projectSlug)}/policy`, {
       method: 'POST',

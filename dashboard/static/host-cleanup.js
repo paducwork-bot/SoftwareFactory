@@ -121,23 +121,21 @@ function renderSubTabs() {
 
   const badgeHtml = actCount > 0
     ? pill(`${actCount} đề xuất${reclaimParts.length ? ' · ' + reclaimParts.join(' + ') : ''}`, (s.safe_auto_count || 0) > 0 ? 'var(--yellow)' : 'var(--accent)')
-    : (state.data ? pill('✓ Gọn gàng', 'var(--green)') : '');
+    : (state.data ? pill('✓ Gọn', 'var(--green)') : '');
 
   host.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 16px;padding-bottom:10px;border-bottom:1px solid var(--border)" role="tablist" aria-label="Storage and Cleanup tabs">
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <button type="button" role="tab" aria-selected="${state.activeSubTab === 'storage' ? 'true' : 'false'}" class="btn btn-sm ${state.activeSubTab === 'storage' ? 'btn-primary' : ''}" data-hc-tab="storage">
-          💾 Storage &amp; WD_BLACK Guard
+    <div class="ri-tabs-bar" role="tablist" aria-label="Storage and Cleanup tabs">
+      <div class="kz-tabs" style="border-bottom:none;padding:0;background:transparent">
+        <button type="button" role="tab" aria-selected="${state.activeSubTab === 'storage' ? 'true' : 'false'}" class="kz-tab ${state.activeSubTab === 'storage' ? 'is-active' : ''}" data-hc-tab="storage">
+          Storage &amp; WD_BLACK
         </button>
-        <button type="button" role="tab" aria-selected="${state.activeSubTab === 'cleanup' ? 'true' : 'false'}" class="btn btn-sm ${state.activeSubTab === 'cleanup' ? 'btn-primary' : ''}" data-hc-tab="cleanup">
-          🧹 Auto-Cleanup &amp; RAM Advisor
+        <button type="button" role="tab" aria-selected="${state.activeSubTab === 'cleanup' ? 'true' : 'false'}" class="kz-tab ${state.activeSubTab === 'cleanup' ? 'is-active' : ''}" data-hc-tab="cleanup">
+          Auto-Cleanup &amp; RAM${actCount > 0 ? ` <span class="kz-tab-count mono">${actCount}</span>` : ''}
         </button>
-        ${badgeHtml}
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">
-        ${ramPct ? `<span>🧠 <strong>${esc(ramPct)}</strong></span>` : ''}
-        ${m.swap_used_mb != null ? `<span>· Swap <strong>${esc(fmtMb(m.swap_used_mb))}</strong></span>` : ''}
-        ${state.data ? `<span>· ${pol.auto_enabled ? '<span style="color:var(--green)">● Auto-Cleanup BẬT</span>' : '<span style="color:var(--muted)">○ Auto-Cleanup TẮT</span>'}</span>` : ''}
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0">
+        ${badgeHtml}
+        ${state.activeSubTab === 'storage' && ramPct ? `<span class="mono" style="font-size:11px;color:var(--muted)">${esc(ramPct)} · Auto ${pol.auto_enabled ? 'ON' : 'OFF'}</span>` : ''}
       </div>
     </div>
   `;
@@ -161,18 +159,24 @@ function renderStorageQuickStrip() {
   const safeCount = Number(s.safe_auto_count || 0);
   const totalCount = Number(s.actionable_total || 0);
 
+  // Only surface the quick strip when RAM is under pressure or actionable cleanup exists.
+  if (totalCount === 0 && m.status === 'healthy') {
+    host.style.display = 'none';
+    host.innerHTML = '';
+    return;
+  }
+
   host.style.display = 'flex';
   host.innerHTML = `
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
       <span class="live-dot" style="background:${statusColor};box-shadow:0 0 6px ${statusColor};margin-right:0"></span>
-      <strong style="color:var(--text)">🧠 RAM ${m.memory_free_pct != null ? m.memory_free_pct + '% free' : fmtMb(m.available_mb) + ' avail'}</strong>
-      <span>· Trống trực tiếp <strong>${esc(fmtMb(m.free_mb))}</strong> · Nén <strong>${esc(fmtMb(m.compressor_mb))}</strong> · Swap <strong>${esc(fmtMb(m.swap_used_mb))}</strong></span>
-      <span>· ${totalCount > 0 ? `<strong style="color:var(--yellow)">${totalCount} đề xuất dọn dẹp</strong>` : '<span style="color:var(--green)">Không có rác cần dọn</span>'}</span>
-      <span>· Auto: <strong>${pol.auto_enabled ? `mỗi ${pol.interval_hours}g` : 'Tắt'}</strong></span>
+      <strong style="color:var(--text)">RAM ${m.memory_free_pct != null ? m.memory_free_pct + '% free' : fmtMb(m.available_mb)}</strong>
+      <span>· Swap ${esc(fmtMb(m.swap_used_mb))}</span>
+      ${totalCount > 0 ? `<span>· <strong style="color:var(--yellow)">${totalCount} đề xuất dọn</strong></span>` : ''}
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0">
-      ${safeCount > 0 ? `<button type="button" class="btn btn-xs btn-primary" id="hc-strip-safe-btn" ${state.busy ? 'disabled' : ''}>🧹 Dọn ngay (${safeCount} mục an toàn)</button>` : ''}
-      <button type="button" class="btn btn-xs" id="hc-strip-open-btn">Mở Cleanup &amp; RAM Advisor →</button>
+      ${safeCount > 0 ? `<button type="button" class="btn btn-xs btn-primary" id="hc-strip-safe-btn" ${state.busy ? 'disabled' : ''}>Dọn ngay (${safeCount})</button>` : ''}
+      <button type="button" class="btn btn-xs" id="hc-strip-open-btn">Xem chi tiết →</button>
     </div>
   `;
 
@@ -209,6 +213,69 @@ function renderEvidenceDetails(p) {
                   <td class="mono">${(o.ports || []).length ? esc(o.ports.map((x) => ':' + x).join(', ')) : '—'}</td>
                   <td class="mono" style="color:var(--yellow)">${esc(fmtMb(o.mem_mb))}</td>
                   <td class="mono">${esc(o.etime || '—')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    `;
+  }
+
+  if (p.id === 'orphan_preview_chrome') {
+    return `
+      <details style="margin-top:8px" open>
+        <summary style="cursor:pointer;font-size:11.5px;color:var(--accent)">Xem chi tiết ${ev.length} cụm Chrome preview/test mồ côi</summary>
+        <div class="table-wrap" style="margin-top:6px">
+          <table>
+            <thead><tr><th>Phiên / Profile</th><th>Nguồn / Chế độ</th><th>PID (+helpers)</th><th>RAM</th><th>Treo</th><th style="text-align:right">Thao tác</th></tr></thead>
+            <tbody>
+              ${ev.map((b) => `
+                <tr>
+                  <td title="${esc(b.user_data_dir || b.cmd || '')}">
+                    <strong>${esc(b.profile)}</strong>
+                    <div class="mono" style="font-size:10.5px;color:var(--muted)">${esc(b.browser || 'Chrome')}</div>
+                  </td>
+                  <td>
+                    <div style="font-size:11.5px">${esc(b.caller_label || 'PPID=1')}</div>
+                    <span class="mono" style="font-size:10.5px;color:var(--muted)">${esc(b.mode || 'headless')}</span>
+                  </td>
+                  <td class="mono">${esc(b.root_pid)} <span style="color:var(--muted)">(+${esc(b.helper_count || 0)})</span></td>
+                  <td class="mono" style="color:var(--yellow)"><strong>${esc(fmtMb(b.mem_mb))}</strong></td>
+                  <td class="mono">${esc(b.etime_human || b.etime || '—')}</td>
+                  <td style="text-align:right">
+                    <button type="button" class="btn btn-xs" data-hc-safe-id="orphan_preview_chrome" data-hc-sub="${esc(b.root_pid)}" ${state.busy ? 'disabled' : ''}>⏹ Dừng</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    `;
+  }
+
+  if (p.id === 'orphan_test_runners') {
+    return `
+      <details style="margin-top:8px" open>
+        <summary style="cursor:pointer;font-size:11.5px;color:var(--accent)">Xem chi tiết ${ev.length} tiến trình test bị treo</summary>
+        <div class="table-wrap" style="margin-top:6px">
+          <table>
+            <thead><tr><th>Project / Runner</th><th>Test file</th><th>PID</th><th>RAM</th><th>Treo</th><th style="text-align:right">Thao tác</th></tr></thead>
+            <tbody>
+              ${ev.map((t) => `
+                <tr>
+                  <td>
+                    <strong>${esc(t.project)}</strong>
+                    <div class="mono" style="font-size:10.5px;color:var(--muted)">${esc(t.runner || 'test')}</div>
+                  </td>
+                  <td class="mono" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.cmd || t.test_target || '')}">${esc(t.test_target || '—')}</td>
+                  <td class="mono">${esc(t.root_pid)}</td>
+                  <td class="mono" style="color:var(--yellow)">${esc(fmtMb(t.mem_mb))}</td>
+                  <td class="mono">${esc(t.etime_human || t.etime || '—')}</td>
+                  <td style="text-align:right">
+                    <button type="button" class="btn btn-xs" data-hc-safe-id="orphan_test_runners" data-hc-sub="${esc(t.root_pid)}" ${state.busy ? 'disabled' : ''}>⏹ Dừng</button>
+                  </td>
                 </tr>
               `).join('')}
             </tbody>
@@ -336,6 +403,8 @@ function renderCleanupPanel() {
   const pol = d.policy || {};
   const proposals = Array.isArray(d.proposals) ? d.proposals : [];
   const topGroups = Array.isArray(d.top_ram_groups) ? d.top_ram_groups : [];
+  const liveBrowsers = Array.isArray(d.live_browsers) ? d.live_browsers : [];
+  const liveBrowserSum = d.live_browser_summary || {};
   const history = Array.isArray(d.history) ? d.history : [];
 
   const safeProps = proposals.filter((p) => p.tier === 'safe_auto');
@@ -422,44 +491,43 @@ function renderCleanupPanel() {
           <div style="color:var(--muted);font-size:11.5px;margin-top:2px">Lần tự chạy kế tiếp: <strong>${esc(fmtEta(s.next_auto_in_minutes))}</strong></div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto">
-          <button type="button" class="btn btn-sm btn-primary" id="hc-run-safe-all-btn" ${state.busy ? 'disabled' : ''}>🧹 Dọn ngay An toàn 100%</button>
-          <button type="button" class="btn btn-sm" id="hc-dryrun-safe-btn" ${state.busy ? 'disabled' : ''}>👁️ Dry-Run</button>
-          <button type="button" class="btn btn-sm" id="hc-refresh-btn" ${state.busy ? 'disabled' : ''}>↻ Quét lại</button>
+          <button type="button" class="btn btn-sm btn-primary" id="hc-run-safe-all-btn" ${state.busy ? 'disabled' : ''}>Dọn An toàn 100%</button>
+          <button type="button" class="btn btn-sm" id="hc-dryrun-safe-btn" ${state.busy ? 'disabled' : ''}>Dry-Run</button>
         </div>
       </div>
     </div>
 
     ${state.dryRunReport ? renderDryRunBanner(state.dryRunReport) : ''}
 
+    <!-- Live Chrome / Chromium Tracker -->
+    ${renderLiveBrowsersCard(liveBrowsers, liveBrowserSum)}
+
     <!-- Section 1: Safe Auto 100% -->
-    <div class="card" style="margin-bottom:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <div>
-          <h3 style="margin:0;color:var(--green)">🛡️ Nhóm 1 · An toàn 100% (Tự động định kỳ &amp; Dọn 1-Click)</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">Chỉ xử lý server verify mồ côi (<code>PPID=1</code>), lịch sử <code>agy</code> CLI tự động cũ, log/scratch tạm phình to và Factory retention. Không bao giờ chạm vào tiến trình production hay phiên đang chạy.</div>
-        </div>
+    <div class="card" style="margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <h3 style="margin:0;color:var(--green)">Nhóm 1 · An toàn 100% (Tự động định kỳ &amp; 1-Click)</h3>
+        <span class="mono" style="font-size:11px;color:var(--muted)">${s.safe_auto_count || 0}/${safeProps.length} cần dọn</span>
       </div>
-      <div style="display:flex;flex-direction:column;gap:10px">
+      <div class="kz-list" style="border:1px solid var(--border);border-radius:8px;background:var(--bg)">
         ${safeProps.map((p) => {
           const reclaim = [
             p.reclaim_ram_mb > 0 ? fmtMb(p.reclaim_ram_mb) + ' RAM' : '',
             p.reclaim_disk_bytes > 0 ? p.reclaim_disk_human + ' SSD' : '',
           ].filter(Boolean).join(' + ');
           return `
-            <div style="padding:12px 14px;border:1px solid ${p.actionable ? 'color-mix(in srgb, var(--green) 42%, var(--border))' : 'var(--border)'};border-radius:8px;background:var(--bg)">
+            <div class="kz-row ${p.actionable ? 'is-awaiting' : ''}" style="flex-direction:column;align-items:stretch;gap:6px">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
                 <div style="min-width:0;flex:1">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:13.5px">${esc(p.title)}</strong>
+                    <strong style="font-size:12.5px">${esc(p.title)}</strong>
                     ${p.actionable ? pill(reclaim || `${p.count} mục`, 'var(--yellow)') : pill('✓ Sạch', 'var(--green)')}
-                    ${p.auto_enabled ? pill('Auto: BẬT', 'var(--green)') : pill('Auto: TẮT', 'var(--muted)')}
+                    ${p.auto_enabled ? pill('Auto ON', 'var(--green)') : pill('Auto OFF', 'var(--muted)')}
                   </div>
-                  <div style="font-size:12px;color:var(--text);margin-top:4px">${esc(p.description)}</div>
-                  <div style="font-size:11px;color:var(--muted);margin-top:3px">${esc(p.impact)}</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:3px">${esc(p.description)}</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-shrink:0">
-                  <button type="button" class="btn btn-xs" data-hc-dryrun-id="${esc(p.id)}" ${state.busy ? 'disabled' : ''}>👁️ Dry-Run</button>
-                  <button type="button" class="btn btn-xs ${p.actionable ? 'btn-primary' : ''}" data-hc-safe-id="${esc(p.id)}" ${state.busy || !p.actionable ? 'disabled' : ''}>🧹 Dọn ngay</button>
+                  <button type="button" class="btn btn-xs" data-hc-dryrun-id="${esc(p.id)}" ${state.busy ? 'disabled' : ''}>Dry-Run</button>
+                  <button type="button" class="btn btn-xs ${p.actionable ? 'btn-primary' : ''}" data-hc-safe-id="${esc(p.id)}" ${state.busy || !p.actionable ? 'disabled' : ''}>Dọn ngay</button>
                 </div>
               </div>
               ${renderEvidenceDetails(p)}
@@ -470,30 +538,26 @@ function renderCleanupPanel() {
     </div>
 
     <!-- Section 2: Manual Confirm Proposals -->
-    <div class="card" style="margin-bottom:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <div>
-          <h3 style="margin:0;color:var(--yellow)">⚠️ Nhóm 2 · Đề xuất cần bạn duyệt (App Desktop, Dev Server, Trình duyệt)</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">Hệ thống <strong>không bao giờ tự tắt ngầm</strong> nhóm này — chỉ thực thi khi bạn bấm nút và xác nhận.</div>
+    ${manualProps.length ? `
+      <div class="card" style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <h3 style="margin:0;color:var(--yellow)">Nhóm 2 · Cần duyệt tay (App, Dev Server, Trình duyệt)</h3>
+          ${pill(`${manualProps.length} đề xuất`, 'var(--yellow)')}
         </div>
-        ${pill(`${manualProps.length} đề xuất`, manualProps.length ? 'var(--yellow)' : 'var(--green)')}
-      </div>
-      ${manualProps.length ? `
-        <div style="display:flex;flex-direction:column;gap:10px">
+        <div class="kz-list" style="border:1px solid var(--border);border-radius:8px;background:var(--bg)">
           ${manualProps.map((p) => `
-            <div style="padding:12px 14px;border:1px solid color-mix(in srgb, var(--yellow) 40%, var(--border));border-radius:8px;background:var(--bg)">
+            <div class="kz-row is-awaiting" style="flex-direction:column;align-items:stretch;gap:6px">
               <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
                 <div style="min-width:0;flex:1">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:13.5px">${esc(p.title)}</strong>
+                    <strong style="font-size:12.5px">${esc(p.title)}</strong>
                     ${p.reclaim_ram_mb > 0 ? pill('~' + fmtMb(p.reclaim_ram_mb) + ' RAM', 'var(--yellow)') : ''}
                   </div>
-                  <div style="font-size:12px;color:var(--text);margin-top:4px">${esc(p.description)}</div>
-                  <div style="font-size:11px;color:var(--muted);margin-top:3px">${esc(p.impact)}</div>
+                  <div style="font-size:11.5px;color:var(--muted);margin-top:3px">${esc(p.description)}</div>
                 </div>
                 <div style="display:flex;gap:6px;flex-shrink:0">
                   <button type="button" class="btn btn-xs" data-hc-manual-id="${esc(p.id)}" data-hc-sub="" data-hc-label="${esc(p.title)} (~${esc(fmtMb(p.reclaim_ram_mb))})" ${state.busy ? 'disabled' : ''}>
-                    ⏹ Dọn cả nhóm
+                    Dọn cả nhóm
                   </button>
                 </div>
               </div>
@@ -501,123 +565,135 @@ function renderCleanupPanel() {
             </div>
           `).join('')}
         </div>
-      ` : `
-        <div style="padding:14px;text-align:center;color:var(--green);font-size:12.5px;border:1px dashed var(--border);border-radius:8px">
-          ✓ Không phát hiện Docker rỗng, app nhàn rỗi hay dev server treo nào cần đóng.
-        </div>
-      `}
-    </div>
+      </div>
+    ` : `
+      <div class="card cp-active-quiet" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;color:var(--muted)"><strong style="color:var(--green)">✓</strong> Nhóm 2 · Không có app nhàn rỗi, Docker rỗng hay dev server treo cần duyệt</span>
+        ${pill('0 đề xuất', 'var(--green)')}
+      </div>
+    `}
 
     <!-- Section 3: Guided Sudo & Advisory -->
-    <div class="card" style="margin-bottom:16px">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
-        <div>
-          <h3 style="margin:0;color:var(--cyan)">🔐 Nhóm 3 · Hướng dẫn Terminal (Quyền sudo &amp; Hệ thống)</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">Các mục liên quan tới tài khoản macOS khác, daemon hệ thống (<code>coreaudiod</code>) hoặc ổ nội bộ — chỉ hiển thị chẩn đoán và lệnh copy sẵn để bạn chủ động chạy trong Terminal.</div>
+    ${guidedProps.length ? `
+      <div class="card" style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <h3 style="margin:0;color:var(--cyan)">Nhóm 3 · Hướng dẫn Terminal (sudo &amp; Hệ thống)</h3>
+          ${pill(`${guidedProps.length} lưu ý`, 'var(--cyan)')}
         </div>
-        ${pill(`${guidedProps.length} lưu ý`, guidedProps.length ? 'var(--cyan)' : 'var(--green)')}
-      </div>
-      ${guidedProps.length ? `
-        <div style="display:flex;flex-direction:column;gap:10px">
+        <div class="kz-list" style="border:1px solid var(--border);border-radius:8px;background:var(--bg)">
           ${guidedProps.map((p) => `
-            <div style="padding:12px 14px;border:1px solid color-mix(in srgb, var(--cyan) 38%, var(--border));border-radius:8px;background:var(--bg)">
-              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
-                <div style="min-width:0;flex:1">
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:13.5px">${esc(p.title)}</strong>
-                    ${p.reclaim_ram_mb > 0 ? pill('~' + fmtMb(p.reclaim_ram_mb) + ' RAM', 'var(--cyan)') : ''}
-                    ${p.reclaim_disk_bytes > 0 ? pill(p.reclaim_disk_human + ' SSD', 'var(--yellow)') : ''}
-                  </div>
-                  <div style="font-size:12px;color:var(--text);margin-top:4px">${esc(p.description)}</div>
-                  <div style="font-size:11px;color:var(--muted);margin-top:3px">${esc(p.impact)}</div>
-                </div>
+            <div class="kz-row" style="flex-direction:column;align-items:stretch;gap:6px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong style="font-size:12.5px">${esc(p.title)}</strong>
+                ${p.reclaim_ram_mb > 0 ? pill('~' + fmtMb(p.reclaim_ram_mb) + ' RAM', 'var(--cyan)') : ''}
+                ${p.reclaim_disk_bytes > 0 ? pill(p.reclaim_disk_human + ' SSD', 'var(--yellow)') : ''}
               </div>
+              <div style="font-size:11.5px;color:var(--muted)">${esc(p.description)}</div>
               ${p.command ? `
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding:7px 10px;background:var(--code-bg);border:1px solid var(--border);border-radius:6px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;background:var(--code-bg);border:1px solid var(--border);border-radius:6px">
                   <code class="mono" style="color:var(--code-text);word-break:break-all">${esc(p.command)}</code>
-                  <button type="button" class="btn btn-xs" data-hc-copy="${esc(p.command)}">📋 Copy lệnh</button>
+                  <button type="button" class="btn btn-xs" data-hc-copy="${esc(p.command)}">Copy</button>
                 </div>
               ` : ''}
               ${renderEvidenceDetails(p)}
             </div>
           `).join('')}
         </div>
-      ` : `
-        <div style="padding:14px;text-align:center;color:var(--green);font-size:12.5px;border:1px dashed var(--border);border-radius:8px">
-          ✓ Không phát hiện phiên user phụ chạy ngầm, lỗi rò rỉ <code>coreaudiod</code> hay thư mục phình bất thường trên SSD nội bộ.
-        </div>
-      `}
-    </div>
-
-    <!-- Bottom 2-col: Policy Editor + Audit History -->
-    <div class="grid grid-2" style="align-items:start">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px">
-          <h3 style="margin:0">⚙️ Chính sách Tự động dọn dẹp</h3>
-          ${pol.updated_at ? `<span class="mono" style="font-size:10.5px">Lưu: ${esc(String(pol.updated_at).slice(0, 16).replace('T', ' '))}</span>` : ''}
-        </div>
-        <form id="hc-policy-form" style="display:flex;flex-direction:column;gap:10px;font-size:12.5px">
-          <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;cursor:pointer">
-            <span><strong>Bật Tự động dọn dẹp định kỳ</strong><br><span style="font-size:11px;color:var(--muted)">Chạy nền trong ControlPlaneMaintenance (chỉ chạy Nhóm 1 An toàn 100%)</span></span>
-            <input type="checkbox" id="hc-pol-auto" ${pol.auto_enabled ? 'checked' : ''} style="width:16px;height:16px">
-          </label>
-
-          <div class="hc-policy-grid">
-            <label for="hc-pol-interval">Chu kỳ tự chạy (giờ, 1–168)</label>
-            <input type="number" id="hc-pol-interval" class="input-dark" min="1" max="168" value="${esc(pol.interval_hours ?? 6)}">
-
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-              <input type="checkbox" id="hc-pol-orphan" ${pol.auto_clean_orphan_verify ? 'checked' : ''}>
-              Dọn server verify mồ côi nếu treo quá (phút)
-            </label>
-            <input type="number" id="hc-pol-orphan-min" class="input-dark" min="5" max="1440" value="${esc(pol.orphan_verify_min_age_minutes ?? 30)}">
-
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-              <input type="checkbox" id="hc-pol-agy" ${pol.auto_clean_agy_cli ? 'checked' : ''}>
-              Tỉa <code>antigravity-cli</code> cũ hơn (giờ)
-            </label>
-            <input type="number" id="hc-pol-agy-hrs" class="input-dark" min="6" max="720" value="${esc(pol.agy_cli_max_age_hours ?? 48)}">
-
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-              <input type="checkbox" id="hc-pol-idelog" ${pol.auto_clean_ide_oversized_logs ? 'checked' : ''}>
-              Dọn log IDE brain phình ≥ (MB, cũ &gt; 24g)
-            </label>
-            <input type="number" id="hc-pol-idelog-mb" class="input-dark" min="10" max="1024" value="${esc(pol.ide_log_min_mb ?? 50)}">
-
-            <label for="hc-pol-scratch-mb" style="padding-left:20px;color:var(--muted)">Dọn <code>scratch/</code> cũ &gt; ${esc(pol.ide_scratch_min_age_days ?? 3)} ngày ≥ (MB)</label>
-            <input type="number" id="hc-pol-scratch-mb" class="input-dark" min="20" max="2048" value="${esc(pol.ide_scratch_min_mb ?? 100)}">
-
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;grid-column:1/-1">
-              <input type="checkbox" id="hc-pol-retention" ${pol.auto_run_factory_retention ? 'checked' : ''}>
-              Tự chạy Factory Layered Retention (sf-runs logs, snapshots, worktrees)
-            </label>
-          </div>
-
-          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
-            <button type="submit" class="btn btn-sm btn-primary" id="hc-pol-save-btn" ${state.busy ? 'disabled' : ''}>💾 Lưu chính sách</button>
-          </div>
-        </form>
       </div>
+    ` : `
+      <div class="card cp-active-quiet" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;color:var(--muted)"><strong style="color:var(--green)">✓</strong> Nhóm 3 · Không phát hiện mục sudo hay thư mục hệ thống phình bất thường</span>
+        ${pill('0 lưu ý', 'var(--green)')}
+      </div>
+    `}
 
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <h3 style="margin:0">📜 Lịch sử Dọn dẹp (${history.length})</h3>
-          <span style="font-size:11px;color:var(--muted)">60 lần gần nhất trên WD_BLACK</span>
+    <!-- Collapsible Policy & Audit History -->
+    <details class="cp-history-details">
+      <summary class="cp-history-summary">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>Chính sách tự động dọn dẹp &amp; Lịch sử (${history.length})</strong>
+          <span class="mono" style="font-size:11px;color:var(--muted)">${pol.auto_enabled ? `Chu kỳ ${pol.interval_hours ?? 6}g` : 'Auto tắt'}${pol.updated_at ? ` · Lưu ${esc(String(pol.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</span>
         </div>
-        <div class="table-wrap" style="max-height:360px;overflow-y:auto">
-          <table>
-            <thead>
-              <tr><th>Thời gian</th><th>Nguồn</th><th>Đã dọn</th><th>Thu hồi</th></tr>
-            </thead>
-            <tbody>
-              ${history.map((h) => {
-                const trigBadge = h.trigger === 'auto'
-                  ? pill('AUTO', 'var(--cyan)')
-                  : pill('MANUAL', 'var(--accent)');
-                const freedStr = [
-                  (h.freed_ram_mb || 0) > 0 ? fmtMb(h.freed_ram_mb) + ' RAM' : '',
-                  (h.freed_disk_bytes || 0) > 0 ? h.freed_disk_human + ' SSD' : '',
-                ].filter(Boolean).join(' + ') || '0';
+        <span class="cp-history-chevron">▾</span>
+      </summary>
+      <div class="cp-history-body">
+        <div class="grid grid-2" style="align-items:start;margin-bottom:0">
+          <div class="card" style="margin-bottom:0">
+            <h3 style="margin:0 0 10px">Chính sách Tự động</h3>
+            <form id="hc-policy-form" style="display:flex;flex-direction:column;gap:10px;font-size:12px">
+              <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;background:var(--bg);border:1px solid var(--border);border-radius:6px;cursor:pointer">
+                <span><strong>Bật tự động định kỳ</strong> (chỉ Nhóm 1 An toàn 100%)</span>
+                <input type="checkbox" id="hc-pol-auto" ${pol.auto_enabled ? 'checked' : ''} style="width:16px;height:16px">
+              </label>
+
+              <div class="hc-policy-grid">
+                <label for="hc-pol-interval">Chu kỳ tự chạy (giờ, 1–168)</label>
+                <input type="number" id="hc-pol-interval" class="input-dark" min="1" max="168" value="${esc(pol.interval_hours ?? 6)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" id="hc-pol-orphan" ${pol.auto_clean_orphan_verify ? 'checked' : ''}>
+                  Server verify mồ côi treo quá (phút)
+                </label>
+                <input type="number" id="hc-pol-orphan-min" class="input-dark" min="5" max="1440" value="${esc(pol.orphan_verify_min_age_minutes ?? 30)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" id="hc-pol-orphan-browser" ${pol.auto_clean_orphan_browsers !== false ? 'checked' : ''}>
+                  Chrome Preview/Test mồ côi treo quá (phút)
+                </label>
+                <input type="number" id="hc-pol-orphan-browser-min" class="input-dark" min="5" max="1440" value="${esc(pol.orphan_browser_min_age_minutes ?? 30)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" id="hc-pol-orphan-test" ${pol.auto_clean_orphan_tests !== false ? 'checked' : ''}>
+                  Tiến trình test mồ côi treo quá (phút)
+                </label>
+                <input type="number" id="hc-pol-orphan-test-min" class="input-dark" min="5" max="1440" value="${esc(pol.orphan_test_min_age_minutes ?? 30)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" id="hc-pol-agy" ${pol.auto_clean_agy_cli ? 'checked' : ''}>
+                  Tỉa <code>antigravity-cli</code> cũ hơn (giờ)
+                </label>
+                <input type="number" id="hc-pol-agy-hrs" class="input-dark" min="6" max="720" value="${esc(pol.agy_cli_max_age_hours ?? 48)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                  <input type="checkbox" id="hc-pol-idelog" ${pol.auto_clean_ide_oversized_logs ? 'checked' : ''}>
+                  Log IDE brain phình ≥ (MB)
+                </label>
+                <input type="number" id="hc-pol-idelog-mb" class="input-dark" min="10" max="1024" value="${esc(pol.ide_log_min_mb ?? 50)}">
+
+                <label for="hc-pol-scratch-mb" style="padding-left:20px;color:var(--muted)"><code>scratch/</code> cũ &gt; ${esc(pol.ide_scratch_min_age_days ?? 3)} ngày ≥ (MB)</label>
+                <input type="number" id="hc-pol-scratch-mb" class="input-dark" min="20" max="2048" value="${esc(pol.ide_scratch_min_mb ?? 100)}">
+
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;grid-column:1/-1">
+                  <input type="checkbox" id="hc-pol-retention" ${pol.auto_run_factory_retention ? 'checked' : ''}>
+                  Tự chạy Factory Layered Retention
+                </label>
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+                <button type="submit" class="btn btn-sm btn-primary" id="hc-pol-save-btn" ${state.busy ? 'disabled' : ''}>Lưu chính sách</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card" style="margin-bottom:0">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+              <h3 style="margin:0">Lịch sử Dọn dẹp (${history.length})</h3>
+              <span style="font-size:11px;color:var(--muted)">60 lần gần nhất</span>
+            </div>
+            <div class="table-wrap" style="max-height:320px;overflow-y:auto">
+              <table>
+                <thead>
+                  <tr><th>Thời gian</th><th>Nguồn</th><th>Đã dọn</th><th>Thu hồi</th></tr>
+                </thead>
+                <tbody>
+                  ${history.map((h) => {
+                    const trigBadge = h.trigger === 'auto'
+                      ? pill('AUTO', 'var(--cyan)')
+                      : pill('MANUAL', 'var(--accent)');
+                    const freedStr = [
+                      (h.freed_ram_mb || 0) > 0 ? fmtMb(h.freed_ram_mb) + ' RAM' : '',
+                      (h.freed_disk_bytes || 0) > 0 ? h.freed_disk_human + ' SSD' : '',
+                    ].filter(Boolean).join(' + ') || '0';
                 const counts = [];
                 if (h.processes_stopped) counts.push(`${h.processes_stopped} proc`);
                 if (h.files_removed) counts.push(`${h.files_removed} file`);
@@ -635,9 +711,93 @@ function renderCleanupPanel() {
         </div>
       </div>
     </div>
+      </div>
+    </details>
   `;
 
   bindCleanupEvents(host);
+}
+
+function renderLiveBrowsersCard(browsers, summary) {
+  if (!browsers.length) {
+    return `
+      <div class="card cp-active-quiet" id="hc-live-browsers-card" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;color:var(--muted)"><strong style="color:var(--green)">✓</strong> Chrome / Chromium Live · Không có phiên trình duyệt nào đang chạy nền</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${pill('0 phiên', 'var(--green)')}
+          <button type="button" class="btn btn-xs" id="hc-open-chrome-tab-btn">Tab Chrome →</button>
+        </div>
+      </div>
+    `;
+  }
+  const orphCount = Number(summary.orphan_count || 0);
+  const sumColor = orphCount > 0 ? 'var(--yellow)' : 'var(--accent)';
+  return `
+    <div class="card" id="hc-live-browsers-card" style="margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div>
+          <h3 style="margin:0">🌐 Chrome / Chromium đang chạy (${browsers.length} cụm · ${esc(summary.total_mem_human || fmtMb(summary.total_mem_mb))})</h3>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Theo dõi luồng khởi chạy, chế độ cửa sổ/ẩn và RAM tổng gồm toàn bộ helper processes.</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${orphCount > 0 ? pill(`${orphCount} mồ côi · ${summary.orphan_mem_human || fmtMb(summary.orphan_mem_mb)}`, 'var(--red)') : pill(`${summary.total_procs || 0} proc`, sumColor)}
+          <button type="button" class="btn btn-xs" id="hc-open-chrome-tab-btn">Tab Chrome →</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Phiên / Profile</th>
+              <th>Luồng khởi chạy</th>
+              <th>PID (+helpers)</th>
+              <th>RAM / CPU</th>
+              <th>Thời gian</th>
+              <th style="text-align:right">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${browsers.map((b) => {
+              const catPill = b.category === 'sf_preview_orphan'
+                ? pill('PREVIEW MỒ CÔI', 'var(--red)')
+                : b.category === 'playwright_test'
+                  ? pill(b.is_orphan ? 'TEST MỒ CÔI' : 'TEST', b.is_orphan ? 'var(--red)' : 'var(--purple)')
+                  : b.category === 'registered_profile'
+                    ? pill('PROFILE', 'var(--accent)')
+                    : b.category === 'sf_preview_active'
+                      ? pill('PREVIEW LIVE', 'var(--cyan)')
+                      : pill('CÁ NHÂN', 'var(--muted)');
+              const memColor = b.mem_mb >= 700 ? 'var(--red)' : (b.mem_mb >= 300 ? 'var(--yellow)' : 'var(--text)');
+              let actionBtn = '<span class="mono" style="font-size:11px;color:var(--muted)">—</span>';
+              if (b.stop_mode === 'sigterm') {
+                actionBtn = `<button type="button" class="btn btn-xs" style="border-color:var(--red);color:var(--red)" data-hc-stop-browser-pid="${esc(b.root_pid)}" data-hc-stop-browser-label="${esc(b.profile)} (${esc(b.mem_human)})" ${state.busy ? 'disabled' : ''}>⏹ Dừng</button>`;
+              } else if (b.stop_mode === 'profile_close') {
+                actionBtn = `<button type="button" class="btn btn-xs" data-hc-close-chrome-profile="${esc(b.profile)}" ${state.busy ? 'disabled' : ''}>⏹ Đóng êm</button>`;
+              } else if (b.stop_mode === 'protected') {
+                actionBtn = '<span class="mono" style="font-size:11px;color:var(--muted)">🔒 Bảo vệ</span>';
+              }
+              return `
+                <tr style="${b.is_orphan ? 'background:rgba(241,91,88,.05)' : ''}">
+                  <td title="${esc(b.user_data_dir || b.cmd || '')}">
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                      <strong>${esc(b.profile)}</strong>
+                      ${catPill}
+                    </div>
+                    <div class="mono" style="font-size:10.5px;color:var(--muted);margin-top:2px">${esc(b.browser)} · ${esc(b.mode)}${b.debug_port ? ` · :${esc(b.debug_port)}` : ''}</div>
+                  </td>
+                  <td style="font-size:12px;color:${b.is_orphan ? 'var(--yellow)' : 'var(--text)'}" title="${esc(b.cmd || '')}">${esc(b.caller_label || '—')}</td>
+                  <td class="mono" style="white-space:nowrap">${esc(b.root_pid)} <span style="color:var(--muted)">(+${esc(b.helper_count || 0)})</span></td>
+                  <td class="mono" style="white-space:nowrap"><strong style="color:${memColor}">${esc(b.mem_human)}</strong> <span style="color:var(--muted)">· ${esc(b.cpu)}%</span></td>
+                  <td class="mono" style="white-space:nowrap">${esc(b.etime_human || b.etime || '—')}</td>
+                  <td style="text-align:right;white-space:nowrap">${actionBtn}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 }
 
 function renderDryRunBanner(report) {
@@ -686,7 +846,74 @@ function bindCleanupEvents(host) {
 
   host.querySelectorAll('[data-hc-safe-id]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      runCleanup({ mode: 'selected', proposalIds: [btn.dataset.hcSafeId], dryRun: false });
+      const sub = btn.dataset.hcSub || '';
+      runCleanup({
+        mode: 'selected',
+        proposalIds: [btn.dataset.hcSafeId],
+        dryRun: false,
+        subTarget: sub || undefined,
+      });
+    });
+  });
+
+  host.querySelector('#hc-open-chrome-tab-btn')?.addEventListener('click', () => {
+    if (typeof window.navigateTo === 'function') {
+      window.navigateTo('chrome');
+    }
+  });
+
+  host.querySelectorAll('[data-hc-stop-browser-pid]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pid = Number(btn.dataset.hcStopBrowserPid);
+      const label = btn.dataset.hcStopBrowserLabel || `PID ${pid}`;
+      if (!pid || !window.confirm(`Xác nhận gửi SIGTERM dừng cụm Chrome "${label}"?`)) return;
+      state.busy = true;
+      renderCleanupPanel();
+      try {
+        const { ok, data } = await hcApi('/api/chrome-profiles/processes/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pid }),
+        });
+        if (ok) {
+          notify(`✅ Đã dừng PID ${data.stopped_pid} (${data.profile || ''} · ~${data.freed_ram_human || '0 MB'})`);
+          await refresh(true);
+        } else {
+          notify('❌ ' + (data.error || 'Không dừng được tiến trình Chrome'), 'var(--red)');
+        }
+      } catch (err) {
+        notify('❌ Lỗi dừng tiến trình Chrome: ' + err, 'var(--red)');
+      } finally {
+        state.busy = false;
+        if (state.activeSubTab === 'cleanup') renderCleanupPanel();
+      }
+    });
+  });
+
+  host.querySelectorAll('[data-hc-close-chrome-profile]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const prof = btn.dataset.hcCloseChromeProfile;
+      if (!prof || !window.confirm(`Xác nhận đóng êm Chrome profile "${prof}" (giữ nguyên cookie/session)?`)) return;
+      state.busy = true;
+      renderCleanupPanel();
+      try {
+        const { ok, data } = await hcApi('/api/chrome-profiles/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ profile: prof }),
+        });
+        if (ok) {
+          notify(`✅ Đã đóng êm Chrome profile '${prof}'`);
+          await refresh(true);
+        } else {
+          notify('❌ ' + (data.error || 'Không đóng được Chrome profile'), 'var(--red)');
+        }
+      } catch (err) {
+        notify('❌ Lỗi đóng Chrome profile: ' + err, 'var(--red)');
+      } finally {
+        state.busy = false;
+        if (state.activeSubTab === 'cleanup') renderCleanupPanel();
+      }
     });
   });
 
@@ -778,6 +1005,10 @@ async function savePolicy(host) {
       interval_hours: Number(host.querySelector('#hc-pol-interval')?.value || 6),
       auto_clean_orphan_verify: Boolean(host.querySelector('#hc-pol-orphan')?.checked),
       orphan_verify_min_age_minutes: Number(host.querySelector('#hc-pol-orphan-min')?.value || 30),
+      auto_clean_orphan_browsers: Boolean(host.querySelector('#hc-pol-orphan-browser')?.checked),
+      orphan_browser_min_age_minutes: Number(host.querySelector('#hc-pol-orphan-browser-min')?.value || 30),
+      auto_clean_orphan_tests: Boolean(host.querySelector('#hc-pol-orphan-test')?.checked),
+      orphan_test_min_age_minutes: Number(host.querySelector('#hc-pol-orphan-test-min')?.value || 30),
       auto_clean_agy_cli: Boolean(host.querySelector('#hc-pol-agy')?.checked),
       agy_cli_max_age_hours: Number(host.querySelector('#hc-pol-agy-hrs')?.value || 48),
       auto_clean_ide_oversized_logs: Boolean(host.querySelector('#hc-pol-idelog')?.checked),

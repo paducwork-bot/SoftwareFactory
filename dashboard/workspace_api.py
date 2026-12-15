@@ -61,6 +61,7 @@ BLOCKED_PARTS = {
     "admin-data",
     "credentials",
     "Backups",
+    "chrome-profiles",
 }
 
 BLOCKED_FILENAMES = {
@@ -68,6 +69,11 @@ BLOCKED_FILENAMES = {
     "ai-cli-config.json",
     "ai-cli-runs.json",
     "dashboard-auth.json",
+    "web-qa-accounts.json",
+    "credentials.json",
+    "rclone.conf",
+    "id_rsa",
+    "id_ed25519",
 }
 
 BLOCKED_SUFFIXES = {
@@ -158,6 +164,8 @@ def is_env_secret_name(name: str) -> bool:
 
 def is_blocked_relative_path(rel_parts: tuple[str, ...], name: str) -> bool:
     if BLOCKED_PARTS.intersection(rel_parts):
+        return True
+    if any(str(part).startswith(".chrome-") for part in rel_parts):
         return True
     if name in BLOCKED_FILENAMES:
         return True
@@ -1268,76 +1276,91 @@ def workspace_terminal_exec(
             "cwd": "" if new_cwd == root else new_cwd.relative_to(root).as_posix(),
         }
 
-    # Preserve WD_BLACK environment while stripping dashboard auth secrets
-    env = dict(os.environ)
-    for _secret_var in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
-        env.pop(_secret_var, None)
-    wd_env_script = Path("/Volumes/WD_BLACK/System/Scripts/wd_black_env.sh")
-    shell_cmd = cmd_str
-    if wd_env_script.is_file():
-        shell_cmd = f'source "{wd_env_script}" >/dev/null 2>&1 || true; {cmd_str}'
+    # Enforce allowlisted WD_BLACK env (stripping all dashboard/Telegram/Gmail/API secrets) + Seatbelt sandbox (P1.3)
+    import tempfile as _tempfile
+    from control_plane.sandbox import (
+        SandboxGateError,
+        build_allowlisted_subprocess_env,
+        wrap_cmd_in_seatbelt,
+    )
 
+    env = build_allowlisted_subprocess_env(os.environ)
+    shell_cmd = cmd_str
     timeout_s = max(2, min(60, int(timeout or 25)))
+    tmp_root = Path("/Volumes/WD_BLACK/System/Temp")
+    sb_base = tmp_root if tmp_root.is_dir() else root.parent
     try:
-        proc = subprocess.Popen(
-            ["/bin/zsh", "-c", shell_cmd],
-            cwd=str(cwd_path),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            out_raw, err_raw = proc.communicate(timeout=timeout_s)
-            stdout = (out_raw or "")[:MAX_TERM_OUTPUT_CHARS]
-            stderr = (err_raw or "")[:MAX_TERM_OUTPUT_CHARS]
-            return {
-                "ok": True,
-                "exit_code": proc.returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-                "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
-            }
-        except subprocess.TimeoutExpired:
+        with _tempfile.TemporaryDirectory(dir=sb_base, prefix="sf_term_sb_") as sb_dir:
+            env["TMPDIR"] = sb_dir
+            wrapped_cmd, _ = wrap_cmd_in_seatbelt(
+                ["/bin/zsh", "-c", shell_cmd],
+                execution_cwd=root,
+                scratch_dir=sb_dir,
+                adapter_id="custom_cli",
+                readonly_workspace=False,
+                network_policy="adapter_only",
+            )
+            proc = subprocess.Popen(
+                wrapped_cmd,
+                cwd=str(cwd_path),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=env,
+                start_new_session=True,
+            )
             try:
-                pgid = os.getpgid(proc.pid)
-            except OSError:
-                pgid = None
-            try:
-                if pgid and pgid > 0:
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
-                    proc.terminate()
-            except OSError:
-                pass
-            try:
-                out_t, err_t = proc.communicate(timeout=1.5)
+                out_raw, err_raw = proc.communicate(timeout=timeout_s)
+                stdout = (out_raw or "")[:MAX_TERM_OUTPUT_CHARS]
+                stderr = (err_raw or "")[:MAX_TERM_OUTPUT_CHARS]
+                return {
+                    "ok": True,
+                    "exit_code": proc.returncode,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
+                }
             except subprocess.TimeoutExpired:
                 try:
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = None
+                try:
                     if pgid and pgid > 0:
-                        os.killpg(pgid, signal.SIGKILL)
+                        os.killpg(pgid, signal.SIGTERM)
                     else:
-                        proc.kill()
+                        proc.terminate()
                 except OSError:
                     pass
                 try:
-                    out_t, err_t = proc.communicate(timeout=2.0)
-                except Exception:
-                    out_t, err_t = "", ""
+                    out_t, err_t = proc.communicate(timeout=1.5)
+                except subprocess.TimeoutExpired:
                     try:
-                        proc.wait(timeout=1.0)
-                    except Exception:
+                        if pgid and pgid > 0:
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
                         pass
-            return {
-                "ok": True,
-                "exit_code": 124,
-                "stdout": (out_t or "")[:MAX_TERM_OUTPUT_CHARS],
-                "stderr": ((err_t or "") + f"\n[Timed out after {timeout_s}s]")[:MAX_TERM_OUTPUT_CHARS],
-                "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
-                "timed_out": True,
-            }
+                    try:
+                        out_t, err_t = proc.communicate(timeout=2.0)
+                    except Exception:
+                        out_t, err_t = "", ""
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                return {
+                    "ok": True,
+                    "exit_code": 124,
+                    "stdout": (out_t or "")[:MAX_TERM_OUTPUT_CHARS],
+                    "stderr": ((err_t or "") + f"\n[Timed out after {timeout_s}s]")[:MAX_TERM_OUTPUT_CHARS],
+                    "cwd": "" if cwd_path == root else cwd_path.relative_to(root).as_posix(),
+                    "timed_out": True,
+                }
+    except SandboxGateError as exc:
+        return {"ok": False, "error": f"Workspace terminal blocked (sandbox unavailable): {exc}"}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}

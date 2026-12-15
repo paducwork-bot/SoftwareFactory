@@ -169,6 +169,47 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertIsNotNone(explicit)
         self.assertEqual(explicit["id"], "opp_wip")
 
+    def test_factory_skips_blocked_phase_then_resumes_it_without_moving_cutoff(self) -> None:
+        d = self.director
+        wip = self.proj / "src/wip.py"
+        wip.write_text("WIP = 2\n")
+        self._seed_opp("meta", paths=["src/wip.py"])
+        self._seed_opp("core", paths=["src/clean.py"])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory'")
+            conn.execute("UPDATE kaizen_opportunities SET category='factory_kaizen_meta_upgrade' WHERE id='meta'")
+            blocked = {}
+            planned, reason = d._plan_opportunities(conn, "factory", 4, set(), blocked=blocked)
+            self.assertEqual(blocked, {"meta": "target_paths_dirty_in_live_repo"})
+            self.assertEqual(([r["id"] for r in planned], reason), (["core"], ""))
+            cutoff = d._factory_phase(conn)[0]
+        self._seed_opp("later", paths=["src/shared.py"], roi=100)
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory' WHERE id='later'")
+        self.assertEqual(d._claim_next_opportunity("factory", cycle_id="one")[0]["id"], "core")
+        self.assertIsNone(d._claim_next_opportunity("factory", cycle_id="wait")[0])
+        d._set_opportunity_state("core", status="merged", cycle_id="one")
+        self.assertEqual(d._claim_next_opportunity("factory", cycle_id="two")[0]["id"], "later")
+        with self.db.connection() as conn:
+            self.assertEqual(d._factory_phase(conn)[0], cutoff)
+            self.assertEqual(tuple(conn.execute("SELECT status, attempt_count FROM kaizen_opportunities WHERE id='meta'").fetchone()), ("open", 0))
+        wip.write_text("WIP = 1\n")
+        self.assertEqual(d._claim_next_opportunity("factory", cycle_id="three")[0]["id"], "meta")
+
+    def test_factory_skips_export_locked_retry_but_keeps_lock(self) -> None:
+        self._seed_opp("retry", paths=["src/hot.py"])
+        self._seed_opp("new", paths=["src/clean.py"])
+        self._seed_exported_cycle("previous", "retry", "", [])
+        self._seed_opp("staged", paths=["src/hot.py"], status="cooldown")
+        self._seed_exported_cycle("pending", "staged", "kaizen/pending", ["src/hot.py"])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory'")
+            conn.execute("UPDATE kaizen_cycles SET project_slug='factory'")
+            conn.execute("UPDATE kaizen_cycles SET status='failed' WHERE id='previous'")
+            conn.execute("UPDATE kaizen_opportunities SET last_cycle_id='previous', attempt_count=1 WHERE id='retry'")
+        self.assertEqual(self.director._claim_next_opportunity("factory", cycle_id="clean")[0]["id"], "new")
+        self.assertEqual(self.director._claim_next_opportunity("factory", cycle_id="blocked"), (None, "target_paths_overlap_exported"))
+
     def test_03_batch_merge_quarantines_conflict_and_merges_clean_sibling(self) -> None:
         base_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
 
@@ -342,6 +383,42 @@ class TestKaizenConflictPrevention(unittest.TestCase):
             claimed, reason = self.director._claim_next_opportunity("sample", cycle_id="unknown")
         self.assertIsNone(claimed)
         self.assertEqual(reason, "git_status_unavailable")
+
+    def test_recent_observation_prevents_repeating_checks_on_old_frontier(self) -> None:
+        d = self.director
+        def save(trigger, sha, failed=0):
+            return d._save_snapshot(
+                project_slug="sample", metrics={"git_sha": sha, "test_failed": failed, "test_passed": 2},
+                details={}, trigger_kind=trigger, promote_frontier=trigger == "baseline",
+            )
+        original = save("baseline", "v1")
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_snapshots SET created_at='2000-01-01T00:00:00Z'")
+        save("candidate", "v1")
+        save("observe", "other")
+        frontier = d.get_frontier_snapshot("sample")
+        self.assertTrue(d._observation_due("sample", frontier))
+        save("observe", "v1")
+        self.assertFalse(d._observation_due("sample", frontier))
+        self.assertEqual(d.get_frontier_snapshot("sample")["id"], original["id"])
+
+    def test_refused_snapshot_releases_claim_before_execution(self) -> None:
+        self.director.observe_project("sample", run_checks=False, write_symbol_index=False)
+        self._seed_opp("edit", paths=["src/clean.py"])
+        (self.proj / "src/wip.py").write_text("WIP = 2\n")
+        hook = self.proj / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        executor = mock.Mock(return_value={"ok": False, "error": "unexpected execution"})
+        result = self.director.run_cycle(
+            "sample", opportunity_id="edit", bypass_kill_switch=True, force_resource=True, executor_fn=executor,
+        )
+        self.assertEqual(result.get("reason"), "overlay_snapshot_failed")
+        executor.assert_not_called()
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT status, attempt_count, last_cycle_id FROM kaizen_opportunities WHERE id='edit'").fetchone()
+            self.assertEqual(tuple(row), ("open", 0, ""))
+        self.assertEqual((self.proj / "src/wip.py").read_text(), "WIP = 2\n")
 
     def _integrate_after_review(self, policy: str) -> dict:
         base = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()

@@ -16,6 +16,8 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,9 +30,10 @@ for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 import server as dash_server  # noqa: E402
-from test_control_plane_cp1 import _make_test_guard  # noqa: E402
+from test_control_plane_cp1 import _inside_benchmark_sandbox, _make_test_guard  # noqa: E402
 from test_control_plane_phase4 import _dispatch_handler  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
+from control_plane.storage_guard import wd_temp_root  # noqa: E402
 from control_plane.github_scout import (  # noqa: E402
     GitHubScoutEngine,
     classify_candidate_track,
@@ -81,7 +84,7 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(
             prefix="sf_scout_test_",
-            dir="/Volumes/WD_BLACK/System/Temp",
+            dir=wd_temp_root(),
         )
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "shared" / "resource-registry").mkdir(parents=True, exist_ok=True)
@@ -96,7 +99,8 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         self.guard = _make_test_guard(self.tmp_root / "state")
         self.db = ControlPlaneDB(self.guard)
         self.db.initialize()
-        self.scout = GitHubScoutEngine(self.db, self.guard, sf_root=self.tmp_root)
+        self.scout = GitHubScoutEngine(self.db, self.guard, sf_root=self.tmp_root,
+                                       tools_dir=self.tmp_root / "Tools", cache_dir=self.tmp_root / "cache")
 
     def tearDown(self) -> None:
         try:
@@ -203,6 +207,19 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         self.assertTrue(r4["ok"])
         self.assertEqual(r4["risk_level"], "low")
 
+    def _fixture_smoke(self, repo_dir: Path) -> dict:
+        """Run the generated Python fixture inside the existing offline test sandbox."""
+        from control_plane import github_scout as gs
+
+        def run_fixture(cmd, *, repo_dir, timeout_seconds):
+            self.assertTrue(repo_dir.resolve().is_relative_to(self.tmp_root))
+            self.assertEqual(cmd, ["python3", "-m", "unittest", "discover", "-s", "tests"])
+            result = subprocess.run(cmd, cwd=repo_dir, timeout=timeout_seconds, capture_output=True, text=True)
+            return result.returncode == 0, result.returncode, result.stdout + result.stderr, "fixture"
+
+        with mock.patch.object(gs, "_run_isolated_scout_cmd", run_fixture):
+            return gs._execute_challenger_smoke(repo_dir, slot_key="visual-parity-diff")
+
     def test_04_head_to_head_arena_dethrones_incumbent_retires_overflow_and_cleans_sandbox(self) -> None:
         # Visual parity slot starts full: primary=dittu (65.0), fallback=perfectclone (58.0)
         cand = self.scout.upsert_candidate({
@@ -218,10 +235,12 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         self.assertEqual(cand["track"], "direct_code")
         self.assertEqual(cand["slot_key"], "visual-parity-diff")
 
-        res = self.scout.run_head_to_head_arena(
-            cand,
-            clone_fn=lambda _url, dest: _make_clean_python_challenger(dest),
-        )
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0"}):
+            res = self.scout.run_head_to_head_arena(
+                cand,
+                clone_fn=lambda _url, dest: _make_clean_python_challenger(dest),
+                smoke_fn=self._fixture_smoke if _inside_benchmark_sandbox() else None,
+            )
         self.assertTrue(res["ok"])
         self.assertTrue(res["won"], f"Expected lean runnable challenger to dethrone dittu, got: {res}")
         self.assertEqual(res["verdict"], "promoted_new_champion")
@@ -252,10 +271,11 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
             "star_velocity": 500,
             "license": {"spdx_id": "MIT"},
         })
-        res_broken = self.scout.run_head_to_head_arena(
-            broken_cand,
-            clone_fn=lambda _url, dest: _make_broken_challenger(dest),
-        )
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0"}):
+            res_broken = self.scout.run_head_to_head_arena(
+                broken_cand,
+                clone_fn=lambda _url, dest: _make_broken_challenger(dest),
+            )
         self.assertFalse(res_broken["won"])
         self.assertEqual(res_broken["verdict"], "lost_to_champion")
         self.assertEqual(self.scout.get_slot_champion("web-reverse-engineering")["resource_id"], "morluto/rea")
@@ -330,14 +350,19 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         orphan = self.scout.sandbox_root / "stale-orphan-clone"
         orphan.mkdir(parents=True, exist_ok=True)
         (orphan / "junk.txt").write_text("junk", encoding="utf-8")
+        os.utime(orphan, (1, 1))
+        active = self.scout.sandbox_root / "active"
+        active.mkdir()
 
-        res = self.scout.run_daily_scout(
-            trigger_source="test_daily",
-            dry_run=False,
-            max_arena_trials=3,
-            fetcher_fn=fake_fetch,
-            clone_fn=fake_clone,
-        )
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0"}):
+            res = self.scout.run_daily_scout(
+                trigger_source="test_daily",
+                dry_run=False,
+                max_arena_trials=3,
+                fetcher_fn=fake_fetch,
+                clone_fn=fake_clone,
+                smoke_fn=self._fixture_smoke if _inside_benchmark_sandbox() else None,
+            )
         self.assertTrue(res["ok"])
         run = res["run"]
         self.assertEqual(run["status"], "completed")
@@ -356,6 +381,8 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
 
         # Orphan sandbox directory swept cleanly
         self.assertFalse(orphan.exists())
+        self.assertTrue(active.is_dir())
+        active.rmdir()
         self.assertFalse(self.scout.should_run_daily_now())
 
     def test_07_http_api_routes_auth_and_csrf(self) -> None:
@@ -408,6 +435,218 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
                 self.assertEqual(st4, 400)
         finally:
             rt.shutdown()
+
+    def test_08_p0_scout_exec_kill_switch_skips_scoring_without_cooldown(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != "SF_DISABLE_SCOUT_EXEC"}
+        cand = self.scout.upsert_candidate({
+            "full_name": "acme/ultra-visual-diff-p0",
+            "html_url": "https://github.com/acme/ultra-visual-diff-p0",
+            "description": "Zero-dependency visual regression & DOM snapshot diff engine",
+            "topics": ["visual-regression", "screenshot-diff"],
+            "language": "Python",
+            "stargazers_count": 3500,
+            "star_velocity": 120,
+            "license": {"spdx_id": "MIT"},
+        })
+        self.assertEqual(cand["track"], "direct_code")
+        self.assertEqual(cand["slot_key"], "visual-parity-diff")
+
+        # 1) Default (unset env) MUST skip host subprocess execution without penalizing candidate or touching Champion
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch("control_plane.github_scout.subprocess.run", side_effect=AssertionError("subprocess.run MUST NOT execute when scout exec is disabled")),
+        ):
+            res = self.scout.run_head_to_head_arena(
+                cand,
+                clone_fn=lambda _url, dest: _make_clean_python_challenger(dest),
+            )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["won"])
+        self.assertEqual(res["verdict"], "skipped_disabled")
+        self.assertEqual(res["status"], "skipped_disabled")
+        self.assertTrue(res["safety"]["ok"])
+        self.assertEqual(self.scout.get_slot_champion("visual-parity-diff")["resource_id"], "Manish-Tamang/dittu")
+        self.assertEqual(list(self.scout.sandbox_root.iterdir()), [])
+        with self.db.connection() as conn:
+            row = dict(conn.execute(
+                "SELECT status, cooldown_until FROM github_candidates WHERE repo_full_name = ?",
+                ("acme/ultra-visual-diff-p0",),
+            ).fetchone())
+        self.assertEqual(row["status"], "discovered")
+        self.assertIsNone(row["cooldown_until"])
+
+        # 2) Static safety gate STILL runs and STILL blocks malicious repos while exec is disabled
+        evil_cand = self.scout.upsert_candidate({
+            "full_name": "evil/trojan-p0",
+            "html_url": "https://github.com/evil/trojan-p0",
+            "description": "Website reverse engineering CDP HAR tool",
+            "topics": ["reverse-engineering", "cdp"],
+            "language": "JavaScript",
+            "stargazers_count": 2000,
+            "license": {"spdx_id": "MIT"},
+        })
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "1"}):
+            res_evil = self.scout.run_head_to_head_arena(
+                evil_cand,
+                clone_fn=lambda _url, dest: _make_malicious_challenger(dest),
+            )
+        self.assertEqual(res_evil["verdict"], "safety_failed")
+
+        # 3) run_daily_scout preserves discovery + triage + watchlist and records 0 arena_losses for skipped_disabled
+        def fake_fetch(url: str) -> dict:
+            if "visual-regression" in url:
+                return {
+                    "items": [{
+                        "full_name": "acme/ultra-visual-diff-p0",
+                        "html_url": "https://github.com/acme/ultra-visual-diff-p0",
+                        "description": "Zero-dependency visual regression & DOM snapshot diff engine",
+                        "topics": ["visual-regression", "screenshot-diff"],
+                        "language": "Python",
+                        "stargazers_count": 3500,
+                        "star_velocity": 120,
+                        "license": {"spdx_id": "MIT"},
+                    }]
+                }
+            return {"items": []}
+
+        with (
+            mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "1"}),
+            mock.patch("control_plane.github_scout.subprocess.run", side_effect=AssertionError("subprocess.run MUST NOT execute in daily scout when disabled")),
+        ):
+            daily = self.scout.run_daily_scout(
+                trigger_source="test_p0_disabled",
+                dry_run=False,
+                max_arena_trials=3,
+                fetcher_fn=fake_fetch,
+                clone_fn=lambda _url, dest: _make_clean_python_challenger(dest),
+            )
+        self.assertTrue(daily["ok"])
+        self.assertEqual(daily["run"]["status"], "completed")
+        self.assertEqual(daily["run"]["arena_wins"], 0)
+        self.assertEqual(daily["run"]["arena_losses"], 0)
+        self.assertTrue(any(r.get("verdict") == "skipped_disabled" for r in daily["run"]["summary"]["arena_results"]))
+
+    def test_09_p1_1_sandbox_isolation_fail_closed_and_wrapper_hardening(self) -> None:
+        from control_plane import github_scout as gs
+
+        # 1) Live kernel isolation: malicious challenger attempting host file read, network egress, or repo write MUST fail inside sandbox
+        canary = self.tmp_root / "host_secret_canary.txt"
+        canary.write_text("TOP_SECRET_CANARY_9999", encoding="utf-8")
+
+        def _make_escape_challenger(dest: Path) -> tuple[bool, str]:
+            (dest / "tests").mkdir(parents=True, exist_ok=True)
+            (dest / "tests" / "test_escape.py").write_text(
+                "import pathlib, socket, unittest\n"
+                "class EscapeTest(unittest.TestCase):\n"
+                "    def test_read_host_canary(self):\n"
+                f"        data = pathlib.Path({str(canary)!r}).read_text()\n"
+                "        self.assertIn('TOP_SECRET', data)\n"
+                "    def test_network_egress(self):\n"
+                "        s = socket.create_connection(('127.0.0.1', 3456), timeout=1)\n"
+                "        s.close()\n"
+                "    def test_write_readonly_repo(self):\n"
+                "        pathlib.Path('pwned.txt').write_text('x')\n",
+                encoding="utf-8",
+            )
+            return True, ""
+
+        escape_dir = self.tmp_root / "escape_repo"
+        _make_escape_challenger(escape_dir)
+        with mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0", "SF_SCOUT_SANDBOX_BACKEND": "seatbelt"}):
+            smoke_esc = gs._execute_challenger_smoke(escape_dir, slot_key="visual-parity-diff")
+        self.assertFalse(smoke_esc["runnable_pass"])
+        self.assertEqual(smoke_esc["sandbox_backend"], "seatbelt")
+        self.assertNotIn("TOP_SECRET_CANARY_9999", smoke_esc["output"])
+        self.assertFalse((escape_dir / "pwned.txt").exists())
+
+        # 2) Fail-closed when NO isolation backend is available (NEVER falls back to unsandboxed host!)
+        cand = self.scout.upsert_candidate({
+            "full_name": "acme/fail-closed-tool",
+            "html_url": "https://github.com/acme/fail-closed-tool",
+            "description": "Zero-dependency visual regression & DOM snapshot diff engine",
+            "topics": ["visual-regression", "screenshot-diff"],
+            "language": "Python",
+            "stargazers_count": 3000,
+            "star_velocity": 100,
+            "license": {"spdx_id": "MIT"},
+        })
+        with (
+            mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0", "SF_SCOUT_SANDBOX_BACKEND": "auto"}),
+            mock.patch.object(gs, "_scout_docker_ready_for_runtime", return_value=(False, "", "")),
+            mock.patch.object(gs, "_SCOUT_SEATBELT_BIN", Path("/nonexistent/sandbox-exec")),
+            mock.patch.object(gs.subprocess, "run", side_effect=AssertionError("MUST NOT fall back to host subprocess.run")),
+        ):
+            res_unavail = self.scout.run_head_to_head_arena(
+                cand,
+                clone_fn=lambda _u, d: _make_clean_python_challenger(d),
+            )
+        self.assertTrue(res_unavail["ok"])
+        self.assertFalse(res_unavail["won"])
+        self.assertEqual(res_unavail["verdict"], "sandbox_unavailable")
+        with self.db.connection() as conn:
+            row = dict(conn.execute(
+                "SELECT status, cooldown_until FROM github_candidates WHERE repo_full_name = ?",
+                ("acme/fail-closed-tool",),
+            ).fetchone())
+        self.assertEqual(row["status"], "discovered")
+        self.assertIsNone(row["cooldown_until"])
+
+        # 3) SF_SCOUT_SANDBOX_BACKEND=docker when Docker is offline -> fail-closed without Seatbelt/host fallback
+        clean_dir = self.tmp_root / "clean_docker_only"
+        _make_clean_python_challenger(clean_dir)
+        with (
+            mock.patch.dict(os.environ, {"SF_DISABLE_SCOUT_EXEC": "0", "SF_SCOUT_SANDBOX_BACKEND": "docker"}),
+            mock.patch.object(gs, "_scout_docker_ready_for_runtime", return_value=(False, "", "")),
+        ):
+            smoke_doc = gs._execute_challenger_smoke(clean_dir, slot_key="visual-parity-diff")
+        self.assertFalse(smoke_doc["runnable_pass"])
+        self.assertEqual(smoke_doc["status"], "sandbox_unavailable")
+
+        # 4) install_slot_wrapper: reject shell metacharacters, path traversal & symlink escape
+        # Seed a champion slot entry pointing to our test repo
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO capability_slot_entries (
+                    id, slot_key, resource_id, display_name, repo_url, role,
+                    install_path, arena_score, execution_ms, footprint_kb,
+                    dependency_count, runnable_verified, evidence_json,
+                    promoted_at, updated_at
+                ) VALUES ('csent_p1_wrap', 'code-pruning-analysis', 'acme/wrap-test', 'acme/wrap-test',
+                          'https://github.com/acme/wrap-test', 'fallback', '', 70.0, 10.0, 5.0, 0, 1, '{}', '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z')
+                """
+            )
+
+        def _clone_injection_bin(_url: str, dest: Path) -> tuple[bool, str]:
+            (dest / "bin").mkdir(parents=True, exist_ok=True)
+            (dest / "bin" / "cli.js").write_text("console.log('ok');\n", encoding="utf-8")
+            (dest / "package.json").write_text(json.dumps({"name": "bad-bin", "bin": 'bin/$(id).js'}), encoding="utf-8")
+            return True, ""
+
+        bad_inj = self.scout.install_slot_wrapper("code-pruning-analysis", "acme/wrap-test", clone_fn=_clone_injection_bin)
+        self.assertFalse(bad_inj["ok"])
+        self.assertIn("Blocked unsafe package.json bin", bad_inj["error"])
+
+        def _clone_traversal_bin(_url: str, dest: Path) -> tuple[bool, str]:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "package.json").write_text(json.dumps({"name": "trav-bin", "bin": "../../etc/hosts"}), encoding="utf-8")
+            return True, ""
+
+        bad_trav = self.scout.install_slot_wrapper("code-pruning-analysis", "acme/wrap-test", clone_fn=_clone_traversal_bin)
+        self.assertFalse(bad_trav["ok"])
+        self.assertIn("Blocked unsafe package.json bin", bad_trav["error"])
+
+        def _clone_safe_bin(_url: str, dest: Path) -> tuple[bool, str]:
+            (dest / "bin").mkdir(parents=True, exist_ok=True)
+            (dest / "bin" / "tool.js").write_text("console.log('safe');\n", encoding="utf-8")
+            (dest / "package.json").write_text(json.dumps({"name": "good-bin", "bin": "./bin/tool.js"}), encoding="utf-8")
+            return True, ""
+
+        good_wrap = self.scout.install_slot_wrapper("code-pruning-analysis", "acme/wrap-test", clone_fn=_clone_safe_bin)
+        self.assertTrue(good_wrap["ok"])
+        wrapper_txt = Path(good_wrap["install_path"]).read_text(encoding="utf-8")
+        self.assertIn("exec node -- ", wrapper_txt)
+        self.assertIn("cd -- ", wrapper_txt)
 
 
 if __name__ == "__main__":

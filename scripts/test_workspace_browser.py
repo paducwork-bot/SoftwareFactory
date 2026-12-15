@@ -31,6 +31,7 @@ from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlparse
 
 SF_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SF_ROOT / "dashboard"))
@@ -291,37 +292,108 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
         cls.demo_server.server_close()
 
     def test_proxy_html_injection_header_stripping_and_redirect(self):
-        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
-            st, hdrs, body = _dispatch_handler(
+        # Same-origin /api/preview-proxy/* MUST be permanently removed from Dashboard :3456 (410 Gone)
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "test_secret_p12")):
+            st_legacy, _, _ = _dispatch_handler(
                 dash_server.DashboardHandler,
                 "GET",
                 f"/api/preview-proxy/{self.demo_port}/",
                 headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st_legacy, 410)
+
+            # Mint isolated preview ticket from Dashboard :3456
+            st_t, _, body_t = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/ticket",
+                headers={
+                    "Host": "127.0.0.1:3456",
+                    "Origin": "http://127.0.0.1:3456",
+                    "X-SF-Requested-With": "SoftwareFactory",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"port": self.demo_port, "path": "/"}).encode("utf-8"),
+            )
+            self.assertEqual(st_t, 200)
+            td = json.loads(body_t.decode("utf-8"))
+            self.assertEqual(td["mode"], "isolated_iframe")
+            self.assertEqual(td["preview_origin"], f"http://preview-{self.demo_port}.localhost:{dash_server.PREVIEW_PORT}")
+            self.assertIn("_sf_ticket=", td["preview_url"])
+
+            # Ticket bootstrap on IsolatedPreviewProxyHandler sets Host-only HttpOnly cookie & redirects without ticket in URL
+            parsed_pu = urlparse(td["preview_url"])
+            preview_host = f"preview-{self.demo_port}.localhost:{dash_server.PREVIEW_PORT}"
+            st_boot, hdrs_boot, _ = _dispatch_handler(
+                dash_server.IsolatedPreviewProxyHandler,
+                "GET",
+                f"{parsed_pu.path}?{parsed_pu.query}",
+                headers={"Host": preview_host},
+            )
+            self.assertEqual(st_boot, 302)
+            self.assertEqual(hdrs_boot.get("Location"), "/")
+            set_ck = hdrs_boot.get("Set-Cookie", "")
+            self.assertIn(f"{preview_browser.PREVIEW_COOKIE_NAME}=", set_ck)
+            self.assertIn("HttpOnly", set_ck)
+            self.assertNotIn("Domain=", set_ck)
+            ticket_cookie = set_ck.split(";", 1)[0]
+
+            # Misdirected Host (non-preview host) -> 421
+            st_421, _, _ = _dispatch_handler(
+                dash_server.IsolatedPreviewProxyHandler,
+                "GET",
+                "/",
+                headers={"Host": f"127.0.0.1:{dash_server.PREVIEW_PORT}", "Cookie": ticket_cookie},
+            )
+            self.assertEqual(st_421, 421)
+
+            # Missing or wrong-port ticket -> 403
+            st_no_ck, _, _ = _dispatch_handler(
+                dash_server.IsolatedPreviewProxyHandler,
+                "GET",
+                "/",
+                headers={"Host": preview_host},
+            )
+            self.assertEqual(st_no_ck, 403)
+            st_wrong_port, _, _ = _dispatch_handler(
+                dash_server.IsolatedPreviewProxyHandler,
+                "GET",
+                "/",
+                headers={"Host": f"preview-{self.demo_port + 1}.localhost:{dash_server.PREVIEW_PORT}", "Cookie": ticket_cookie},
+            )
+            self.assertEqual(st_wrong_port, 403)
+
+            # Authenticated isolated preview request succeeds, strips X-Frame-Options, injects dashboardOrigin, preserves isolated origin
+            st, hdrs, body = _dispatch_handler(
+                dash_server.IsolatedPreviewProxyHandler,
+                "GET",
+                "/",
+                headers={"Host": preview_host, "Cookie": f"{ticket_cookie}; sf_session=SHOULD_NEVER_LEAK"},
             )
             self.assertEqual(st, 200)
             low_hdrs = {k.lower(): v for k, v in hdrs.items()}
             self.assertNotIn("x-frame-options", low_hdrs)
-            self.assertNotIn("set-cookie", low_hdrs)
-            self.assertNotIn("frame-ancestors", low_hdrs.get("content-security-policy", "").lower())
+            self.assertIn("frame-ancestors http://127.0.0.1:3456", low_hdrs.get("content-security-policy", ""))
             self.assertIn(b'data-sf-inspector="1"', body)
+            self.assertIn(b'"dashboardOrigin": "http://127.0.0.1:3456"', body)
             self.assertIn(b"<button id='cta'>Click</button>", body)
 
-            # Redirect stays inside /api/preview-proxy/<port>
+            # Redirect stays inside isolated origin root (/dashboard?tab=1)
             st2, hdrs2, _ = _dispatch_handler(
-                dash_server.DashboardHandler,
+                dash_server.IsolatedPreviewProxyHandler,
                 "GET",
-                f"/api/preview-proxy/{self.demo_port}/redirect",
-                headers={"Host": "127.0.0.1:3456"},
+                "/redirect",
+                headers={"Host": preview_host, "Cookie": ticket_cookie},
             )
             self.assertEqual(st2, 302)
-            self.assertEqual(hdrs2.get("Location"), f"/api/preview-proxy/{self.demo_port}/dashboard?tab=1")
+            self.assertEqual(hdrs2.get("Location"), "/dashboard?tab=1")
 
             # Loop protection
             st_loop, _, _ = _dispatch_handler(
-                dash_server.DashboardHandler,
+                dash_server.IsolatedPreviewProxyHandler,
                 "GET",
-                f"/api/preview-proxy/{self.demo_port}/",
-                headers={"Host": "127.0.0.1:3456", "X-SF-Preview-Proxy": "1"},
+                "/",
+                headers={"Host": preview_host, "Cookie": ticket_cookie, "X-SF-Preview-Proxy": "1"},
             )
             self.assertEqual(st_loop, 508)
 
@@ -351,12 +423,18 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
         self.assertIn(b'data-referrerpolicy="no-referrer"', html_out)
         self.assertIn(b"referrerpolicy='origin-when-cross-origin'", html_out)
 
-        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "test_secret_p12")):
+            ticket, _ = preview_browser.issue_preview_ticket(
+                self.demo_port,
+                dashboard_origin="http://127.0.0.1:3456",
+                signing_secret="test_secret_p12",
+            )
+            preview_host = f"preview-{self.demo_port}.localhost:{dash_server.PREVIEW_PORT}"
             st, hdrs, body = _dispatch_handler(
-                dash_server.DashboardHandler,
+                dash_server.IsolatedPreviewProxyHandler,
                 "GET",
-                f"/api/preview-proxy/{self.demo_port}/no-referrer-app",
-                headers={"Host": "127.0.0.1:3456"},
+                "/no-referrer-app",
+                headers={"Host": preview_host, "Cookie": f"{preview_browser.PREVIEW_COOKIE_NAME}={ticket}"},
             )
             self.assertEqual(st, 200)
             low_hdrs = {k.lower(): v for k, v in hdrs.items()}
@@ -368,31 +446,38 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
             # Inline script literal untouched
             self.assertIn(b'const keep = "<img referrerpolicy=\\"no-referrer\\">";', body)
 
-    def test_referer_subrequest_proxy_and_sf_routes_not_hijacked(self):
-        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
-            ref = f"http://127.0.0.1:3456/api/preview-proxy/{self.demo_port}/"
-            # Asset requested by proxied HTML via Referer
+    def test_isolated_preview_subrequests_and_no_dashboard_referer_hijack(self):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "test_secret_p12")):
+            ticket, _ = preview_browser.issue_preview_ticket(
+                self.demo_port,
+                dashboard_origin="http://127.0.0.1:3456",
+                signing_secret="test_secret_p12",
+            )
+            preview_host = f"preview-{self.demo_port}.localhost:{dash_server.PREVIEW_PORT}"
+            ck = f"{preview_browser.PREVIEW_COOKIE_NAME}={ticket}"
+
+            # Asset & POST directly on isolated preview origin work cleanly without Referer hack
             st, _, body = _dispatch_handler(
-                dash_server.DashboardHandler,
+                dash_server.IsolatedPreviewProxyHandler,
                 "GET",
                 "/_next/static/chunk.js",
-                headers={"Host": "127.0.0.1:3456", "Referer": ref},
+                headers={"Host": preview_host, "Cookie": ck},
             )
             self.assertEqual(st, 200)
             self.assertIn(b"local-chunk", body)
 
-            # POST inside proxied app works without X-SF-Requested-With header (same-origin)
             st_p, _, body_p = _dispatch_handler(
-                dash_server.DashboardHandler,
+                dash_server.IsolatedPreviewProxyHandler,
                 "POST",
                 "/submit-form",
-                headers={"Host": "127.0.0.1:3456", "Referer": ref, "Content-Type": "text/plain"},
+                headers={"Host": preview_host, "Cookie": ck, "Content-Type": "text/plain"},
                 body=b"hello=world",
             )
             self.assertEqual(st_p, 200)
             self.assertEqual(json.loads(body_p.decode("utf-8")), {"echo": "hello=world", "path": "/submit-form"})
 
-            # SoftwareFactory /api/preview/ports is NEVER hijacked by Referer
+            # Dashboard :3456 NEVER proxies based on Referer anymore!
+            ref = f"http://127.0.0.1:3456/api/preview-proxy/{self.demo_port}/"
             st_sf, _, body_sf = _dispatch_handler(
                 dash_server.DashboardHandler,
                 "GET",
@@ -400,9 +485,90 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
                 headers={"Host": "127.0.0.1:3456", "Referer": ref},
             )
             self.assertEqual(st_sf, 200)
-            data_sf = json.loads(body_sf.decode("utf-8"))
-            self.assertTrue(data_sf.get("ok"))
-            self.assertIn("ports", data_sf)
+            self.assertTrue(json.loads(body_sf.decode("utf-8")).get("ok"))
+
+            st_no_hijack, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                "/_next/static/chunk.js",
+                headers={"Host": "127.0.0.1:3456", "Referer": ref},
+            )
+            self.assertNotEqual(st_no_hijack, 200)
+
+    def test_p1_2_ssrf_policy_blocked_ports_remote_fallback_and_cdp_busy(self):
+        import ssrf_policy
+
+        # 1) Reserved ports MUST be blocked from preview ticket issuance (CDP, Dashboard, 9router, Ollama, Postgres, Prefect)
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "test_secret_p12")):
+            for bad_port in (3456, 3457, 9220, 9222, 9226, 20128, 11434, 5432, 4200):
+                st_b, _, _ = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    "/api/preview/ticket",
+                    headers={
+                        "Host": "127.0.0.1:3456",
+                        "Origin": "http://127.0.0.1:3456",
+                        "X-SF-Requested-With": "SoftwareFactory",
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"port": bad_port}).encode("utf-8"),
+                )
+                self.assertEqual(st_b, 400, f"Port {bad_port} MUST be blocked from preview")
+
+            # 2) Remote HTTPS without SF_PREVIEW_PUBLIC_DOMAIN -> falls back to cdp_stream (no Mixed Content)
+            with mock.patch.dict(os.environ, {"SF_PREVIEW_PUBLIC_DOMAIN": ""}, clear=False):
+                c_remote = preview_browser.resolve_preview_access_contract(
+                    dashboard_origin="https://softwarefactory.mexxai.com",
+                    port=self.demo_port,
+                )
+                self.assertEqual(c_remote["mode"], "cdp_stream")
+
+            # 3) Remote HTTPS WITH SF_PREVIEW_PUBLIC_DOMAIN -> isolated p-<port>.<domain>
+            c_cf = preview_browser.resolve_preview_access_contract(
+                dashboard_origin="https://softwarefactory.mexxai.com",
+                port=self.demo_port,
+                public_preview_domain="preview.mexxai.com",
+            )
+            self.assertEqual(c_cf["mode"], "isolated_iframe")
+            self.assertEqual(c_cf["preview_origin"], f"https://p-{self.demo_port}.preview.mexxai.com")
+
+            # 4) Tailscale IP -> falls back to cdp_stream (avoids cross-preview shared IP origin)
+            c_ts = preview_browser.resolve_preview_access_contract(
+                dashboard_origin="http://100.122.179.54:3456",
+                port=self.demo_port,
+            )
+            self.assertEqual(c_ts["mode"], "cdp_stream")
+
+        # 5) Shared SSRF policy blocks metadata, LAN, Tailscale CGNAT, and reserved loopback ports
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://10.0.0.5:8080/",
+            "http://192.168.1.1/",
+            "http://100.122.179.54:3456/",
+            "http://127.0.0.1:3456/api/projects",
+            "http://127.0.0.1:9222/json/list",
+        ):
+            with self.assertRaises(ValueError, msg=f"SSRF policy MUST block {bad_url}"):
+                ssrf_policy.validate_outbound_url(bad_url, allow_loopback=True, resolve_dns=False)
+
+        # Public outbound check also blocks loopback completely
+        with self.assertRaises(ValueError):
+            ssrf_policy.validate_outbound_url("http://127.0.0.1:3000/", allow_loopback=False, resolve_dns=False)
+
+        # 6) Non-preemptive CDP session manager raises CDPSessionBusyError (HTTP 409) instead of killing active session
+        mgr = preview_browser.CDPBrowserManager()
+        fake_sess = mock.Mock()
+        fake_sess.is_alive.return_value = True
+        fake_sess.session_id = "cdp_busy_test"
+        fake_sess.owner_id = "sess_owner_a"
+        fake_sess.task_label = "onlydict"
+        fake_sess.status_dict.return_value = {"running": True, "session_id": "cdp_busy_test", "owner_id": "sess_owner_a", "task_label": "onlydict"}
+        mgr._session = fake_sess
+        with self.assertRaises(preview_browser.CDPSessionBusyError) as ctx_busy:
+            mgr.start_session(url="http://127.0.0.1:3000", owner_id="sess_owner_b", task_label="app-clone", force_takeover=False)
+        self.assertEqual(ctx_busy.exception.active_session["session_id"], "cdp_busy_test")
+        fake_sess.close.assert_not_called()
 
     def test_auth_and_csrf_enforced_on_preview_endpoints(self):
         with mock.patch.object(dash_server, "_load_auth_config", return_value=("secretpw", "secretkey")):
@@ -412,6 +578,13 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
                 dash_server.DashboardHandler, "GET", f"/api/preview-proxy/{self.demo_port}/"
             )
             self.assertEqual(st2, 401)
+            st_tk, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/ticket",
+                body=json.dumps({"port": self.demo_port}).encode("utf-8"),
+            )
+            self.assertEqual(st_tk, 401)
             st3, _, _ = _dispatch_handler(
                 dash_server.DashboardHandler,
                 "POST",

@@ -431,12 +431,14 @@ class ReviewRunner:
         *,
         sf_root: Path = SF_ROOT,
         use_sandbox: bool = True,
+        compiler: Any = None,
     ) -> None:
         self.db = db
         self.guard = storage_guard
         self.rm = run_manager
         self.sf_root = sf_root
         self.use_sandbox = use_sandbox
+        self.compiler = compiler
 
     def start_feature_review(
         self,
@@ -515,8 +517,8 @@ class ReviewRunner:
         snap_dir: Path = snap_info["snapshot_dir"]
 
         try:
-            # Compile token-budgeted context pack (P1-B) so reviewer doesn't burn 200K+ tokens scanning the repo!
-            compiler = ContextCompiler()
+            # Compile token-budgeted context pack (P1-B) using shared compiler (with task-aware resource auto-selection)
+            compiler = self.compiler if self.compiler is not None else ContextCompiler()
             compiled_ctx = compiler.compile_context(
                 project_dir=project_dir,
                 project_slug=project_slug,

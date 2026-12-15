@@ -57,6 +57,7 @@ sf() {
 
         # Shared Resources
         chrome)     _sf_chrome "$@" ;;
+        docker)     _sf_docker "$@" ;;
         webqa)      _sf_webqa "$@" ;;
         config)     _sf_config "$@" ;;
         templates)  _sf_templates "$@" ;;
@@ -65,6 +66,7 @@ sf() {
         lint)       _sf_lint "$@" ;;
         check)      _sf_check "$@" ;;
         health)     _sf_health "$@" ;;
+        security|sec) _sf_security "$@" ;;
         storage)    _sf_storage "$@" ;;
         backup)     _sf_backup "$@" ;;
         scan)       _sf_scan "$@" ;;
@@ -72,6 +74,8 @@ sf() {
 
         # Dashboard
         dashboard|dash) _sf_dashboard "$@" ;;
+        auth)       _sf_auth "$@" ;;
+        kaizen)     _sf_kaizen "$@" ;;
         reload)     bash "$SF_ROOT/scripts/safe-reload-dashboard.sh" "$@" ;;
         metrics)    _sf_metrics "$@" ;;
 
@@ -113,6 +117,7 @@ _sf_help() {
     echo "  sf chrome create <name> [--project <p>] [--port <n>] Create & register dedicated profile with unique port"
     echo "  sf chrome routes / route <project> / route-set <p> <pr> View or save Project -> Chrome profile routes"
     echo "  sf chrome doctor [--json]                            Run session-hygiene & stray-profile verification"
+    echo "  sf docker status|start|stop [--json]                 Manage Docker Desktop lifecycle (WD_BLACK + RAM guarded)"
     echo "  sf webqa discover|signup|login|explore|run <url>     URL-only black-box Chrome QA flow (zero project access)"
     echo "  sf webqa gmail-status|gmail-setup|mail-check         Gmail OAuth setup & automatic OTP/verification-link reader"
     echo "  sf webqa accounts list|clear / init-profile          Manage synthetic QA accounts & dedicated QA profile"
@@ -123,6 +128,7 @@ _sf_help() {
     echo "  sf lint [<project>]                                  Lint project structure & committed secrets"
     echo "  sf check [<project>] [--gate G0..G4|all] [--json]    Quality gate check (G0–G4)"
     echo "  sf health [--json]                                   Unified factory health check"
+    echo "  sf security [--json] [--check-remote] [--strict]     5-layer security audit guard (PASS/FAIL/WARN/UNVERIFIED)"
     echo "  sf storage [--detail]                                Audit WD_BLACK storage guard & internal leaks"
     echo "  sf backup                                            Replicate latest encrypted backup off-host"
     echo "  sf scan [all|registry|health]                        Full scan, update dashboard/data/ JSONs"
@@ -130,6 +136,8 @@ _sf_help() {
     echo ""
     echo -e "${_sf_bold}Dashboard:${_sf_reset}"
     echo "  sf dashboard                                         Start (if needed) & open http://127.0.0.1:3456"
+    echo "  sf auth bootstrap|status|token ...                   Manage scrypt auth & scoped Bearer tokens"
+    echo "  sf kaizen status|budget <project> ...                View/set Kaizen merge policy & optional token/cycle caps"
     echo "  sf reload [--force]                                  Safe timed reload when active mission/agent turns finish"
     echo "  sf metrics [--json]                                  Show factory metrics summary"
     echo ""
@@ -459,6 +467,22 @@ _sf_templates() {
     SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" templates "$@"
 }
 
+# ── Docker Desktop Lifecycle ───────────────────────────────
+
+_sf_docker() {
+    local subcmd="${1:-status}"
+    shift 2>/dev/null || true
+    case "$subcmd" in
+        status|start|stop)
+            SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/dashboard/control_plane/docker_manager.py" "$subcmd" "$@"
+            ;;
+        *)
+            echo "Usage: sf docker status|start|stop [--json] [--force-ram] [--stop-containers]"
+            return 1
+            ;;
+    esac
+}
+
 # ── Chrome Profiles ────────────────────────────────────────
 
 _sf_chrome() {
@@ -608,6 +632,18 @@ _sf_storage() {
     fi
 }
 
+_sf_security() {
+    local sec_script="$SF_ROOT/scripts/audit_security_guard.sh"
+    if [[ -x "$sec_script" ]]; then
+        SF_ROOT="$SF_ROOT" "$sec_script" "$@"
+    elif [[ -f "$sec_script" ]]; then
+        SF_ROOT="$SF_ROOT" bash "$sec_script" "$@"
+    else
+        echo -e "${_sf_red}Security guard script missing: $sec_script${_sf_reset}"
+        return 1
+    fi
+}
+
 _sf_backup() {
     local script="$SF_ROOT/scripts/backup-to-google-drive.sh"
     if [[ ! -x "$script" ]]; then
@@ -724,6 +760,24 @@ _sf_metrics() {
     SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/factory_health.py" metrics "$@"
 }
 
+_sf_auth() {
+    local subcmd="${1:-status}"
+    if [[ "$subcmd" == "help" || "$subcmd" == "--help" || "$subcmd" == "-h" ]]; then
+        SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/dashboard/auth_store.py" --help
+        return 0
+    fi
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/dashboard/auth_store.py" "$@"
+}
+
+_sf_kaizen() {
+    local subcmd="${1:-status}"
+    if [[ "$subcmd" == "help" || "$subcmd" == "--help" || "$subcmd" == "-h" ]]; then
+        SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/sf_kaizen_cli.py" --help
+        return 0
+    fi
+    SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/sf_kaizen_cli.py" "$@"
+}
+
 # ── Knowledge ──────────────────────────────────────────────
 
 _sf_learn() {
@@ -835,13 +889,13 @@ _sf_tree() {
 
 # ── Tab Completion ─────────────────────────────────────────
 _sf_completions() {
-    local cmds="new list ls status st activate pause deactivate archive find templates chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help"
+    local cmds="new list ls status st activate pause deactivate archive find templates chrome docker webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help"
     COMPREPLY=($(compgen -W "$cmds" -- "${COMP_WORDS[1]}"))
 }
 
 if [[ -n "$ZSH_VERSION" ]]; then
     # zsh completion
-    compctl -k "(new list ls status st activate pause deactivate archive find templates chrome config lint check health storage backup scan assess dashboard dash metrics learn pattern cleanup tree cd help)" sf
+    compctl -k "(new list ls status st activate pause deactivate archive find templates chrome docker webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help)" sf
 elif [[ -n "$BASH_VERSION" ]]; then
     complete -F _sf_completions sf
 fi

@@ -861,13 +861,28 @@ ADAPTER_MAP: dict[str, dict[str, Any]] = {a["id"]: a for a in ADAPTER_SPECS}
 
 # ── Env & Persistence Helpers ────────────────────────────────
 
+_BLOCKED_CLI_ENV_KEYS: frozenset[str] = frozenset({
+    "SF_DASHBOARD_PASSWORD",
+    "SF_DASHBOARD_SESSION_SECRET",
+    "SF_PREVIEW_SIGNING_SECRET",
+    "TELEGRAM_SESSION_STRING",
+    "TELEGRAM_API_HASH",
+    "TELEGRAM_API_ID",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_SESSION_FILE",
+    "GMAIL_REFRESH_TOKEN",
+    "GMAIL_CLIENT_SECRET",
+    "GMAIL_ACCESS_TOKEN",
+})
+
+
 def _build_env(
     env_overrides: dict[str, str] | None = None,
     adapter_id: str = "",
     cwd: Path | str | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ)
-    for _secret_var in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
+    for _secret_var in _BLOCKED_CLI_ENV_KEYS:
         env.pop(_secret_var, None)
     existing_path = env.get("PATH", "")
     parts = [p for p in EXTRA_BIN_DIRS if p] + [p for p in existing_path.split(":") if p]
@@ -914,7 +929,7 @@ def _build_env(
     if env_overrides:
         for k, v in env_overrides.items():
             k_clean = str(k).strip()
-            if k_clean in ("SF_DASHBOARD_PASSWORD", "SF_DASHBOARD_SESSION_SECRET"):
+            if k_clean in _BLOCKED_CLI_ENV_KEYS:
                 continue
             if k_clean and v is not None and v != MASK_SENTINEL:
                 env[k_clean] = str(v)
@@ -1164,14 +1179,52 @@ def _load_runs() -> list[dict[str, Any]]:
     return []
 
 
+_RUN_HISTORY_SECRET_RES = (
+    re.compile(r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,})", re.IGNORECASE),
+    re.compile(r"\b(?:ya29\.[A-Za-z0-9._\-]{16,}|1//[A-Za-z0-9._\-]{16,}|GOCSPX-[A-Za-z0-9._\-]{10,})\b"),
+    re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{25,80}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+)
+
+
+def _redact_run_text(text: Any) -> Any:
+    if not isinstance(text, str) or not text:
+        return text
+    out = text
+    for pat in _RUN_HISTORY_SECRET_RES:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def _sanitize_run_entry_for_disk(entry: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(entry)
+    for field in ("reply", "raw_stdout", "raw_stderr", "error", "command_preview", "prompt"):
+        if field in clean and isinstance(clean[field], str):
+            clean[field] = _redact_run_text(clean[field])
+    return clean
+
+
+def _validate_cli_executable(binary_or_cmd: str, args: list[str] | None = None) -> tuple[bool, str]:
+    try:
+        from connectors.mcp_probe import validate_stdio_command  # noqa: PLC0415
+    except ImportError:  # pragma: no cover
+        from .connectors.mcp_probe import validate_stdio_command  # type: ignore[no-redef]
+    return validate_stdio_command(binary_or_cmd, args or [])
+
+
 def _append_run(entry: dict[str, Any]) -> None:
+    sanitized = _sanitize_run_entry_for_disk(entry)
     with _LOCK:
         runs = _load_runs()
-        runs.insert(0, entry)
+        runs.insert(0, sanitized)
         runs = runs[:MAX_RUN_HISTORY]
         serialized = json.dumps(runs, ensure_ascii=False, separators=(",", ":"))
         try:
             _atomic_write_secret_text(RUNS_PATH, serialized)
+            try:
+                os.chmod(RUNS_PATH, 0o600)
+            except OSError:
+                pass
             st = RUNS_PATH.stat()
             with _RUNS_CACHE_LOCK:
                 _RUNS_CACHE.update({
@@ -1225,12 +1278,17 @@ def _resolve_binary(spec: dict[str, Any], adapter_cfg: dict[str, Any], env: dict
 
     override = (adapter_cfg.get("binary_override") or "").strip()
     if override:
+        ok_bin, _ = _validate_cli_executable(override, [])
+        if not ok_bin:
+            return None
         p = Path(override).expanduser()
         if p.is_file() and os.access(p, os.X_OK):
             return str(p)
         found = _cached_which(override, env.get("PATH"))
         if found:
-            return found
+            ok_found, _ = _validate_cli_executable(found, [])
+            if ok_found:
+                return found
 
     if spec["id"] == "custom_cli" or (spec.get("custom") and spec.get("kind") == "cli"):
         tpl = (adapter_cfg.get("command_template") or "").strip()
@@ -1307,6 +1365,8 @@ def _probe_version(binary_path: str, env: dict[str, str]) -> tuple[str, str]:
 
 
 def _check_ollama_daemon(env: dict[str, str]) -> tuple[bool, list[str]]:
+    import ssrf_policy
+
     host = (env.get("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
     if not host.startswith("http"):
         host = f"http://{host}"
@@ -1317,8 +1377,15 @@ def _check_ollama_daemon(env: dict[str, str]) -> tuple[bool, list[str]]:
             return hit[1], list(hit[2])
     result: tuple[bool, list[str]] = (False, [])
     try:
-        req = urllib.request.Request(f"{host}/api/tags")
-        with urllib.request.urlopen(req, timeout=0.6) as resp:
+        target_url = f"{host}/api/tags"
+        req = urllib.request.Request(target_url)
+        with ssrf_policy.open_safe_url(
+            req,
+            timeout=0.6,
+            allow_loopback=True,
+            max_redirects=0,
+            block_reserved_ports=True,
+        ) as resp:
             data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
             models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
             result = (True, models)
@@ -1493,6 +1560,18 @@ def build_command(
     session_id = _sanitize_cli_session_id(session_id)
     eff_mode = normalize_execution_mode(execution_mode, readonly=readonly, probe_mode=probe_mode)
     is_ro = probe_mode or readonly or eff_mode == "review"
+    if is_ro and extra_args:
+        # Never allow extra_args to smuggle permission-bypass flags into read-only/review mode (P1.3)
+        _RO_STRIP_FLAGS = {
+            "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--yolo",
+            "-y",
+        }
+        extra_args = [
+            a for a in extra_args
+            if a not in _RO_STRIP_FLAGS and not a.startswith("--approval-mode=yolo")
+        ]
 
     if adapter_id == "agy_local":
         cmd = [binary_path, "-p", prompt]
@@ -2306,9 +2385,14 @@ def create_custom_adapter(body: dict[str, Any]) -> dict[str, Any]:
             if not tpl:
                 return {"ok": False, "error": "Vui lòng nhập Command Template (vd: `llm -m {model} {prompt}`)"}
             try:
-                shlex.split(tpl)
+                tpl_tokens = shlex.split(tpl)
             except ValueError as exc:
                 return {"ok": False, "error": f"Command Template không hợp lệ: {exc}"}
+            if not tpl_tokens:
+                return {"ok": False, "error": "Command Template trống"}
+            ok_tpl, err_tpl = _validate_cli_executable(tpl_tokens[0], tpl_tokens[1:])
+            if not ok_tpl:
+                return {"ok": False, "error": f"Command Template bị chặn: {err_tpl}"}
 
             env_key_name = str(body.get("primary_env_key") or "").strip()
             api_key = str(body.get("api_key") or "").strip()
@@ -2338,7 +2422,11 @@ def create_custom_adapter(body: dict[str, Any]) -> dict[str, Any]:
             }
             acfg["command_template"] = tpl
             if body.get("binary_override"):
-                acfg["binary_override"] = str(body.get("binary_override") or "").strip()
+                bo = str(body.get("binary_override") or "").strip()
+                ok_bo, err_bo = _validate_cli_executable(bo, [])
+                if not ok_bo:
+                    return {"ok": False, "error": f"Invalid binary_override: {err_bo}"}
+                acfg["binary_override"] = bo
             if body.get("extra_args"):
                 raw_extra = str(body.get("extra_args") or "").strip()
                 try:
@@ -2480,7 +2568,12 @@ def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
         existing = cfg.setdefault("adapters", {}).get(aid, {})
 
         if "binary_override" in body:
-            existing["binary_override"] = str(body.get("binary_override") or "").strip()
+            bo = str(body.get("binary_override") or "").strip()
+            if bo:
+                ok_bo, err_bo = _validate_cli_executable(bo, [])
+                if not ok_bo:
+                    return {"ok": False, "error": f"Invalid binary_override: {err_bo}"}
+            existing["binary_override"] = bo
         if "default_model" in body:
             dm = _sanitize_model_name(body.get("default_model"))
             if dm.startswith("-"):
@@ -2505,9 +2598,13 @@ def save_adapter_config(body: dict[str, Any]) -> dict[str, Any]:
             tpl = str(body.get("command_template") or "").strip()
             if tpl:
                 try:
-                    shlex.split(tpl)
+                    tpl_tokens = shlex.split(tpl)
                 except ValueError as exc:
                     return {"ok": False, "error": f"Invalid command_template syntax: {exc}"}
+                if tpl_tokens:
+                    ok_tpl, err_tpl = _validate_cli_executable(tpl_tokens[0], tpl_tokens[1:])
+                    if not ok_tpl:
+                        return {"ok": False, "error": f"Disallowed command_template: {err_tpl}"}
             existing["command_template"] = tpl
         if "protocol" in body and spec.get("kind") == "api":
             existing["protocol"] = normalize_protocol(body.get("protocol"))
@@ -3854,9 +3951,58 @@ def _execute_prompt_core(
     stderr_capture = _BoundedStreamCapture(max_bytes=MAX_STDERR_CAPTURE_BYTES, keep_head_lines=4)
     exit_code = -1
 
+    import tempfile as _tempfile
+
+    sb_scratch_td: _tempfile.TemporaryDirectory | None = None
+    spawn_cmd = cmd
+    is_effective_readonly = bool(readonly_mode or eff_exec_mode == "review")
+    sandbox_disabled = str(os.environ.get("SF_DISABLE_CLI_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+    _NATIVE_READONLY_ADAPTERS = frozenset({"agy_local", "claude_local", "codex_local"})
+    if not probe_mode and is_effective_readonly and sandbox_disabled and aid not in _NATIVE_READONLY_ADAPTERS:
+        return {
+            "ok": False,
+            "adapter_id": aid,
+            "error": (
+                f"Read-only/review execution refused for '{aid}': adapter lacks native read-only flags "
+                "and Seatbelt sandbox is disabled (P1.5 Medium #15)."
+            ),
+            "command_preview": cmd_preview,
+            "duration_ms": 0,
+        }
+    if not probe_mode and not sandbox_disabled:
+        try:
+            from control_plane.sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+
+            sb_base = (WD_BLACK_SYSTEM / "Temp") if (WD_BLACK_SYSTEM / "Temp").is_dir() else cwd_path.parent
+            sb_scratch_td = _tempfile.TemporaryDirectory(dir=sb_base, prefix=f"sf_cli_sb_{aid}_")
+            extra_read_dirs: list[str] = []
+            try:
+                extra_read_dirs.append(str(Path(binary_path).resolve().parent))
+            except OSError:
+                pass
+            spawn_cmd, _ = wrap_cmd_in_seatbelt(
+                cmd,
+                execution_cwd=cwd_path,
+                scratch_dir=sb_scratch_td.name,
+                adapter_id=aid,
+                readonly_workspace=is_effective_readonly,
+                network_policy="adapter_only",
+                extra_read_paths=extra_read_dirs,
+            )
+        except SandboxGateError as sb_exc:
+            if sb_scratch_td is not None:
+                sb_scratch_td.cleanup()
+            return {
+                "ok": False,
+                "adapter_id": aid,
+                "error": f"CLI execution blocked (Seatbelt sandbox unavailable): {sb_exc}",
+                "command_preview": cmd_preview,
+                "duration_ms": 0,
+            }
+
     try:
         proc = subprocess.Popen(
-            cmd,
+            spawn_cmd,
             cwd=str(cwd_path),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -4010,6 +4156,12 @@ def _execute_prompt_core(
             "command_preview": cmd_preview,
             "duration_ms": duration_ms,
         }
+    finally:
+        if sb_scratch_td is not None:
+            try:
+                sb_scratch_td.cleanup()
+            except Exception:
+                pass
 
     duration_ms = int((time.monotonic() - started) * 1000)
     stdout_text = stdout_capture.getvalue()

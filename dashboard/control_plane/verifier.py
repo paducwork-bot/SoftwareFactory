@@ -16,6 +16,8 @@ Responsibilities:
 
 from __future__ import annotations
 
+from . import resource_feedback
+
 import hashlib
 import json
 import os
@@ -23,6 +25,8 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,6 +53,11 @@ from .contracts import (  # noqa: E402
     utc_now_iso,
 )
 from .db import ControlPlaneDB  # noqa: E402
+from .docker_manager import (  # noqa: E402
+    command_uses_docker,
+    project_has_docker_files,
+    sanitize_project_docker_policy,
+)
 from .governance_store import GovernanceStore  # noqa: E402
 from .path_policy import validate_worktree_paths  # noqa: E402
 from .run_manager import RunManager, redact_secrets  # noqa: E402
@@ -154,16 +163,31 @@ def run_h1_test_command(
             "error_fingerprint": compute_error_fingerprint(f"unsafe_h1|{err_msg}"),
         }
 
+    from .sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+
+    vol_path = Path(volume_root)
+    tmp_root = (vol_path / "System" / "Temp") if (vol_path / "System" / "Temp").is_dir() else wt.parent
     try:
-        res = subprocess.run(
-            argv,
-            cwd=str(wt),
-            env=env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
+        with tempfile.TemporaryDirectory(dir=tmp_root, prefix="sf_h1_sb_") as sb_dir:
+            env["TMPDIR"] = sb_dir
+            wrapped_argv, _ = wrap_cmd_in_seatbelt(
+                argv,
+                execution_cwd=wt,
+                scratch_dir=sb_dir,
+                adapter_id="custom_cli",
+                readonly_workspace=False,
+                network_policy="deny_all",
+                volume_root=vol_path,
+            )
+            res = subprocess.run(
+                wrapped_argv,
+                cwd=str(wt),
+                env=env,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
         combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         tail = redact_secrets(combined[-4000:])
         passed = res.returncode == 0
@@ -173,6 +197,14 @@ def run_h1_test_command(
             "command_str": cmd_str,
             "output_tail": tail,
             "error_fingerprint": "" if passed else compute_error_fingerprint(f"rc={res.returncode}|{tail}"),
+        }
+    except SandboxGateError as exc:
+        return {
+            "passed": False,
+            "exit_code": 126,
+            "command_str": cmd_str,
+            "output_tail": f"H1 verification blocked (sandbox unavailable): {exc}",
+            "error_fingerprint": compute_error_fingerprint(f"sandbox_h1|{exc}"),
         }
     except subprocess.TimeoutExpired:
         return {
@@ -245,17 +277,32 @@ def run_h2_security_and_lint(
                 "message": lint_err or "Invalid lint command",
             })
         else:
+            from .sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+
             env = _build_verifier_env(wt, Path(volume_root))
+            vol_path = Path(volume_root)
+            tmp_root = (vol_path / "System" / "Temp") if (vol_path / "System" / "Temp").is_dir() else wt.parent
             try:
-                res = subprocess.run(
-                    lint_argv,
-                    cwd=str(wt),
-                    env=env,
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                )
+                with tempfile.TemporaryDirectory(dir=tmp_root, prefix="sf_h2_sb_") as sb_dir:
+                    env["TMPDIR"] = sb_dir
+                    wrapped_lint, _ = wrap_cmd_in_seatbelt(
+                        lint_argv,
+                        execution_cwd=wt,
+                        scratch_dir=sb_dir,
+                        adapter_id="custom_cli",
+                        readonly_workspace=False,
+                        network_policy="deny_all",
+                        volume_root=vol_path,
+                    )
+                    res = subprocess.run(
+                        wrapped_lint,
+                        cwd=str(wt),
+                        env=env,
+                        shell=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                    )
                 lint_exit = int(res.returncode)
                 lint_tail = redact_secrets(((res.stdout or "") + "\n" + (res.stderr or "")).strip()[-2000:])
                 if res.returncode != 0:
@@ -264,8 +311,8 @@ def run_h2_security_and_lint(
                         "path": "",
                         "message": f"Lint/typecheck exited {res.returncode}: {lint_tail[:300]}",
                     })
-            except (subprocess.TimeoutExpired, OSError) as exc:
-                lint_exit = 124
+            except (subprocess.TimeoutExpired, OSError, SandboxGateError) as exc:
+                lint_exit = 126 if isinstance(exc, SandboxGateError) else 124
                 violations.append({"code": "h2_lint_error", "path": "", "message": str(exc)[:240]})
 
     passed = len(violations) == 0
@@ -290,6 +337,7 @@ def verify_worktree(
     lint_command: list[str] | str | None = None,
     volume_root: Path | str = "/Volumes/WD_BLACK",
     timeout_seconds: int = 180,
+    docker_blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """Run complete independent Phase 2 verification: H3 Path Policy + Diff Hash + H2 + H1."""
     wt = Path(worktree_path)
@@ -327,12 +375,22 @@ def verify_worktree(
             volume_root=volume_root,
             timeout_seconds=min(120, timeout_seconds),
         )
-        h1 = run_h1_test_command(
-            cwd=wt,
-            test_command=test_command or [],
-            volume_root=volume_root,
-            timeout_seconds=timeout_seconds,
-        )
+        if docker_blocked_reason:
+            cmd_str = test_command if isinstance(test_command, str) else " ".join(str(x) for x in (test_command or []))
+            h1 = {
+                "passed": False,
+                "exit_code": 126,
+                "command_str": cmd_str,
+                "output_tail": docker_blocked_reason,
+                "error_fingerprint": compute_error_fingerprint(f"docker_blocked|{docker_blocked_reason}"),
+            }
+        else:
+            h1 = run_h1_test_command(
+                cwd=wt,
+                test_command=test_command or [],
+                volume_root=volume_root,
+                timeout_seconds=timeout_seconds,
+            )
 
     all_violations = list(h3["violations"]) + list(h2["violations"])
     all_passed = bool(h1["passed"] and h2["passed"] and h3["ok"])
@@ -435,6 +493,8 @@ class FixRunner:
         use_sandbox: bool = True,
         sandbox_gate_check: Callable[[dict[str, Any]], None] | None = None,
         approval_router: Callable[[str, dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        docker_manager: Any = None,
+        resource_brief_provider: Callable[..., str] | None = None,
     ) -> None:
         self.db = db
         self.guard = storage_guard
@@ -445,6 +505,8 @@ class FixRunner:
         self.use_sandbox = use_sandbox
         self._sandbox_gate_check = sandbox_gate_check
         self._approval_router = approval_router
+        self.docker_manager = docker_manager
+        self.resource_brief_provider = resource_brief_provider
         # Per-work-item verification config (test_command, lint_command, repair_paths, retry_cmd_builder)
         self._run_verify_cfg: dict[str, dict[str, Any]] = {}
 
@@ -584,12 +646,33 @@ class FixRunner:
             created_wt = True
 
         try:
+            tooling_brief = ""
+            if self.resource_brief_provider is not None:
+                try:
+                    tooling_brief = str(
+                        self.resource_brief_provider(
+                            project_slug,
+                            query=f"{feature_id} {instructions}"[:700],
+                            max_chars=1100,
+                            surface=f"fix_runner:{execution_profile}",
+                            record_attribution=True,
+                        )
+                        or ""
+                    ).strip()
+                except TypeError:
+                    try:
+                        tooling_brief = str(self.resource_brief_provider(project_slug) or "").strip()
+                    except Exception:
+                        tooling_brief = ""
+                except Exception:
+                    tooling_brief = ""
             prompt = self._build_fix_prompt(
                 project_slug=project_slug,
                 feature_id=feature_id,
                 execution_profile=execution_profile,
                 repair_paths=repair_paths + allowed_override,
                 instructions=instructions,
+                tooling_brief=tooling_brief,
             )
 
             attempt_hint = 1
@@ -625,12 +708,45 @@ class FixRunner:
 
             # Worktree sandbox: writable ONLY inside wt_path + scratch, hard-denying live repo_root & secrets!
             net_policy = str((policy.get("env_network_policy") or {}).get("network_policy") or "adapter_only")
+            raw_docker_pol = policy.get("docker_policy")
+            docker_pol = (
+                self.docker_manager.effective_project_policy(raw_docker_pol)
+                if self.docker_manager is not None
+                else sanitize_project_docker_policy(raw_docker_pol)
+            )
+            # P1.3: Never grant raw host Docker socket to autonomous agents unless explicitly unlocked via env flag
+            allow_docker_sock = (
+                docker_pol["access"] == "agent_allowed"
+                and str(os.environ.get("SF_ALLOW_SANDBOX_DOCKER_SOCKET") or "").strip().lower() in ("1", "true", "yes")
+            )
+            agent_docker_lease_id = ""
+            agent_docker_started = False
+            if (
+                allow_docker_sock
+                and self.docker_manager is not None
+                and (project_has_docker_files(project_dir) or command_uses_docker(resolved_test_cmd))
+            ):
+                agent_docker_lease_id = f"agent:{proj['project_id']}:{feature_id}:{int(time.time())}"
+                ens = self.docker_manager.ensure_running_for_project(
+                    project_slug,
+                    docker_pol,
+                    scope="agent",
+                    reason=f"{execution_profile}:{project_slug}:{feature_id}",
+                    lease_id=agent_docker_lease_id,
+                )
+                if not ens.get("ok"):
+                    raise RuntimeError(str(ens.get("error") or "Docker preflight failed"))
+                agent_docker_started = bool(ens.get("started_by_call"))
+
             extra_deny = [str(project_dir.resolve())]
             # Ensure git common dir (.git) metadata for worktree operations stays readable only if needed
             # while live working tree remains protected.
 
             raw_max_repair = policy.get("max_repair_attempts")
             max_attempts = max(0, 3 if raw_max_repair is None else int(raw_max_repair))
+            adapter_env_keys = list(adapter_spec.get("env_keys") or [])
+            if allow_docker_sock and "DOCKER_HOST" not in adapter_env_keys:
+                adapter_env_keys.append("DOCKER_HOST")
             run = self.rm.submit_run(
                 project_id=proj["project_id"],
                 feature_id=feature_id,
@@ -641,7 +757,9 @@ class FixRunner:
                 repo_root=str(project_dir),
                 execution_cwd=wt_path,
                 rendered_prompt=prompt,
-                adapter_env_keys=list(adapter_spec.get("env_keys") or []),
+                injected_context_refs=[{"kind":"factory_tooling_brief",
+                                        "resource_ids":resource_feedback.brief_ids(tooling_brief)}] if tooling_brief else [],
+                adapter_env_keys=adapter_env_keys,
                 env_overrides=cli_cfg.get("env_overrides"),
                 model=eff_model,
                 base_git_commit=base_commit,
@@ -652,6 +770,7 @@ class FixRunner:
                 sandbox_extra_read_paths=extra_read,
                 sandbox_extra_deny_paths=extra_deny,
                 sandbox_network_policy=net_policy,
+                sandbox_allow_docker_socket=allow_docker_sock,
                 work_item_id=work_item_id,
                 delivery_id=delivery_id,
                 finding_id=finding_id,
@@ -666,6 +785,8 @@ class FixRunner:
                     "autonomy_repair": policy["autonomy_repair"],
                     "autonomy_integrate": policy["autonomy_integrate"],
                     "max_repair_attempts": max_attempts,
+                    "docker_access": docker_pol["access"],
+                    "docker_auto_start": docker_pol["auto_start"],
                 },
                 dispatch_immediately=False,
             )
@@ -688,10 +809,21 @@ class FixRunner:
                 "model": model,
                 "timeout_seconds": timeout_seconds,
                 "origin_surface": origin_surface,
+                "agent_docker_lease_id": agent_docker_lease_id,
+                "agent_docker_started": agent_docker_started,
             }
             self._run_verify_cfg[run["id"]] = verify_cfg
             self.db.save_run_verify_cfg(run["id"], verify_cfg)
         except Exception:
+            if "agent_docker_lease_id" in locals() and agent_docker_lease_id and self.docker_manager is not None:
+                try:
+                    self.docker_manager.release_project_lease(
+                        agent_docker_lease_id,
+                        project_docker_policy=docker_pol,
+                        started_by_call=agent_docker_started,
+                    )
+                except Exception:
+                    pass
             if created_wt:
                 try:
                     self.wt.remove_worktree(
@@ -723,9 +855,10 @@ class FixRunner:
         execution_profile: str,
         repair_paths: list[str],
         instructions: str,
+        tooling_brief: str = "",
     ) -> str:
         paths_txt = ", ".join(f"`{p}`" for p in repair_paths) if repair_paths else "(per feature spec)"
-        return "\n".join([
+        lines = [
             f"You are executing a Phase 2 isolated `{execution_profile}` run for feature `{feature_id}` in project `{project_slug}`.",
             "",
             "STRICT CONSTRAINTS:",
@@ -733,10 +866,19 @@ class FixRunner:
             "2. Do NOT edit test files or `project-os/verification/` when profile is `fix`.",
             "3. Do NOT create secrets (`.env`, `*.key`, `*.pem`) or run `git push`.",
             "4. Control Plane will run independent H1/H2/H3 verification on your worktree after exit.",
+        ]
+        if tooling_brief.strip():
+            lines.extend([
+                "",
+                "VERIFIED FACTORY STACK & AUTO-SELECTED RESOURCES:",
+                tooling_brief.strip(),
+            ])
+        lines.extend([
             "",
             "TASK INSTRUCTIONS:",
             instructions.strip(),
         ])
+        return "\n".join(lines)
 
     def finalize_fix_run(self, run_id: str) -> dict[str, Any] | None:
         """Independently verify worktree (H1/H2/H3), run Bounded Repair Loop, or route to Approval."""
@@ -773,6 +915,16 @@ class FixRunner:
 
         # Non-succeeded CLI execution -> mark skipped & decide retry vs blocked
         if run["execution_status"] != ExecutionStatus.SUCCEEDED.value:
+            if cfg.get("agent_docker_lease_id") and self.docker_manager is not None:
+                try:
+                    p_pol = self.gov.get_or_create_project_policy(run["project_id"])
+                    self.docker_manager.release_project_lease(
+                        cfg.get("agent_docker_lease_id"),
+                        project_docker_policy=p_pol.get("docker_policy"),
+                        started_by_call=bool(cfg.get("agent_docker_started")),
+                    )
+                except Exception:
+                    pass
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 now = utc_now_iso()
                 conn.execute(
@@ -830,17 +982,77 @@ class FixRunner:
                     )
 
         wt_path = run.get("worktree_path") or run["execution_cwd"]
-        ver = verify_worktree(
-            worktree_path=wt_path,
-            execution_profile=run["execution_profile"],
-            base_commit=run.get("base_git_commit") or "",
-            repair_paths=cfg.get("repair_paths"),
-            allowed_repair_override=cfg.get("allowed_repair_override"),
-            declared_test_paths=cfg.get("declared_test_paths"),
-            test_command=cfg.get("test_command"),
-            lint_command=cfg.get("lint_command"),
-            volume_root=self.guard.config.volume_root,
+        proj_policy = self.gov.get_or_create_project_policy(run["project_id"])
+        raw_h1_dp = proj_policy.get("docker_policy")
+        docker_pol = (
+            self.docker_manager.effective_project_policy(raw_h1_dp)
+            if self.docker_manager is not None
+            else sanitize_project_docker_policy(raw_h1_dp)
         )
+        test_cmd = cfg.get("test_command")
+        needs_docker_for_h1 = command_uses_docker(test_cmd) or (
+            docker_pol["access"] in ("verify_only", "agent_allowed")
+            and docker_pol["auto_start"]
+            and project_has_docker_files(wt_path)
+        )
+        docker_blocked_reason: str | None = None
+        h1_docker_lease_id = ""
+        h1_docker_started = False
+        if needs_docker_for_h1:
+            if docker_pol["access"] == "disabled":
+                pslug = cfg.get("project_slug") or run["project_id"]
+                docker_blocked_reason = (
+                    f"Dự án '{pslug}' chưa được cấp quyền Docker (docker_policy.access=disabled). "
+                    "Bật 'verify_only' hoặc 'agent_allowed' trong Governance Policy hoặc Tools Hub → Docker Engine."
+                )
+            elif self.docker_manager is not None:
+                h1_docker_lease_id = f"h1:{run_id}"
+                ens = self.docker_manager.ensure_running_for_project(
+                    str(cfg.get("project_slug") or run["project_id"]),
+                    docker_pol,
+                    scope="verify",
+                    reason=f"h1_verify:{run_id}",
+                    lease_id=h1_docker_lease_id,
+                )
+                if not ens.get("ok"):
+                    docker_blocked_reason = str(ens.get("error") or "Docker daemon unavailable for H1 verify")
+                    h1_docker_lease_id = ""
+                else:
+                    h1_docker_started = bool(ens.get("started_by_call"))
+
+        try:
+            ver = verify_worktree(
+                worktree_path=wt_path,
+                execution_profile=run["execution_profile"],
+                base_commit=run.get("base_git_commit") or "",
+                repair_paths=cfg.get("repair_paths"),
+                allowed_repair_override=cfg.get("allowed_repair_override"),
+                declared_test_paths=cfg.get("declared_test_paths"),
+                test_command=test_cmd,
+                lint_command=cfg.get("lint_command"),
+                volume_root=self.guard.config.volume_root,
+                docker_blocked_reason=docker_blocked_reason,
+            )
+        finally:
+            if self.docker_manager is not None:
+                if h1_docker_lease_id:
+                    try:
+                        self.docker_manager.release_project_lease(
+                            h1_docker_lease_id,
+                            project_docker_policy=docker_pol,
+                            started_by_call=h1_docker_started,
+                        )
+                    except Exception:
+                        pass
+                if cfg.get("agent_docker_lease_id"):
+                    try:
+                        self.docker_manager.release_project_lease(
+                            cfg.get("agent_docker_lease_id"),
+                            project_docker_policy=docker_pol,
+                            started_by_call=bool(cfg.get("agent_docker_started")),
+                        )
+                    except Exception:
+                        pass
         diff_manifest = ver["diff_manifest"]
 
         # Persist error_fingerprint on run if verification failed

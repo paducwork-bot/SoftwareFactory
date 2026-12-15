@@ -15,9 +15,88 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+try:
+    import ssrf_policy  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    from .. import ssrf_policy  # type: ignore[no-redef]
+
 MASK_SENTINEL = "••••••••"
 _BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,80}\b")
 _BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal"}
+
+_BLOCKED_EXEC_BASENAMES = frozenset({
+    "sh", "bash", "zsh", "dash", "csh", "tcsh", "ksh", "fish",
+    "osascript", "eval", "exec", "env", "sudo", "su", "launchctl", "open",
+    "curl", "wget", "nc", "ncat", "socat", "telnet", "ssh", "scp", "sftp",
+    "perl", "ruby", "php", "lua", "awk", "sed", "expect",
+    "rm", "mv", "cp", "chmod", "chown", "dd", "kill", "pkill", "killall",
+})
+_INTERPRETER_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|node|nodejs|deno|bun)$", re.IGNORECASE)
+_INLINE_EVAL_FLAGS = frozenset({
+    "-c", "-e", "--eval", "-p", "--print", "--input-type", "-m", "--import", "--require", "-r",
+})
+_ALLOWED_EXEC_DIR_PREFIXES = (
+    "/opt/homebrew/bin/",
+    "/opt/homebrew/opt/",
+    "/opt/homebrew/Cellar/",
+    "/usr/local/bin/",
+    "/usr/bin/",
+    "/bin/",
+    "/Volumes/WD_BLACK/System/Environments/",
+    "/Volumes/WD_BLACK/Documents/SoftwareFactory/",
+    "/Library/Frameworks/Python.framework/",
+    "/Applications/",
+)
+
+
+def validate_stdio_command(command: str, args: list[str] | None = None) -> tuple[bool, str]:
+    """Validate an MCP stdio / custom tool executable against command injection (P1.5 High #10).
+
+    Blocks raw shells, arbitrary network/system utilities, inline code-evaluation flags
+    (`python -c`, `node -e`), and binaries outside trusted directories unless
+    `SF_ALLOW_CUSTOM_EXECUTABLES=1` is explicitly set.
+    """
+    cmd = str(command or "").strip()
+    if not cmd:
+        return False, "Command is required"
+    if any(ch in cmd for ch in ("\x00", "\n", "\r", ";", "|", "&", "`", "$")):
+        return False, "Command contains forbidden control or shell metacharacters"
+    if (os.environ.get("SF_ALLOW_CUSTOM_EXECUTABLES") or "0").strip() == "1":
+        return True, ""
+
+    arg_list = [str(a) for a in (args or [])]
+    if any("\x00" in a or "\n" in a or "\r" in a for a in arg_list):
+        return False, "Command arguments contain forbidden control characters"
+
+    base = os.path.basename(cmd).lower()
+    if not base or base in _BLOCKED_EXEC_BASENAMES:
+        return False, f"Disallowed executable '{base or cmd}' (set SF_ALLOW_CUSTOM_EXECUTABLES=1 to override)"
+
+    if "/" in cmd or "\\" in cmd:
+        if "\\" in cmd or ".." in cmd.split("/"):
+            return False, "Command path must not contain backslashes or '..'"
+        resolved = os.path.realpath(os.path.expanduser(cmd))
+        home_allowed = (
+            os.path.realpath(os.path.expanduser("~/.local/bin")) + "/",
+            os.path.realpath(os.path.expanduser("~/bin")) + "/",
+        )
+        allowed_prefixes = _ALLOWED_EXEC_DIR_PREFIXES + home_allowed
+        if not any(resolved.startswith(pref) for pref in allowed_prefixes):
+            return False, f"Executable path '{cmd}' is outside allowed binary directories"
+        res_base = os.path.basename(resolved).lower()
+        if res_base in _BLOCKED_EXEC_BASENAMES:
+            return False, f"Resolved executable '{res_base}' is disallowed"
+        base = res_base
+
+    if _INTERPRETER_RE.match(base):
+        for a in arg_list:
+            low_a = a.strip().lower()
+            if low_a in _INLINE_EVAL_FLAGS or any(
+                low_a.startswith(flag + "=") for flag in ("--eval", "--print", "--import", "--require")
+            ):
+                return False, f"Inline interpreter flag '{a}' is blocked for '{base}'"
+
+    return True, ""
 
 
 def _redact_tg_secret(text: str, token: str = "") -> str:
@@ -83,6 +162,10 @@ def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
 
 def _probe_stdio_mcp(command: str, args: list[str], env: dict[str, str], timeout: float = 8.0) -> tuple[str, str, str]:
     """Send a bounded JSON-RPC 2.0 `initialize` handshake to a stdio MCP server."""
+    cmd_ok, cmd_err = validate_stdio_command(command, args)
+    if not cmd_ok:
+        return "error", f"Blocked stdio MCP executable: {cmd_err}", ""
+
     init_req = (
         json.dumps({
             "jsonrpc": "2.0",
@@ -259,23 +342,19 @@ def _probe_stdio_mcp(command: str, args: list[str], env: dict[str, str], timeout
 
 
 def _probe_http_mcp(url: str, headers: dict[str, str], timeout: float = 6.0) -> tuple[str, str, str]:
-    """Perform a safe HTTP/MCP initialize probe against a remote MCP URL."""
+    """Perform a safe HTTP/MCP initialize probe against a remote MCP URL (with DNS/IP/redirect SSRF checks)."""
     if not re.match(r"^https?://", url, re.IGNORECASE):
         return "fail", f"Invalid MCP URL: {url}", "URL must start with http:// or https://"
 
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return "fail", "Invalid MCP URL: missing host", "URL must include a valid hostname"
-    if host in _BLOCKED_METADATA_HOSTS:
-        return "fail", f"Blocked cloud metadata host ({host})", "MCP URL không được trỏ tới địa chỉ metadata nội bộ."
     try:
-        ip_obj = ipaddress.ip_address(host)
-        mapped = getattr(ip_obj, "ipv4_mapped", None)
-        if ip_obj.is_link_local or (mapped is not None and mapped.is_link_local):
-            return "fail", f"Blocked link-local/metadata host ({host})", "MCP URL không được trỏ tới địa chỉ link-local."
-    except ValueError:
-        pass
+        ssrf_policy.validate_outbound_url(
+            url,
+            allow_loopback=False,
+            resolve_dns=True,
+            block_reserved_ports=True,
+        )
+    except ValueError as exc:
+        return "fail", f"Blocked MCP URL: {exc}", "MCP URL vi phạm chính sách chống SSRF (không cho phép IP nội bộ/loopback/metadata)."
 
     payload = json.dumps({
         "jsonrpc": "2.0",

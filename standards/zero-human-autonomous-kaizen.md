@@ -138,12 +138,22 @@ SoftwareFactory enforces a strict **Zero-Bloat / Anti-Entropy Principle**:
 
 The scheduler and workers share the same selection rules. Each worker checks eligibility again in a SQLite write transaction before claiming a task. Migration 019 adds indexes for retry history and token totals. Migration 020 stores the cutoff for each Factory batch across restarts.
 
-- Each automatic Factory batch first processes Director improvements tagged `factory_kaizen_meta_upgrade` or legacy `[Meta-Kaizen]` critic suggestions. The second phase covers Factory core and related workflows. New suggestions wait for the next batch, so recursive feedback cannot keep extending the first phase. Explicit manual selections remain available.
-- Within each phase Factory retries deferred and failed cycles before starting new proposals. The last retry still counts while it runs. An exported branch waits for approval and leaves the queue free for independent work.
+- Each automatic Factory batch first processes Director improvements tagged `factory_kaizen_meta_upgrade` or legacy `[Meta-Kaizen]` critic suggestions. The second phase covers Factory core and related workflows. New suggestions normally wait for the next batch. When every candidate in a priority group overlaps uncommitted changes or a branch awaiting approval, the scheduler checks the next group for independent work. It keeps the original batch cutoff and checks the blocked tasks first on the next heartbeat. Explicit manual selections remain available.
+- Within each phase Factory prioritizes eligible deferred and failed cycles before starting new proposals. The last retry still counts while it runs. An exported branch waits for approval and leaves the queue free for independent work.
 - Workers may run concurrently on separate paths. A task without a declared path runs alone on its project. Repeated discovery preserves running workers' paths and leaves rejected proposals retired.
 - Migration 021 preserves operator pauses when late Mission results update a checkpoint. Resume and feedback reopen clear the pause timestamp and reset the stall counter. Cancelled missions stay cancelled when workers return.
 - Pending workers reserve capacity until they acquire an active slot or exit. Deferred starts wait for the normal heartbeat. Daily counters reset at the UTC date change.
 - The dashboard reads `GET /api/kaizen/panel` for summaries and `GET /api/kaizen/cycles/<id>` for a selected cycle. The full status, project and Scout endpoints remain available. Monitoring pauses while the tab is hidden and stops when leaving Control Plane.
+
+### Diagnosing an active Director with a waiting queue
+
+- Check the latest heartbeat and its `blocked_opportunities` on the Factory panel. The queue total covers every open Factory task. The preview includes up to 30 running and open rows. Targets locked by live edits, pending exports, or active workers remain protected.
+- A failed Git snapshot stops execution before contacting a builder. Check the dashboard error log for `overlay_snapshot_failed` and inspect the pre-commit hook with redaction enabled. The scheduler restores the previous attempt count and cycle reference.
+- A successful observation on the same revision refreshes the six-hour schedule independently of Pareto promotion. Failed observations retry after five minutes. Each new worktree still requires a passing baseline before execution.
+- On macOS, benchmark tests inherit the private WD_BLACK scratch directory. Generated test projects run inside the existing offline sandbox because Seatbelt rejects nesting. Run the same suites directly on the host as well to exercise the individual sandbox profiles.
+- When Codex uses a loopback router on port 20128, the CLI sandbox blocks that connection. Live reviews use the verified fallback list, normally the 9Router API. Changing the Codex provider takes effect on the next review without writing a shared quota cooldown.
+- If a reviewer cannot verify the premise, compare the reported lines against the current worktree. Pre-review and builder prompts include numbered excerpts around cited ranges and identifiers within their existing context budgets. Legacy titles without a symbol rely on keyword matches. Rejected proposals stay retired.
+- For a measurable acceptance check, a new standalone Python test can print `KAIZEN_METRICS` followed by a flat JSON object on one line. Successful runs include numeric and boolean measurements in the critic receipt. Reviewers check the method in the diff before accepting results.
 
 ### Director and Long-Horizon coordination
 

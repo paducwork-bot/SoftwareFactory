@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .contracts import MISSION_ITERATION_BATCH
 from .mission_blackbox_auth import (
     build_mission_auth_instructions,
     inspect_blackbox_login_readiness,
@@ -42,6 +43,12 @@ WD_BLACK_VIDEO_POOL = Path("/Volumes/WD_BLACK/Documents/VideoContent")
 REA_WRAPPER = WD_BLACK_TOOLS_DIR / "rea-run.sh"
 PERFECTCLONE_WRAPPER = WD_BLACK_TOOLS_DIR / "perfectclone-run.sh"
 DITTU_WRAPPER = WD_BLACK_TOOLS_DIR / "dittu-run.sh"
+
+_WRAPPER_REPOS = {
+    REA_WRAPPER: "morluto/rea",
+    PERFECTCLONE_WRAPPER: "eshaangulati123/perfectclone",
+    DITTU_WRAPPER: "manish-tamang/dittu",
+}
 
 _AUTH_HEAVY_DOMAINS: dict[str, dict[str, Any]] = {
     "tiktok.com": {
@@ -96,7 +103,7 @@ _AUTH_HEAVY_DOMAINS: dict[str, dict[str, Any]] = {
 }
 
 _SOURCE_SCAN_EXTS = frozenset({
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".html", ".css", ".scss",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".go", ".java", ".sql", ".html", ".css", ".scss",
     ".json", ".yaml", ".yml", ".env", ".toml", ".astro", ".vue", ".svelte",
 })
 _SCAN_SKIP_DIRS = frozenset({
@@ -157,13 +164,13 @@ def slugify_mission_project(url: str, title: str = "") -> str:
 
 
 _TOOLCHAIN_CACHE_LOCK = __import__("threading").Lock()
-_TOOLCHAIN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TOOLCHAIN_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
 _TOOLCHAIN_CACHE_TTL_SECONDS = 300.0
 
 
-def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str, Any]:
+def inspect_toolchain_status(sf_root: Path, *, force: bool = False, blocked: dict[str, str] | None = None) -> dict[str, Any]:
     """Check managed WD_BLACK reverse-engineering toolchain readiness (cached 5m)."""
-    cache_key = str(sf_root)
+    cache_key = (str(sf_root), tuple(path for path, name in _WRAPPER_REPOS.items() if blocked is None or name in blocked))
     now_m = __import__("time").monotonic()
     if not force:
         with _TOOLCHAIN_CACHE_LOCK:
@@ -171,23 +178,11 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
             if hit and (now_m - hit[0]) < _TOOLCHAIN_CACHE_TTL_SECONDS:
                 return hit[1]
 
-    def _probe(path: Path, version_args: list[str]) -> dict[str, Any]:
+    def _probe(path: Path) -> dict[str, Any]:
+        # Reading a dashboard must never execute a third-party wrapper.
         exists = path.is_file() and os.access(path, os.X_OK)
-        ver = ""
-        if exists:
-            try:
-                res = subprocess.run(
-                    [str(path), *version_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=6,
-                )
-                out = (res.stdout or res.stderr or "").strip().splitlines()
-                if out:
-                    ver = out[0][:80]
-            except Exception:
-                ver = "installed"
-        return {"installed": exists, "path": str(path), "version": ver}
+        denied = blocked is None or _WRAPPER_REPOS[path] in blocked
+        return {"installed": exists, "path": str(path), "version": "", "blocked": denied}
 
     pw_browsers: list[str] = []
     if WD_BLACK_PLAYWRIGHT_CACHE.is_dir():
@@ -218,16 +213,10 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
     except Exception:
         pass
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=4) as _tp:
-        f_rea = _tp.submit(_probe, REA_WRAPPER, ["--version"])
-        f_pc = _tp.submit(_probe, PERFECTCLONE_WRAPPER, ["--version"])
-        f_dittu = _tp.submit(_probe, DITTU_WRAPPER, ["--version"])
-        f_bb = _tp.submit(inspect_blackbox_login_readiness, sf_root)
-        rea_info = f_rea.result()
-        pc_info = f_pc.result()
-        dittu_info = f_dittu.result()
-        bb_info = f_bb.result()
+    rea_info = _probe(REA_WRAPPER)
+    pc_info = _probe(PERFECTCLONE_WRAPPER)
+    dittu_info = _probe(DITTU_WRAPPER)
+    bb_info = inspect_blackbox_login_readiness(sf_root)
 
     out = {
         "wd_black_tools_dir": str(WD_BLACK_TOOLS_DIR),
@@ -243,7 +232,7 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False) -> dict[str,
             "blackbox_login": bb_info,
         },
         "all_core_ready": bool(
-            rea_info["installed"] and pc_info["installed"] and dittu_info["installed"]
+            all(t["installed"] and not t.get("blocked") for t in (rea_info, pc_info, dittu_info))
         ),
     }
     with _TOOLCHAIN_CACHE_LOCK:
@@ -393,6 +382,7 @@ def run_website_preflight(
     *,
     target_url: str,
     sf_root: Path,
+    blocked: dict[str, str] | None = None,
     chrome_profile: str = "",
     http_probe: Callable[[str], dict[str, Any]] | None = None,
     auto_blackbox_login: bool = False,
@@ -414,7 +404,7 @@ def run_website_preflight(
     page_title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120] if title_m else _extract_host(resolved_url)
 
     archetype, domain_hints = _infer_archetype(resolved_url, html)
-    toolchain = inspect_toolchain_status(sf_root)
+    toolchain = inspect_toolchain_status(sf_root, blocked=blocked)
     local_assets = scan_local_factory_assets(sf_root)
 
     # Detect auth / anti-bot / captcha requirements
@@ -1291,8 +1281,8 @@ def design_dynamic_org_chart(
             "voting_weight": 1.25,
             "can_vote": 1,
             "system_charter": (
-                "Vận hành morluto/rea (CDP capture, export-web-scripts, analyze-web-bundle, HAR environment-build, "
-                "Obligation Ledger & Coverage), perfectclone và dittu để lập bản đồ đầy đủ màn hình, API contract và edge-case."
+                "Chỉ dùng công cụ được phép trong danh sách lệnh của Mission. "
+                "Lập bản đồ màn hình, API contract và các trường hợp biên."
             ),
         },
         {
@@ -1697,6 +1687,7 @@ def run_rea_discovery_step(
     artifacts_dir: Path,
     chrome_debug_port: int = 9222,
     run_external_tools: bool = True,
+    blocked: dict[str, str] | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Execute bounded REA + Perfectclone + Dittu discovery passes onto WD_BLACK artifacts dir."""
@@ -1711,12 +1702,12 @@ def run_rea_discovery_step(
         "discovered_routes": [],
         "notes": [],
     }
-    if not run_external_tools:
+    if not run_external_tools or blocked is None:
         summary["notes"].append("External CLI capture skipped (dry/offline execution mode).")
         return summary
 
     # 1. REA: check live CDP targets on designated Chrome profile if open
-    if REA_WRAPPER.is_file():
+    if _WRAPPER_REPOS[REA_WRAPPER] not in blocked and REA_WRAPPER.is_file():
         cdp_url = f"http://127.0.0.1:{int(chrome_debug_port)}"
         matched_target_id = ""
         target_host = _extract_host(resolved_url)
@@ -1893,6 +1884,10 @@ def run_rea_discovery_step(
             f"{DITTU_WRAPPER} clone {resolved_url} -o {artifacts_dir / 'dittu'} --build -y"
         ),
     }
+    for path, repo in _WRAPPER_REPOS.items():
+        if repo in blocked:
+            summary["commands"] = {k: v for k, v in summary["commands"].items() if not v.startswith(str(path))}
+            summary["notes"].append(f"Skipped {repo} (safety audit)")
     return summary
 
 
@@ -1906,13 +1901,13 @@ PLAYBOOK_CATALOG: list[dict[str, Any]] = [
         "description": (
             "Thả URL web đích → Preflight & Blackbox Auto-Login (Session → Auto-Signup/Gmail OTP → Google OAuth) "
             "tự động đăng nhập Chrome 100% → tự sinh tổ chức AI (CEO, Team Lead, REA Analyst, Full-Stack Builders, "
-            "QA, UX Critic) chạy vòng lặp dài ngày kết hợp morluto/rea + perfectclone + dittu để xây web app "
+            "QA, UX Critic) chạy vòng lặp dài ngày với công cụ được phép để xây web app "
             "multi-user thương mại hóa được, 0 gọi API gốc, đạt 99% giống chức năng & UX."
         ),
         "status": "active",
         "requires_target_url": True,
         "default_horizon_hours": 168,
-        "default_max_iterations": 120,
+        "default_max_iterations": MISSION_ITERATION_BATCH,
         "default_target_parity_pct": 99.0,
         "default_consensus_threshold_pct": 80.0,
         "toolchain": ["blackbox-login", "morluto/rea", "perfectclone", "dittu", "playwright-e2e", "clean-room-scanner"],
@@ -1920,7 +1915,7 @@ PLAYBOOK_CATALOG: list[dict[str, Any]] = [
             {"key": "preflight", "label": "Preflight & Tài nguyên"},
             {"key": "discovery_rea", "label": "REA + Capture Bản đồ"},
             {"key": "org_bootstrap", "label": "Tự sinh Tổ chức AI"},
-            {"key": "architecture_spec", "label": "Spec Clean-Room"},
+            {"key": "architecture_spec", "label": "Backend & Spec"},
             {"key": "build_loop", "label": "Vòng lặp Xây dựng"},
             {"key": "verify_compare", "label": "Đối chiếu 99% & E2E"},
             {"key": "consensus_gate", "label": "Đồng thuận >80%"},
@@ -2309,7 +2304,7 @@ def resolve_visual_parity_metric(
     return round(max(0.0, min(100.0, float(ux_pct or 0.0))), 2)
 
 
-def compute_delivery_fingerprint(workspace_path: Path) -> dict[str, Any]:
+def compute_delivery_fingerprint(workspace_path: Path, *, verification: bool = False) -> dict[str, Any]:
     """Compute a deterministic delivery fingerprint covering BOTH git HEAD and live working tree contents.
 
     Detects:
@@ -2354,6 +2349,8 @@ def compute_delivery_fingerprint(workspace_path: Path) -> dict[str, Any]:
                 for ln in (st.stdout or "").splitlines():
                     if len(ln) >= 4:
                         rel_p = ln[3:].strip().split(" -> ")[-1].strip('"')
+                        if verification and (rel_p == "next-env.d.ts" or rel_p.endswith(".tsbuildinfo")):
+                            continue
                         if rel_p.startswith(".mission-artifacts/") or rel_p == ".mission-artifacts":
                             continue
                     git_status_lines.append(ln.rstrip())
@@ -2367,13 +2364,17 @@ def compute_delivery_fingerprint(workspace_path: Path) -> dict[str, Any]:
             dirs[:] = sorted(d for d in dirs if d not in _FINGERPRINT_SKIP_DIRS)
             for fn in sorted(files):
                 fp = Path(cur_root) / fn
-                if fp.is_symlink():
+                if fp.is_symlink() or (verification and fn.endswith(".tsbuildinfo")):
                     continue
                 rel = str(fp.relative_to(ws)).replace("\\", "/")
                 try:
                     data = fp.read_bytes()
                 except OSError:
                     continue
+                # Next dev rewrites only generated type paths. Keep every other byte
+                # and leave the delivery/vote fingerprint fully strict.
+                if verification and rel == "next-env.d.ts":
+                    data = data.replace(b'import "./.next/dev/types/', b'import "./.next/types/')
                 hasher.update(rel.encode("utf-8"))
                 hasher.update(b"\0")
                 hasher.update(hashlib.sha256(data).digest())

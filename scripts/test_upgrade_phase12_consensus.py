@@ -793,7 +793,7 @@ class TestPhase12ConsensusUpgrade(unittest.TestCase):
                                iteration_count=120, max_iterations=120, next_eligible_at=_add_seconds_iso(900))
         reopened = engine.reopen_for_feedback(mid, auto_step=False)["mission"]
         self.assertGreater(reopened["deadline_at"], utc_now_iso())
-        self.assertEqual(reopened["max_iterations"], 160)
+        self.assertEqual(reopened["max_iterations"], 220)
         self.assertIsNone(reopened["next_eligible_at"])
         with mock.patch.object(engine, "_step_improvement_iteration", return_value={"ok": True}):
             self.assertTrue(engine.scheduler_tick(async_dispatch=False, force_resource=True)["dispatched"])

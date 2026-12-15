@@ -18,6 +18,7 @@ from typing import Any
 
 from .contracts import DiskHeadroomMode, new_id, utc_now_iso
 from .db import ControlPlaneDB
+from .docker_manager import sanitize_project_docker_policy
 
 DEFAULT_HIGH_RISK_PATHS: list[str] = [
     "**/auth/**",
@@ -64,7 +65,9 @@ def _hydrate_policy(row: dict[str, Any]) -> dict[str, Any]:
         **DEFAULT_RETENTION_POLICY,
         **_parse_json_field(row.get("retention_policy_json"), {}, expected_type=dict),
     }
-    out["env_network_policy"] = _parse_json_field(row.get("env_network_policy_json"), {}, expected_type=dict)
+    env_net = _parse_json_field(row.get("env_network_policy_json"), {}, expected_type=dict)
+    out["env_network_policy"] = env_net
+    out["docker_policy"] = sanitize_project_docker_policy(env_net.get("docker"))
     return out
 
 
@@ -104,7 +107,7 @@ class GovernanceStore:
             return _hydrate_policy(dict(created))
 
     def update_project_policy(self, project_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-        self.get_or_create_project_policy(project_id)
+        cur_policy = self.get_or_create_project_policy(project_id)
 
         allowed_scalar = {
             "default_adapter": str,
@@ -128,7 +131,6 @@ class GovernanceStore:
             "allowed_repair_override": ("allowed_repair_override", list),
             "resource_limits": ("resource_limits_json", dict),
             "retention_policy": ("retention_policy_json", dict),
-            "env_network_policy": ("env_network_policy_json", dict),
         }
 
         sets: list[str] = []
@@ -152,6 +154,30 @@ class GovernanceStore:
                     )
                 sets.append(f"{col} = ?")
                 vals.append(jstr)
+
+        if "env_network_policy" in patch or "docker_policy" in patch:
+            merged_env_net = dict(cur_policy.get("env_network_policy") or {})
+            if "env_network_policy" in patch:
+                raw_en = patch["env_network_policy"]
+                parsed_en = json.loads(raw_en) if isinstance(raw_en, str) else raw_en
+                if not isinstance(parsed_en, dict):
+                    raise ValueError(
+                        f"Policy field 'env_network_policy' must be a JSON dict, got {type(parsed_en).__name__}"
+                    )
+                existing_docker = merged_env_net.get("docker")
+                merged_env_net = dict(parsed_en)
+                if "docker" in merged_env_net:
+                    merged_env_net["docker"] = sanitize_project_docker_policy(
+                        merged_env_net["docker"], strict=True
+                    )
+                elif existing_docker is not None and "docker_policy" not in patch:
+                    merged_env_net["docker"] = sanitize_project_docker_policy(existing_docker)
+            if "docker_policy" in patch:
+                raw_dp = patch["docker_policy"]
+                parsed_dp = json.loads(raw_dp) if isinstance(raw_dp, str) else raw_dp
+                merged_env_net["docker"] = sanitize_project_docker_policy(parsed_dp, strict=True)
+            sets.append("env_network_policy_json = ?")
+            vals.append(json.dumps(merged_env_net, ensure_ascii=False))
 
         if not sets:
             return self.get_or_create_project_policy(project_id)

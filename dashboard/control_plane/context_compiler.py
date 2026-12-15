@@ -11,6 +11,8 @@ Provides concrete token-budget benchmarks against the Phase 1 empirical baseline
 
 from __future__ import annotations
 
+from . import resource_feedback
+
 import hashlib
 import json
 import re
@@ -166,7 +168,7 @@ class ContextCompiler:
         *,
         compiler_version: str = COMPILER_VERSION,
         status_provider: Callable[[str], str] | None = None,
-        resource_brief_provider: Callable[[str], str] | None = None,
+        resource_brief_provider: Callable[..., str] | None = None,
     ) -> None:
         self.compiler_version = compiler_version
         self.status_provider = status_provider
@@ -185,6 +187,7 @@ class ContextCompiler:
         pinned_files: list[str] | None = None,
         excluded_files: list[str] | None = None,
         live_status_summary: str = "",
+        resource_query: str = "",
     ) -> dict[str, Any]:
         """Assemble a strictly budgeted context pack and return provenance & token stats."""
         pdir = Path(project_dir)
@@ -417,12 +420,41 @@ class ContextCompiler:
         except Exception:
             pass
 
-        # 8) Verified SoftwareFactory Capability Champions, Proven Stack & Anti-List
+        # 8) Verified SoftwareFactory Capability Champions, Task-Aware Auto-Selected Resources & Anti-List
         if self.resource_brief_provider is not None:
             try:
-                brief_md = str(self.resource_brief_provider(project_slug) or "").strip()
+                query_parts: list[str] = []
+                if str(resource_query or "").strip():
+                    query_parts.append(str(resource_query).strip()[:600])
+                elif redacted_instr:
+                    query_parts.append(redacted_instr[:600])
+                if safe_fid:
+                    query_parts.append(safe_fid)
+                if conversation_history and not str(resource_query or "").strip():
+                    recent_human = [
+                        str(m.get("content") or "").strip()[:240]
+                        for m in conversation_history[-4:]
+                        if m.get("sender") == "human" and str(m.get("content") or "").strip()
+                    ]
+                    if recent_human:
+                        query_parts.append(" ".join(recent_human[-2:]))
+                brief_query = " ".join(p for p in query_parts if p).strip()[:800]
+                try:
+                    brief_md = str(
+                        self.resource_brief_provider(
+                            project_slug,
+                            query=brief_query,
+                            surface=f"context_compiler:{execution_profile}",
+                            record_attribution=bool(brief_query),
+                        )
+                        or ""
+                    ).strip()
+                except TypeError:
+                    # Fallback for legacy 1-arg mock providers
+                    brief_md = str(self.resource_brief_provider(project_slug) or "").strip()
                 if brief_md:
                     safe_brief = redact_secrets(brief_md)
+                    before = len(sections)
                     refs.append({
                         "kind": "factory_tooling_brief",
                         "path": "shared/resource-registry/registry.json",
@@ -432,8 +464,10 @@ class ContextCompiler:
                         "factory_tooling_brief",
                         "Verified Factory Stack & Capability Champions",
                         safe_brief,
-                        max_share=0.10,
+                        max_share=0.14 if brief_query else 0.10,
                     )
+                    if len(sections) > before and brief_query:
+                        refs[-1]["resource_ids"] = resource_feedback.brief_ids(sections[-1])
             except Exception:
                 pass
 

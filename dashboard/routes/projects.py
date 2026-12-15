@@ -209,6 +209,12 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
     if path == "/api/health":
         handler._json_response(srv.api_health())
         return True
+    if path == "/api/security/audit":
+        check_remote = params.get("remote", ["0"])[0] in ("1", "true", "yes")
+        force = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
+        res = srv.api_security_audit(check_remote=check_remote, force_refresh=force)
+        handler._json_response(res, status=200 if res.get("ok") else 500)
+        return True
     if path == "/api/storage":
         force = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
         handler._json_response(srv.api_storage(force_refresh=force))
@@ -227,7 +233,11 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
         handler._json_response(srv.api_chrome_profiles())
         return True
     if path == "/api/chrome-profiles/overview":
-        handler._json_response(srv.api_chrome_overview())
+        force = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
+        handler._json_response(srv.api_chrome_overview(force=force))
+        return True
+    if path == "/api/chrome-profiles/processes":
+        handler._json_response(srv.api_chrome_live_processes())
         return True
     if path == "/api/chrome-profiles/doctor":
         handler._json_response(srv.api_chrome_doctor())
@@ -242,11 +252,44 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
         handler._json_response(srv.factory_health.list_templates(srv.SF_ROOT))
         return True
     if path == "/api/resources":
-        handler._json_response(srv.api_resources(params))
+        cp_inst = getattr(handler, "_control_plane_override", None) or srv._CONTROL_PLANE
+        handler._json_response(srv.api_resources(params, cp=cp_inst))
+        return True
+    if path == "/api/resources/auto-select":
+        try:
+            q_body = {
+                "query": params.get("q", params.get("query", [""]))[0],
+                "project_slug": params.get("project", params.get("project_slug", [""]))[0],
+                "limit": params.get("limit", ["5"])[0],
+            }
+            handler._json_response(srv.api_resources_auto_select(handler._cp(), q_body))
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
     if path == "/api/resources/intelligence":
         try:
             handler._json_response(srv.api_resources_intelligence(handler._cp()))
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/radar":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            limit = srv._parse_int_param(
+                params.get("limit", ["30"])[0],
+                30,
+                min_val=1,
+                max_val=100,
+                name="limit",
+            )
+            handler._json_response(cp.scout.get_knowledge_radar_status(limit=limit))
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:
             status = 503 if type(exc).__name__ == "StorageGuardError" else 500
             handler._json_response({"ok": False, "error": str(exc)}, status=status)
@@ -318,6 +361,15 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         res = srv.api_resource_set_tier(body)
         handler._json_response(res, status=200 if res.get("ok") else 400)
         return True
+    if path == "/api/resources/auto-select":
+        try:
+            handler._json_response(srv.api_resources_auto_select(handler._cp(), body))
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
     if path == "/api/resources/apply":
         try:
             res = srv.api_resource_apply(handler._cp(), body)
@@ -352,16 +404,56 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         handler._json_response(srv.api_resource_trial(body))
         return True
     if path == "/api/resources/rescan":
-        handler._json_response(srv.api_rescan(body.get("mode", "full")))
+        res = srv.api_rescan(body.get("mode", "full"))
+        if res.get("ok"):
+            try:
+                res["drift_sync"] = srv.sync_resource_drift_findings(handler._cp(), trigger_source="manual")
+            except Exception:
+                pass
+        handler._json_response(res)
         return True
     if path == "/api/resources/enrich":
-        handler._json_response(
-            srv.api_enrich(
-                body.get("id", ""),
-                bool(body.get("all", False)),
-                only_missing=bool(body.get("only_missing", False)),
-            )
+        res = srv.api_enrich(
+            body.get("id", ""),
+            bool(body.get("all", False)),
+            only_missing=bool(body.get("only_missing", False)),
         )
+        if res.get("ok"):
+            try:
+                res["drift_sync"] = srv.sync_resource_drift_findings(handler._cp(), trigger_source="manual")
+            except Exception:
+                pass
+        handler._json_response(res)
+        return True
+    if path == "/api/resources/drift/check":
+        try:
+            res = srv.api_resources_drift_check(
+                handler._cp(),
+                rescan=bool(body.get("rescan", True)),
+                enrich=bool(body.get("enrich", True)),
+            )
+            handler._json_response(res, status=200 if res.get("ok") else 500)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/drift/sync":
+        try:
+            res = srv.sync_resource_drift_findings(handler._cp(), trigger_source="manual")
+            handler._json_response(res)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/drift/remediate":
+        try:
+            res = srv.api_resources_drift_remediate(handler._cp(), body)
+            handler._json_response(res, status=200 if res.get("ok") else 400)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
     if path == "/api/resources/sync-starred":
         try:
@@ -490,6 +582,37 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             status = 503 if type(exc).__name__ == "StorageGuardError" else 500
             handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
+    if path == "/api/resources/radar/refresh":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            lim = srv._parse_int_param(
+                body.get("limit_per_source"),
+                8,
+                min_val=1,
+                max_val=20,
+                name="limit_per_source",
+            )
+            handler._json_response(cp.scout.refresh_multi_source_knowledge_radar(limit_per_source=lim))
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/ingest":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            repo_url = str(body.get("repo_url") or body.get("repo") or body.get("url") or "").strip()
+            note = str(body.get("note") or body.get("custom_takeaway") or "").strip()
+            handler._json_response(cp.resources.ingest(repo_url, note=note))
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
     if path == "/api/storage/refresh":
         handler._json_response(srv.api_storage(force_refresh=True))
         return True
@@ -507,6 +630,14 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         return True
     if path == "/api/health/scan":
         handler._json_response(srv.api_health_scan())
+        return True
+    if path == "/api/security/backup-drill":
+        res = srv.api_security_backup_drill()
+        handler._json_response(res, status=200 if res.get("ok") else 400)
+        return True
+    if path == "/api/security/tokens/revoke":
+        res = srv.api_security_revoke_token(body)
+        handler._json_response(res, status=200 if res.get("ok") else 400)
         return True
     if path == "/api/chrome-profiles/create":
         res = srv.api_chrome_create(body)
@@ -526,6 +657,11 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         return True
     if path == "/api/chrome-profiles/doctor":
         handler._json_response(srv.api_chrome_doctor())
+        return True
+    if path == "/api/chrome-profiles/processes/stop":
+        res = srv.api_chrome_stop_process(body)
+        status = int(res.get("status") or (200 if res.get("ok") else 400))
+        handler._json_response(res, status=status)
         return True
 
     if path.startswith("/api/projects/"):

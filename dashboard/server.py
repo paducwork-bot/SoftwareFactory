@@ -33,10 +33,10 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 _SERVER_REPO_ROOT = Path(__file__).resolve().parent.parent
 SF_ROOT = Path(os.environ.get("SF_ROOT") or _SERVER_REPO_ROOT)
@@ -45,6 +45,10 @@ for _code_dir in (_SERVER_REPO_ROOT / "scripts", _SERVER_REPO_ROOT / "dashboard"
     if _code_str not in sys.path:
         sys.path.insert(0, _code_str)
 import factory_health  # noqa: E402
+from resource_drift import (  # noqa: E402
+    compute_project_drifts,
+    is_enrichable_resource,
+)
 from resource_scoring import compute_combined_score  # noqa: E402
 import chrome_profiles  # noqa: E402
 import project_scanner  # noqa: E402
@@ -52,6 +56,7 @@ import cli_adapters  # noqa: E402
 import tool_connectors  # noqa: E402
 import workspace_api  # noqa: E402
 import preview_browser  # noqa: E402
+import auth_store  # noqa: E402
 from control_plane.contracts import (  # noqa: E402
     ApprovalStaleError,
     BudgetExceededError,
@@ -79,6 +84,7 @@ from control_plane.gateway_cooldowns import (  # noqa: E402
 from control_plane.planning_chat import normalize_planning_config  # noqa: E402
 from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
 from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
+from control_plane import resource_feedback
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 from control_plane.telegram_agent import SoftwareFactoryTelegramAgent  # noqa: E402
 from routes import chat as chat_routes  # noqa: E402
@@ -89,6 +95,37 @@ _LOGGER = logging.getLogger("sf.dashboard")
 
 _CONTROL_PLANE_LOCK = threading.Lock()
 _CONTROL_PLANE: ControlPlaneRuntime | None = None
+_CONV_INJECTED_RESOURCES_LOCK = threading.Lock()
+_CONV_INJECTED_RESOURCES: dict[str, set[str]] = {}
+
+
+def _get_conv_injected_resources(conv_id: str) -> set[str]:
+    if not conv_id:
+        return set()
+    with _CONV_INJECTED_RESOURCES_LOCK:
+        return set(_CONV_INJECTED_RESOURCES.get(conv_id) or set())
+
+
+def _record_conv_injected_resources(conv_id: str, ids: list[str] | set[str]) -> None:
+    if not conv_id or not ids:
+        return
+    with _CONV_INJECTED_RESOURCES_LOCK:
+        bucket = _CONV_INJECTED_RESOURCES.setdefault(conv_id, set())
+        bucket.update(str(x).lower() for x in ids if x)
+        if len(_CONV_INJECTED_RESOURCES) > 500:
+            for old_key in list(_CONV_INJECTED_RESOURCES.keys())[:100]:
+                if old_key != conv_id:
+                    _CONV_INJECTED_RESOURCES.pop(old_key, None)
+
+
+def _sync_ai_tooling_index_safe(cp: Any = None) -> None:
+    """Best-effort sync of compact `shared/resource-registry/AI_TOOLING_INDEX.md`."""
+    try:
+        rt = cp if cp is not None else _CONTROL_PLANE
+        if rt is not None and hasattr(rt, "scout"):
+            rt.scout.sync_ai_tooling_index_markdown()
+    except Exception:
+        pass
 
 _TELEGRAM_AGENT_LOCK = threading.Lock()
 _TELEGRAM_AGENT: SoftwareFactoryTelegramAgent | None = None
@@ -2062,7 +2099,10 @@ def _make_chat_qa_responder(
             else ""
         )
 
+        shown_ids = []
+
         def _build_prompt(use_resume: bool, ctx_text: str) -> str:
+            shown_ids.clear()
             if use_resume:
                 if is_review:
                     mode_tag = "Mode: Request Review (read-only) — inspect, analyze, and propose changes/plan for user approval without modifying files"
@@ -2072,11 +2112,28 @@ def _make_chat_qa_responder(
                     mode_tag = "Mode: Auto (workspace) — inspect, edit files, and run safe workspace commands as needed"
                 viz_instr = build_visual_prompt_instruction(slug, visual_mode, compact=True)
                 viz_block = f"\n\n{viz_instr}" if viz_instr else ""
+                res_delta_block = ""
+                if cp is not None and hasattr(cp, "scout") and content:
+                    try:
+                        seen_ids = _get_conv_injected_resources(conv_id)
+                        delta_txt, new_ids = cp.scout.build_turn_resource_delta(
+                            project_slug=slug,
+                            query=content,
+                            already_injected_ids=seen_ids,
+                            surface="chat_resume",
+                            record_attribution=True,
+                        )
+                        if delta_txt:
+                            res_delta_block = f"\n\n{delta_txt}"
+                            shown_ids.extend(new_ids)
+                    except Exception:
+                        res_delta_block = ""
                 return (
                     f"[SoftwareFactory · project `{slug}` · {mode_tag}] "
-                    f"Respond in the user's language using concise Markdown.{viz_block}\n\n"
+                    f"Respond in the user's language using concise Markdown.{viz_block}{res_delta_block}\n\n"
                     f"{content}"
                 )
+            shown_ids.extend(resource_feedback.from_refs(compiled, ctx_text))
             if is_review:
                 mode_instruction = (
                     "Mode: Request Review (Read-only). Inspect files and analyze the codebase as needed, "
@@ -2145,6 +2202,7 @@ def _make_chat_qa_responder(
         http_fallback_prompt: str | None = None
         if can_codex_api_fb:
             fb_ctx_text = prompt_ctx
+            primary_ids, fb_compiled = list(shown_ids), compiled
             if not fb_ctx_text and resume_sid and cp is not None and conv_id:
                 try:
                     det = cp.chat.get_conversation_detail(conv_id)
@@ -2158,10 +2216,12 @@ def _make_chat_qa_responder(
                         token_budget=int(compiled.get("budget_tokens") or 6000),
                         custom_instructions=content,
                     )
+                    fb_compiled = recompiled
                     fb_ctx_text = str(recompiled.get("prompt_context") or "").strip()
                 except Exception:
                     fb_ctx_text = prompt_ctx
             http_fallback_prompt = _build_prompt(False, fb_ctx_text)
+            shown_ids[:] = primary_ids
 
         chat_http_note = (
             "HTTP API AGENT MODE (READ-ONLY WORKSPACE TOOLS): "
@@ -2224,6 +2284,7 @@ def _make_chat_qa_responder(
                         token_budget=int(compiled.get("budget_tokens") or 6000),
                         custom_instructions=content,
                     )
+                    compiled = recompiled
                     fallback_ctx = str(recompiled.get("prompt_context") or "").strip()
                 except Exception:
                     fallback_ctx = prompt_ctx
@@ -2279,9 +2340,13 @@ def _make_chat_qa_responder(
             else {}
         )
 
+        if can_codex_api_fb and not session_reset and run.get("failover_from"):
+            shown_ids[:] = resource_feedback.from_refs(fb_compiled, fb_ctx_text)
+        if conv_id and shown_ids:
+            _record_conv_injected_resources(conv_id, list(shown_ids))
         # Record conversational turn into unified Control Plane `runs` ledger for KPI & daily budgets
         if cp is not None and proj.get("project_id"):
-            cp.db.record_conversational_run(
+            recorded = cp.db.record_conversational_run(
                 project_id=str(proj["project_id"]),
                 feature_id=feature_id,
                 conversation_id=conv_id or None,
@@ -2300,6 +2365,9 @@ def _make_chat_qa_responder(
                 error_message=str(run.get("error") or ""),
                 context_tokens_est=compiled.get("context_tokens_est"),
             )
+            if isinstance(recorded, dict):
+                resource_feedback.observe(cp.db, recorded.get("run_id"), slug, "chat", shown_ids,
+                                          events=run.get("tool_events"))
         if run.get("cancelled"):
             is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
             return {
@@ -2648,6 +2716,9 @@ def _make_planning_agent_responder(
             else ("planning_review" if phase == "exec_review" else "planning_turn")
         )
         if cp is not None and proj.get("project_id"):
+            resource_feedback.observe(cp.db, turn_ctx.get("planning_turn_id"), slug, "planning",
+                                      resource_feedback.from_refs(turn_ctx.get("compiled_context") or {}, prompt),
+                                      events=run.get("tool_events"))
             cp.db.record_conversational_run(
                 project_id=str(proj["project_id"]),
                 feature_id=turn_ctx.get("feature_id"),
@@ -3470,13 +3541,20 @@ STORAGE_EXCEPTIONS_PATH = SF_ROOT / "dashboard/data/storage-exceptions.json"
 AUTH_CONFIG_PATH = SF_ROOT / "shared/credentials/dashboard-auth.json"
 PORT = 3456
 BIND_HOST = os.environ.get("SF_DASHBOARD_BIND", "127.0.0.1")
+PREVIEW_PORT = int(os.environ.get("SF_PREVIEW_PORT", "3457") or "3457")
+PREVIEW_BIND_HOST = os.environ.get("SF_PREVIEW_BIND", "127.0.0.1")
 MAX_POST_BYTES = 256 * 1024
 SESSION_COOKIE_NAME = "sf_session"
-SESSION_TTL_SECONDS = 30 * 24 * 3600
+SESSION_TTL_SECONDS = max(
+    300,
+    min(24 * 3600, int(os.environ.get("SF_SESSION_TTL_SECONDS", str(24 * 3600)) or str(24 * 3600))),
+)
 _FALLBACK_SESSION_SECRET = secrets.token_hex(32)
 _AUTH_RATE_LOCK = threading.Lock()
 _AUTH_FAILURES: dict[str, list[float]] = {}
+_AUTH_GLOBAL_FAILURES: list[float] = []
 AUTH_MAX_FAILURES = 10
+AUTH_GLOBAL_MAX_FAILURES = 25
 AUTH_WINDOW_SECONDS = 15 * 60
 
 LOGIN_PAGE_HTML = """<!DOCTYPE html>
@@ -3566,60 +3644,77 @@ _AUTH_CACHE: dict[str, Any] = {
 
 
 def _load_auth_config() -> tuple[str, str]:
-    """Return (password, session_secret). Empty password means auth is disabled.
-    Cached by file mtime+size (including derived sha256 password fingerprint); fails closed
-    if an existing auth file is unreadable/corrupt or transiently disappears."""
+    """Return (credential_or_sentinel, session_secret).
+
+    P1.4 Fail-Closed Contract:
+    - Prefers `password_hash` (scrypt) from `dashboard-auth.json` (or `SF_DASHBOARD_PASSWORD_HASH`),
+      with backwards-compatible verification of legacy `password` / `SF_DASHBOARD_PASSWORD`.
+    - NEVER fails open: if auth config is missing, empty, or corrupt, returns
+      `(auth_store.AUTH_UNCONFIGURED_SENTINEL, secret)` so protected routes deny access
+      until `sf auth bootstrap` is executed locally.
+    """
+    env_pw_hash = (os.environ.get("SF_DASHBOARD_PASSWORD_HASH") or "").strip()
     env_pw = os.environ.get("SF_DASHBOARD_PASSWORD", "")
     env_sec = os.environ.get("SF_DASHBOARD_SESSION_SECRET", "")
-    file_pw = ""
+    file_cred = ""
     file_sec = ""
     if AUTH_CONFIG_PATH.is_file():
         try:
             st = AUTH_CONFIG_PATH.stat()
             with _AUTH_CACHE_LOCK:
                 if _AUTH_CACHE["mtime"] == st.st_mtime and _AUTH_CACHE["size"] == st.st_size:
-                    file_pw = _AUTH_CACHE["password"]
+                    file_cred = _AUTH_CACHE["password"]
                     file_sec = _AUTH_CACHE["secret"]
                 else:
                     cfg = json.loads(AUTH_CONFIG_PATH.read_text(encoding="utf-8"))
                     if not isinstance(cfg, dict):
                         raise ValueError("Invalid auth config format")
-                    file_pw = str(cfg.get("password") or "")
+                    raw_hash = str(cfg.get("password_hash") or "").strip()
+                    raw_plain = str(cfg.get("password") or "")
+                    if auth_store.is_scrypt_hash(raw_hash):
+                        file_cred = raw_hash
+                    elif raw_plain:
+                        file_cred = raw_plain
+                    else:
+                        file_cred = ""
                     file_sec = str(cfg.get("session_secret") or "")
                     _AUTH_CACHE.update({
                         "mtime": st.st_mtime,
                         "size": st.st_size,
-                        "password": file_pw,
+                        "password": file_cred,
                         "secret": file_sec,
                         "derived_key": None,
                     })
         except (OSError, json.JSONDecodeError, ValueError):
             with _AUTH_CACHE_LOCK:
-                file_pw = _AUTH_CACHE["password"] or secrets.token_hex(32)
+                file_cred = _AUTH_CACHE["password"] or auth_store.AUTH_UNCONFIGURED_SENTINEL
                 file_sec = _AUTH_CACHE["secret"] or _FALLBACK_SESSION_SECRET
     else:
         with _AUTH_CACHE_LOCK:
             if _AUTH_CACHE["password"]:
-                file_pw = _AUTH_CACHE["password"]
+                file_cred = _AUTH_CACHE["password"]
                 file_sec = _AUTH_CACHE["secret"] or _FALLBACK_SESSION_SECRET
-    password = env_pw or file_pw
+    credential = env_pw_hash or env_pw or file_cred
     raw_secret = env_sec or file_sec or _FALLBACK_SESSION_SECRET
-    if not password:
-        return "", raw_secret
-    dkey = (password, raw_secret)
+    if not credential:
+        # Fail-closed when unconfigured — require local `sf auth bootstrap`.
+        return auth_store.AUTH_UNCONFIGURED_SENTINEL, raw_secret
+    if credential == auth_store.AUTH_UNCONFIGURED_SENTINEL:
+        return auth_store.AUTH_UNCONFIGURED_SENTINEL, raw_secret
+    dkey = (credential, raw_secret)
     with _AUTH_CACHE_LOCK:
         if _AUTH_CACHE["derived_key"] == dkey:
-            return password, _AUTH_CACHE["derived_secret"]
-    pw_fp = hashlib.sha256(password.encode("utf-8")).hexdigest()[:16]
+            return credential, _AUTH_CACHE["derived_secret"]
+    pw_fp = hashlib.sha256(credential.encode("utf-8")).hexdigest()[:16]
     secret = f"{raw_secret}:{pw_fp}"
     with _AUTH_CACHE_LOCK:
         _AUTH_CACHE["derived_key"] = dkey
         _AUTH_CACHE["derived_secret"] = secret
-    return password, secret
+    return credential, secret
 
 
 def _session_signing_key(secret: str, password: str = "") -> bytes:
-    if password:
+    if password and password != auth_store.AUTH_UNCONFIGURED_SENTINEL:
         pw_fp = hashlib.sha256(password.encode("utf-8")).hexdigest()[:16]
         suffix = f":{pw_fp}"
         if not secret.endswith(suffix):
@@ -3627,33 +3722,59 @@ def _session_signing_key(secret: str, password: str = "") -> bytes:
     return secret.encode("utf-8")
 
 
-def _make_session_token(secret: str, ttl: int = SESSION_TTL_SECONDS, *, password: str = "") -> str:
-    exp = int(time.time()) + ttl
-    payload = f"sf:{exp}"
-    key = _session_signing_key(secret, password)
-    sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"v2.{exp}.{sig}" if password else f"{exp}.{sig}"
-
-
-def _verify_session_token(token: str, secret: str, *, password: str = "") -> bool:
-    if not token or "." not in token:
-        return False
-    if token.startswith("v2."):
-        parts = token.split(".", 2)
-        if len(parts) != 3:
-            return False
-        _, exp_str, sig = parts
+def _make_session_token(
+    secret: str,
+    ttl: int = SESSION_TTL_SECONDS,
+    *,
+    password: str = "",
+    jti: str = "",
+) -> str:
+    exp = int(time.time()) + max(1, int(ttl))
+    tok_jti = (jti or secrets.token_hex(16)).strip()
+    if password:
+        payload = f"sf:v3:{exp}:{tok_jti}"
         key = _session_signing_key(secret, password)
-    else:
-        exp_str, sig = token.split(".", 1)
-        key = secret.encode("utf-8")
+        sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"v3.{exp}.{tok_jti}.{sig}"
+    payload = f"sf:v3u:{exp}:{tok_jti}"
+    key = secret.encode("utf-8")
+    sig = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"v3u.{exp}.{tok_jti}.{sig}"
+
+
+def _parse_session_token(token: str) -> tuple[str, int, str, str] | None:
+    if not token or "." not in token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 4:
+        return None
+    ver, exp_str, jti, sig = parts
+    if ver not in ("v3", "v3u") or not jti or not sig:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", jti):
+        return None
     try:
         exp = int(exp_str)
     except ValueError:
+        return None
+    return ver, exp, jti, sig
+
+
+def _verify_session_token(token: str, secret: str, *, password: str = "") -> bool:
+    parsed = _parse_session_token(token)
+    if parsed is None:
         return False
+    ver, exp, jti, sig = parsed
     if exp < int(time.time()):
         return False
-    payload = f"sf:{exp}"
+    if auth_store.is_jti_revoked(jti):
+        return False
+    if ver == "v3":
+        payload = f"sf:v3:{exp}:{jti}"
+        key = _session_signing_key(secret, password)
+    else:
+        payload = f"sf:v3u:{exp}:{jti}"
+        key = secret.encode("utf-8")
     expected = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected)
 
@@ -3662,9 +3783,13 @@ _AUTH_FAILURES_MAX_ENTRIES = 1024
 
 
 def _check_rate_limit(client_ip: str) -> bool:
-    """Return True if request is allowed, False if rate-limited."""
+    """Return True if request is allowed, False if per-IP or global rate-limited."""
     now = time.time()
     with _AUTH_RATE_LOCK:
+        global _AUTH_GLOBAL_FAILURES
+        _AUTH_GLOBAL_FAILURES = [t for t in _AUTH_GLOBAL_FAILURES if (now - t) < AUTH_WINDOW_SECONDS]
+        if len(_AUTH_GLOBAL_FAILURES) >= AUTH_GLOBAL_MAX_FAILURES:
+            return False
         raw = _AUTH_FAILURES.get(client_ip)
         if not raw:
             return True
@@ -3679,6 +3804,9 @@ def _check_rate_limit(client_ip: str) -> bool:
 def _record_auth_failure(client_ip: str) -> None:
     now = time.time()
     with _AUTH_RATE_LOCK:
+        global _AUTH_GLOBAL_FAILURES
+        _AUTH_GLOBAL_FAILURES = [t for t in _AUTH_GLOBAL_FAILURES if (now - t) < AUTH_WINDOW_SECONDS]
+        _AUTH_GLOBAL_FAILURES.append(now)
         stamps = [t for t in _AUTH_FAILURES.get(client_ip, []) if (now - t) < AUTH_WINDOW_SECONDS]
         stamps.append(now)
         _AUTH_FAILURES.pop(client_ip, None)
@@ -3767,12 +3895,26 @@ GUARDED_SYMLINK_PATHS = [
     ("Downloads Folder", str(HOME_DIR / "Downloads"), "user"),
 ]
 
+AUTO_ENRICH_INTERVAL_HOURS = max(1.0, float(os.environ.get("SF_AUTO_ENRICH_HOURS", "6")))
+
+RESOURCE_DRIFT_FINDING_CATEGORIES: frozenset[str] = frozenset({
+    "resource_security_advisory",
+    "resource_version_drift",
+    "resource_archived",
+    "resource_license_changed",
+})
+
 WATCHER_STATE = {
     "running": False,
     "interval_seconds": 60,
+    "auto_enrich_interval_hours": AUTO_ENRICH_INTERVAL_HOURS,
     "last_check": None,
     "last_auto_scan": None,
+    "last_auto_enrich": None,
+    "last_drift_sync": None,
     "auto_scans_count": 0,
+    "drift_alerts_count": 0,
+    "synced_findings_open": 0,
     "scanning_now": False,
     "enriching_now": False,
     "last_error": None,
@@ -4034,6 +4176,56 @@ def _compute_projects_fingerprint() -> str:
     return "|".join(sorted(sig_parts))
 
 
+def _is_full_enrich_stale(reg: dict, max_age_hours: float | None = None) -> bool:
+    """Return True if full GitHub/npm/PyPI enrichment is missing or older than `max_age_hours`.
+
+    Checks `last_full_enriched` first; falls back to the oldest `fetched_at` among enrichable
+    resources so a 0-target `--only-missing` run can never starve periodic full drift checks.
+    """
+    hours = float(max_age_hours if max_age_hours is not None else AUTO_ENRICH_INTERVAL_HOURS)
+    resources = reg.get("resources") or []
+    enrichable = [r for r in resources if is_enrichable_resource(r)]
+    if not enrichable:
+        return False
+
+    now = datetime.now()
+    last_full = str(reg.get("last_full_enriched") or "").strip()
+    if last_full:
+        try:
+            dt = datetime.strptime(last_full[:16], "%Y-%m-%d %H:%M")
+            return (now - dt).total_seconds() >= hours * 3600.0
+        except ValueError:
+            return True
+
+    # Legacy fallback when last_full_enriched hasn't been written yet: check oldest enrichable fetched_at
+    oldest_dt: datetime | None = None
+    for r in enrichable:
+        ft = str((r.get("auto_metrics") or {}).get("fetched_at") or "").strip()
+        if not ft:
+            return True
+        try:
+            dt = datetime.strptime(ft[:16], "%Y-%m-%d %H:%M")
+        except ValueError:
+            return True
+        if oldest_dt is None or dt < oldest_dt:
+            oldest_dt = dt
+    if oldest_dt is None:
+        return True
+    return (now - oldest_dt).total_seconds() >= hours * 3600.0
+
+
+def _safe_sync_drift_findings(trigger_source: str = "schedule") -> dict | None:
+    """Sync registry drift alerts into Control Plane findings when runtime is available."""
+    try:
+        cp = _CONTROL_PLANE
+        if cp is None:
+            return None
+        cp.ensure_initialized()
+        return sync_resource_drift_findings(cp, trigger_source=trigger_source)
+    except Exception:
+        return None
+
+
 def _auto_watcher_loop():
     WATCHER_STATE["running"] = True
     last_fp = None
@@ -4042,37 +4234,41 @@ def _auto_watcher_loop():
         try:
             WATCHER_STATE["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             fp = _compute_projects_fingerprint()
-            if last_fp is not None and fp != last_fp:
-                # Project manifest or git commit changed -> auto re-scan!
+            if last_fp is None:
+                # Initial lightweight drift-count / findings sync on startup
+                reg0 = load_registry_data()
+                WATCHER_STATE["drift_alerts_count"] = len(_collect_resource_drift_alerts(reg0.get("resources", [])))
+                _safe_sync_drift_findings(trigger_source="schedule")
+            elif fp != last_fp:
+                # Project manifest or git commit changed -> auto re-scan + instant drift recompute!
                 print("  🔄 [Auto-Watcher] Detected project changes, running automatic resource scan...")
                 res = api_rescan(mode="full")
                 if res.get("ok"):
                     WATCHER_STATE["last_auto_scan"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     WATCHER_STATE["auto_scans_count"] += 1
                     WATCHER_STATE["last_error"] = None
-                    # Auto-enrich any newly discovered resources lacking GitHub/npm metrics
+                    # Auto-enrich only newly discovered ENRICHABLE resources lacking GitHub/npm metrics
                     reg = load_registry_data()
-                    missing = [r for r in reg.get("resources", []) if (r.get("auto_metrics") or {}).get("auto_score") is None]
+                    missing = [
+                        r for r in reg.get("resources", [])
+                        if (r.get("auto_metrics") or {}).get("auto_score") is None and is_enrichable_resource(r)
+                    ]
                     if missing:
                         api_enrich(only_missing=True)
+                    _safe_sync_drift_findings(trigger_source="event")
                 else:
                     WATCHER_STATE["last_error"] = res.get("error")
             last_fp = fp
 
-            # Periodic 24h ETag-cached GitHub/npm enrichment (uses 304 Not Modified -> ~0 quota)
+            # Periodic ETag-cached full GitHub/npm/PyPI drift & CVE refresh (uses 304 Not Modified -> ~0 quota)
             now_mono = time.monotonic()
-            if (now_mono - last_stale_enrich_ts) >= 3600.0:
+            if (now_mono - last_stale_enrich_ts) >= 900.0:
                 reg = load_registry_data()
-                last_enr_str = str(reg.get("last_enriched") or "").strip()
-                stale_enr = True
-                if last_enr_str:
-                    try:
-                        dt = datetime.strptime(last_enr_str[:16], "%Y-%m-%d %H:%M")
-                        stale_enr = (datetime.now() - dt).total_seconds() >= 24 * 3600
-                    except ValueError:
-                        stale_enr = True
-                if stale_enr and reg.get("resources"):
-                    api_enrich(enrich_all=True)
+                if _is_full_enrich_stale(reg):
+                    enr = api_enrich(enrich_all=True)
+                    if enr.get("ok"):
+                        WATCHER_STATE["last_auto_enrich"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        _safe_sync_drift_findings(trigger_source="schedule")
                 last_stale_enrich_ts = now_mono
         except Exception as e:
             WATCHER_STATE["last_error"] = str(e)
@@ -4557,6 +4753,109 @@ def api_health_scan():
         return {"ok": False, "error": str(exc)}
 
 
+_SECURITY_AUDIT_LOCK = threading.Lock()
+_SECURITY_AUDIT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SECURITY_AUDIT_TTL = 20.0
+
+
+def api_security_audit(*, check_remote: bool = False, force_refresh: bool = False) -> dict[str, Any]:
+    """Run fixed allowlisted `scripts/audit_security_guard.sh --json` + redacted auth/token status."""
+    cache_key = "remote" if check_remote else "local"
+    now = time.monotonic()
+    if not force_refresh:
+        with _SECURITY_AUDIT_LOCK:
+            cached = _SECURITY_AUDIT_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _SECURITY_AUDIT_TTL:
+                return dict(cached[1])
+
+    script_path = SF_ROOT / "scripts" / "audit_security_guard.sh"
+    if not script_path.is_file():
+        return {"ok": False, "error": f"Security guard script missing: {script_path}"}
+
+    cmd = ["bash", str(script_path), "--json"]
+    if check_remote:
+        cmd.append("--check-remote")
+    env = dict(os.environ)
+    env["SF_ROOT"] = str(SF_ROOT)
+    env["SF_DASHBOARD_PORT"] = str(PORT)
+    env["SF_PREVIEW_PORT"] = str(PREVIEW_PORT)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=env,
+            cwd=str(SF_ROOT),
+        )
+        raw_out = (proc.stdout or "").strip()
+        parsed = json.loads(raw_out) if raw_out else {}
+        if not isinstance(parsed, dict) or "summary" not in parsed:
+            raise ValueError("Invalid JSON output from audit_security_guard.sh")
+        auth_status = auth_store.inspect_auth_status()
+        tokens = auth_store.list_bearer_tokens()
+        payload: dict[str, Any] = {
+            "ok": True,
+            "audit_ok": bool(parsed.get("ok", False)),
+            "check_remote": bool(check_remote),
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": parsed.get("summary") or {"PASS": 0, "FAIL": 0, "WARN": 0, "UNVERIFIED": 0},
+            "checks": parsed.get("checks") or [],
+            "auth": auth_status,
+            "tokens": tokens,
+        }
+        with _SECURITY_AUDIT_LOCK:
+            _SECURITY_AUDIT_CACHE[cache_key] = (time.monotonic(), payload)
+        return dict(payload)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Security audit timed out (25s)"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Security audit failed: {exc}"}
+
+
+def api_security_backup_drill() -> dict[str, Any]:
+    """Run read-only OnlyDict encrypted backup verification drill (zero mutation to prod DB)."""
+    script_path = SF_ROOT / "scripts" / "verify-onlydict-backup-restore.sh"
+    if not script_path.is_file():
+        return {"ok": False, "error": f"Backup drill script missing: {script_path}"}
+    env = dict(os.environ)
+    env["SF_ROOT"] = str(SF_ROOT)
+    try:
+        proc = subprocess.run(
+            ["bash", str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=25,
+            env=env,
+            cwd=str(SF_ROOT),
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "lines": lines[-20:],
+            "error": "; ".join(err_lines[-5:]) if proc.returncode != 0 else "",
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "Backup restore drill timed out (25s)"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Backup restore drill failed: {exc}"}
+
+
+def api_security_revoke_token(body: dict[str, Any]) -> dict[str, Any]:
+    identifier = str((body or {}).get("identifier") or (body or {}).get("id") or "").strip()
+    if not identifier:
+        return {"ok": False, "error": "Token identifier is required"}
+    revoked = auth_store.revoke_bearer_token(identifier)
+    if not revoked:
+        return {"ok": False, "error": f"Token not found: {identifier}"}
+    with _SECURITY_AUDIT_LOCK:
+        _SECURITY_AUDIT_CACHE.clear()
+    return {"ok": True, "token": revoked}
+
+
 def api_knowledge():
     kb = SF_ROOT / "knowledge-base"
     result = {"lessons": [], "patterns": [], "tech_radar": [], "postmortems": []}
@@ -4595,6 +4894,35 @@ def api_chrome_profiles():
     return chrome_profiles.list_profiles(SF_ROOT, include_size=True)
 
 
+def _scan_live_chrome_browsers() -> dict:
+    empty_summary = {
+        "total_clusters": 0,
+        "total_procs": 0,
+        "total_mem_mb": 0.0,
+        "total_mem_human": "0 MB",
+        "headed_count": 0,
+        "headless_count": 0,
+        "orphan_count": 0,
+        "orphan_mem_mb": 0.0,
+        "orphan_mem_human": "0 MB",
+        "registered_running_count": 0,
+    }
+    try:
+        cp = get_control_plane()
+        if cp is not None and getattr(cp, "host_cleanup", None) is not None:
+            res = cp.host_cleanup.scan_live_browsers()
+            if isinstance(res, dict) and isinstance(res.get("live_browsers"), list):
+                return res
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "live_browsers": [],
+        "live_summary": empty_summary,
+    }
+
+
 def api_chrome_overview(*, force: bool = False):
     now = time.monotonic()
     mtime_ns = _manifest_mtime_ns()
@@ -4619,6 +4947,7 @@ def api_chrome_overview(*, force: bool = False):
         doctor = chrome_profiles.verify_profiles(SF_ROOT, manifest=manifest, profiles=profiles)
     except TypeError:
         doctor = chrome_profiles.verify_profiles(SF_ROOT)
+    live = _scan_live_chrome_browsers()
     out = {
         "ok": True,
         "default_profile": manifest.get("default_profile") or "shared",
@@ -4626,6 +4955,9 @@ def api_chrome_overview(*, force: bool = False):
         "lifecycle_policy": manifest.get("lifecycle_policy") or {},
         "profiles": profiles,
         "routes": routes,
+        "live_browsers": live.get("live_browsers") or [],
+        "live_summary": live.get("live_summary") or {},
+        "live_scanned_at": live.get("scanned_at") or "",
         "doctor": {
             "ok": doctor["ok"],
             "errors": doctor["errors"],
@@ -4758,6 +5090,28 @@ def api_chrome_doctor():
     return chrome_profiles.verify_profiles(SF_ROOT)
 
 
+def api_chrome_live_processes() -> dict:
+    return _scan_live_chrome_browsers()
+
+
+def api_chrome_stop_process(body: dict) -> dict:
+    raw_pid = body.get("pid") if isinstance(body, dict) else None
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return {"ok": False, "status": 400, "error": "PID không hợp lệ."}
+    cp = get_control_plane()
+    try:
+        cp.ensure_initialized()
+    except Exception:
+        pass
+    res = cp.host_cleanup.stop_browser_process(pid)
+    _invalidate_chrome_overview_cache()
+    if res.get("ok"):
+        res["overview"] = api_chrome_overview(force=True)
+    return res
+
+
 def api_releases():
     releases_dir = SF_ROOT / "releases"
     result = {}
@@ -4809,9 +5163,30 @@ def api_new_project(data: dict):
     )
 
 
-def api_resources(params: dict = None):
+def api_resources(params: dict = None, cp: Any = None):
     data = load_registry_data()
     all_resources = data.get("resources", [])
+
+    rt = cp if cp is not None else _CONTROL_PLANE
+    if rt is not None and hasattr(rt, "scout") and hasattr(rt.scout, "catalog_with_safety"):
+        all_resources = rt.scout.catalog_with_safety(all_resources)
+
+    auto_stats: dict[str, Any] = {"total_count": 0, "unique_resources": 0, "by_resource": {}, "recent": []}
+    try:
+        if rt is not None and hasattr(rt, "scout"):
+            auto_stats = rt.scout.get_auto_selection_stats(recent_limit=30)
+    except Exception:
+        pass
+    by_res_auto = auto_stats.get("by_resource") or {}
+
+    def _attach_auto(res_obj: dict | None) -> dict | None:
+        if not isinstance(res_obj, dict):
+            return res_obj
+        rid = str(res_obj.get("id") or "")
+        info = by_res_auto.get(rid)
+        if not info:
+            return res_obj
+        return {**res_obj, "auto_selection": info}
 
     significant_only = True
     include_baseline = False
@@ -4820,6 +5195,14 @@ def api_resources(params: dict = None):
     rtype = verdict = tag = scored = ""
 
     if params:
+        single_id = params.get("id", [""])[0].strip()
+        if single_id:
+            found = _attach_auto(next((r for r in all_resources if r.get("id") == single_id), None))
+            return {
+                "ok": found is not None,
+                "resource": found,
+                "resources": [found] if found else [],
+            }
         rtype = params.get("type", [""])[0]
         verdict = params.get("verdict", [""])[0]
         tag = params.get("tag", [""])[0]
@@ -4921,7 +5304,7 @@ def api_resources(params: dict = None):
     presets = [p for p in presets if len(p["ids"]) >= 2]
 
     return {
-        "resources": resources,
+        "resources": [_attach_auto(r) for r in resources],
         "meta": {
             "total": len(all_resources),
             "high_leverage_count": high_leverage_count,
@@ -4938,8 +5321,15 @@ def api_resources(params: dict = None):
             "has_auto_experience": has_auto_exp,
             "has_experience_score": has_manual_exp,
             "last_enriched": data.get("last_enriched"),
+            "last_full_enriched": data.get("last_full_enriched"),
             "last_enrich_stats": data.get("last_enrich_stats") or {},
             "drift_alerts": drift_alerts,
+            "auto_selections": {
+                "total_count": auto_stats.get("total_count", 0),
+                "unique_resources": auto_stats.get("unique_resources", 0),
+                "recent": (auto_stats.get("recent") or [])[:15],
+            },
+            "ai_index_md_path": "shared/resource-registry/AI_TOOLING_INDEX.md",
             "last_scan": data.get("last_scan"),
             "watcher": dict(WATCHER_STATE),
         },
@@ -5127,6 +5517,7 @@ def api_resource_set_tier(body: dict):
         resource["leverage_tier_source"] = "manual"
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
         _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+        _sync_ai_tooling_index_safe()
         return {"ok": True, "resource": resource}
 
 
@@ -5454,6 +5845,7 @@ def api_resource_rate(body: dict):
 
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
         _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+        _sync_ai_tooling_index_safe()
         return {"ok": True, "resource": resource}
 
 
@@ -5532,6 +5924,8 @@ def api_rescan(mode: str = "full"):
         if mode == "quick":
             cmd.append("--quick")
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=str(SF_ROOT))
+        if result.returncode == 0:
+            _sync_ai_tooling_index_safe()
         scan_info = load_registry_data().get("last_scan", {})
         return {
             "ok": result.returncode == 0,
@@ -5549,35 +5943,512 @@ def api_rescan(mode: str = "full"):
         _REGISTRY_SCAN_LOCK.release()
 
 
+_ALERT_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+
 def _collect_resource_drift_alerts(resources: list[dict]) -> list[dict]:
-    """Extract actionable GitHub maintenance, CVE/GHSA, license-change & version-drift alerts."""
+    """Extract actionable, version-verified GitHub maintenance, CVE/GHSA, license-change & version-drift alerts."""
     alerts: list[dict] = []
     for r in resources:
         am = (r.get("auto_metrics") or {}).get("data") or {}
-        rid = r.get("id", "")
-        rname = r.get("name") or rid
+        ae = r.get("auto_experience") or {}
+        rid = str(r.get("id") or "")
+        rname = str(r.get("name") or rid)
+        tier = str(r.get("leverage_tier") or "high_leverage")
+        proj_versions = ae.get("project_versions") if isinstance(ae.get("project_versions"), dict) else {}
+        used_projs = list(ae.get("projects_list") or list(proj_versions.keys()))
+        latest_ver = str(
+            am.get("npm_latest_version")
+            or am.get("pypi_latest_version")
+            or am.get("latest_release_tag")
+            or ""
+        ).strip()
+
         if am.get("archived"):
+            aff = [{"project": p, "version": str(proj_versions.get(p) or "")} for p in used_projs]
             alerts.append({
-                "id": rid, "name": rname, "kind": "archived", "severity": "high",
+                "id": rid,
+                "name": rname,
+                "kind": "archived",
+                "severity": "high",
+                "leverage_tier": tier,
+                "latest_version": latest_ver,
+                "affected_projects": aff,
+                "advisories": [],
                 "message": "Repository đã bị archived trên GitHub",
             })
-        sev = str(am.get("highest_cve_severity") or "").lower()
-        if sev in ("critical", "high"):
-            alerts.append({
-                "id": rid, "name": rname, "kind": "security_advisory", "severity": sev,
-                "message": f"Có {am.get('security_advisories_count', 1)} GitHub Security Advisory ({sev.upper()})",
-            })
+
+        # Version-verified Security Advisories (only alert when locally installed project versions are affected)
+        if "applicable_advisories" in am:
+            app_advs = [
+                a for a in (am.get("applicable_advisories") or [])
+                if isinstance(a, dict) and str(a.get("severity") or "").lower() in ("critical", "high")
+            ]
+            if app_advs:
+                top_sev = max(
+                    (str(a.get("severity") or "high").lower() for a in app_advs),
+                    key=lambda s: _ALERT_SEV_RANK.get(s, 0),
+                )
+                aff_map: dict[str, dict] = {}
+                for adv in app_advs:
+                    for ap in adv.get("affected_projects") or []:
+                        if isinstance(ap, dict) and ap.get("project"):
+                            pname = str(ap["project"])
+                            if pname not in aff_map:
+                                aff_map[pname] = {
+                                    "project": pname,
+                                    "version": str(ap.get("version") or proj_versions.get(pname) or ""),
+                                    "patched": str(ap.get("patched") or adv.get("first_patched_version") or ""),
+                                }
+                aff_list = sorted(aff_map.values(), key=lambda x: x["project"].lower())
+                proj_hint = f" ({', '.join(p['project'] for p in aff_list[:3])}{'…' if len(aff_list) > 3 else ''})" if aff_list else ""
+                alerts.append({
+                    "id": rid,
+                    "name": rname,
+                    "kind": "security_advisory",
+                    "severity": top_sev,
+                    "leverage_tier": tier,
+                    "latest_version": latest_ver,
+                    "affected_projects": aff_list,
+                    "advisories": app_advs[:5],
+                    "message": f"Có {len(app_advs)} CVE/GHSA ảnh hưởng {len(aff_list)} project{proj_hint} ({top_sev.upper()})",
+                })
+        else:
+            # Legacy fallback before full re-enrich: only surface if resource is actually used in local projects
+            sev = str(am.get("highest_cve_severity") or "").lower()
+            if sev in ("critical", "high") and used_projs:
+                aff = [{"project": p, "version": str(proj_versions.get(p) or "")} for p in used_projs]
+                alerts.append({
+                    "id": rid,
+                    "name": rname,
+                    "kind": "security_advisory",
+                    "severity": sev,
+                    "leverage_tier": tier,
+                    "latest_version": latest_ver,
+                    "affected_projects": aff,
+                    "advisories": [],
+                    "message": f"Có {am.get('security_advisories_count', 1)} GitHub Security Advisory ({sev.upper()}) — chạy Check Drift để đối chiếu version",
+                })
+
         if am.get("license_changed"):
+            aff = [{"project": p, "version": str(proj_versions.get(p) or "")} for p in used_projs]
             alerts.append({
-                "id": rid, "name": rname, "kind": "license_changed", "severity": "high",
+                "id": rid,
+                "name": rname,
+                "kind": "license_changed",
+                "severity": "high",
+                "leverage_tier": tier,
+                "latest_version": latest_ver,
+                "affected_projects": aff,
+                "advisories": [],
                 "message": f"Đổi license: {am.get('previous_license')} → {am.get('license')}",
             })
+
         if am.get("version_drift") == "major_behind":
+            pdrifts = list(am.get("project_drifts") or [])
+            if not pdrifts and proj_versions and latest_ver:
+                pdrifts = compute_project_drifts(proj_versions, latest_ver)
+            major_projs = [p for p in pdrifts if p.get("drift") == "major_behind"] or pdrifts
+            if major_projs:
+                names = ", ".join(p["project"] for p in major_projs[:3])
+                more = f" +{len(major_projs) - 3}" if len(major_projs) > 3 else ""
+                msg = f"{len(major_projs)} project chậm major so với {latest_ver or '?'} ({names}{more})"
+            else:
+                msg = f"Đang chậm major version so với bản mới nhất ({latest_ver or '?'})"
             alerts.append({
-                "id": rid, "name": rname, "kind": "version_drift", "severity": "medium",
-                "message": f"Đang chậm major version so với bản mới nhất ({am.get('npm_latest_version') or am.get('latest_release_tag')})",
+                "id": rid,
+                "name": rname,
+                "kind": "version_drift",
+                "severity": "medium",
+                "leverage_tier": tier,
+                "latest_version": latest_ver,
+                "affected_projects": major_projs,
+                "advisories": [],
+                "message": msg,
             })
+
+    alerts.sort(
+        key=lambda a: (
+            -_ALERT_SEV_RANK.get(str(a.get("severity") or "low"), 0),
+            -len(a.get("affected_projects") or []),
+            str(a.get("name") or "").lower(),
+        )
+    )
     return alerts
+
+
+def sync_resource_drift_findings(
+    cp: Any,
+    *,
+    trigger_source: str = "schedule",
+    registry_data: dict | None = None,
+) -> dict:
+    """Sync verified Resource Drift & CVE alerts into Control Plane Findings and auto-resolve cleared ones."""
+    cp.ensure_initialized()
+    reg = registry_data if isinstance(registry_data, dict) else load_registry_data()
+    alerts = _collect_resource_drift_alerts(reg.get("resources", []))
+    kind_to_cat = {
+        "security_advisory": "resource_security_advisory",
+        "version_drift": "resource_version_drift",
+        "archived": "resource_archived",
+        "license_changed": "resource_license_changed",
+    }
+
+    active_keys: set[tuple[str, str]] = set()
+    created = 0
+    deduplicated = 0
+    factory_proj = cp.db.get_project_by_slug("factory")
+
+    for alert in alerts:
+        kind = str(alert.get("kind") or "")
+        category = kind_to_cat.get(kind)
+        if not category:
+            continue
+        rid = str(alert.get("id") or "")
+        rname = str(alert.get("name") or rid)
+        severity = str(alert.get("severity") or "medium").lower()
+        if severity not in ("critical", "high", "medium", "low"):
+            severity = "medium"
+
+        targets: list[tuple[dict, dict]] = []
+        seen_slugs: set[str] = set()
+        for ap in alert.get("affected_projects") or []:
+            slug = str(ap.get("project") or "").strip()
+            if not slug or slug in seen_slugs:
+                continue
+            proj = cp.db.get_project_by_slug(slug)
+            if proj:
+                seen_slugs.add(slug)
+                targets.append((proj, ap))
+
+        if not targets and kind in ("archived", "license_changed") and factory_proj:
+            targets.append((factory_proj, {"project": "factory", "version": ""}))
+
+        for proj, ap in targets:
+            slug = str(proj["slug"])
+            fp = hashlib.sha256(f"res_drift|{category}|{rid}|{slug}".encode("utf-8")).hexdigest()[:24]
+            active_keys.add((proj["project_id"], fp))
+            evidence = {
+                "source": "resource_drift_tracker",
+                "resource_id": rid,
+                "resource_name": rname,
+                "kind": kind,
+                "project": slug,
+                "current_version": str(ap.get("version") or ""),
+                "latest_version": str(alert.get("latest_version") or ""),
+                "patched_version": str(ap.get("patched") or ""),
+                "message": str(alert.get("message") or ""),
+                "advisories": [
+                    {
+                        "ghsa_id": a.get("ghsa_id"),
+                        "cve_id": a.get("cve_id"),
+                        "severity": a.get("severity"),
+                        "vulnerable_version_range": a.get("vulnerable_version_range"),
+                        "first_patched_version": a.get("first_patched_version"),
+                        "html_url": a.get("html_url"),
+                    }
+                    for a in (alert.get("advisories") or [])[:5]
+                ],
+            }
+            res = cp.gov.upsert_finding(
+                project_id=proj["project_id"],
+                feature_id=None,
+                trigger_source=trigger_source if trigger_source in ("event", "schedule", "manual") else "schedule",
+                category=category,
+                severity=severity,
+                evidence=evidence,
+                fingerprint=fp,
+            )
+            if res.get("created"):
+                created += 1
+            else:
+                deduplicated += 1
+
+    # Auto-resolve previously open resource drift findings that are no longer active
+    resolved = 0
+    for fnd in cp.gov.list_findings(status="open", limit=500):
+        if fnd.get("category") not in RESOURCE_DRIFT_FINDING_CATEGORIES:
+            continue
+        key = (str(fnd.get("project_id") or ""), str(fnd.get("fingerprint") or ""))
+        if key not in active_keys:
+            cp.gov.resolve_finding(str(fnd["id"]), status="resolved")
+            resolved += 1
+
+    WATCHER_STATE["last_drift_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    WATCHER_STATE["drift_alerts_count"] = len(alerts)
+    WATCHER_STATE["synced_findings_open"] = len(active_keys)
+    return {
+        "ok": True,
+        "alerts_count": len(alerts),
+        "created": created,
+        "deduplicated": deduplicated,
+        "resolved": resolved,
+        "open_synced": len(active_keys),
+    }
+
+
+def api_resources_drift_check(cp: Any, *, rescan: bool = True, enrich: bool = True) -> dict:
+    """Run immediate end-to-end drift check: project rescan + ETag GitHub/npm/PyPI enrich + Control Plane findings sync."""
+    cp.ensure_initialized()
+    scan_res = api_rescan(mode="full") if rescan else {"ok": True, "skipped": True}
+    if rescan and not scan_res.get("ok"):
+        return {"ok": False, "error": scan_res.get("error") or "Resource rescan failed", "scan": scan_res}
+    enrich_res = api_enrich(enrich_all=True) if enrich else {"ok": True, "skipped": True}
+    if enrich and not enrich_res.get("ok"):
+        return {"ok": False, "error": enrich_res.get("error") or "Resource enrich failed", "scan": scan_res, "enrich": enrich_res}
+    if enrich and enrich_res.get("ok"):
+        WATCHER_STATE["last_auto_enrich"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    reg = load_registry_data()
+    sync_res = sync_resource_drift_findings(cp, trigger_source="manual", registry_data=reg)
+    alerts = _collect_resource_drift_alerts(reg.get("resources", []))
+    return {
+        "ok": True,
+        "drift_alerts": alerts,
+        "sync": sync_res,
+        "last_scan": reg.get("last_scan") or {},
+        "last_enriched": reg.get("last_enriched"),
+        "last_full_enriched": reg.get("last_full_enriched"),
+        "last_enrich_stats": reg.get("last_enrich_stats") or {},
+    }
+
+
+def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
+    """Create a targeted Upgrade / CVE Patch Playbook & optional Planning Chat for a drifted resource + project."""
+    cp.ensure_initialized()
+    rid = str(body.get("resource_id") or "").strip()
+    target_project = str(body.get("target_project") or "").strip()
+    req_kind = str(body.get("kind") or "").strip()
+    action = str(body.get("action") or "open_agent_chat").strip()
+    custom_goal = str(body.get("custom_goal") or "").strip()
+
+    if not rid:
+        return {"ok": False, "error": "resource_id is required"}
+    if not target_project:
+        return {"ok": False, "error": "target_project is required"}
+    if action not in ("open_agent_chat", "save_playbook"):
+        return {"ok": False, "error": "action must be open_agent_chat or save_playbook"}
+    if target_project != "factory" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", target_project):
+        return {"ok": False, "error": f"Invalid target_project slug: {target_project}"}
+
+    reg_data = load_registry_data()
+    resource = next((r for r in reg_data.get("resources", []) if r.get("id") == rid), None)
+    if resource is None:
+        return {"ok": False, "error": f"Resource '{rid}' not found"}
+
+    alerts = _collect_resource_drift_alerts([resource])
+    alert = next((a for a in alerts if req_kind and a.get("kind") == req_kind), None) or (alerts[0] if alerts else None)
+    kind = req_kind or (alert.get("kind") if alert else "version_drift")
+
+    am = (resource.get("auto_metrics") or {}).get("data") or {}
+    ae = resource.get("auto_experience") or {}
+    proj_versions = ae.get("project_versions") if isinstance(ae.get("project_versions"), dict) else {}
+    cur_ver = str(proj_versions.get(target_project) or "").strip()
+    latest_ver = str(
+        am.get("npm_latest_version")
+        or am.get("pypi_latest_version")
+        or am.get("latest_release_tag")
+        or ""
+    ).strip()
+    advisories = list((alert or {}).get("advisories") or am.get("applicable_advisories") or [])
+    patched_candidates = [str(a.get("first_patched_version") or "").strip() for a in advisories if a.get("first_patched_version")]
+    target_ver = latest_ver or (patched_candidates[0] if patched_candidates else "latest")
+
+    # Resolve project directory safely
+    proj_record = None if target_project == "factory" else cp.db.get_project_by_slug(target_project)
+    proj_dir: Path | None = None
+    if target_project != "factory":
+        raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
+        if raw_proj_path:
+            cand_dir = Path(str(raw_proj_path)).resolve()
+            try:
+                cand_dir.relative_to(SF_ROOT.resolve())
+                if cand_dir.is_dir():
+                    proj_dir = cand_dir
+            except ValueError:
+                proj_dir = None
+        if proj_dir is None:
+            for p_item in _load_projects_registry_items():
+                if p_item.get("name") == target_project and p_item.get("path"):
+                    cand_dir = Path(str(p_item["path"])).resolve()
+                    try:
+                        cand_dir.relative_to(SF_ROOT.resolve())
+                        if cand_dir.is_dir():
+                            proj_dir = cand_dir
+                            break
+                    except ValueError:
+                        pass
+        if proj_record is None and proj_dir is None:
+            return {"ok": False, "error": f"Project '{target_project}' not found"}
+
+    res_name = str(resource.get("name") or rid)
+    res_url = str(resource.get("url") or "")
+    today = datetime.now().strftime("%Y-%m-%d")
+    safe_slug = re.sub(r"[^a-z0-9-]+", "-", rid.lower()).strip("-")[:48] or "resource"
+
+    kind_labels = {
+        "security_advisory": "Security Advisory / CVE Patch",
+        "version_drift": "Major Version Upgrade",
+        "archived": "Replace Archived Dependency",
+        "license_changed": "Review License Change",
+    }
+    kind_label = kind_labels.get(kind, "Drift Remediation")
+
+    lines = [
+        f"# Drift Remediation Playbook: {res_name} → {target_project}",
+        "",
+        f"- **Loại cảnh báo**: `{kind}` ({kind_label})",
+        f"- **Tài nguyên**: {res_name} ({res_url or '—'})",
+        f"- **Dự án mục tiêu**: `{target_project}`",
+        f"- **Phiên bản hiện tại**: `{cur_ver or 'không rõ'}` → **Đích nâng cấp**: `{target_ver}`",
+        f"- **Ngày tạo**: `{today}`",
+        "",
+        "## Mục tiêu xử lý",
+        custom_goal or (
+            f"Nâng cấp / vá `{res_name}` trong dự án `{target_project}` từ `{cur_ver or 'bản cũ'}` lên `{target_ver}` "
+            "an toàn, kiểm tra breaking changes, cập nhật lockfile và verify pass toàn bộ test/build."
+        ),
+        "",
+    ]
+    if advisories:
+        lines.append("## GitHub Security Advisories (CVE/GHSA) ảnh hưởng")
+        for a in advisories[:6]:
+            aid = a.get("cve_id") or a.get("ghsa_id") or "GHSA"
+            sev = str(a.get("severity") or "").upper()
+            rng = a.get("vulnerable_version_range") or "—"
+            pat = a.get("first_patched_version") or target_ver
+            url = a.get("html_url") or ""
+            summary = a.get("summary") or ""
+            lines.append(f"- **[{sev}] {aid}** (`{rng}` → patched: `{pat}`): {summary}" + (f" ({url})" if url else ""))
+        lines.append("")
+    if am.get("latest_release_notes"):
+        lines.extend([
+            "## Ghi chú phát hành mới nhất",
+            str(am["latest_release_notes"]),
+            "",
+        ])
+    lines.extend([
+        "## Quy trình xử lý bắt buộc (SoftwareFactory)",
+        "1. Đọc manifest (`package.json` / `pyproject.toml` / lockfile) trong dự án mục tiêu và xác định mọi chỗ import/cấu hình liên quan.",
+        "2. Kiểm tra breaking changes / migration guide trước khi nâng cấp major version (không mù quáng bump gây gãy runtime).",
+        "3. Luôn chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` trước khi cài/update package — mọi cache/store PHẢI nằm trên `/Volumes/WD_BLACK`.",
+        "4. Chạy typecheck, lint, unit test và build của dự án để chứng minh không regression.",
+        "5. Sau khi hoàn tất, Auto-Tracker (60s) hoặc `Check Drift` sẽ tự quét lại manifest và tự động đóng (resolve) Drift Finding.",
+        "",
+    ])
+    playbook_md = "\n".join(lines)
+
+    if proj_dir is not None:
+        pb_file = proj_dir / "project-os" / "applied-resources" / f"drift-fix-{safe_slug}.md"
+    else:
+        pb_file = SF_ROOT / "knowledge-base" / "patterns" / "apply-playbooks" / f"factory-drift-fix-{safe_slug}.md"
+    pb_file.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(pb_file, playbook_md)
+    pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+
+    remediation_prompt = (
+        f"Hãy lập kế hoạch và xử lý cảnh báo **{kind_label}** cho `{res_name}` trong dự án `{target_project}` "
+        f"(hiện tại: `{cur_ver or 'unknown'}` → đích: `{target_ver}`).\n\n"
+        f"- Đọc playbook chi tiết tại `{pb_rel}`.\n"
+        + (f"- Yêu cầu bổ sung: {custom_goal}\n" if custom_goal else "")
+        + "- Kiểm tra breaking changes, cập nhật dependency + lockfile trên WD_BLACK cache, và chạy đủ test/build để xác nhận không lỗi."
+    )
+
+    conv_id = None
+    conv_url = None
+    if action == "open_agent_chat":
+        db_proj = proj_record or cp.db.get_project_by_slug(target_project) or cp.db.get_project_by_slug("factory")
+        if db_proj:
+            conv = cp.chat.create_conversation(
+                project_id=db_proj["project_id"],
+                title=f"Fix {kind_label[:24]}: {res_name[:22]} → {target_project}",
+                session_mode="planning",
+            )
+            conv_id = conv["id"]
+            conv_url = f"/agent-chat/{conv_id}"
+            cp.chat.append_message(
+                conversation_id=conv_id,
+                sender="system",
+                content=playbook_md[:6000],
+                metadata={
+                    "kind": "resource_drift_playbook",
+                    "resource_id": rid,
+                    "drift_kind": kind,
+                    "target_project": target_project,
+                    "current_version": cur_ver,
+                    "target_version": target_ver,
+                    "playbook_path": pb_rel,
+                },
+            )
+            cp.chat.append_message(
+                conversation_id=conv_id,
+                sender="human",
+                content=remediation_prompt,
+                metadata={
+                    "kind": "resource_drift_kickoff",
+                    "resource_id": rid,
+                    "drift_kind": kind,
+                    "target_project": target_project,
+                },
+            )
+
+    with REGISTRY_LOCK:
+        data = load_registry_data()
+        target_r = next((r for r in data.get("resources", []) if r.get("id") == rid), None)
+        if target_r is not None:
+            rems = list(target_r.get("drift_remediations") or [])
+            rems.insert(0, {
+                "date": today,
+                "kind": kind,
+                "target_project": target_project,
+                "current_version": cur_ver,
+                "target_version": target_ver,
+                "playbook_path": pb_rel,
+                "conversation_id": conv_id,
+            })
+            target_r["drift_remediations"] = rems[:10]
+            data["last_updated"] = today
+            _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+
+    return {
+        "ok": True,
+        "resource_id": rid,
+        "resource_name": res_name,
+        "kind": kind,
+        "target_project": target_project,
+        "current_version": cur_ver,
+        "target_version": target_ver,
+        "playbook_path": pb_rel,
+        "conversation_id": conv_id,
+        "conversation_url": conv_url,
+        "remediation_prompt": remediation_prompt,
+    }
+
+
+def api_resources_auto_select(cp: Any, body: dict) -> dict:
+    """Preview task-aware AI auto-selection for any prompt/project (read-only simulation)."""
+    cp.ensure_initialized()
+    query = str(body.get("query") or body.get("q") or "").strip()[:800]
+    project_slug = str(body.get("project_slug") or body.get("project") or "").strip()[:64]
+    limit = _parse_int_param(body.get("limit"), 5, min_val=1, max_val=12, name="limit")
+    selection = cp.scout.select_relevant_resources(
+        project_slug=project_slug,
+        query=query,
+        limit=limit,
+        include_watchlist=True,
+    )
+    brief = cp.scout.build_agent_tooling_brief(
+        project_slug=project_slug,
+        query=query,
+        max_chars=2200,
+        record_attribution=False,
+    )
+    return {
+        "ok": True,
+        "selection": selection,
+        "tooling_brief": brief,
+        "tooling_brief_tokens_est": max(1, (len(brief.encode("utf-8")) + 3) // 4) if brief else 0,
+        "ai_index_md_path": cp.scout.ai_index_md_path.relative_to(cp.scout.sf_root).as_posix(),
+    }
 
 
 def api_resources_intelligence(cp: Any) -> dict:
@@ -5586,11 +6457,16 @@ def api_resources_intelligence(cp: Any) -> dict:
     scout = cp.scout.get_scout_status()
     reg = load_registry_data()
     resources = reg.get("resources", [])
+    alerts = _collect_resource_drift_alerts(resources)
+    WATCHER_STATE["drift_alerts_count"] = len(alerts)
     return {
         **scout,
-        "drift_alerts": _collect_resource_drift_alerts(resources),
+        "intelligence": cp.resources.summary(),
+        "drift_alerts": alerts,
         "last_enrich_stats": reg.get("last_enrich_stats") or {},
         "last_enriched": reg.get("last_enriched"),
+        "last_full_enriched": reg.get("last_full_enriched"),
+        "watcher": dict(WATCHER_STATE),
     }
 
 
@@ -5612,6 +6488,8 @@ def api_enrich(resource_id: str = "", enrich_all: bool = False, only_missing: bo
             cmd.append("--all")
         timeout = 30 if resource_id else 240
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(SF_ROOT))
+        if result.returncode == 0:
+            _sync_ai_tooling_index_safe()
         reg = load_registry_data()
         return {
             "ok": result.returncode == 0,
@@ -5661,7 +6539,11 @@ def api_read_file(path: str):
         ".git", "node_modules", ".pnpm", ".next", ".venv",
         "admin-data", "credentials", "Backups", "chrome-profiles",
     }
-    blocked_names = {"tool-connectors-config.json", "ai-cli-config.json", "ai-cli-runs.json", "dashboard-auth.json"}
+    blocked_names = {
+        "tool-connectors-config.json", "ai-cli-config.json", "ai-cli-runs.json",
+        "dashboard-auth.json", "web-qa-accounts.json", "credentials.json",
+        "rclone.conf", ".dev.vars", "id_rsa", "id_ed25519",
+    }
     blocked_suffixes = {".pem", ".key", ".p8", ".p12", ".pfx", ".jks", ".enc", ".session", ".keystore"}
     if (
         blocked_parts.intersection(resolved.parts)
@@ -6538,6 +7420,7 @@ def api_storage_cleanup_run(body: dict) -> dict:
         sub_target=sub_target,
     )
     if not dry_run:
+        _invalidate_chrome_overview_cache()
         with _STORAGE_SUMMARY_LOCK:
             _STORAGE_SUMMARY_CACHE["data"] = None
             _STORAGE_SUMMARY_CACHE["ts"] = 0.0
@@ -6555,6 +7438,145 @@ def api_storage_cleanup_policy(body: dict) -> dict:
     if res.get("ok"):
         res["scan"] = cp.host_cleanup.scan(force=True)
     return res
+
+
+# ── Docker Engine Lifecycle & Per-Project Permission API ──
+
+
+def _list_docker_project_permissions(cp: Any) -> list[dict]:
+    from control_plane.docker_manager import project_has_docker_files, sanitize_project_docker_policy
+
+    projects_out: list[dict] = []
+    try:
+        cp.ensure_initialized()
+        with cp.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.project_id, p.slug, p.display_name, p.canonical_path, p.status,
+                       pol.env_network_policy_json
+                  FROM projects_ref p
+                  LEFT JOIN project_policies pol ON pol.project_id = p.project_id
+                 WHERE p.status != 'archived'
+                 ORDER BY CASE p.status WHEN 'active' THEN 0 ELSE 1 END, p.slug
+                """
+            ).fetchall()
+        for r in rows:
+            raw_en = r["env_network_policy_json"]
+            en_dict = {}
+            if raw_en:
+                try:
+                    parsed = json.loads(raw_en)
+                    if isinstance(parsed, dict):
+                        en_dict = parsed
+                except Exception:
+                    en_dict = {}
+            dpol = sanitize_project_docker_policy(en_dict.get("docker"))
+            eff_dpol = cp.docker.effective_project_policy(dpol) if hasattr(cp, "docker") else dpol
+            cpath = str(r["canonical_path"] or "")
+            pdir = (SF_ROOT / cpath) if cpath and not os.path.isabs(cpath) else Path(cpath) if cpath else None
+            projects_out.append({
+                "project_id": r["project_id"],
+                "slug": r["slug"],
+                "name": r["display_name"] or r["slug"],
+                "status": r["status"],
+                "has_docker_files": project_has_docker_files(pdir) if pdir else False,
+                "docker_policy": dpol,
+                "effective_docker_policy": eff_dpol,
+            })
+    except Exception:
+        pass
+    return projects_out
+
+
+def _get_docker_manager_safe():
+    from control_plane.docker_manager import DockerEngineManager
+
+    try:
+        cp = get_control_plane()
+        return cp, cp.docker
+    except StorageGuardError:
+        return None, DockerEngineManager(sf_root=SF_ROOT)
+
+
+def api_docker_status(force_refresh: bool = False) -> dict:
+    """Return live Docker Desktop state, WD_BLACK guard status, policy, and per-project permissions."""
+    cp, mgr = _get_docker_manager_safe()
+    res = mgr.status(force=force_refresh)
+    res["projects"] = _list_docker_project_permissions(cp) if cp is not None else []
+    return res
+
+
+def api_docker_start(body: dict) -> dict:
+    """Start Docker Desktop with mandatory WD_BLACK mount guard and RAM headroom check."""
+    cp, mgr = _get_docker_manager_safe()
+    reason = str(body.get("reason") or "manual").strip() or "manual"
+    project_slug = str(body.get("project") or "").strip()
+    wait_ready = bool(body.get("wait_ready", True))
+    force_ram = bool(body.get("force_ram", False))
+    res = mgr.start(
+        reason=reason,
+        project_slug=project_slug,
+        wait_ready=wait_ready,
+        force_ram=force_ram,
+    )
+    if isinstance(res.get("status"), dict):
+        res["status"]["projects"] = _list_docker_project_permissions(cp) if cp is not None else []
+    return res
+
+
+def api_docker_stop(body: dict) -> dict:
+    """Gracefully stop Docker Desktop (guards running containers & active factory leases)."""
+    cp, mgr = _get_docker_manager_safe()
+    reason = str(body.get("reason") or "manual").strip() or "manual"
+    stop_containers = bool(body.get("stop_containers", False))
+    force = bool(body.get("force", False))
+    res = mgr.stop(
+        reason=reason,
+        stop_containers=stop_containers,
+        force=force,
+    )
+    if isinstance(res.get("status"), dict):
+        res["status"]["projects"] = _list_docker_project_permissions(cp) if cp is not None else []
+    return res
+
+
+def api_docker_policy(body: dict) -> dict:
+    """Update global Docker Desktop auto-stop and preflight guard policy."""
+    cp, mgr = _get_docker_manager_safe()
+    res = mgr.update_policy(body)
+    if res.get("ok"):
+        st = mgr.status(force=True)
+        st["projects"] = _list_docker_project_permissions(cp) if cp is not None else []
+        res["status"] = st
+    return res
+
+
+def api_docker_project_permission(body: dict) -> dict:
+    """Update a single project's per-project Docker permission policy (`disabled|verify_only|agent_allowed`)."""
+    slug = str(body.get("project") or body.get("slug") or "").strip()
+    if not slug:
+        return {"ok": False, "error": "project slug is required"}
+    cp = get_control_plane()
+    cp.ensure_initialized()
+    proj = cp.db.get_project_by_slug(slug)
+    if not proj:
+        return {"ok": False, "error": f"Unknown project: {slug}"}
+    raw_dp = body.get("docker_policy") if isinstance(body.get("docker_policy"), dict) else {
+        "access": body.get("access", "disabled"),
+        "auto_start": body.get("auto_start", True),
+        "auto_stop_after_run": body.get("auto_stop_after_run", False),
+    }
+    try:
+        updated = cp.gov.update_project_policy(proj["project_id"], {"docker_policy": raw_dp})
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "project": slug,
+        "docker_policy": updated["docker_policy"],
+        "policy": updated,
+        "projects": _list_docker_project_permissions(cp),
+    }
 
 
 # ── Feature Workbench API ─────────────────────────────────
@@ -7277,9 +8299,23 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def _is_trusted_local_proxy(self) -> bool:
         return self._peer_ip() in ("127.0.0.1", "::1")
 
+    def _is_trusted_forward_proxy(self) -> bool:
+        """Only trust CF-Connecting-IP / X-Forwarded-For when peer is loopback AND
+        SF_TRUST_PROXY=1 is explicitly enabled (plus optional SF_PROXY_SHARED_SECRET)."""
+        if not self._is_trusted_local_proxy():
+            return False
+        if (os.environ.get("SF_TRUST_PROXY") or "0").strip().lower() not in ("1", "true", "yes"):
+            return False
+        shared = (os.environ.get("SF_PROXY_SHARED_SECRET") or "").strip()
+        if shared:
+            supplied = (self.headers.get("X-SF-Proxy-Secret") or "").strip()
+            if not supplied or not hmac.compare_digest(supplied, shared):
+                return False
+        return True
+
     def _client_ip(self) -> str:
         """For logging & rate limiting ONLY — NEVER used for Authentication or Authorization."""
-        if self._is_trusted_local_proxy():
+        if self._is_trusted_forward_proxy():
             cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
             if cf_ip:
                 return cf_ip
@@ -7299,6 +8335,60 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
         )
 
+    @staticmethod
+    def _parse_host_hostname(raw_host: str) -> str:
+        h = (raw_host or "").strip().lower()
+        if not h or any(ch in h for ch in (" ", "\t", "/", "\\", "@", "\r", "\n")):
+            return ""
+        if h.startswith("["):
+            end = h.find("]")
+            if end < 0:
+                return ""
+            rest = h[end + 1:]
+            if rest and not re.fullmatch(r":\d{1,5}", rest):
+                return ""
+            return h[1:end]
+        if ":" in h:
+            name, port_s = h.rsplit(":", 1)
+            if not re.fullmatch(r"\d{1,5}", port_s):
+                return ""
+            return name
+        return h
+
+    def _allowed_hosts(self) -> set[str]:
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        ts_host = (os.environ.get("SF_TAILSCALE_HOST") or "").strip().lower()
+        if ts_host:
+            parsed_ts = self._parse_host_hostname(ts_host)
+            if parsed_ts:
+                hosts.add(parsed_ts)
+        raw_extra = os.environ.get("SF_DASHBOARD_ORIGIN", "").strip()
+        for item in raw_extra.split(","):
+            val = item.strip().rstrip("/")
+            if not val or val == "*":
+                continue
+            try:
+                p = urlparse(val)
+                if p.hostname:
+                    hosts.add(p.hostname.lower())
+            except ValueError:
+                continue
+        return hosts
+
+    def _validate_host_header(self) -> bool:
+        """Enforce exact Host header allowlist on ALL HTTP methods (anti-DNS-rebinding)."""
+        raw_host = (self.headers.get("Host") or "").strip()
+        if not raw_host:
+            if self._is_trusted_local_proxy():
+                return True
+            self._json_response({"ok": False, "error": "Misdirected Request: missing Host header"}, status=421)
+            return False
+        hostname = self._parse_host_hostname(raw_host)
+        if not hostname or hostname not in self._allowed_hosts():
+            self._json_response({"ok": False, "error": "Misdirected Request: disallowed Host header"}, status=421)
+            return False
+        return True
+
     def _allowed_origins(self) -> set[str]:
         origins = {
             f"http://127.0.0.1:{PORT}",
@@ -7307,18 +8397,95 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             f"https://localhost:{PORT}",
         }
         host_hdr = (self.headers.get("Host") or "").strip().lower()
-        if host_hdr and (
-            re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::\d{1,5})?", host_hdr)
-            or re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+\.ts\.net(?::\d{1,5})?", host_hdr)
-        ):
+        parsed_host = self._parse_host_hostname(host_hdr)
+        if host_hdr and parsed_host in self._allowed_hosts():
             origins.add(f"http://{host_hdr}")
             origins.add(f"https://{host_hdr}")
+        ts_host = (os.environ.get("SF_TAILSCALE_HOST") or "").strip().lower()
+        if ts_host:
+            parsed_ts = self._parse_host_hostname(ts_host)
+            if parsed_ts:
+                origins.add(f"http://{parsed_ts}")
+                origins.add(f"https://{parsed_ts}")
+                origins.add(f"http://{parsed_ts}:{PORT}")
+                origins.add(f"https://{parsed_ts}:{PORT}")
         raw_extra = os.environ.get("SF_DASHBOARD_ORIGIN", "").strip()
         for item in raw_extra.split(","):
             val = item.strip().rstrip("/")
             if val and val != "*":
                 origins.add(val)
         return origins
+
+    def _dashboard_csp_header(self) -> str:
+        pub_domain = (os.environ.get("SF_PREVIEW_PUBLIC_DOMAIN") or "preview.mexxai.com").strip().lower()
+        frame_srcs = [
+            "'self'",
+            f"http://*.localhost:{PREVIEW_PORT}",
+            f"http://localhost:{PREVIEW_PORT}",
+        ]
+        if pub_domain and re.fullmatch(r"[a-z0-9.-]+", pub_domain):
+            frame_srcs.append(f"https://*.{pub_domain}")
+        return (
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; "
+            "font-src 'self' data:; "
+            "connect-src 'self'; "
+            f"frame-src {' '.join(frame_srcs)}; "
+            "object-src 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'; "
+            "frame-ancestors 'none'"
+        )
+
+    def _sent_headers_set(self) -> set[str]:
+        names = set(getattr(self, "_sent_header_names", set()) or ())
+        buf = getattr(self, "_headers_buffer", None)
+        if isinstance(buf, list):
+            for raw in buf:
+                try:
+                    line = raw.decode("latin-1") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                except Exception:
+                    continue
+                if ":" in line:
+                    names.add(line.split(":", 1)[0].strip().lower())
+        return names
+
+    def _inject_security_headers(self) -> None:
+        if getattr(self, "_sec_headers_injected", False):
+            return
+        self._sec_headers_injected = True
+        existing = self._sent_headers_set()
+        defaults = [
+            ("X-Frame-Options", "DENY"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+            ("Content-Security-Policy", self._dashboard_csp_header()),
+        ]
+        if self._is_https_request():
+            defaults.append(("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
+        for k, v in defaults:
+            if k.lower() not in existing:
+                self.send_header(k, v)
+
+    def send_response(self, code, message=None):
+        self._sent_header_names = set()
+        self._sec_headers_injected = False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        names = getattr(self, "_sent_header_names", None)
+        if names is None:
+            names = set()
+            self._sent_header_names = names
+        names.add(str(keyword).lower())
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        self._inject_security_headers()
+        super().end_headers()
 
     def _validate_csrf(self, *, require_custom_header: bool = False) -> tuple[bool, str]:
         """Enforce exact Origin allowlist, Sec-Fetch-Site, and optional X-SF-Requested-With header (AC-17)."""
@@ -7334,22 +8501,138 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 return False, "CSRF blocked: missing X-SF-Requested-With header"
         return True, ""
 
-    def _is_authenticated(self) -> bool:
-        password, secret = _load_auth_config()
-        if not password:
-            return True
+    def _extract_session_cookie(self) -> str:
         cookie_hdr = self.headers.get("Cookie", "")
         if not cookie_hdr:
-            return False
+            return ""
         cookie = SimpleCookie()
         try:
             cookie.load(cookie_hdr)
         except Exception:
-            return False
+            return ""
         morsel = cookie.get(SESSION_COOKIE_NAME)
-        if not morsel:
+        return str(morsel.value or "").strip() if morsel else ""
+
+    def _authenticate_request(self) -> dict[str, Any]:
+        """Dual authentication (P1.4): scoped Bearer token OR HttpOnly v3 `sf_session` cookie."""
+        cached = getattr(self, "_auth_ctx_cache", None)
+        if cached is not None:
+            return cached
+
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr:
+            if auth_hdr.lower().startswith("bearer "):
+                raw_tok = auth_hdr[7:].strip()
+                tok_info = auth_store.verify_bearer_token(raw_tok)
+                if tok_info:
+                    ctx = {
+                        "authenticated": True,
+                        "method": "bearer",
+                        "scopes": tok_info["scopes"],
+                        "principal": f"token:{tok_info['id']}",
+                        "token_info": tok_info,
+                        "jti": "",
+                        "exp": 0,
+                        "unconfigured": False,
+                    }
+                    self._auth_ctx_cache = ctx
+                    return ctx
+            ctx = {
+                "authenticated": False,
+                "method": "bearer_invalid",
+                "scopes": frozenset(),
+                "principal": "",
+                "jti": "",
+                "exp": 0,
+                "unconfigured": False,
+            }
+            self._auth_ctx_cache = ctx
+            return ctx
+
+        credential, secret = _load_auth_config()
+        if credential == auth_store.AUTH_UNCONFIGURED_SENTINEL:
+            ctx = {
+                "authenticated": False,
+                "method": "none",
+                "scopes": frozenset(),
+                "principal": "",
+                "jti": "",
+                "exp": 0,
+                "unconfigured": True,
+            }
+            self._auth_ctx_cache = ctx
+            return ctx
+
+        if not credential:
+            # Reachable ONLY when explicitly mocked to ("", ...) in local unit tests.
+            # Refuse fail-open if bound non-locally or forwarding headers are present.
+            has_fwd = bool(
+                (self.headers.get("CF-Connecting-IP") or "").strip()
+                or (self.headers.get("X-Forwarded-For") or "").strip()
+            )
+            if BIND_HOST not in ("127.0.0.1", "::1", "localhost") or has_fwd:
+                ctx = {
+                    "authenticated": False,
+                    "method": "none",
+                    "scopes": frozenset(),
+                    "principal": "",
+                    "jti": "",
+                    "exp": 0,
+                    "unconfigured": True,
+                }
+            else:
+                ctx = {
+                    "authenticated": True,
+                    "method": "test_bypass",
+                    "scopes": frozenset({"admin"}),
+                    "principal": "test",
+                    "jti": "",
+                    "exp": 0,
+                    "unconfigured": False,
+                }
+            self._auth_ctx_cache = ctx
+            return ctx
+
+        tok = self._extract_session_cookie()
+        if tok and _verify_session_token(tok, secret, password=credential):
+            parsed = _parse_session_token(tok)
+            ctx = {
+                "authenticated": True,
+                "method": "cookie",
+                "scopes": frozenset({"admin"}),
+                "principal": "browser",
+                "jti": parsed[2] if parsed else "",
+                "exp": parsed[1] if parsed else 0,
+                "unconfigured": False,
+            }
+        else:
+            ctx = {
+                "authenticated": False,
+                "method": "none",
+                "scopes": frozenset(),
+                "principal": "",
+                "jti": "",
+                "exp": 0,
+                "unconfigured": False,
+            }
+        self._auth_ctx_cache = ctx
+        return ctx
+
+    def _is_authenticated(self) -> bool:
+        return bool(self._authenticate_request().get("authenticated"))
+
+    def _check_bearer_scope(self, method: str, path: str) -> bool:
+        ctx = self._authenticate_request()
+        if ctx.get("method") != "bearer":
+            return True
+        allowed, req_scope = auth_store.bearer_scope_allows(ctx.get("scopes") or frozenset(), method, path)
+        if not allowed:
+            self._json_response(
+                {"ok": False, "error": f"Forbidden: insufficient Bearer token scope (requires '{req_scope}')"},
+                status=403,
+            )
             return False
-        return _verify_session_token(morsel.value, secret, password=password)
+        return True
 
     def _is_preview_iframe_request(self) -> bool:
         sfd = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
@@ -7496,6 +8779,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._inject_security_headers()
         self.end_headers()
         self.wfile.write(payload)
 
@@ -7504,6 +8788,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
+        self._inject_security_headers()
         self.end_headers()
 
     @staticmethod
@@ -7563,6 +8848,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
+        self._inject_security_headers()
         self.end_headers()
         if not head_only:
             try:
@@ -7570,132 +8856,56 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-    def _extract_preview_proxy_target(self, parsed) -> tuple[int, str] | None:
-        """
-        Resolve (port, target_path_with_query) for:
-          1. Explicit `/api/preview-proxy/<port>/<rest>` requests.
-          2. Referer-aware subrequests (assets, HMR chunks, local API calls) originating
-             from a proxied preview iframe (`/api/preview-proxy/<port>/...`).
-        """
-        path = parsed.path
-        qs = f"?{parsed.query}" if parsed.query else ""
-        m = re.match(r"^/api/preview-proxy/(\d+)(/.*)?$", path)
-        if m:
-            rest = m.group(2) or "/"
-            return int(m.group(1)), rest + qs
+    def _reject_legacy_preview_proxy_if_matched(self, parsed) -> bool:
+        """Same-origin `/api/preview-proxy/*` is permanently removed from Dashboard :3456 (P1.2)."""
+        if parsed.path.startswith("/api/preview-proxy/"):
+            self._json_response(
+                {
+                    "ok": False,
+                    "error": (
+                        "Same-origin /api/preview-proxy/* has been removed for origin isolation (P1.2). "
+                        "Use POST /api/preview/ticket to obtain an isolated preview origin ticket."
+                    ),
+                },
+                status=410,
+            )
+            return True
+        return False
 
-        if (
-            path == "/login"
-            or path.startswith("/api/auth/")
-            or path.startswith("/api/preview/")
-            or path.startswith("/api/preview-proxy/")
-        ):
-            return None
+    def _current_dashboard_origin(self) -> str:
+        origin_hdr = (self.headers.get("Origin") or "").strip()
+        if origin_hdr:
+            norm = preview_browser._normalize_origin(origin_hdr)
+            if norm:
+                return norm
+        host_hdr = (self.headers.get("Host") or f"127.0.0.1:{PORT}").strip()
+        scheme = "https" if self._is_https_request() else "http"
+        return preview_browser._normalize_origin(f"{scheme}://{host_hdr}") or f"http://127.0.0.1:{PORT}"
 
-        referer = (self.headers.get("Referer") or "").strip()
-        if not referer or "/api/preview-proxy/" not in referer:
-            return None
-        try:
-            ref_u = urlparse(referer)
-        except Exception:
-            return None
-        ref_m = re.match(r"^/api/preview-proxy/(\d+)(?:/|$)", ref_u.path or "")
-        if not ref_m:
-            return None
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
-        ref_host = (ref_u.netloc or "").strip().lower()
-        if host_hdr and ref_host and ref_host != host_hdr:
-            ref_origin = f"{ref_u.scheme}://{ref_host}"
-            if ref_origin not in self._allowed_origins():
-                return None
-        return int(ref_m.group(1)), path + qs
-
-    def _serve_preview_proxy(self, port: int, target_path_with_query: str, method: str, req_body: bytes | None = None):
-        if (self.headers.get("X-SF-Preview-Proxy") or "").strip() == "1":
-            self._json_response({"ok": False, "error": "Preview proxy loop detected"}, status=508)
-            return
-        try:
-            valid_port = preview_browser.validate_local_port(port)
-        except ValueError as exc:
-            self._json_response({"ok": False, "error": str(exc)}, status=400)
-            return
-        blocked_ports = {int(PORT)}
-        srv_obj = getattr(self, "server", None)
-        if srv_obj is not None:
+    def _caller_session_owner_id(self) -> str:
+        raw_ck = self.headers.get("Cookie") or ""
+        tok = ""
+        if raw_ck:
             try:
-                srv_port = int(getattr(srv_obj, "server_port", 0) or 0)
-                if srv_port > 0:
-                    blocked_ports.add(srv_port)
-            except (TypeError, ValueError):
-                pass
-        try:
-            cdp_mgr = preview_browser.get_cdp_manager()
-            cdp_sess = cdp_mgr.get_session() if cdp_mgr is not None else None
-            if cdp_sess is not None:
-                cdp_port = int(getattr(cdp_sess, "debug_port", 0) or 0)
-                if cdp_port > 0:
-                    blocked_ports.add(cdp_port)
-        except Exception:
-            pass
-        if valid_port in blocked_ports:
-            self._json_response({"ok": False, "error": f"Preview proxy port {valid_port} is blocked"}, status=403)
-            return
-        req_hdrs = {k: v for k, v in self.headers.items()}
-        status, resp_headers, resp_body = preview_browser.proxy_local_http(
-            valid_port,
-            method,
-            target_path_with_query,
-            req_hdrs,
-            req_body,
-            inject_inspector=(method == "GET"),
-        )
-        self.send_response(status)
-        has_cl = False
-        for k, v in resp_headers:
-            if k.lower() == "content-length":
-                has_cl = True
-            self.send_header(k, v)
-        if not has_cl:
-            self.send_header("Content-Length", str(len(resp_body)))
-        self.end_headers()
-        if method != "HEAD" and resp_body:
-            try:
-                self.wfile.write(resp_body)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-
-    def _handle_preview_proxy_verb(self, method: str):
-        parsed = urlparse(self.path)
-        proxy_target = self._extract_preview_proxy_target(parsed)
-        if not proxy_target:
-            if method in ("PUT", "PATCH", "DELETE") and parsed.path.startswith("/api/") and self._is_preview_iframe_request():
-                self._json_response(
-                    {"ok": False, "error": "Forbidden: preview iframe cannot call SoftwareFactory API"},
-                    status=403,
-                )
-                return
-            self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
-            return
-        if not self._is_authenticated():
-            self._json_response({"ok": False, "error": "Unauthorized"}, status=401)
-            return
-        if method not in ("GET", "HEAD", "OPTIONS"):
-            csrf_ok, csrf_err = self._validate_csrf(require_custom_header=False)
-            if not csrf_ok:
-                self._json_response({"ok": False, "error": csrf_err}, status=403)
-                return
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-        except ValueError:
-            self._json_response({"ok": False, "error": "Invalid Content-Length"}, status=400)
-            return
-        if length < 0 or length > 16 * 1024 * 1024:
-            self._json_response({"ok": False, "error": "Request body too large"}, status=413)
-            return
-        raw_body = self.rfile.read(length) if length > 0 else b""
-        self._serve_preview_proxy(proxy_target[0], proxy_target[1], method, raw_body if length > 0 else None)
+                c = SimpleCookie()
+                c.load(raw_ck)
+                if SESSION_COOKIE_NAME in c:
+                    tok = str(c[SESSION_COOKIE_NAME].value or "").strip()
+            except Exception:
+                tok = ""
+        if tok:
+            return "sess_" + hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12]
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr:
+            return "tok_" + hashlib.sha256(auth_hdr.encode("utf-8")).hexdigest()[:12]
+        client_id = (self.headers.get("X-SF-Client-Id") or "").strip()[:32]
+        if client_id:
+            return f"cli_{client_id}"
+        return f"ip_{self._client_ip()}"
 
     def do_HEAD(self):
+        if not self._validate_host_header():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/login":
@@ -7708,6 +8918,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self._inject_security_headers()
                 self.end_headers()
             return
         if not self._is_authenticated():
@@ -7716,13 +8927,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", "0")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self._inject_security_headers()
                 self.end_headers()
             else:
                 self._redirect("/login")
             return
-        proxy_target = self._extract_preview_proxy_target(parsed)
-        if proxy_target:
-            self._serve_preview_proxy(proxy_target[0], proxy_target[1], "HEAD", None)
+        if not self._check_bearer_scope("HEAD", path):
+            return
+        if self._reject_legacy_preview_proxy_if_matched(parsed):
             return
         if self._is_spa_route(path):
             index_file = SF_ROOT / "dashboard" / "index.html"
@@ -7736,18 +8948,28 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.send_error(403, "Forbidden")
 
     def do_PUT(self):
-        self._handle_preview_proxy_verb("PUT")
+        if not self._validate_host_header():
+            return
+        self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
 
     def do_PATCH(self):
-        self._handle_preview_proxy_verb("PATCH")
+        if not self._validate_host_header():
+            return
+        self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
 
     def do_DELETE(self):
-        self._handle_preview_proxy_verb("DELETE")
+        if not self._validate_host_header():
+            return
+        self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
 
     def do_OPTIONS(self):
-        self._handle_preview_proxy_verb("OPTIONS")
+        if not self._validate_host_header():
+            return
+        self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
 
     def do_GET(self):
+        if not self._validate_host_header():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         params = parse_qs(parsed.query)
@@ -7760,8 +8982,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/auth/status":
-            password, _ = _load_auth_config()
-            self._json_response({"auth_enabled": bool(password), "authenticated": self._is_authenticated()})
+            credential, _ = _load_auth_config()
+            ctx = self._authenticate_request()
+            self._json_response({
+                "auth_enabled": bool(credential),
+                "auth_configured": credential != auth_store.AUTH_UNCONFIGURED_SENTINEL,
+                "authenticated": bool(ctx.get("authenticated")),
+                "auth_method": ctx.get("method", "none"),
+            })
             return
 
         if not self._is_authenticated():
@@ -7774,9 +9002,18 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     status=401,
                 )
             elif path.startswith("/api/"):
-                self._json_response({"ok": False, "error": "Unauthorized"}, status=401)
+                ctx = self._authenticate_request()
+                err_msg = (
+                    "Dashboard authentication is not configured. Run `sf auth bootstrap` locally."
+                    if ctx.get("unconfigured")
+                    else "Unauthorized"
+                )
+                self._json_response({"ok": False, "error": err_msg}, status=401)
             else:
                 self._redirect("/login")
+            return
+
+        if not self._check_bearer_scope("GET", path):
             return
 
         if path == "/api/tools/gmail/oauth/callback":
@@ -7785,13 +9022,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 code=params.get("code", [""])[0],
                 error=params.get("error", [""])[0],
                 error_description=params.get("error_description", [""])[0],
+                session_owner_id=self._caller_session_owner_id(),
             )
             self._send_html(self._render_gmail_oauth_callback_html(res), status=200 if res.get("ok") else 400)
             return
 
-        proxy_target = self._extract_preview_proxy_target(parsed)
-        if proxy_target:
-            self._serve_preview_proxy(proxy_target[0], proxy_target[1], "GET", None)
+        if self._reject_legacy_preview_proxy_if_matched(parsed):
             return
 
         if path == "/api/preview/ports":
@@ -7867,6 +9103,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 payload["gmail_oauth_redirect_uri"] = cb_uri
                 payload["gmail_oauth_local_redirect_uri"] = f"http://localhost:{PORT}/api/tools/gmail/oauth/callback"
             self._json_response(payload)
+        elif path == "/api/docker/status":
+            force_refresh = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            self._json_response(api_docker_status(force_refresh=force_refresh))
         elif path == "/api/telegram-agent/status":
             try:
                 ag = get_telegram_agent()
@@ -8114,10 +9353,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if not self._validate_host_header():
+            return
         parsed = urlparse(self.path)
-        proxy_target = self._extract_preview_proxy_target(parsed)
-        if proxy_target:
-            self._handle_preview_proxy_verb("POST")
+        if self._reject_legacy_preview_proxy_if_matched(parsed):
             return
         if parsed.path.startswith("/api/") and self._is_preview_iframe_request():
             self._json_response(
@@ -8154,8 +9393,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not csrf_ok:
                 self._json_response({"ok": False, "error": csrf_err}, status=403)
                 return
-            password, secret = _load_auth_config()
-            if not password:
+            credential, secret = _load_auth_config()
+            if credential == auth_store.AUTH_UNCONFIGURED_SENTINEL:
+                self._json_response(
+                    {
+                        "ok": False,
+                        "error": "Dashboard authentication is not configured. Run `sf auth bootstrap` locally on the host.",
+                    },
+                    status=503,
+                )
+                return
+            if not credential:
                 self._json_response({"ok": True, "auth_enabled": False})
                 return
             ip = self._client_ip()
@@ -8163,9 +9411,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "Quá nhiều lần thử sai, thử lại sau 15 phút"}, status=429)
                 return
             supplied = str(body.get("password") or "")
-            if hmac.compare_digest(supplied, password):
+            if auth_store.verify_password(supplied, credential):
                 _clear_auth_failures(ip)
-                token = _make_session_token(secret, password=password)
+                token = _make_session_token(secret, ttl=SESSION_TTL_SECONDS, password=credential)
                 cookie_val = f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
                 if self._is_https_request():
                     cookie_val += "; Secure"
@@ -8180,17 +9428,32 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not csrf_ok:
                 self._json_response({"ok": False, "error": csrf_err}, status=403)
                 return
+            raw_tok = self._extract_session_cookie()
+            parsed_tok = _parse_session_token(raw_tok)
+            if parsed_tok is not None:
+                _, exp_ts, tok_jti, _ = parsed_tok
+                auth_store.revoke_jti(tok_jti, exp_ts)
             cookie_val = f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
             if self._is_https_request():
                 cookie_val += "; Secure"
-            self._json_response({"ok": True}, extra_headers={"Set-Cookie": cookie_val})
+            self._json_response({"ok": True, "revoked": bool(parsed_tok)}, extra_headers={"Set-Cookie": cookie_val})
             return
 
-        if not self._is_authenticated():
-            self._json_response({"ok": False, "error": "Unauthorized"}, status=401)
+        auth_ctx = self._authenticate_request()
+        if not auth_ctx.get("authenticated"):
+            err_msg = (
+                "Dashboard authentication is not configured. Run `sf auth bootstrap` locally."
+                if auth_ctx.get("unconfigured")
+                else "Unauthorized"
+            )
+            self._json_response({"ok": False, "error": err_msg}, status=401)
             return
 
-        csrf_ok, csrf_err = self._validate_csrf(require_custom_header=True)
+        if not self._check_bearer_scope("POST", parsed.path):
+            return
+
+        require_browser_csrf_hdr = auth_ctx.get("method") != "bearer"
+        csrf_ok, csrf_err = self._validate_csrf(require_custom_header=require_browser_csrf_hdr)
         if not csrf_ok:
             self._json_response({"ok": False, "error": csrf_err}, status=403)
             return
@@ -8198,6 +9461,52 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         srv_mod = sys.modules[__name__]
         if projects_routes.handle_projects_post(self, parsed.path, body, srv_mod):
             pass
+        elif parsed.path == "/api/preview/ticket":
+            try:
+                req_port = _parse_int_param(body.get("port"), 0, min_val=1024, max_val=65535, name="port")
+                target_path = str(body.get("path") or "/").strip() or "/"
+                if not target_path.startswith("/"):
+                    target_path = "/" + target_path
+                dash_origin = self._current_dashboard_origin()
+                contract = preview_browser.resolve_preview_access_contract(
+                    dashboard_origin=dash_origin,
+                    port=req_port,
+                    target_path=target_path,
+                    preview_port=PREVIEW_PORT,
+                )
+                if contract["mode"] != "isolated_iframe":
+                    self._json_response({
+                        "ok": True,
+                        "port": req_port,
+                        **contract,
+                    })
+                else:
+                    _, session_secret = _load_auth_config()
+                    ticket, meta = preview_browser.issue_preview_ticket(
+                        req_port,
+                        dashboard_origin=dash_origin,
+                        session_key=self._caller_session_owner_id(),
+                        signing_secret=session_secret,
+                    )
+                    base_u = contract["preview_base_url"]
+                    # Preserve hash fragment while attaching _sf_ticket query param cleanly
+                    frag = ""
+                    if "#" in base_u:
+                        base_u, frag = base_u.split("#", 1)
+                        frag = "#" + frag
+                    sep = "&" if "?" in base_u else "?"
+                    preview_url = f"{base_u}{sep}_sf_ticket={quote(ticket, safe='')}{frag}"
+                    self._json_response({
+                        "ok": True,
+                        "mode": "isolated_iframe",
+                        "port": req_port,
+                        "preview_origin": contract["preview_origin"],
+                        "preview_url": preview_url,
+                        "dashboard_origin": meta["dashboard_origin"],
+                        "expires_at": meta["exp"],
+                    })
+            except (ValueError, TypeError) as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=400)
         elif parsed.path == "/api/preview/cdp/start":
             try:
                 url = str(body.get("url") or "about:blank")
@@ -8207,6 +9516,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 ext_proj_slug = str(body.get("extension_project") or proj_slug).strip()
                 ext_rel = str(body.get("extension_path") or "").strip()
                 persistent_profile = bool(body.get("persistent_profile", False))
+                force_takeover = bool(body.get("force_takeover", False))
+                owner_id = str(body.get("owner_id") or "").strip() or self._caller_session_owner_id()
                 ext_dir = None
                 ext_meta = None
                 if ext_rel:
@@ -8227,8 +9538,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     extension_dir=ext_dir,
                     extension_meta=ext_meta,
                     persistent_profile_key=(proj_slug or "default") if persistent_profile else "",
+                    owner_id=owner_id,
+                    task_label=proj_slug or "workspace",
+                    force_takeover=force_takeover,
                 )
                 self._json_response({"ok": True, **stat})
+            except preview_browser.CDPSessionBusyError as exc:
+                self._json_response(
+                    {
+                        "ok": False,
+                        "busy": True,
+                        "code": "cdp_session_busy",
+                        "error": str(exc),
+                        "active_session": exc.active_session,
+                    },
+                    status=409,
+                )
             except (ValueError, TypeError) as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
@@ -8584,11 +9909,33 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if cb_err:
                 self._json_response({"ok": False, "error": cb_err}, status=400)
             else:
-                res = tool_connectors.start_gmail_oauth(body, redirect_uri=cb_uri)
+                res = tool_connectors.start_gmail_oauth(
+                    body,
+                    redirect_uri=cb_uri,
+                    session_owner_id=self._caller_session_owner_id(),
+                )
                 self._json_response(res, status=200 if res.get("ok") else 400)
         elif parsed.path == "/api/tools/gmail/profile/send-toggle":
             res = tool_connectors.toggle_gmail_profile_send(body)
             self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/docker/start":
+            res = api_docker_start(body)
+            status_code = 200 if res.get("ok") else (409 if res.get("code") in ("ram_pressure_critical", "wd_black_not_mounted", "docker_data_not_on_wd_black") else 400)
+            self._json_response(res, status=status_code)
+        elif parsed.path == "/api/docker/stop":
+            res = api_docker_stop(body)
+            status_code = 200 if res.get("ok") else (409 if res.get("code") in ("containers_running", "active_factory_leases") else 400)
+            self._json_response(res, status=status_code)
+        elif parsed.path == "/api/docker/policy":
+            res = api_docker_policy(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/docker/project-permission":
+            try:
+                res = api_docker_project_permission(body)
+                status_code = 200 if res.get("ok") else (404 if "Unknown project" in str(res.get("error", "")) else 400)
+                self._json_response(res, status=status_code)
+            except StorageGuardError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=503)
         elif parsed.path == "/api/telegram-agent/start":
             try:
                 res = get_telegram_agent().start(announce=bool(body.get("announce", False)))
@@ -8842,6 +10189,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
+        self._inject_security_headers()
         self.end_headers()
         self.wfile.write(payload)
 
@@ -8915,6 +10263,179 @@ def _redirect_legacy_launchd_logs() -> None:
                 os.dup2(stream.fileno(), fd)
 
 
+class IsolatedPreviewProxyHandler(BaseHTTPRequestHandler):
+    """Dedicated origin-isolated Preview HTTP listener (default `127.0.0.1:3457`).
+
+    Serves ONLY `preview-<port>.localhost:<PREVIEW_PORT>` (or `p-<port>.<SF_PREVIEW_PUBLIC_DOMAIN>`)
+    and requires a valid HMAC ticket minted by Dashboard (`POST /api/preview/ticket`).
+    Never accepts or forwards Dashboard `sf_session` cookies.
+    """
+
+    def log_message(self, format: str, *args):
+        return
+
+    def _send_json(self, obj: dict[str, Any], status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    def _parse_cookies(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    def _handle_request(self, method: str) -> None:
+        if (self.headers.get("X-SF-Preview-Proxy") or "").strip() == "1":
+            self._send_json({"ok": False, "error": "Preview proxy loop detected"}, status=508)
+            return
+        host_hdr = (self.headers.get("Host") or "").strip()
+        parsed_host = preview_browser.parse_preview_host_port(host_hdr)
+        if not parsed_host:
+            self._send_json(
+                {
+                    "ok": False,
+                    "error": "Misdirected Request: isolated preview requires preview-<port>.localhost host",
+                },
+                status=421,
+            )
+            return
+        target_port, clean_host = parsed_host
+        try:
+            valid_port = preview_browser.validate_local_port(target_port)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=403)
+            return
+
+        parsed = urlparse(self.path)
+        qparams = parse_qs(parsed.query, keep_blank_values=True)
+        _, session_secret = _load_auth_config()
+        query_ticket = (qparams.get("_sf_ticket") or [""])[0].strip()
+        cookie_ticket = self._parse_cookies().get(preview_browser.PREVIEW_COOKIE_NAME, "").strip()
+
+        if query_ticket:
+            verified = preview_browser.verify_preview_ticket(
+                query_ticket,
+                expected_port=valid_port,
+                signing_secret=session_secret,
+            )
+            if not verified:
+                self._send_json({"ok": False, "error": "Invalid or expired preview ticket"}, status=403)
+                return
+            # Strip _sf_ticket from query string, set Host-only HttpOnly preview cookie, and redirect cleanly
+            remaining_q = [(k, v) for k, vs in qparams.items() if k != "_sf_ticket" for v in vs]
+            clean_path = parsed.path or "/"
+            if remaining_q:
+                clean_path = f"{clean_path}?{urlencode(remaining_q)}"
+            peer_ip = self.client_address[0] if self.client_address else ""
+            is_https = peer_ip in ("127.0.0.1", "::1") and (
+                (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+            )
+            cookie_parts = [
+                f"{preview_browser.PREVIEW_COOKIE_NAME}={query_ticket}",
+                "Path=/",
+                "HttpOnly",
+                "SameSite=Lax",
+                f"Max-Age={max(60, int(verified['exp'] - time.time()))}",
+            ]
+            if is_https:
+                cookie_parts.append("Secure")
+            self.send_response(302)
+            self.send_header("Set-Cookie", "; ".join(cookie_parts))
+            self.send_header("Location", clean_path)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        verified = preview_browser.verify_preview_ticket(
+            cookie_ticket,
+            expected_port=valid_port,
+            signing_secret=session_secret,
+        )
+        if not verified:
+            self._send_json({"ok": False, "error": "Preview authentication ticket required"}, status=403)
+            return
+
+        req_body: bytes | None = None
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                self._send_json({"ok": False, "error": "Invalid Content-Length"}, status=400)
+                return
+            if length < 0 or length > 16 * 1024 * 1024:
+                self._send_json({"ok": False, "error": "Request body too large"}, status=413)
+                return
+            req_body = self.rfile.read(length) if length > 0 else b""
+
+        peer_ip = self.client_address[0] if self.client_address else ""
+        scheme = (
+            "https"
+            if peer_ip in ("127.0.0.1", "::1") and (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+            else "http"
+        )
+        isolated_origin = f"{scheme}://{clean_host}"
+        target_path_with_qs = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        req_hdrs = {k: v for k, v in self.headers.items()}
+        status, resp_headers, resp_body = preview_browser.proxy_local_http(
+            valid_port,
+            method,
+            target_path_with_qs,
+            req_hdrs,
+            req_body,
+            inject_inspector=(method == "GET"),
+            dashboard_origin=verified["dashboard_origin"],
+            isolated_origin=isolated_origin,
+        )
+        self.send_response(status)
+        has_cl = False
+        for k, v in resp_headers:
+            if k.lower() == "content-length":
+                has_cl = True
+            self.send_header(k, v)
+        if not has_cl:
+            self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        if method != "HEAD" and resp_body:
+            try:
+                self.wfile.write(resp_body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    def do_GET(self):
+        self._handle_request("GET")
+
+    def do_HEAD(self):
+        self._handle_request("HEAD")
+
+    def do_POST(self):
+        self._handle_request("POST")
+
+    def do_PUT(self):
+        self._handle_request("PUT")
+
+    def do_PATCH(self):
+        self._handle_request("PATCH")
+
+    def do_DELETE(self):
+        self._handle_request("DELETE")
+
+    def do_OPTIONS(self):
+        self._handle_request("OPTIONS")
+
+
 if __name__ == "__main__":
     _redirect_legacy_launchd_logs()
     start_auto_watcher()
@@ -8958,12 +10479,21 @@ if __name__ == "__main__":
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer((BIND_HOST, PORT), DashboardHandler)
+    preview_server = None
+    try:
+        preview_server = ThreadingHTTPServer((PREVIEW_BIND_HOST, PREVIEW_PORT), IsolatedPreviewProxyHandler)
+        threading.Thread(target=preview_server.serve_forever, daemon=True, name="IsolatedPreviewProxy").start()
+        print(f"   Isolated Preview Proxy: http://preview-<port>.localhost:{PREVIEW_PORT}")
+    except OSError as prev_exc:
+        print(f"   ⚠️ Isolated Preview Proxy port {PREVIEW_PORT} unavailable (CDP stream remains available): {prev_exc}")
     _shutdown_started = threading.Event()
 
     def _handle_sigterm(_signum, _frame):
         if not _shutdown_started.is_set():
             _shutdown_started.set()
             threading.Thread(target=server.shutdown, daemon=True, name="ServerShutdown").start()
+            if preview_server is not None:
+                threading.Thread(target=preview_server.shutdown, daemon=True, name="PreviewShutdown").start()
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
@@ -8972,6 +10502,12 @@ if __name__ == "__main__":
         pass
     finally:
         print("\n👋 Dashboard stopped")
+        if preview_server is not None:
+            try:
+                preview_server.shutdown()
+                preview_server.server_close()
+            except Exception:
+                pass
         _graceful_shutdown_active_jobs(timeout=2.0)
         preview_browser.get_cdp_manager().stop_session()
         cli_adapters.shutdown_persistent_sessions()

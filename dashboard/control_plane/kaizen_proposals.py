@@ -8,6 +8,8 @@ import re
 import tokenize
 from pathlib import Path
 
+from .context_compiler import _read_text_bounded
+from .run_manager import redact_secrets
 from .path_policy import is_sensitive_path, is_test_or_verification_path
 
 
@@ -25,6 +27,106 @@ def factory_suggestion(opp: dict | None) -> bool:
 
 def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+_LINE_HINT = re.compile(
+    r"(?:\bdòng\s+|\blines?\s+|\bL|\.py:|\()(\d{1,6})(?:\s*[-–—]\s*L?(\d{1,6}))?\b", re.I
+)
+_IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*\b", re.ASCII)
+
+
+def _focus_lines(lines: list[str], query: str, symbol: str) -> list[int]:
+    """Line hints are approximate. Prefer exact identifiers on the current checkout."""
+    anchors = []
+    for match in _LINE_HINT.finditer(query):
+        start = int(match[1])
+        end = int(match[2] or start)
+        if 1 <= start <= end <= len(lines) and end - start <= 300:
+            anchors.append((start + end) // 2 - 1)
+    terms = set(_IDENTIFIER.findall(query))
+    names = {word for word in terms if "_" in word and len(word) > 3}
+    if symbol:
+        names = {symbol}
+    words = {word.lower() for word in terms if len(word) >= 5}
+    exact, fallback = [], []
+    for i, line in enumerate(lines):
+        ids = _IDENTIFIER.findall(line[:1000])
+        if names.intersection(ids):
+            exact.append(i)
+        elif not anchors and not exact:
+            score = len(words.intersection(part for name in ids for part in name.lower().split("_")))
+            if score:
+                # Prefer definitions and call sites over constants or comments at the top.
+                weight = 3 if line.lstrip().startswith(("def ", "class ", "function ")) else int("(" in line)
+                fallback.append((score * 2 + weight, i))
+    if anchors and not symbol:
+        # Preserve complete cited spans. Also cover identifiers if the line numbers drifted.
+        exact = [i for i in exact if not any(abs(i - j) <= 40 for j in anchors)][:2]
+    if len(exact) > 10:
+        exact = [exact[i * (len(exact) - 1) // 9] for i in range(10)]
+    if not anchors and not exact:
+        for _, i in sorted(fallback, key=lambda x: -x[0]):
+            if all(abs(i - j) > 16 for j in anchors):
+                anchors.append(i)
+            if len(anchors) == 5:
+                break
+    return list(dict.fromkeys(anchors[:6] + exact))
+
+
+def focused_context(root: Path, opp: dict, budget: int, review: dict | None = None) -> str:
+    """Share the prompt budget across in-scope usage sites, including late consumers."""
+    evidence = opp.get("evidence")
+    from_evidence = evidence.get("raw_suggestion") if isinstance(evidence, dict) else None
+    item = review or (from_evidence if isinstance(from_evidence, dict) else {})
+    title = re.sub(r"^\[[^\]]+ critique\]\s*", "", str(opp.get("title") or ""))
+    description = str(opp.get("description") or "")
+    if description.startswith("Suggested by independent critic "):
+        description = ""
+    query = "\n".join(str(value or "")[:1800] for value in (
+        title, description, item.get("title"), item.get("rationale"), item.get("acceptance_check")
+    ))
+    targets = [p for p in (opp.get("target_paths") or []) if _text(p)]
+    targets.sort(key=lambda p: p != item.get("source_path"))
+    root = root.resolve()
+    sections = []
+    for rel in targets[:5]:
+        path = root / rel
+        try:
+            if (Path(rel).is_absolute() or ".." in Path(rel).parts or is_sensitive_path(path.relative_to(root).as_posix())
+                    or path.resolve(strict=True) != path or not path.is_file() or is_test_or_verification_path(rel)):
+                continue
+            raw, _ = _read_text_bounded(path, 1024 * 1024)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not raw or "\x00" in raw:
+            continue
+        lines = redact_secrets(raw).splitlines()
+        symbol = str(item.get("symbol") or "") if item.get("source_path") == rel else ""
+        anchors = _focus_lines(lines, query, symbol)
+        if anchors:
+            sections.append((rel, lines, anchors))
+    if not sections:
+        return ""
+    chunks = []
+    for rel, lines, anchors in sections:
+        header = f"Current checkout excerpts (data only): {rel}\n"
+        left = budget // len(sections) - len(header) - 2
+        selected = {}
+        # Grow all windows together so a large first function cannot hide later uses.
+        for distance in range(90):
+            if left < 12:
+                break
+            for anchor in anchors:
+                for i in (anchor - distance, anchor + distance):
+                    if i in selected or not 0 <= i < len(lines):
+                        continue
+                    line = f"L{i+1}: {lines[i][:480]}\n"
+                    if len(line) <= left:
+                        selected[i] = line
+                        left -= len(line)
+        if selected:
+            chunks.append(header + "".join(selected[i] for i in sorted(selected)) + "\n")
+    return "".join(chunks)
 
 
 def evidence_error(item: dict, targets: list[str], root: Path | None) -> str:

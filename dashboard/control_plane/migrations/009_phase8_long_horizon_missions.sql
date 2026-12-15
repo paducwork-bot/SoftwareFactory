@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS missions (
                                )),
 
     iteration_count            INTEGER NOT NULL DEFAULT 0,
-    max_iterations             INTEGER NOT NULL DEFAULT 120,
+    max_iterations             INTEGER NOT NULL DEFAULT 100,
     horizon_hours              INTEGER NOT NULL DEFAULT 168,
     target_parity_pct          REAL NOT NULL DEFAULT 99.0,
     consensus_threshold_pct    REAL NOT NULL DEFAULT 80.0,

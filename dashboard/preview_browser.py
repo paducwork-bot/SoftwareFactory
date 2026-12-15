@@ -26,12 +26,14 @@ import atexit
 import base64
 import gzip
 import hashlib
+import hmac
 import html
 import http.client
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -45,7 +47,215 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import ssrf_policy  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    from . import ssrf_policy  # type: ignore[no-redef]
+
+
+# ── Isolated Preview Origin & HMAC Ticket Policy (P1.2) ────────────────────────
+
+PREVIEW_COOKIE_NAME = "sf_preview_ticket"
+PREVIEW_TICKET_TTL_SECONDS = 3600
+_PREVIEW_SIGNING_KEY_LOCK = threading.Lock()
+_PREVIEW_EPHEMERAL_KEY = secrets.token_hex(32)
+_AUTHORIZED_PREVIEW_PORTS_LOCK = threading.Lock()
+_AUTHORIZED_PREVIEW_PORTS: dict[int, float] = {}
+
+
+def _get_preview_signing_key(dashboard_secret: str = "") -> bytes:
+    """Derive an isolated HMAC key for preview tickets (distinct from Dashboard session signing)."""
+    seed = (dashboard_secret or "").strip() or os.environ.get("SF_PREVIEW_SIGNING_SECRET", "").strip()
+    if seed:
+        return hashlib.sha256(f"sf-preview-ticket-v1:{seed}".encode("utf-8")).digest()
+    with _PREVIEW_SIGNING_KEY_LOCK:
+        return hashlib.sha256(f"sf-preview-ticket-ephemeral:{_PREVIEW_EPHEMERAL_KEY}".encode("utf-8")).digest()
+
+
+def _normalize_origin(raw_origin: str) -> str:
+    s = str(raw_origin or "").strip()
+    if not s:
+        return ""
+    try:
+        u = urlparse(s)
+        if u.scheme in ("http", "https") and u.netloc:
+            return f"{u.scheme.lower()}://{u.netloc.lower()}"
+    except Exception:
+        pass
+    return ""
+
+
+def authorize_preview_port(port: int, *, ttl_seconds: int = PREVIEW_TICKET_TTL_SECONDS) -> int:
+    """Validate and register a loopback dev-server port into the short-lived preview allowlist."""
+    valid_port = validate_local_port(port)
+    exp = time.time() + max(60, int(ttl_seconds))
+    with _AUTHORIZED_PREVIEW_PORTS_LOCK:
+        now = time.time()
+        for p in [k for k, v in _AUTHORIZED_PREVIEW_PORTS.items() if v <= now]:
+            _AUTHORIZED_PREVIEW_PORTS.pop(p, None)
+        _AUTHORIZED_PREVIEW_PORTS[valid_port] = exp
+    return valid_port
+
+
+def is_preview_port_authorized(port: int) -> bool:
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return False
+    now = time.time()
+    with _AUTHORIZED_PREVIEW_PORTS_LOCK:
+        exp = _AUTHORIZED_PREVIEW_PORTS.get(p, 0.0)
+        if exp <= now:
+            _AUTHORIZED_PREVIEW_PORTS.pop(p, None)
+            return False
+        return True
+
+
+def issue_preview_ticket(
+    port: int,
+    *,
+    dashboard_origin: str,
+    session_key: str = "",
+    signing_secret: str = "",
+    ttl_seconds: int = PREVIEW_TICKET_TTL_SECONDS,
+) -> tuple[str, dict[str, Any]]:
+    """Mint an HMAC-SHA256 preview ticket bound to `(port, dashboard_origin, session_key, exp)`."""
+    valid_port = authorize_preview_port(port, ttl_seconds=ttl_seconds)
+    clean_origin = _normalize_origin(dashboard_origin)
+    if not clean_origin:
+        raise ValueError("Valid dashboard_origin is required to issue a preview ticket")
+    exp = int(time.time()) + max(60, min(86400, int(ttl_seconds)))
+    sess_hash = hashlib.sha256((session_key or "local").encode("utf-8")).hexdigest()[:16]
+    payload = {
+        "p": valid_port,
+        "o": clean_origin,
+        "s": sess_hash,
+        "e": exp,
+        "n": secrets.token_hex(6),
+    }
+    raw_b64 = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    sig = hmac.new(_get_preview_signing_key(signing_secret), raw_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{raw_b64}.{sig}", {"port": valid_port, "dashboard_origin": clean_origin, "exp": exp}
+
+
+def verify_preview_ticket(
+    ticket: str | None,
+    *,
+    expected_port: int,
+    signing_secret: str = "",
+) -> dict[str, Any] | None:
+    """Verify HMAC signature, expiration, port match, and active port allowlist. Returns payload dict or None."""
+    tok = str(ticket or "").strip()
+    if not tok or "." not in tok:
+        return None
+    parts = tok.split(".", 1)
+    if len(parts) != 2:
+        return None
+    raw_b64, sig = parts[0].strip(), parts[1].strip()
+    if not raw_b64 or not sig or len(sig) != 64:
+        return None
+    expected_sig = hmac.new(_get_preview_signing_key(signing_secret), raw_b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    pad = "=" * ((4 - len(raw_b64) % 4) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(raw_b64 + pad).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        t_port = int(data.get("p") or 0)
+        t_exp = int(data.get("e") or 0)
+    except (TypeError, ValueError):
+        return None
+    if t_port != int(expected_port):
+        return None
+    if t_exp <= int(time.time()):
+        return None
+    try:
+        validate_local_port(t_port)
+    except ValueError:
+        return None
+    if not is_preview_port_authorized(t_port):
+        return None
+    origin = _normalize_origin(str(data.get("o") or ""))
+    if not origin:
+        return None
+    return {"port": t_port, "dashboard_origin": origin, "exp": t_exp, "session_hash": str(data.get("s") or "")}
+
+
+def parse_preview_host_port(host_header: str, *, public_preview_domain: str = "") -> tuple[int, str] | None:
+    """Parse isolated preview hostname (`preview-<port>.localhost[:3457]` or `p-<port>.<domain>`)."""
+    raw = str(host_header or "").strip().lower()
+    if not raw:
+        return None
+    host_only = raw.split(":", 1)[0].strip()
+    m_local = re.fullmatch(r"preview-(\d{4,5})\.localhost", host_only)
+    if m_local:
+        return int(m_local.group(1)), raw
+    pub = str(public_preview_domain or os.environ.get("SF_PREVIEW_PUBLIC_DOMAIN") or "").strip().lower().lstrip(".")
+    if pub:
+        m_pub = re.fullmatch(rf"p-(\d{{4,5}})\.{re.escape(pub)}", host_only)
+        if m_pub:
+            return int(m_pub.group(1)), raw
+    return None
+
+
+def resolve_preview_access_contract(
+    *,
+    dashboard_origin: str,
+    port: int,
+    target_path: str = "/",
+    preview_port: int = 3457,
+    public_preview_domain: str = "",
+) -> dict[str, Any]:
+    """Determine isolated preview mode (`isolated_iframe` vs `cdp_stream`) per P1.2 contract.
+
+    - Local loopback Dashboard -> `http://preview-<port>.localhost:<preview_port>`
+    - HTTPS Dashboard with configured `SF_PREVIEW_PUBLIC_DOMAIN` (e.g. `preview.mexxai.com`) -> `https://p-<port>.<domain>`
+    - Tailscale IP or HTTPS without dedicated preview domain -> `cdp_stream` (avoids shared origin / Mixed Content).
+    """
+    valid_port = validate_local_port(port)
+    clean_origin = _normalize_origin(dashboard_origin)
+    u = urlparse(clean_origin) if clean_origin else None
+    host = (u.hostname or "").lower() if u else ""
+    scheme = (u.scheme or "http").lower() if u else "http"
+    clean_path = target_path if str(target_path or "").startswith("/") else ("/" + str(target_path or ""))
+
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        p_origin = f"http://preview-{valid_port}.localhost:{int(preview_port)}"
+        return {
+            "mode": "isolated_iframe",
+            "preview_origin": p_origin,
+            "preview_base_url": f"{p_origin}{clean_path}",
+            "dashboard_origin": clean_origin,
+        }
+
+    pub = str(public_preview_domain or os.environ.get("SF_PREVIEW_PUBLIC_DOMAIN") or "").strip().lower().lstrip(".")
+    if pub and scheme == "https":
+        p_origin = f"https://p-{valid_port}.{pub}"
+        return {
+            "mode": "isolated_iframe",
+            "preview_origin": p_origin,
+            "preview_base_url": f"{p_origin}{clean_path}",
+            "dashboard_origin": clean_origin,
+        }
+
+    return {
+        "mode": "cdp_stream",
+        "preview_origin": "",
+        "preview_base_url": "",
+        "dashboard_origin": clean_origin,
+        "fallback_reason": (
+            "Remote/HTTPS Dashboard without dedicated preview domain uses isolated CDP Stream "
+            "to prevent Mixed Content and cross-preview origin sharing."
+        ),
+    }
 
 try:
     from PIL import Image  # type: ignore
@@ -285,12 +495,19 @@ function __sfExtractElementInfo(el) {
 """
 
 
-def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
-    """Return the <script> tag injected into proxied local HTML documents."""
+def build_inspector_bridge_script(
+    proxy_port: int,
+    original_origin: str,
+    *,
+    dashboard_origin: str = "",
+) -> str:
+    """Return the <script> tag injected into proxied local HTML documents with strict two-way postMessage origin checks."""
+    clean_dash_origin = _normalize_origin(dashboard_origin)
     cfg_json = json.dumps({
         "port": proxy_port,
         "prefix": f"/api/preview-proxy/{proxy_port}",
         "origin": original_origin,
+        "dashboardOrigin": clean_dash_origin,
     })
     return (
         '<script data-sf-inspector="1">\n'
@@ -310,8 +527,9 @@ def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
         "  var styleEl = null;\n"
         "\n"
         "  function post(type, payload) {\n"
+        "    if (!CFG.dashboardOrigin || !window.parent || window.parent === window) return;\n"
         "    try {\n"
-        "      window.parent.postMessage({ source: 'sf-preview-inspector', type: type, payload: payload || {} }, window.location.origin);\n"
+        "      window.parent.postMessage({ source: 'sf-preview-inspector', type: type, payload: payload || {} }, CFG.dashboardOrigin);\n"
         "    } catch (_) {}\n"
         "  }\n"
         "\n"
@@ -514,9 +732,9 @@ def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
         "  });\n"
         "\n"
         "  window.addEventListener('message', function(e) {\n"
-        "    if (e.origin !== window.location.origin) return;\n"
+        "    if (!CFG.dashboardOrigin || e.origin !== CFG.dashboardOrigin || e.source !== window.parent) return;\n"
         "    var msg = e.data;\n"
-        "    if (!msg || msg.target !== 'sf-preview-inspector') return;\n"
+        "    if (!msg || typeof msg !== 'object' || msg.target !== 'sf-preview-inspector') return;\n"
         "    if (msg.type === 'set-mode') {\n"
         "      selectMode = Boolean(msg.payload && msg.payload.selectMode);\n"
         "      document.documentElement.classList.toggle('sf-select-active', selectMode);\n"
@@ -560,11 +778,7 @@ def build_inspector_bridge_script(proxy_port: int, original_origin: str) -> str:
 # ── Local Port & Project Extension Discovery ───────────────────────────────────
 
 def _get_blocked_local_ports() -> set[int]:
-    blocked: set[int] = set()
-    try:
-        blocked.add(int(os.environ.get("SF_DASHBOARD_PORT", "3456") or "3456"))
-    except (TypeError, ValueError):
-        blocked.add(3456)
+    blocked: set[int] = ssrf_policy.get_reserved_control_ports(include_ai_gateways=True)
     mgr = globals().get("_CDP_MANAGER")
     if mgr is not None:
         try:
@@ -1097,8 +1311,12 @@ def _rewrite_html_referrer_policy(html_bytes: bytes) -> bytes:
     return "".join(parts).encode("utf-8", errors="surrogateescape")
 
 
-def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int) -> bytes:
-    script_tag = build_inspector_bridge_script(proxy_port, f"http://127.0.0.1:{proxy_port}").encode("utf-8")
+def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int, *, dashboard_origin: str = "") -> bytes:
+    script_tag = build_inspector_bridge_script(
+        proxy_port,
+        f"http://127.0.0.1:{proxy_port}",
+        dashboard_origin=dashboard_origin,
+    ).encode("utf-8")
     lower = html_bytes.lower()
     idx = lower.rfind(b"</body>")
     if idx != -1:
@@ -1109,10 +1327,25 @@ def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int) -> bytes:
     return html_bytes + script_tag
 
 
-def _rewrite_proxy_location(loc: str, port: int) -> str:
-    prefix = f"/api/preview-proxy/{port}"
+def _rewrite_proxy_location(loc: str, port: int, *, isolated_origin: str = "") -> str:
     if not loc:
         return loc
+    if isolated_origin:
+        if loc.startswith("/"):
+            return loc
+        try:
+            u = urlparse(loc)
+            if u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost") and (u.port == port):
+                rest = u.path or "/"
+                if u.query:
+                    rest += "?" + u.query
+                if u.fragment:
+                    rest += "#" + u.fragment
+                return rest
+        except Exception:
+            pass
+        return loc
+    prefix = f"/api/preview-proxy/{port}"
     if loc.startswith(prefix):
         return loc
     if loc.startswith("/"):
@@ -1131,6 +1364,37 @@ def _rewrite_proxy_location(loc: str, port: int) -> str:
     return loc
 
 
+def _sanitize_preview_request_cookies(raw_cookie: str) -> str:
+    """Strip SoftwareFactory dashboard/preview auth cookies before forwarding to local dev app."""
+    kept: list[str] = []
+    for part in str(raw_cookie or "").split(";"):
+        seg = part.strip()
+        if not seg or "=" not in seg:
+            continue
+        name = seg.split("=", 1)[0].strip().lower()
+        if name in ("sf_session", PREVIEW_COOKIE_NAME.lower()):
+            continue
+        kept.append(seg)
+    return "; ".join(kept)
+
+
+def _sanitize_preview_set_cookie(raw_set_cookie: str) -> str | None:
+    """Allow previewed app cookies on the isolated preview origin while stripping Domain and protecting SF cookies."""
+    val = str(raw_set_cookie or "").strip()
+    if not val or "=" not in val:
+        return None
+    name = val.split("=", 1)[0].strip().lower()
+    if name in ("sf_session", PREVIEW_COOKIE_NAME.lower()):
+        return None
+    parts = [p.strip() for p in val.split(";") if p.strip()]
+    cleaned = [parts[0]]
+    for attr in parts[1:]:
+        if attr.lower().startswith("domain="):
+            continue
+        cleaned.append(attr)
+    return "; ".join(cleaned)
+
+
 def proxy_local_http(
     port: int,
     method: str,
@@ -1140,6 +1404,8 @@ def proxy_local_http(
     *,
     inject_inspector: bool = True,
     timeout: float = 15.0,
+    dashboard_origin: str = "",
+    isolated_origin: str = "",
 ) -> tuple[int, list[tuple[str, str]], bytes]:
     """
     Forward an HTTP request strictly to 127.0.0.1:<port>.
@@ -1158,6 +1424,11 @@ def proxy_local_http(
     }
     for k, v in req_headers.items():
         kl = k.lower()
+        if kl == "cookie" and isolated_origin:
+            cleaned_ck = _sanitize_preview_request_cookies(v)
+            if cleaned_ck:
+                out_headers["Cookie"] = cleaned_ck
+            continue
         if (
             kl in HOP_BY_HOP_HEADERS
             or kl in (
@@ -1221,14 +1492,21 @@ def proxy_local_http(
             out_resp_headers.append((k, _sanitize_proxy_referrer_policy(v)))
             continue
         if kl == "location" and status in (301, 302, 303, 307, 308):
-            out_resp_headers.append((k, _rewrite_proxy_location(v, valid_port)))
+            out_resp_headers.append((k, _rewrite_proxy_location(v, valid_port, isolated_origin=isolated_origin)))
             continue
         if kl == "set-cookie":
-            # Never let a previewed localhost app overwrite dashboard session cookies
+            if isolated_origin:
+                safe_sc = _sanitize_preview_set_cookie(v)
+                if safe_sc:
+                    out_resp_headers.append(("Set-Cookie", safe_sc))
             continue
         if kl == "content-type":
             ctype = v.lower()
         out_resp_headers.append((k, v))
+
+    clean_dash = _normalize_origin(dashboard_origin)
+    if clean_dash:
+        out_resp_headers.append(("Content-Security-Policy", f"frame-ancestors {clean_dash}"))
 
     if raw_body and clean_method != "HEAD" and content_encoding:
         if "gzip" in content_encoding:
@@ -1249,7 +1527,7 @@ def proxy_local_http(
     if clean_method != "HEAD" and "text/html" in ctype:
         final_body = _rewrite_html_referrer_policy(raw_body)
         if inject_inspector:
-            final_body = _inject_inspector_into_html(final_body, valid_port)
+            final_body = _inject_inspector_into_html(final_body, valid_port, dashboard_origin=clean_dash)
             out_resp_headers.append(("Cache-Control", "no-store"))
 
     return status, out_resp_headers, final_body
@@ -1529,6 +1807,8 @@ def validate_preview_url(raw_url: str) -> str:
     url = (raw_url or "").strip()
     if not url:
         return "about:blank"
+    if url.startswith("-"):
+        raise ValueError("Invalid preview URL: leading '-' is not allowed")
     if re.match(r"^:\d{1,5}(?:/.*)?$", url):
         url = f"http://127.0.0.1{url}"
     elif re.match(r"^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:/.*)?$", url, flags=re.IGNORECASE):
@@ -1536,8 +1816,16 @@ def validate_preview_url(raw_url: str) -> str:
     elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", url):
         url = f"https://{url}"
     u = urlparse(url)
-    if u.scheme.lower() not in ALLOWED_URL_SCHEMES:
+    scheme = u.scheme.lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
         raise ValueError(f"Unsupported URL scheme: {u.scheme}")
+    if scheme in ("http", "https"):
+        host = (u.hostname or "").strip().lower().rstrip(".")
+        if host in ssrf_policy.BLOCKED_METADATA_HOSTS:
+            raise ValueError(f"Preview URL cannot target cloud metadata host: {host}")
+        if host in ("127.0.0.1", "localhost", "::1") and u.port:
+            if int(u.port) in _get_blocked_local_ports():
+                raise ValueError(f"Preview URL port {u.port} is reserved and blocked")
     return url
 
 
@@ -1888,6 +2176,14 @@ class _ExtViewPanel:
                 pass
 
 
+class CDPSessionBusyError(RuntimeError):
+    """Raised when a CDP preview session is already active and caller did not confirm takeover."""
+
+    def __init__(self, message: str, active_session: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.active_session = active_session
+
+
 class CDPBrowserSession:
     def __init__(
         self,
@@ -1899,8 +2195,12 @@ class CDPBrowserSession:
         extension_meta: dict[str, Any] | None = None,
         extension_dirs: list[tuple[Path, dict[str, Any]]] | None = None,
         persistent_profile_key: str = "",
+        owner_id: str = "",
+        task_label: str = "",
     ):
         self.session_id = f"cdp_{uuid.uuid4().hex[:10]}"
+        self.owner_id = str(owner_id or "default")
+        self.task_label = str(task_label or "")
         self.width = max(320, min(1920, int(width)))
         self.height = max(240, min(1440, int(height)))
         self.current_url = validate_preview_url(url)
@@ -1949,11 +2249,12 @@ class CDPBrowserSession:
         cache_dir = self.profile_dir / "Cache"
         init_win_w = min(3840, max(1280, self.width) + 560)
         init_win_h = min(2400, max(800, self.height) + 240)
+        has_unpacked_extensions = bool(extension_dir or extension_dirs)
         args = [
             chrome_bin,
             "--headless=new",
+            "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
-            "--remote-allow-origins=*",
             f"--user-data-dir={self.profile_dir}",
             f"--disk-cache-dir={cache_dir}",
             f"--window-size={init_win_w},{init_win_h}",
@@ -1966,9 +2267,10 @@ class CDPBrowserSession:
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
             "--disable-backgrounding-occluded-windows",
-            "--enable-unsafe-extension-debugging",
-            "about:blank",
         ]
+        if has_unpacked_extensions:
+            args.append("--enable-unsafe-extension-debugging")
+        args.extend(["--", "about:blank"])
         self._stderr_path = self.profile_dir / "chrome-stderr.log"
         self._stderr_fh = open(self._stderr_path, "wb")
         try:
@@ -2627,6 +2929,8 @@ class CDPBrowserSession:
         return {
             "running": self.is_alive(),
             "session_id": self.session_id,
+            "owner_id": getattr(self, "owner_id", "default"),
+            "task_label": getattr(self, "task_label", ""),
             "url": self.current_url,
             "title": self.title,
             "width": self.width,
@@ -2959,8 +3263,22 @@ class CDPBrowserManager:
         extension_meta: dict[str, Any] | None = None,
         extension_dirs: list[tuple[Path, dict[str, Any]]] | None = None,
         persistent_profile_key: str = "",
+        owner_id: str = "",
+        task_label: str = "",
+        force_takeover: bool = False,
     ) -> dict[str, Any]:
+        req_owner = str(owner_id or "default")
         with self._lifecycle_lock:
+            with self._lock:
+                cur = self._session
+            if cur is not None and cur.is_alive():
+                same_owner = bool(owner_id and cur.owner_id == req_owner)
+                if not force_takeover and not same_owner:
+                    raise CDPSessionBusyError(
+                        f"Chrome preview session '{cur.session_id}' (task={cur.task_label or 'active'}) is currently busy. "
+                        "Confirm force_takeover=true to replace the active session.",
+                        cur.status_dict(),
+                    )
             with self._lock:
                 old = self._session
                 self._session = None
@@ -2974,6 +3292,8 @@ class CDPBrowserManager:
                 extension_meta=extension_meta,
                 extension_dirs=extension_dirs,
                 persistent_profile_key=persistent_profile_key,
+                owner_id=req_owner,
+                task_label=str(task_label or ""),
             )
             displaced: CDPBrowserSession | None = None
             with self._lock:

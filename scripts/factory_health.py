@@ -73,10 +73,13 @@ PRUNE_DIRS = {
 _SECRET_BYTE_NEEDLES = (
     b"PRIVATE KEY-----",
     b"sk-",
+    b"sk-ant-",
     b"sk_live_",
     b"ghp_",
     b"github_pat_",
     b"AIza",
+    b"ya29.",
+    b"GOCSPX-",
     b"AKIA",
 )
 
@@ -117,20 +120,30 @@ DEPLOY_FILE_NAMES = {
 }
 
 TRACKED_SECRET_FILE_RE = re.compile(
-    r"(^|/)(\.env(\..+)?|\.dev\.vars|credentials\.json|rclone\.conf|.*\.pem|.*\.key|.*\.p12|.*\.p8|.*\.secret)$",
+    r"(^|/)(\.env(\..+)?|\.dev\.vars|credentials\.json|rclone\.conf|"
+    r"dashboard-auth\.json|tool-connectors-config\.json|ai-cli-config\.json|ai-cli-runs\.json|web-qa-accounts\.json|"
+    r"application-backup\.key|id_rsa|id_ed25519|"
+    r".*\.pem|.*\.key|.*\.p12|.*\.p8|.*\.pfx|.*\.jks|.*\.secret|.*\.session|.*\.keystore)$",
     re.IGNORECASE,
 )
 SAFE_EXAMPLE_RE = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECASE)
 LIVE_SECRET_VALUE_RE = re.compile(
     r"("
     r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|"
-    r"\bsk-[A-Za-z0-9_-]{20,}\b|"
+    r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b|"
     r"\bsk_live_[A-Za-z0-9]{16,}\b|"
     r"\bghp_[A-Za-z0-9]{20,}\b|"
     r"\bgithub_pat_[A-Za-z0-9_]{20,}\b|"
     r"\bAIza[0-9A-Za-z_-]{35}\b|"
+    r"\bya29\.[A-Za-z0-9._-]{20,}\b|"
+    r"\bGOCSPX-[A-Za-z0-9._-]{12,}\b|"
     r"\bAKIA[0-9A-Z]{16}\b"
     r")"
+)
+DANGEROUS_EXEC_RE = re.compile(
+    r"(subprocess\.(?:run|Popen|call|check_call|check_output)\([^)\n]*shell\s*=\s*True|"
+    r"child_process\.exec\s*\(|"
+    r"\bos\.system\s*\()"
 )
 
 TEMPLATE_PLACEHOLDERS = (
@@ -1018,6 +1031,36 @@ def inspect_git_and_secrets(project_dir: Path) -> dict[str, Any]:
                     pass
 
     info["no_secrets_committed"] = len(info["secret_findings"]) == 0
+    # P3.3: Lightweight security signals for G2/G3 (dangerous exec patterns & repo pre-commit hook)
+    dangerous_exec_files: list[str] = []
+    if rc == 0:
+        for rel_file in out.splitlines():
+            rel_file = rel_file.strip()
+            low = rel_file.lower()
+            if not low.endswith((".py", ".js", ".mjs", ".cjs", ".ts", ".tsx")):
+                continue
+            base = low.rsplit("/", 1)[-1]
+            if base.startswith("test_") or ".test." in base or ".spec." in base or "node_modules/" in low:
+                continue
+            full_p = repo_dir / rel_file
+            try:
+                st = full_p.stat()
+                if 0 < st.st_size <= 256 * 1024:
+                    raw = full_p.read_bytes()
+                    if b"shell=" in raw or b"os.system(" in raw or b"child_process.exec(" in raw:
+                        if DANGEROUS_EXEC_RE.search(raw.decode("utf-8", errors="ignore")):
+                            dangerous_exec_files.append(rel_file)
+                            if len(dangerous_exec_files) >= 5:
+                                break
+            except OSError:
+                pass
+    info["dangerous_exec_files"] = dangerous_exec_files
+    hook_path = repo_dir / ".git" / "hooks" / "pre-commit"
+    info["has_security_hook"] = (
+        hook_path.is_file()
+        and os.access(hook_path, os.X_OK)
+        and "SoftwareFactory Security Hook" in hook_path.read_text(encoding="utf-8", errors="ignore")
+    )
     return info
 
 
@@ -1242,6 +1285,20 @@ def evaluate_project(
             detail="; ".join(git_info["secret_findings"]) if git_info["secret_findings"] else "clean",
         ),
         mk(
+            "no_dangerous_exec_patterns",
+            "No dangerous shell=True / os.system / exec patterns",
+            len(git_info.get("dangerous_exec_files") or []) == 0,
+            severity="warn",
+            detail=", ".join(git_info.get("dangerous_exec_files") or []) if git_info.get("dangerous_exec_files") else "clean",
+        ),
+        mk(
+            "security_hooks_installed",
+            "SoftwareFactory Git security hook installed",
+            bool(git_info.get("has_security_hook")),
+            severity="warn",
+            detail="pre-commit active" if git_info.get("has_security_hook") else "run scripts/install-security-hooks.sh",
+        ),
+        mk(
             "current_state_fresh",
             f"current-state.md fresh (<= {stale_limit}d)",
             doc_fresh,
@@ -1267,6 +1324,13 @@ def evaluate_project(
             detail=", ".join(git_info["stray_env_local"]) if git_info["stray_env_local"] else "none",
         ),
         mk("has_deploy_config", "Deploy config / CI workflow present", eng["has_deploy_config"], severity="warn"),
+        mk(
+            "security_hardening_baseline",
+            "Security hardening baseline (.gitignore + no dangerous exec)",
+            has_gitignore and len(git_info.get("dangerous_exec_files") or []) == 0,
+            severity="warn",
+            detail="ok" if (has_gitignore and not git_info.get("dangerous_exec_files")) else "check .gitignore / dangerous exec patterns",
+        ),
     ]
 
     g4_checks = [

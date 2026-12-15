@@ -42,6 +42,7 @@ from typing import Any
 
 from .context_compiler import ContextCompiler, estimate_tokens
 from .contracts import utc_now_iso
+from .storage_guard import wd_temp_root
 from .kaizen_pareto import comparable_duplicate_baseline
 from .path_policy import is_sensitive_path, is_test_or_verification_path
 from .worktree_manager import get_git_bin, resolve_git_root, run_git
@@ -157,25 +158,14 @@ def _fingerprint(*parts: str) -> str:
 
 
 def _wd_black_env(cwd: Path | None = None) -> dict[str, str]:
-    """Build subprocess environment strictly adhering to WD_BLACK storage policy.
+    """Build allowlisted subprocess environment strictly adhering to WD_BLACK storage & secret policy.
 
     When executing inside a worktree (`cwd`), isolates `SF_ROOT` so launchd's live repo
     `SF_ROOT` NEVER shadows the worktree's own `dashboard/` / `control_plane/` imports.
     """
-    env = dict(os.environ)
-    extra_paths = [
-        "/Volumes/WD_BLACK/System/Environments/npm-global/bin",
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ]
-    cur_path = env.get("PATH", "/usr/bin:/bin")
-    parts = [p for p in extra_paths if p not in cur_path.split(":")]
-    env["PATH"] = ":".join(parts + [cur_path]) if parts else cur_path
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if Path("/Volumes/WD_BLACK/System").is_dir():
-        env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
-        env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
-        env.setdefault("NPM_CONFIG_PREFIX", "/Volumes/WD_BLACK/System/Environments/npm-global")
+    from .sandbox import build_allowlisted_subprocess_env
+
+    env = build_allowlisted_subprocess_env(os.environ)
     if cwd is not None:
         try:
             rcwd = cwd.resolve()
@@ -602,25 +592,126 @@ def _parse_test_counts(output: str, returncode: int) -> tuple[int, int]:
     return (1, 0) if returncode == 0 else (0, 1)
 
 
+_ALLOWED_VERIFY_BINARIES: frozenset[str] = frozenset({
+    "python", "python3", "pytest", "ruff", "mypy", "flake8",
+    "node", "npm", "pnpm", "npx", "yarn", "bun", "tsc", "eslint", "vitest", "jest",
+    "go", "cargo", "swift", "xcodebuild", "bash", "sh",
+})
+_UNSAFE_SHELL_METACHAR_RE = re.compile(r"(?:[;|\n\r<>`]|(?:\$\()|(?:\|\|)|(?:^|\s)&(?:\s|$))")
+
+
+def _parse_safe_verify_steps(cmd: list[str] | str) -> tuple[list[list[str]], str]:
+    """Parse a verify command (including safe `&&` chains) into allowlisted argv steps without `shell=True`."""
+    import shlex
+
+    if isinstance(cmd, (list, tuple)):
+        argv = [str(p) for p in cmd if p is not None and str(p) != ""]
+        if not argv:
+            return [], "Empty command"
+        exe = Path(argv[0]).name.lower()
+        if exe not in _ALLOWED_VERIFY_BINARIES and not exe.startswith("python3."):
+            return [], f"Disallowed verification executable: {argv[0]}"
+        return [argv], ""
+
+    raw = str(cmd or "").strip()
+    if not raw:
+        return [], "Empty command"
+    if _UNSAFE_SHELL_METACHAR_RE.search(raw):
+        return [], "Unsafe shell metacharacters rejected in verification command (use explicit commands or `&&` only)"
+    segments = [seg.strip() for seg in raw.split("&&") if seg.strip()]
+    if not segments:
+        return [], "Empty command"
+    steps: list[list[str]] = []
+    for seg in segments:
+        try:
+            argv = shlex.split(seg)
+        except ValueError as exc:
+            return [], f"Invalid command syntax: {exc}"
+        if not argv:
+            continue
+        exe = Path(argv[0]).name.lower()
+        if exe in ("bash", "sh") and "-n" not in argv:
+            return [], f"Shell execution `{argv[0]}` is restricted to syntax checks (`-n`)"
+        if exe not in _ALLOWED_VERIFY_BINARIES and not exe.startswith("python3."):
+            return [], f"Disallowed verification executable: {argv[0]}"
+        steps.append(argv)
+    return steps, ""
+
+
 def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell: bool = False) -> dict[str, Any]:
+    """Execute benchmark/verify command strictly with `shell=False` inside Seatbelt sandbox (fail-closed)."""
+    import tempfile as _tempfile
+    from .sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+
     t0 = time.monotonic()
+    steps, parse_err = _parse_safe_verify_steps(cmd)
+    if parse_err or not steps:
+        return {
+            "ok": False,
+            "returncode": 126,
+            "infra_error": True,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "output": parse_err or "Empty command",
+        }
+
+    env = _wd_black_env(cwd=cwd)
+    sb_base = wd_temp_root()
+    outputs: list[str] = []
+    deadline = t0 + max(1, int(timeout))
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            shell=shell,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=_wd_black_env(cwd=cwd),
-        )
+        with _tempfile.TemporaryDirectory(dir=sb_base, prefix="sf_kb_sb_") as sb_dir:
+            # Never read personal Git configuration or create caches in the host home.
+            env.update(
+                TMPDIR=sb_dir, XDG_CONFIG_HOME=sb_dir, GIT_CONFIG_GLOBAL="/dev/null",
+                GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1",
+            )
+            for argv in steps:
+                remaining = max(1.0, deadline - time.monotonic())
+                wrapped, _ = wrap_cmd_in_seatbelt(
+                    argv,
+                    execution_cwd=cwd,
+                    scratch_dir=sb_dir,
+                    adapter_id="custom_cli",
+                    readonly_workspace=False,
+                    network_policy="deny_all",
+                )
+                proc = subprocess.run(
+                    wrapped,
+                    cwd=str(cwd),
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                    env=env,
+                )
+                step_out = _bounded_stdio(proc.stdout, proc.stderr, max_chars=4000)
+                if step_out:
+                    outputs.append(step_out)
+                if proc.returncode != 0:
+                    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                    return {
+                        "ok": False,
+                        "returncode": proc.returncode,
+                        "infra_error": proc.returncode in _INFRA_EXIT_CODES,
+                        "elapsed_ms": elapsed_ms,
+                        "output": "\n".join(outputs)[-4000:],
+                    }
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         return {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "infra_error": proc.returncode in _INFRA_EXIT_CODES,
+            "ok": True,
+            "returncode": 0,
+            "infra_error": False,
             "elapsed_ms": elapsed_ms,
-            "output": _bounded_stdio(proc.stdout, proc.stderr, max_chars=4000),
+            "output": "\n".join(outputs)[-4000:],
+        }
+    except SandboxGateError as exc:
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        return {
+            "ok": False,
+            "returncode": 126,
+            "infra_error": True,
+            "elapsed_ms": elapsed_ms,
+            "output": f"Benchmark blocked (sandbox unavailable): {exc}",
         }
     except subprocess.TimeoutExpired:
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -645,6 +736,21 @@ def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell
 def _probe_http_latency(url: str, *, samples: int = 5, timeout: float = 4.0) -> dict[str, Any]:
     if not url or not url.startswith(("http://", "https://")):
         return {"probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": None, "error": ""}
+    try:
+        import ssrf_policy  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from .. import ssrf_policy  # type: ignore[no-redef]
+    parsed = urllib.parse.urlparse(url)
+    is_loopback = (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+    try:
+        ssrf_policy.validate_outbound_url(
+            url,
+            allow_loopback=is_loopback,
+            resolve_dns=True,
+            block_reserved_ports=True,
+        )
+    except ValueError as exc:
+        return {"probed": False, "http_ttfb_ms": None, "http_p95_ms": None, "status_code": None, "error": str(exc)[:200]}
     timings_ms: list[float] = []
     status_code: int | None = None
     last_err = ""
@@ -652,11 +758,17 @@ def _probe_http_latency(url: str, *, samples: int = 5, timeout: float = 4.0) -> 
         req = urllib.request.Request(url, headers={"User-Agent": "SoftwareFactory-KaizenBench/1.0"})
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with ssrf_policy.open_safe_url(
+                req,
+                timeout=timeout,
+                allow_loopback=is_loopback,
+                max_redirects=2,
+                block_reserved_ports=True,
+            ) as resp:
                 resp.read(65536)
                 status_code = int(getattr(resp, "status", 200))
                 timings_ms.append(round((time.monotonic() - t0) * 1000.0, 2))
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, ValueError, TimeoutError, OSError) as exc:
             last_err = str(exc)[:200]
             break
     if not timings_ms:
@@ -1072,7 +1184,7 @@ def run_3d_benchmark(
                     "summary": noop_msg[:600],
                 }
             else:
-                vres = _run_timed_cmd(verify_cmd, pdir, timeout=timeout_seconds, shell=True)
+                vres = _run_timed_cmd(verify_cmd, pdir, timeout=timeout_seconds, shell=False)
                 test_ms = vres["elapsed_ms"]
                 tp, tf = _parse_test_counts(vres["output"], vres["returncode"])
                 test_passed, test_failed = tp, tf

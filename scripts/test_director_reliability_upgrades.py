@@ -2417,7 +2417,9 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
                 "model": "gpt-6.3-astra",
             }
 
-        opp = self._seed_opp("r6_ctx_pack", title="Verify non-empty context pack", paths=["src/app.py"])
+        with (self.sample_dir / "src/app.py").open("a") as stream:
+            stream.write("\n" + "# unrelated padding\n" * 2200 + "def late_target(): return 973\n")
+        opp = self._seed_opp("r6_ctx_pack", title="Verify late_target context pack", paths=["src/app.py"])
         with mock.patch("cli_adapters.execute_prompt", side_effect=_fake_exec):
             self.director._invoke_pre_execution_astra_critic(
                 critic_agent={
@@ -2446,6 +2448,8 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
             )
         self.assertEqual(len(captured_prompts), 2)
         pre_p, build_p = captured_prompts
+        for prompt in captured_prompts:
+            self.assertIn("def late_target(): return 973", prompt)
         self.assertIn("IMMUTABLE TEST HARNESS CONSTRAINT", pre_p)
         # Context Pack section MUST contain real content from src/app.py (not empty!)
         self.assertIn("def add(a, b):", pre_p, f"Pre-critique Context Pack was empty or missing pinned file: {pre_p[-500:]}")
@@ -2459,6 +2463,22 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
             write_symbol_index=False,
         )
         self.assertGreater(int(report["metrics"].get("context_tokens_est") or 0), 0)
+
+    def test_added_test_measurements_reach_critic_without_arbitrary_output(self) -> None:
+        test = self.sample_dir / "tests" / "test_measure.py"
+        test.write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_measure(self):\n"
+            "        print('unrelated output')\n"
+            "        print('KAIZEN_METRICS {\"median_ms\":1.25,\"equal\":true,\"comment\":\"untrusted text\"}')\n"
+        )
+        result = _run_added_standalone_python_tests(self.sample_dir, ["tests/test_measure.py"])
+        self.assertTrue(result["ok"])
+        receipt = _format_verification_receipt({"added_regression_tests": result}, {})
+        self.assertIn('"median_ms": 1.25', receipt)
+        self.assertIn('"equal": true', receipt)
+        self.assertNotIn("untrusted text", receipt)
+        self.assertNotIn("unrelated output", receipt)
 
     def test_24_auto_executes_newly_added_standalone_python_regression_tests(self) -> None:
         base_sha = run_git(self.sample_dir, ["rev-parse", "HEAD"]).stdout.strip()

@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/static/vscode-workspace.css?v=10">
 <link rel="stylesheet" href="/static/tools-hub.css?v=7">
 <link rel="stylesheet" href="/static/ai-cli.css?v=3">
-<link rel="stylesheet" href="/static/mission-control.css?v=4">
+<link rel="stylesheet" href="/static/mission-control.css?v=7">
 <script>try{const t=localStorage.getItem('sf_theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;else if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)document.documentElement.dataset.theme='light';else document.documentElement.dataset.theme='dark';}catch(_){document.documentElement.dataset.theme='dark';}</script>
 <style>
 :root{color-scheme:dark;--bg:#0d1117;--bg2:#161b22;--bg3:#1c2129;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--green:#3fb950;--yellow:#d29922;--red:#f85149;--purple:#bc8cff;--cyan:#39d2c0;--orange:#f0883e;--on-accent:#0d1117;--shadow:0 8px 24px rgba(0,0,0,.45);--shadow-sm:0 4px 14px rgba(0,0,0,.35);--overlay:rgba(0,0,0,.65);--surface-hover:rgba(255,255,255,.04);--surface-subtle:rgba(255,255,255,.045);--surface-subtle-border:rgba(255,255,255,.07);--glass-bg:rgba(22,27,34,.92);--code-bg:#090d13;--code-text:#c9d1d9;--stage-bg:#0b0f14;--stage-dot:rgba(139,148,158,.24);--composer-bar-bg:rgba(13,17,23,.4);--node-fill:#161b22;--node-fill-sel:#17273d;--node-port-fill:#0b0f14;--node-edge:#484f58;--node-sub:#6e7681;--radius:8px;--sidebar-w:240px}
@@ -21,14 +21,14 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,san
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 
 /* Layout */
-.app{display:flex;min-height:100vh}
+.app{display:flex;min-height:100vh;padding-left:var(--sidebar-w);transition:padding-left .18s ease}
 .sidebar{width:var(--sidebar-w);background:var(--bg2);border-right:1px solid var(--border);position:fixed;top:0;left:0;height:100vh;display:flex;flex-direction:column;z-index:20;transition:width .18s ease,background-color .15s ease}
 .sidebar-nav{flex:1;overflow-y:auto;overflow-x:hidden;padding:4px 0 8px}
 .sidebar-footer{padding:12px 16px;border-top:1px solid var(--border);flex-shrink:0;display:flex;flex-direction:column;gap:8px}
 .sidebar-footer-btn{width:100%;justify-content:center}
 .theme-icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;flex-shrink:0}
 .theme-icon svg{width:14px;height:14px}
-.main{margin-left:var(--sidebar-w);flex:1;min-width:0;padding:24px 32px;max-width:1280px;transition:margin-left .18s ease}
+.main{margin-left:auto;margin-right:auto;width:100%;flex:1;min-width:0;padding:24px 32px;max-width:1280px}
 body.sidebar-collapsed .main.wide-mode{max-width:none}
 
 /* Sidebar */
@@ -155,22 +155,37 @@ tr.clickable{cursor:pointer}
 .form-group input:focus,.form-group select:focus{outline:none;border-color:var(--accent)}
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}
 
-/* KB cards */
-.kb-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;cursor:pointer;transition:all .15s}
+/* KB & Standards cards */
+.kb-filter-bar{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;align-items:center}
+.kb-filter-count{font-size:11px;opacity:.75;margin-left:3px;font-variant-numeric:tabular-nums}
+.kb-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;cursor:pointer;transition:all .15s;display:flex;flex-direction:column}
 .kb-card:hover{border-color:var(--accent)}
 .kb-card h4{font-size:14px;margin-bottom:6px}
 .kb-card .preview{font-size:12px;color:var(--muted);line-height:1.5;max-height:60px;overflow:hidden}
+.kb-tag-standard{background:rgba(88,166,255,.12);border-color:rgba(88,166,255,.35);color:var(--accent)}
+.kb-empty{grid-column:1 / -1;text-align:center;padding:36px 16px;color:var(--muted);background:var(--bg2);border:1px dashed var(--border);border-radius:var(--radius);font-size:13px}
 
 /* Doc viewer */
-.doc-viewer{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin-top:16px;white-space:pre-wrap;font-family:'SF Mono',Monaco,monospace;font-size:13px;line-height:1.6;max-height:72vh;overflow-y:auto}
+.doc-viewer-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.doc-viewer-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;min-width:0}
+.doc-viewer-path{font-family:'SF Mono',Monaco,monospace;font-size:11.5px;color:var(--muted)}
+.doc-viewer{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin-top:8px;white-space:pre-wrap;font-family:'SF Mono',Monaco,monospace;font-size:13px;line-height:1.6;max-height:72vh;overflow-y:auto}
 
 /* Timeline */
 .release-item{display:flex;align-items:flex-start;gap:12px;padding:10px 0;border-bottom:1px solid var(--border)}
 .release-item:last-child{border-bottom:none}
 .release-dot{width:9px;height:9px;border-radius:50%;background:var(--green);margin-top:5px;flex-shrink:0}
-.release-info{flex:1}
-.release-date{font-size:11px;color:var(--muted)}
-.release-desc{font-size:13px;margin-top:2px}
+.release-info{flex:1;min-width:0}
+.release-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.release-date{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.release-desc{font-size:13px;margin-top:3px;line-height:1.45}
+.release-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px}
+.release-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:5px;font-size:11px;background:var(--surface-subtle);border:1px solid var(--border);color:var(--muted);font-family:'SF Mono',Monaco,monospace;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.release-chip-link{color:var(--accent);border-color:rgba(88,166,255,.32);background:rgba(88,166,255,.08);text-decoration:none}
+.release-chip-link:hover{border-color:var(--accent);text-decoration:underline}
+.release-chip-ok{color:var(--green);border-color:rgba(63,185,80,.32);background:rgba(63,185,80,.08)}
+.release-notes{margin-top:6px;font-size:12px;color:var(--muted);line-height:1.45}
+.release-more summary{cursor:pointer;font-size:12px;color:var(--accent);padding:8px 0 2px;user-select:none}
 
 /* Stat pills */
 .meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin:10px 0}
@@ -396,7 +411,7 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
 .cp-strip-sub{font-size:11px;color:var(--muted);margin-top:auto;line-height:1.35}
 #storage-volumes .bar-lg{margin-top:auto}
 </style>
-<link rel="stylesheet" href="/static/minimal-ui.css?v=4">
+<link rel="stylesheet" href="/static/minimal-ui.css?v=12">
 </head>
 <body>
 <script>try{const s=localStorage.getItem('sf_sidebar_collapsed');if(s==='1'||(s===null&&window.innerWidth<=1100))document.body.classList.add('sidebar-collapsed');}catch(_){}</script>
@@ -454,15 +469,13 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
         <div class="nav-item" data-page="ai-cli" data-label="AI CLI"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span><span class="nav-label">AI CLI</span><span class="badge" id="nav-aicli-badge">—</span></div>
         <div class="nav-item" data-page="tools" data-label="Tools &amp; MCP"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg></span><span class="nav-label">Tools &amp; MCP</span><span class="badge" id="nav-tools-badge">—</span></div>
         <div class="nav-item" data-page="resources" data-label="Resources"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></span><span class="nav-label">Resources</span><span class="badge" id="nav-res-count">—</span></div>
-        <div class="nav-item" data-page="knowledge" data-label="Knowledge Base"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span><span class="nav-label">Knowledge Base</span><span class="badge" id="nav-kb-count">—</span></div>
+        <div class="nav-item" data-page="knowledge" data-label="Knowledge &amp; Standards"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span><span class="nav-label">Knowledge &amp; Standards</span><span class="badge" id="nav-kb-count">—</span></div>
         <div class="nav-item" data-page="chrome" data-label="Chrome Profiles"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/><line x1="12" y1="8.5" x2="20.4" y2="8.5"/><line x1="8.9" y1="13.8" x2="4.7" y2="6.5"/><line x1="15.1" y1="13.8" x2="10.9" y2="21"/></svg></span><span class="nav-label">Chrome Profiles</span></div>
-        <div class="nav-item" data-page="releases" data-label="Releases"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg></span><span class="nav-label">Releases</span></div>
       </div>
       <div class="nav-group">
         <div class="nav-group-title">Quality</div>
         <div class="nav-item" data-page="storage" data-label="Storage Guard"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></span><span class="nav-label">Storage Guard</span><span class="badge" id="nav-storage-badge">—</span></div>
         <div class="nav-item" data-page="health" data-label="Health Check"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span><span class="nav-label">Health Check</span></div>
-        <div class="nav-item" data-page="standards" data-label="Standards"><span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><span class="nav-label">Standards</span></div>
       </div>
     </div>
     <div class="sidebar-footer">
@@ -485,9 +498,37 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
 
     <!-- Projects Page -->
     <div class="section" id="page-projects">
-      <div class="page-header"><h2>All Projects</h2><div class="actions"><button class="btn btn-primary" onclick="showNewProject()">+ New Project</button></div></div>
-      <div style="margin-bottom:16px;display:flex;gap:8px;flex-wrap:wrap" id="filter-buttons"></div>
-      <div class="card"><div class="table-wrap"><table><thead><tr><th>Project</th><th>Category</th><th>Status</th><th>Health</th><th>Gates (G0–G4)</th><th>Features</th><th>Docs / Git</th><th>Size</th><th>IDE</th></tr></thead><tbody id="projects-table"></tbody></table></div></div>
+      <div class="page-header">
+        <div>
+          <h2>Projects</h2>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">Quản lý toàn bộ dự án &amp; lịch sử release của SoftwareFactory</div>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn btn-sm" id="projects-rel-refresh-btn" style="display:none" onclick="loadReleases(true)" title="Tải lại lịch sử releases">↻ Refresh</button>
+          <button type="button" class="btn btn-primary" onclick="showNewProject()">+ New Project</button>
+        </div>
+      </div>
+      <div class="ri-tabs-bar" id="projects-subtabs" role="tablist" aria-label="Projects and Releases tabs">
+        <div class="kz-tabs" style="border-bottom:none;padding:0;background:transparent">
+          <button type="button" role="tab" aria-selected="true" class="kz-tab is-active" data-proj-subtab="projects" onclick="switchProjectsSubTab('projects')">
+            📁 All Projects <span class="kz-tab-count mono" id="proj-tab-count">—</span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" class="kz-tab" data-proj-subtab="releases" onclick="switchProjectsSubTab('releases')">
+            📦 Releases <span class="kz-tab-count mono" id="rel-tab-count">—</span>
+          </button>
+        </div>
+      </div>
+      <div id="projects-subview-projects">
+        <div style="margin-bottom:16px;display:flex;gap:8px;flex-wrap:wrap" id="filter-buttons"></div>
+        <div class="card"><div class="table-wrap"><table><thead><tr><th>Project</th><th>Category</th><th>Status</th><th>Health</th><th>Gates (G0–G4)</th><th>Features</th><th>Docs / Git</th><th>Size</th><th>IDE</th></tr></thead><tbody id="projects-table"></tbody></table></div></div>
+      </div>
+      <div id="projects-subview-releases" style="display:none">
+        <div class="kb-filter-bar" id="rel-filter-bar">
+          <div id="rel-filter-chips" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"></div>
+          <input type="search" id="rel-search" class="input-dark" placeholder="Tìm version, URL, service, commit..." oninput="setReleasesSearch(this.value)" style="min-width:220px;margin-left:auto">
+        </div>
+        <div id="releases-container"></div>
+      </div>
     </div>
 
     <!-- Project Workspace Page (2nd Level: Project Dashboard -> Module Detail Screens) -->
@@ -596,63 +637,83 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
 
     <!-- Resources Page -->
     <div class="section" id="page-resources">
-      <div class="page-header">
-        <div>
+      <div class="ri-page-head">
+        <div class="ri-page-title">
           <h2>Resources</h2>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">High-Leverage Gems · Blueprints · Agent Skills · Capability Slots</div>
+          <div class="ri-page-sub">Tự động thu thập &amp; đánh giá GitHub, Stars, Blueprints và Tech Radar — chỉ cần dán link repo hay nếu muốn nạp thêm.</div>
         </div>
-        <div class="actions">
-          <button class="btn btn-sm" onclick="triggerRescan()" id="rescan-btn">Re-scan</button>
-          <button class="btn btn-sm" onclick="triggerEnrich()" id="enrich-btn">Enrich</button>
-          <button class="btn btn-sm" id="sync-stars-btn" title="Đồng bộ các repo bạn đã bấm Star trên GitHub">Sync Stars</button>
-          <button class="btn btn-sm" id="daily-scout-btn" title="Chạy Daily GitHub Scout + Sandbox Arena">Daily Scout</button>
-          <button class="btn btn-sm btn-primary" onclick="showAddResource()">+ Add</button>
-        </div>
+        <form class="ri-intake-bar" id="ri-intake-form" autocomplete="off">
+          <input type="text" id="ri-intake-input" class="input-dark ri-intake-input" aria-label="Dán link GitHub repo hay" placeholder="Dán link GitHub hay (owner/repo hoặc URL)..." />
+          <button type="submit" class="btn btn-sm btn-primary" id="ri-intake-submit-btn">Gửi repo</button>
+          <details class="ri-overflow-menu" id="ri-overflow-menu">
+            <summary class="btn btn-sm ri-overflow-trigger" aria-label="Thao tác bổ sung" title="Thao tác thủ công (hiếm khi cần — hệ thống đã tự chạy 24/7)">⋯</summary>
+            <div class="ri-overflow-panel" role="menu">
+              <div class="ri-overflow-hint">Chạy thủ công khi cần cập nhật sớm</div>
+              <button type="button" class="ri-overflow-item" id="sync-stars-btn" role="menuitem">Đồng bộ GitHub Stars ngay</button>
+              <button type="button" class="ri-overflow-item" id="daily-scout-btn" role="menuitem">Chạy Daily GitHub Scout</button>
+              <button type="button" class="ri-overflow-item" id="ri-menu-radar-btn" role="menuitem">Làm mới Knowledge Radar</button>
+              <button type="button" class="ri-overflow-item" onclick="triggerRescan();document.getElementById('ri-overflow-menu')?.removeAttribute('open')" id="rescan-btn" role="menuitem">Quét lại dependencies các dự án</button>
+              <button type="button" class="ri-overflow-item" onclick="triggerEnrich();document.getElementById('ri-overflow-menu')?.removeAttribute('open')" id="enrich-btn" role="menuitem">Làm mới GitHub / npm / CVE</button>
+              <div class="ri-overflow-sep"></div>
+              <button type="button" class="ri-overflow-item" onclick="showAddResource();document.getElementById('ri-overflow-menu')?.removeAttribute('open')" role="menuitem">+ Thêm tài nguyên ngoài GitHub</button>
+            </div>
+          </details>
+        </form>
       </div>
 
-      <div class="status-banner" id="res-watcher-bar">Loading auto-tracker status...</div>
-      <div class="status-banner" id="res-drift-bar" style="display:none;border-color:rgba(210,153,34,.55);background:rgba(210,153,34,.08);margin-top:-6px"></div>
-      <div class="grid grid-4" id="res-summary"></div>
+      <div id="ri-intake-status" class="ri-intake-status" style="display:none" role="status" aria-live="polite"></div>
+      <div class="ri-autopilot-strip" id="res-watcher-bar">Đang tải trạng thái tự động...</div>
+      <div class="status-banner" id="res-drift-bar" style="display:none;border-color:rgba(210,153,34,.55);background:rgba(210,153,34,.08);margin-top:-4px"></div>
       <div id="res-intel-tabs"></div>
+      <div id="res-intelligence-panel"></div>
 
-      <div id="res-controls">
-        <div class="controls-row">
-          <input type="text" id="res-search" class="input-dark" placeholder="🔍 Tìm tên, tag, project..." style="width:240px" oninput="onSearchInput(this.value)">
-          <select id="res-sort" class="input-dark" onchange="onSortChange(this.value)">
-            <option value="score">Sort: 🎯 Combined Score</option>
-            <option value="auto_exp">Sort: 🔬 Auto-Experience</option>
-            <option value="auto">Sort: ⚡ Auto Metrics</option>
-            <option value="spread">Sort: 📁 Projects Used</option>
-            <option value="stars">Sort: ⭐ GitHub Stars</option>
-            <option value="name">Sort: 🔤 Name</option>
-          </select>
-          <div id="res-presets" style="display:flex;gap:6px;flex-wrap:wrap;margin-left:auto"></div>
-        </div>
-        <div style="margin-bottom:14px;display:flex;gap:6px;flex-wrap:wrap;align-items:center" id="res-filters"></div>
+      <div id="res-controls" class="ri-toolbar">
+        <input type="search" id="res-search" class="input-dark ri-search-input" aria-label="Tìm kiếm tài nguyên" placeholder="Tìm tên, tag, project..." oninput="onSearchInput(this.value)">
+        <div class="ri-filter-row" id="res-filters"></div>
+        <select id="res-sort" class="input-dark ri-sort-select" aria-label="Sắp xếp tài nguyên" onchange="onSortChange(this.value)">
+          <option value="score">Sắp xếp: Điểm tổng</option>
+          <option value="auto_exp">Sắp xếp: Thực chiến</option>
+          <option value="auto">Sắp xếp: GitHub / Auto</option>
+          <option value="spread">Sắp xếp: Số dự án dùng</option>
+          <option value="stars">Sắp xếp: GitHub Stars</option>
+          <option value="name">Sắp xếp: Tên A–Z</option>
+        </select>
       </div>
 
       <div id="res-list"></div>
       <div id="res-detail" style="display:none"></div>
       <div id="res-compare" style="display:none"></div>
-      <div id="res-tab-blueprints" style="display:none"></div>
       <div id="res-tab-slots" style="display:none"></div>
-      <div id="res-tab-discovery" style="display:none"></div>
-      <div id="res-tab-watchlist" style="display:none"></div>
+      <div id="res-tab-blueprints" style="display:none"></div>
+      <div id="res-tab-radar" style="display:none"></div>
     </div>
 
-    <!-- Knowledge Base Page -->
+    <!-- Knowledge & Standards Page -->
     <div class="section" id="page-knowledge">
-      <div class="page-header"><h2>Knowledge Base</h2></div>
-      <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap">
-        <button class="btn btn-sm btn-primary" onclick="filterKB('all',this)">All</button>
-        <button class="btn btn-sm" onclick="filterKB('lessons',this)">💡 Lessons</button>
-        <button class="btn btn-sm" onclick="filterKB('patterns',this)">🔧 Patterns</button>
-        <button class="btn btn-sm" onclick="filterKB('tech_radar',this)">🗺️ Tech Radar</button>
-        <button class="btn btn-sm" onclick="filterKB('postmortems',this)">🔥 Postmortems</button>
+      <div class="page-header">
+        <div>
+          <h2>Knowledge &amp; Standards</h2>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">Quy chuẩn bắt buộc (standards/) &amp; Kho tri thức thực chiến (knowledge-base/)</div>
+        </div>
+        <div class="actions">
+          <input type="search" id="kb-search" class="input-dark" placeholder="Tìm tiêu đề, tên file, nội dung..." oninput="setKBSearch(this.value)" style="min-width:230px">
+          <button type="button" class="btn btn-sm" onclick="loadKB(true)" title="Tải lại danh sách tài liệu">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="kb-filter-bar" id="kb-filters">
+        <button type="button" class="btn btn-sm btn-primary" data-kb-filter="all" onclick="filterKB('all',this)">All <span class="kb-filter-count" data-kb-count="all"></span></button>
+        <button type="button" class="btn btn-sm" data-kb-filter="standards" onclick="filterKB('standards',this)">📐 Standards <span class="kb-filter-count" data-kb-count="standards"></span></button>
+        <button type="button" class="btn btn-sm" data-kb-filter="lessons" onclick="filterKB('lessons',this)">💡 Lessons <span class="kb-filter-count" data-kb-count="lessons"></span></button>
+        <button type="button" class="btn btn-sm" data-kb-filter="patterns" onclick="filterKB('patterns',this)">🔧 Patterns <span class="kb-filter-count" data-kb-count="patterns"></span></button>
+        <button type="button" class="btn btn-sm" data-kb-filter="tech_radar" onclick="filterKB('tech_radar',this)">🗺️ Tech Radar <span class="kb-filter-count" data-kb-count="tech_radar"></span></button>
+        <button type="button" class="btn btn-sm" data-kb-filter="postmortems" onclick="filterKB('postmortems',this)">🔥 Postmortems <span class="kb-filter-count" data-kb-count="postmortems"></span></button>
       </div>
       <div class="grid grid-3" id="kb-grid"></div>
       <div id="doc-viewer-container" style="display:none">
-        <button class="btn btn-sm" onclick="closeDocViewer()" style="margin-bottom:8px">← Back</button>
+        <div class="doc-viewer-bar">
+          <button type="button" class="btn btn-sm" onclick="closeDocViewer()">← Back</button>
+          <div class="doc-viewer-meta" id="doc-viewer-meta"></div>
+        </div>
         <div class="doc-viewer" id="doc-viewer"></div>
       </div>
     </div>
@@ -674,6 +735,20 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
       <div id="chrome-doctor-banner" style="margin-bottom:14px"></div>
       <div class="grid grid-3" id="chrome-grid"></div>
 
+      <div class="card" id="chrome-live-card" style="margin-top:18px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+          <div>
+            <h3 style="margin:0">🔍 Tiến trình Chrome / Chromium đang chạy (Live Tracker)</h3>
+            <div style="font-size:12px;color:var(--muted);margin-top:3px">Theo dõi luồng nào đang mở Chrome/Chromium test, tổng RAM thực tế (gồm helpers) và tắt nhanh phiên preview/test mồ côi.</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span id="chrome-live-summary" class="mono" style="font-size:11.5px;color:var(--muted)"></span>
+            <button type="button" class="btn btn-xs" data-sf-action="chrome-open-ram-tab">🧠 Mở RAM &amp; Cleanup →</button>
+          </div>
+        </div>
+        <div id="chrome-live-table"></div>
+      </div>
+
       <div class="card" id="chrome-routes-card" style="margin-top:18px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">
           <div>
@@ -687,12 +762,6 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
         </div>
         <div id="chrome-routes-table"></div>
       </div>
-    </div>
-
-    <!-- Releases Page -->
-    <div class="section" id="page-releases">
-      <div class="page-header"><h2>Releases</h2></div>
-      <div id="releases-container"></div>
     </div>
 
     <!-- Storage Guard Page -->
@@ -760,10 +829,13 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
           </div>
         </div>
 
-        <div class="card">
-          <h3>📈 Storage Tracking History</h3>
-          <div id="storage-history"></div>
-        </div>
+        <details class="cp-history-details">
+          <summary class="cp-history-summary">
+            <strong>Storage Tracking History</strong>
+            <span class="cp-history-chevron">▾</span>
+          </summary>
+          <div class="cp-history-body" id="storage-history"></div>
+        </details>
       </div>
 
       <div id="storage-cleanup-panel" style="display:none"></div>
@@ -774,38 +846,52 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
       <div class="page-header">
         <div>
           <h2>Health Check</h2>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">Manifest integrity · Quality Gates G0–G4 · Backup freshness</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">Manifest integrity · Quality Gates G0–G4 · Security Guard · Backup restore drill</div>
         </div>
         <div class="actions">
           <button class="btn btn-sm" onclick="triggerHealthSnapshot()" id="health-snap-btn">Save Snapshot</button>
           <button class="btn btn-sm btn-primary" onclick="loadHealth()">↻ Run Check</button>
         </div>
       </div>
-      <div class="grid grid-4" id="health-summary"></div>
+      <div id="health-summary"></div>
+      <div class="card" id="health-security-card" style="margin-bottom:16px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+          <div>
+            <h3 style="margin:0">🛡️ Security Guard (5-Layer Audit)</h3>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px" id="sec-audit-subtitle">Firewall · Auth scrypt · Sandbox · Git hooks · Cloudflare Access</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-primary" id="sec-audit-btn" onclick="loadSecurityAudit({refresh:true})">🛡️ Run Security Audit</button>
+            <button class="btn btn-sm" id="sec-remote-btn" onclick="loadSecurityAudit({remote:true,refresh:true})">🌐 Check Cloudflare Access</button>
+            <button class="btn btn-sm" id="sec-backup-btn" onclick="runSecurityBackupDrill()">📦 Verify Backup Restore</button>
+          </div>
+        </div>
+        <div id="sec-audit-kpis"></div>
+        <div id="sec-backup-result" style="display:none;margin-bottom:12px"></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px" id="sec-audit-filters"></div>
+        <div id="sec-audit-checks"><div class="loading"><div class="spinner"></div> Loading security audit...</div></div>
+        <details style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px" id="sec-tokens-details">
+          <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted)">🔑 Auth &amp; Scoped Bearer Tokens</summary>
+          <div id="sec-auth-tokens" style="margin-top:10px"></div>
+        </details>
+      </div>
       <div class="card" id="health-drift-card" style="display:none;margin-bottom:20px;border-color:var(--yellow)">
         <h3 style="color:var(--yellow)">⚠️ Manifest Drift (factory.yaml vs Disk)</h3>
         <div id="health-drift-body"></div>
       </div>
-      <div class="card" style="margin-bottom:20px">
-        <h3>📊 Project Health Matrix</h3>
-        <div class="table-wrap">
+      <div class="card" style="margin-bottom:16px"><h3>Factory-Wide Checks</h3><div id="health-checks"></div></div>
+      <details class="card" id="health-project-issues-card" style="margin-bottom:16px">
+        <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;list-style:none">
+          <span style="font-weight:600;font-size:14px" id="health-project-issues-title">⚠️ Projects Needing Attention</span>
+          <span style="font-size:12px;color:var(--muted)">Xem toàn bộ 17 dự án tại tab <strong>Projects</strong></span>
+        </summary>
+        <div class="table-wrap" style="margin-top:12px">
           <table>
-            <thead><tr><th>Project</th><th>Status</th><th>Score</th><th>Gates (G0–G4)</th><th>Features</th><th>Docs</th><th>Git</th><th>Actionable Issues</th></tr></thead>
+            <thead><tr><th>Project</th><th>Status</th><th>Score</th><th>Actionable Issues</th></tr></thead>
             <tbody id="health-projects-table"></tbody>
           </table>
         </div>
-      </div>
-      <div class="card"><h3>Factory-Wide Checks</h3><div id="health-checks"></div></div>
-    </div>
-
-    <!-- Standards Page -->
-    <div class="section" id="page-standards">
-      <div class="page-header"><h2>Standards & Docs</h2></div>
-      <div class="grid grid-3" id="standards-grid"></div>
-      <div id="std-doc-container" style="display:none">
-        <button class="btn btn-sm" onclick="closeStdDoc()" style="margin-bottom:8px">← Back</button>
-        <div class="doc-viewer" id="std-doc-viewer"></div>
-      </div>
+      </details>
     </div>
 
     <!-- AI CLI Connections Page (Paperclip-style master-detail workspace) -->
@@ -1061,34 +1147,25 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
   </div>
 </div>
 
-<!-- Apply Resource Gate Modal -->
-<div class="modal-overlay" id="apply-resource-modal">
-  <div class="modal" style="width:620px;max-width:94vw">
-    <h3 id="ap-title">🚀 Mở cổng Apply vào Dự án</h3>
-    <div id="ap-summary" style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.45"></div>
-    <div class="form-grid-2">
-      <div class="form-group">
-        <label>Dự án đích (hiện tại hoặc tương lai) *</label>
-        <select id="ap-project"></select>
-      </div>
-      <div class="form-group">
-        <label>Chế độ áp dụng *</label>
-        <select id="ap-mode">
-          <option value="adopt_pattern">🏛️ Học &amp; áp dụng kiến trúc / pattern (clean-room)</option>
-          <option value="integrate_tool">🔧 Tích hợp trực tiếp tool / CLI / skill / MCP</option>
-          <option value="prototype_feature">🧪 Xây nhánh tính năng thử nghiệm</option>
-        </select>
-      </div>
+<!-- Drift & CVE Remediation Modal -->
+<div class="modal-overlay" id="drift-remediate-modal">
+  <div class="modal" style="width:640px;max-width:94vw">
+    <h3 id="dr-title">🔧 Xử lý Drift / Security Advisory</h3>
+    <div id="dr-summary" style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.5"></div>
+    <div id="dr-advisories" style="display:none;margin-bottom:12px;padding:9px 11px;border:1px solid rgba(248,81,73,.4);border-radius:6px;background:rgba(248,81,73,.07);font-size:12px"></div>
+    <div class="form-group">
+      <label>Dự án cần nâng cấp / vá *</label>
+      <select id="dr-project"></select>
     </div>
     <div class="form-group">
-      <label>Mục tiêu / Tính năng muốn áp dụng (optional)</label>
-      <textarea id="ap-goal" rows="3" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:12.5px" placeholder="VD: Học cơ chế approval queue + budget cap để áp dụng cho luồng chạy agent, hoặc tích hợp vào bước QA UI..."></textarea>
+      <label>Ghi chú / ràng buộc nâng cấp (optional)</label>
+      <textarea id="dr-goal" rows="3" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-family:inherit;font-size:12.5px" placeholder="VD: Giữ tương thích Node 22, chạy đủ unit test và verify build trước khi chốt..."></textarea>
     </div>
-    <div id="ap-result" style="display:none;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-left:3px solid var(--green);border-radius:6px;background:var(--bg);font-size:12px"></div>
+    <div id="dr-result" style="display:none;margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-left:3px solid var(--green);border-radius:6px;background:var(--bg);font-size:12px"></div>
     <div class="modal-actions">
-      <button type="button" class="btn" id="ap-cancel-btn">Đóng</button>
-      <button type="button" class="btn" id="ap-save-pb-btn">📄 Lưu Apply Playbook</button>
-      <button type="button" class="btn btn-primary" id="ap-open-chat-btn">🚀 Mở cổng Planning Chat</button>
+      <button type="button" class="btn" id="dr-cancel-btn">Đóng</button>
+      <button type="button" class="btn" id="dr-save-pb-btn">📄 Lưu Upgrade Playbook</button>
+      <button type="button" class="btn btn-primary" id="dr-open-chat-btn">🔧 Mở Planning Chat để Fix</button>
     </div>
   </div>
 </div>
@@ -1156,7 +1233,8 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
 <script src="/static/sf-api.js?v=3"></script>
 <script>
 // ── Global State ──────────────────────────────────────────
-let projects=[],healthData=null,kbData=null,currentKBFilter='all';
+let projects=[],healthData=null,securityAuditData=null,securityAuditFilter='issues',kbData=null,currentKBFilter='all',kbSearchQ='';
+let projectsSubTab='projects',releasesData=null,releasesFilter='all',releasesSearchQ='';
 let storageData=null,storageGuardFilter='all',storageWdTab='zones';
 let resData=null,resFilter='all',resSearchQ='',resSort='score',resIncludeBaseline=false,compareList=[];
 let wbOverview=null,wbProject=null,wbData=null,wbSelectedId=null,wbSelectedNode=null,wbFilter='all',wbSubTab='scenarios';
@@ -1201,12 +1279,12 @@ const PAGE_PATHS={
   resources:'/resources',
   knowledge:'/knowledge',
   chrome:'/chrome',
-  releases:'/releases',
   storage:'/storage',
   health:'/health',
-  standards:'/standards',
 };
 const PW_VALID_TABS=new Set(['overview','feature-map','changes','database','api','architecture','quality','chat','governance']);
+const KB_CATEGORIES=['standards','lessons','patterns','tech_radar','postmortems'];
+const KB_VALID_FILTERS=new Set(['all',...KB_CATEGORIES]);
 
 function buildProjectPath(project,tab='overview',featureId=null){
   if(!project) return '/projects';
@@ -1253,6 +1331,8 @@ function parseLocationRoute(pathname){
     return {page:'project',project,tab,featureId};
   }
   if(clean==='/feature-map'||clean==='/features') return {page:'project',project:null,tab:'feature-map'};
+  if(clean==='/standards') return {page:'knowledge',tab:'standards'};
+  if(clean==='/releases') return {page:'projects',tab:'releases'};
   for(const [page,p] of Object.entries(PAGE_PATHS)){
     if(p===clean) return {page};
   }
@@ -1266,6 +1346,12 @@ function navigateTo(page,opts={}){
   }
   if(page==='agent-chat'){
     return navigateTo('dashboard',opts);
+  }
+  if(page==='standards'){
+    return navigateTo('knowledge',{...opts,tab:'standards'});
+  }
+  if(page==='releases'){
+    return navigateTo('projects',{...opts,tab:'releases'});
   }
   const chatHost=document.getElementById('cp-agent-chat-body');
   if(page!=='dashboard'){
@@ -1324,9 +1410,20 @@ function navigateTo(page,opts={}){
       updateBrowserUrl(PAGE_PATHS[page],Boolean(opts.replaceUrl));
     }
   }
+  if(page==='projects'){
+    const targetSub=opts.tab==='releases'?'releases':'projects';
+    if(opts.releaseProject) releasesFilter=opts.releaseProject;
+    switchProjectsSubTab(targetSub,{skipLoad:false});
+    if(targetSub==='projects'&&!releasesData) ensureReleasesData(false);
+  }
   if(page==='health'&&!healthData)loadHealth();
   if(page==='storage')loadStorage(false);
-  if(page==='knowledge'&&!kbData)loadKB();
+  if(page==='knowledge'){
+    const kbTab=opts.tab&&KB_VALID_FILTERS.has(opts.tab)?opts.tab:null;
+    if(kbTab) syncKBFilter(kbTab);
+    if(!kbData) loadKB();
+    else if(kbTab) renderKB();
+  }
   if(page==='chrome')loadChrome();
   if(page==='ai-cli')loadAiCli();
   if(page==='tools'&&window.sfToolsHub)window.sfToolsHub.loadToolsPage();
@@ -1339,9 +1436,10 @@ function navigateTo(page,opts={}){
     }
   }
   if(page==='workspace'&&window.sfVscodeWorkspace)window.sfVscodeWorkspace.loadWorkspacePage(opts.project||null);
-  if(page==='resources')loadResources();
-  if(page==='releases')loadReleases();
-  if(page==='standards')loadStandards();
+  if(page==='resources'){
+    if(opts.tab && window.sfResourceIntel?.switchTab) window.sfResourceIntel.switchTab(opts.tab);
+    loadResources();
+  }
   if(page==='project')openProjectWorkspace(opts.project||pwProject||null,opts.tab||'overview',{featureId:opts.featureId||null,skipUrl:true});
 }
 document.querySelectorAll('.nav-item[data-page]').forEach(el=>el.addEventListener('click',()=>navigateTo(el.dataset.page)));
@@ -1588,6 +1686,8 @@ function openResourceFromDash(id){
 }
 
 function renderProjectsTable(filter='all'){
+  const projTabCnt=document.getElementById('proj-tab-count');
+  if(projTabCnt) projTabCnt.textContent=projects.length;
   const filtered=filter==='all'?projects:projects.filter(p=>p.status===filter||p.category===filter);
   const categories=[...new Set(projects.map(p=>p.category).filter(Boolean))];
   document.getElementById('filter-buttons').innerHTML=`
@@ -1620,7 +1720,7 @@ async function loadResources(){
   window.resData=resData;
   document.getElementById('nav-res-count').textContent=resData.meta.high_leverage_count!=null?resData.meta.high_leverage_count:resData.meta.total;
   renderResources();
-  if(window.sfResourceIntel) window.sfResourceIntel.refresh();
+  if(window.sfResourceIntel) await window.sfResourceIntel.refresh();
 }
 function toggleIncludeBaseline(){
   resIncludeBaseline=!resIncludeBaseline;
@@ -1648,30 +1748,31 @@ function onSortChange(val){resSort=val;loadResources()}
 
 async function triggerRescan(){
   const btn=document.getElementById('rescan-btn');
-  btn.disabled=true;btn.textContent='⏳ Scanning...';
+  const orig=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='Đang quét...';}
   try{
     const result=await api('/api/resources/rescan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'full'})});
     if(result.ok){
       const si=result.scan_info||{};
-      toast(`✅ Full scan xong! ${si.projects_scanned||0} projects · ${si.deps_found||0} active resources`);
+      toast(`Quét xong ${si.projects_scanned||0} dự án · ${si.deps_found||0} tài nguyên`);
       await loadResources();
-    } else toast('❌ Scan failed: '+(result.error||''),'var(--red)');
-  }catch(e){toast('❌ '+e,'var(--red)');}
-  finally{btn.disabled=false;btn.textContent='Re-scan';}
+    } else toast('Quét lỗi: '+(result.error||''),'var(--red)');
+  }catch(e){toast('Lỗi: '+e,'var(--red)');}
+  finally{if(btn){btn.disabled=false;btn.textContent=orig;}}
 }
 
 async function triggerEnrich(singleId=''){
   const btn=singleId?document.getElementById('detail-enrich-btn'):document.getElementById('enrich-btn');
   const origText=btn?btn.textContent:'';
-  if(btn){btn.disabled=true;btn.textContent='⏳ Fetching GitHub/npm...';}
+  if(btn){btn.disabled=true;btn.textContent='Đang làm mới...';}
   try{
     const result=await api('/api/resources/enrich',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(singleId?{id:singleId}:{all:true})});
     if(result.ok){
-      toast(singleId?`✅ Refreshed GitHub/npm metrics for ${singleId}`:'✅ All GitHub/npm/PyPI metrics enriched!');
+      toast(singleId?`Đã cập nhật GitHub/npm cho ${singleId}`:'Đã cập nhật toàn bộ GitHub/npm/CVE');
       await loadResources();
       if(singleId)showResDetail(singleId);
-    } else toast('❌ Enrich failed: '+(result.error||''),'var(--red)');
-  }catch(e){toast('❌ '+e,'var(--red)');}
+    } else toast('Làm mới lỗi: '+(result.error||''),'var(--red)');
+  }catch(e){toast('Lỗi: '+e,'var(--red)');}
   finally{if(btn){btn.disabled=false;btn.textContent=origText;}}
 }
 
@@ -1682,69 +1783,74 @@ function renderResources(){
   const w=m.watcher||{};
   const scan=m.last_scan||{};
 
-  // Watcher banner
-  document.getElementById('res-watcher-bar').innerHTML=`
-    <div><span class="live-dot" style="background:${w.running?'var(--green)':'var(--yellow)'}"></span>
-      <strong>Auto-Tracker ${w.running?'Active':'Inactive'}</strong> · tự động quét khi manifest/git thay đổi (read-only mỗi ${w.interval_seconds||60}s)
-      ${w.auto_scans_count?` · ${w.auto_scans_count} auto-runs`:''}
-    </div>
-    <div>
-      📡 Last scan: <strong>${scan.date||'—'}</strong> (${scan.projects_scanned||0} projects, ${scan.mode||'full'})
-      &nbsp;·&nbsp; ⚡ Last enrich: <strong>${m.last_enriched||'—'}</strong>
-    </div>
-  `;
+  // Single calm Auto-Pilot telemetry strip
+  const driftIntH=w.auto_enrich_interval_hours||6;
+  const fullEnr=m.last_full_enriched||m.last_enriched||'—';
+  const syncedOpen=Number(w.synced_findings_open||0);
+  const autoSelTotal=Number((m.auto_selections&&m.auto_selections.total_count)||0);
+  const aiIndexPath=m.ai_index_md_path||'shared/resource-registry/AI_TOOLING_INDEX.md';
+  const watchBar=document.getElementById('res-watcher-bar');
+  if(watchBar){
+    watchBar.innerHTML=`
+      <div class="ri-autopilot-left">
+        <span class="live-dot" style="background:${w.running?'var(--green)':'var(--yellow)'}"></span>
+        <strong>Auto-Pilot 24/7</strong>
+        <span class="ri-dot-sep">·</span>
+        <span>Scan ${w.interval_seconds||60}s</span>
+        <span class="ri-dot-sep">·</span>
+        <span>Stars &amp; Radar 6h</span>
+        <span class="ri-dot-sep">·</span>
+        <span>Enrich ${driftIntH}h</span>
+        <span class="ri-dot-sep">·</span>
+        <span>Scout 24h</span>
+        <span class="kz-pill is-cyan" title="AI tự động chọn resource/blueprint theo ngữ cảnh trong mọi luồng và file ${escapeHtml(aiIndexPath)}">AI Auto-Select${autoSelTotal>0?` · ${autoSelTotal}`:''}</span>
+        ${syncedOpen>0?`<span class="kz-pill is-warn" title="Drift/CVE đã đồng bộ sang Control Plane Findings">${syncedOpen} drift alerts</span>`:''}
+      </div>
+      <div class="ri-autopilot-right mono">
+        <span>Enriched ${m.has_auto_score||0}/${m.total}</span>
+        <span class="ri-dot-sep">·</span>
+        <span>${scan.projects_scanned||0} projects</span>
+        <span class="ri-dot-sep">·</span>
+        <span>Cập nhật ${escapeHtml(fullEnr)}</span>
+      </div>
+    `;
+  }
 
-  // Summary cards (High-Leverage focus!)
-  const hlCnt=m.high_leverage_count!=null?m.high_leverage_count:m.filtered;
-  const blCnt=m.baseline_count||0;
-  const bpCnt=m.blueprint_count||0;
-  document.getElementById('res-summary').innerHTML=`
-    <div class="card"><h3>💎 High-Leverage Gems</h3><div class="big" style="color:var(--accent)">${hlCnt}</div><div class="label">Skills · Tools chuyên sâu · Blueprints · Refs</div></div>
-    <div class="card clickable" onclick="window.sfResourceIntel&&window.sfResourceIntel.switchTab('blueprints')" title="Mở thư viện Architectural Blueprints"><h3>🏛️ Blueprints</h3><div class="big" style="color:var(--cyan)">${bpCnt}</div><div class="label">Pattern &amp; kiến trúc đã trích xuất từ GitHub</div></div>
-    <div class="card"><h3>⚡ GitHub/npm Enriched</h3><div class="big" style="color:var(--green)">${m.has_auto_score||0}/${m.total}</div><div class="label">ETag 304 cached · Release &amp; CVE drift</div></div>
-    <div class="card clickable" onclick="toggleIncludeBaseline()" title="Bấm để hiện hoặc ẩn nhóm stack căn bản (Next.js, Tailwind, Vitest...)"><h3>🧱 Stack căn bản</h3><div class="big" style="color:var(--muted)">${blCnt}</div><div class="label">${resIncludeBaseline?'👁️ Đang hiện — bấm để ẩn':'🙈 Đang ẩn gọn — bấm để xem'}</div></div>
-  `;
-
-  // Quick-compare presets
-  const presets=resData.presets||[];
-  document.getElementById('res-presets').innerHTML=presets.length?
-    `<span style="font-size:11px;color:var(--muted);align-self:center">⚔️ Quick Compare:</span>`+
-    presets.map((p,idx)=>`<button type="button" class="btn btn-xs" data-sf-action="quick-compare-preset" data-preset-idx="${idx}">${escapeHtml(p.label)}</button>`).join(''):'';
-
-  // Type + Role + Verdict + Baseline toggle filter pills
+  // Single compact filter row (no 7-button preset wall, no checkbox compare clutter)
   const runCnt=m.runnable_count!=null?m.runnable_count:r.filter(x=>x.type!=='reference'&&x.type!=='blueprint').length;
   const refCnt=m.reference_count!=null?m.reference_count:r.filter(x=>x.type==='reference').length;
-  let fh=`<button class="btn btn-sm ${resFilter==='all'?'btn-primary':''}" data-sf-action="filter-res" data-filter="all">💎 High-Leverage (${m.filtered})</button>`;
-  fh+=`<button class="btn btn-sm ${resFilter==='role:runnable'?'btn-primary':''}" data-sf-action="filter-res" data-filter="role:runnable">⚡ Tools &amp; Skills (${runCnt})</button>`;
-  fh+=`<button class="btn btn-sm ${resFilter==='role:reference'?'btn-primary':''}" data-sf-action="filter-res" data-filter="role:reference">📖 Knowledge Refs (${refCnt})</button>`;
-  fh+=`<button class="btn btn-sm ${resIncludeBaseline?'btn-primary':''}" onclick="toggleIncludeBaseline()" title="Bật để xem cả các framework/tool căn bản như Next.js, Tailwind CSS, Vitest...">${resIncludeBaseline?'🙈 Ẩn':'👁️ Hiện'} stack căn bản (${blCnt})</button>`;
-  fh+=`<span style="border-left:1px solid var(--border);height:20px;margin:0 4px"></span>`;
-  for(const[t,c]of Object.entries(m.types||{}).sort((a,b)=>b[1]-a[1])){
-    fh+=`<button class="btn btn-sm ${resFilter===t?'btn-primary':''}" data-sf-action="filter-res" data-filter="${escapeHtml(t)}">${TYPE_ICONS[t]||''} ${escapeHtml(t)} (${c})</button>`;
+  const blCnt=m.baseline_count||0;
+  const typeEntries=Object.entries(m.types||{}).sort((a,b)=>b[1]-a[1]);
+  const verdictEntries=Object.entries(m.verdicts||{}).filter(([,c])=>c>0).sort((a,b)=>b[1]-a[1]);
+  const isTypeFilter=typeEntries.some(([t])=>t===resFilter);
+  const isVerdictFilter=verdictEntries.some(([v])=>v===resFilter);
+  let fh=`<button type="button" class="kz-filter-chip ${resFilter==='all'?'is-active':''}" data-sf-action="filter-res" data-filter="all">Tất cả <span class="mono">${m.filtered}</span></button>`;
+  fh+=`<button type="button" class="kz-filter-chip ${resFilter==='role:runnable'?'is-active':''}" data-sf-action="filter-res" data-filter="role:runnable">Tools &amp; Skills <span class="mono">${runCnt}</span></button>`;
+  fh+=`<button type="button" class="kz-filter-chip ${resFilter==='role:reference'?'is-active':''}" data-sf-action="filter-res" data-filter="role:reference">Knowledge Refs <span class="mono">${refCnt}</span></button>`;
+  if(blCnt>0){
+    fh+=`<button type="button" class="kz-filter-chip ${resIncludeBaseline?'is-active':''}" onclick="toggleIncludeBaseline()" title="Hiện hoặc ẩn các thư viện stack căn bản">Stack căn bản <span class="mono">${blCnt}</span></button>`;
   }
-  fh+=`<span style="border-left:1px solid var(--border);height:20px;margin:0 4px"></span>`;
-  for(const[v,c]of Object.entries(m.verdicts||{}).sort((a,b)=>b[1]-a[1])){
-    if(c>0) fh+=`<button class="btn btn-sm ${resFilter===v?'btn-primary':''}" data-sf-action="filter-res" data-filter="${escapeHtml(v)}">${VERDICT_ICONS[v]||''} ${escapeHtml(v)} (${c})</button>`;
-  }
-  if(compareList.length>0){
-    fh+=`<span style="border-left:1px solid var(--border);height:20px;margin:0 4px"></span>`;
-    fh+=`<button class="btn btn-sm btn-primary" onclick="showComparison()">⚔️ Compare (${compareList.length})</button>`;
-    fh+=`<button class="btn btn-sm" onclick="clearCompare()">✕ Clear</button>`;
+  fh+=`<select class="input-dark ri-mini-select" aria-label="Lọc theo loại" onchange="filterRes(this.value||'all')">
+    <option value="">Loại: Tất cả</option>
+    ${typeEntries.map(([t,c])=>`<option value="${escapeHtml(t)}" ${resFilter===t?'selected':''}>${escapeHtml(t)} (${c})</option>`).join('')}
+  </select>`;
+  fh+=`<select class="input-dark ri-mini-select" aria-label="Lọc theo đánh giá" onchange="filterRes(this.value||'all')">
+    <option value="">Verdict: Tất cả</option>
+    ${verdictEntries.map(([v,c])=>`<option value="${escapeHtml(v)}" ${resFilter===v?'selected':''}>${escapeHtml(v)} (${c})</option>`).join('')}
+  </select>`;
+  if(isTypeFilter||isVerdictFilter){
+    fh+=`<button type="button" class="btn btn-xs" data-sf-action="filter-res" data-filter="all">Bỏ lọc</button>`;
   }
   document.getElementById('res-filters').innerHTML=fh;
 
   const filtered=resFilter==='all'?r:resFilter==='role:runnable'?r.filter(res=>res.type!=='reference'&&res.type!=='blueprint'):resFilter==='role:reference'?r.filter(res=>res.type==='reference'):r.filter(res=>res.type===resFilter||res.verdict===resFilter);
 
-  document.getElementById('res-list').innerHTML=`<div class="card"><div class="table-wrap"><table><thead><tr>
-    <th style="width:28px">☐</th>
-    <th>Resource</th>
-    <th>Type</th>
-    <th style="text-align:center">🎯 Score</th>
-    <th style="text-align:center">⚡ Auto (40%)</th>
-    <th style="text-align:center">🔬 Usage (60%)</th>
-    <th>Projects</th>
-    <th>Verdict</th>
-    <th></th>
+  document.getElementById('res-list').innerHTML=`<div class="card ri-table-card"><div class="table-wrap"><table class="ri-table"><thead><tr>
+    <th>Tài nguyên</th>
+    <th style="width:128px">Loại</th>
+    <th style="width:116px;text-align:right">Điểm</th>
+    <th style="width:180px">Dự án</th>
+    <th style="width:110px;text-align:right">Đánh giá</th>
   </tr></thead><tbody>${filtered.map(res=>{
     const sc=getScore(res);
     const auto=res.auto_metrics&&res.auto_metrics.auto_score;
@@ -1754,59 +1860,51 @@ function renderResources(){
     const spread=ae.usage_spread||0;
     const projs=(ae.projects_list||[]).slice(0,2);
     const moreProjs=spread>2?` +${spread-2}`:'';
-    const checked=compareList.includes(res.id)?'checked':'';
     const velStr=amData.star_velocity_weekly>0?` (+${fmtNum(amData.star_velocity_weekly)}/wk)`:'';
-    const starsStr=amData.stars?`⭐ ${fmtNum(amData.stars)}${velStr}`:'';
-    const dlStr=amData.npm_weekly_downloads?`📥 ${fmtNum(amData.npm_weekly_downloads)}/wk`:'';
-    const relStr=amData.latest_release_tag?`🏷️ ${amData.latest_release_tag}`:'';
+    const starsStr=amData.stars?`★ ${fmtNum(amData.stars)}${velStr}`:'';
+    const dlStr=amData.npm_weekly_downloads?`${fmtNum(amData.npm_weekly_downloads)}/wk`:'';
+    const relStr=amData.latest_release_tag?`${amData.latest_release_tag}`:'';
     const subMeta=[starsStr,dlStr,relStr].filter(Boolean).join(' · ');
     const slotKey=window.sfResourceIntel?window.sfResourceIntel.getSlotForResource(res):(res.capability_slot||null);
-    const isGh=String(res.url||'').includes('github.com/');
     const cveSev=String(amData.highest_cve_severity||'').toLowerCase();
     const deep=res.deep_summary||{};
     const fitProjs=(deep.applicable_projects||[]).slice(0,2);
-    const shortSummary=(deep.tldr||res.description||'').slice(0,96);
+    const autoSel=res.auto_selection||null;
+    const shortSummary=(deep.tldr||res.description||'').slice(0,115);
     const warnFlags=[];
-    if(amData.archived) warnFlags.push('<span class="badge badge-danger" style="font-size:10px;padding:1px 5px">Archived</span>');
-    if(cveSev==='critical'||cveSev==='high') warnFlags.push(`<span class="badge badge-danger" style="font-size:10px;padding:1px 5px">CVE:${escapeHtml(cveSev)}</span>`);
-    if(amData.version_drift==='major_behind') warnFlags.push('<span class="badge badge-paused" style="font-size:10px;padding:1px 5px">Outdated</span>');
+    if(amData.archived) warnFlags.push('<span class="kz-pill is-err">Archived</span>');
+    if(cveSev==='critical'||cveSev==='high') warnFlags.push(`<span class="kz-pill is-err">CVE ${escapeHtml(cveSev)}</span>`);
+    if(amData.version_drift==='major_behind') warnFlags.push('<span class="kz-pill is-warn">Outdated</span>');
+    const scoreBreakdown=[auto!=null?`Auto ${auto}`:'',aeScore!=null?`Use ${aeScore}`:''].filter(Boolean).join(' · ');
 
-    return`<tr>
-      <td><input type="checkbox" ${checked} data-sf-change="toggle-compare" data-res-id="${escapeHtml(res.id)}"></td>
-      <td class="clickable" data-sf-action="show-res-detail" data-res-id="${escapeHtml(res.id)}">
-        <strong>${escapeHtml(res.name)}</strong>
-        ${res.leverage_tier==='baseline'?'<span class="tag tag-muted" style="margin-left:5px;font-size:10px">🧱 baseline</span>':''}
-        ${res.blueprint?'<span class="badge badge-active" style="margin-left:5px;font-size:10px;padding:1px 5px" title="Đã trích xuất Architectural Blueprint">🏛️ blueprint</span>':''}
-        ${slotKey?`<span class="badge badge-active" style="margin-left:5px;font-size:10px;padding:1px 5px" title="Active Capability Slot Champion">👑 ${escapeHtml(slotKey)}</span>`:''}
-        ${warnFlags.length?' '+warnFlags.join(' '):''}
-        ${subMeta?`<span style="margin-left:6px;font-size:11px;color:var(--muted)">${escapeHtml(subMeta)}</span>`:''}
-        <br><span style="color:var(--muted);font-size:12px">${escapeHtml(shortSummary)}</span>
-        ${fitProjs.length?`<div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap;align-items:center"><span style="font-size:10px;color:var(--cyan)">🎯 Apply fit:</span>${fitProjs.map(fp=>`<span class="tag" style="font-size:10px;padding:1px 5px" title="${escapeHtml(fp.reason||'')}">${escapeHtml(fp.project)}</span>`).join('')}</div>`:''}
+    return`<tr class="ri-row-clickable" data-sf-action="show-res-detail" data-res-id="${escapeHtml(res.id)}" tabindex="0">
+      <td>
+        <div class="ri-res-head">
+          <strong class="ri-res-name">${escapeHtml(res.name)}</strong>
+          ${slotKey?`<span class="kz-pill is-ok" title="Active Capability Slot Champion">${escapeHtml(slotKey)}</span>`:''}
+          ${res.blueprint?'<span class="kz-pill is-cyan" title="Đã trích xuất Architectural Blueprint">Blueprint</span>':''}
+          ${autoSel&&autoSel.count?`<span class="kz-pill is-accent" title="AI đã tự chọn ${autoSel.count} lần (${escapeHtml((autoSel.surfaces||[]).join(', '))})">AI ×${autoSel.count}</span>`:''}
+          ${res.leverage_tier==='baseline'?'<span class="kz-pill">Baseline</span>':''}
+          ${warnFlags.join('')}
+          ${subMeta?`<span class="mono ri-res-meta">${escapeHtml(subMeta)}</span>`:''}
+        </div>
+        ${shortSummary?`<div class="ri-res-desc">${escapeHtml(shortSummary)}</div>`:''}
+        ${fitProjs.length?`<div class="ri-res-fit"><span class="mono">Auto-fit:</span>${fitProjs.map(fp=>`<span class="tag" title="${escapeHtml(fp.reason||'')}">${escapeHtml(fp.project)}</span>`).join('')}</div>`:''}
       </td>
-      <td><span class="tag">${TYPE_ICONS[res.type]||''} ${escapeHtml(res.type)}</span></td>
-      <td style="text-align:center">
-        <span style="font-size:15px;font-weight:700;color:${scoreColor(sc.val)}">${sc.val!=null?sc.val:'—'}</span><br>
-        <span style="font-size:10px;color:${sc.autoOnly?'var(--yellow)':'var(--muted)'}">${sc.icon} ${escapeHtml(sc.label)}</span>
-      </td>
-      <td style="text-align:center;font-weight:600;color:${scoreColor(auto)}">${auto!=null?auto+'/10':'—'}</td>
-      <td style="text-align:center;font-weight:600;color:${scoreColor(aeScore)}">
-        ${aeScore!=null?aeScore+'/10':'—'}
-        ${ae.total_imports?`<br><span style="font-size:10px;font-weight:400;color:var(--muted)">${ae.total_imports} refs/imp</span>`:''}
+      <td><span class="tag">${escapeHtml(res.type)}</span></td>
+      <td style="text-align:right">
+        <div class="mono" style="font-size:14px;font-weight:700;color:${scoreColor(sc.val)}">${sc.val!=null?sc.val:'—'}</div>
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">${escapeHtml(scoreBreakdown||sc.label)}</div>
       </td>
       <td style="font-size:12px">
-        ${spread?projs.map(p=>`<span class="tag tag-muted">${escapeHtml(p)}</span>`).join('')+(moreProjs?`<span style="font-size:10px;color:var(--muted)">${moreProjs}</span>`:''):'<span style="color:var(--muted)">Chưa dùng</span>'}
+        ${spread?projs.map(p=>`<span class="tag tag-muted">${escapeHtml(p)}</span>`).join('')+(moreProjs?`<span class="mono" style="font-size:10.5px;color:var(--muted)">${moreProjs}</span>`:''):'<span style="color:var(--muted)">—</span>'}
       </td>
-      <td>
-        <span class="badge ${verdictBadgeClass(res.verdict)}">${VERDICT_ICONS[res.verdict]||''} ${escapeHtml(res.verdict)}</span>
-        ${res.verdict_source==='trial'?'<div style="font-size:9px;color:var(--cyan);margin-top:2px">⚔️ trial</div>':''}
-      </td>
-      <td style="white-space:nowrap">
-        <button class="btn btn-xs btn-primary" data-sf-action="open-apply-gate" data-res-id="${escapeHtml(res.id)}" data-res-url="${escapeHtml(res.url||'')}" title="Mở cổng Apply vào dự án hiện tại hoặc tương lai">🚀 Apply</button>
-        ${res.verdict==='not_tested'&&isGh?`<button class="btn btn-xs" data-sf-action="audit-resource" data-res-url="${escapeHtml(res.url)}" title="Chạy Zero-Trust Safety Audit + Arena">⚡ Audit</button>`:''}
-        <button class="btn btn-xs" data-sf-action="show-res-detail" data-res-id="${escapeHtml(res.id)}">Chi tiết</button>
+      <td style="text-align:right">
+        <span class="badge ${verdictBadgeClass(res.verdict)}">${escapeHtml(res.verdict)}</span>
+        ${res.verdict_source==='trial'?'<div class="mono" style="font-size:10px;color:var(--cyan);margin-top:2px">arena verified</div>':''}
       </td>
     </tr>`;
-  }).join('')||'<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px">Không tìm thấy resource phù hợp</td></tr>'}</tbody></table></div></div>`;
+  }).join('')||'<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px">Không tìm thấy tài nguyên phù hợp</td></tr>'}</tbody></table></div></div>`;
 }
 
 function filterRes(f){resFilter=f;renderResources()}
@@ -1819,16 +1917,24 @@ function clearCompare(){compareList=[];renderResources()}
 function quickCompare(ids){compareList=[...ids];showComparison()}
 
 function setResViewMode(mode){
-  document.getElementById('res-list').style.display=mode==='list'?'':'none';
-  document.getElementById('res-summary').style.display=mode==='list'?'':'none';
-  document.getElementById('res-controls').style.display=mode==='list'?'':'none';
-  document.getElementById('res-detail').style.display=mode==='detail'?'':'none';
-  document.getElementById('res-compare').style.display=mode==='compare'?'':'none';
+  const show=(id,v)=>{const el=document.getElementById(id);if(el)el.style.display=v?'':'none';};
+  show('res-list',mode==='list');
+  show('res-controls',mode==='list');
+  show('res-detail',mode==='detail');
+  show('res-compare',mode==='compare');
 }
 
 // ── Detail View ───────────────────────────────────────────
-function showResDetail(id){
-  const res=(resData&&resData.resources||[]).find(r=>r.id===id);
+async function showResDetail(id){
+  if(!id)return;
+  let res=(resData&&resData.resources||[]).find(r=>r.id===id);
+  if(!res){
+    // Fallback lookup so clicking hidden baseline resources (e.g. from Drift Alerts) ALWAYS opens cleanly
+    try{
+      const fetched=await api('/api/resources?id='+encodeURIComponent(id));
+      res=(fetched&&fetched.resource)||(fetched&&Array.isArray(fetched.resources)&&fetched.resources[0])||null;
+    }catch(_){res=null;}
+  }
   if(!res)return;
   const sc=getScore(res);
   const auto=res.auto_metrics||{};
@@ -1851,19 +1957,26 @@ function showResDetail(id){
     </div>
   `).join('')||'<div style="color:var(--muted);font-size:13px;padding:8px">Chưa phát hiện sử dụng trong project nào.</div>';
 
+  window.sfResourceIntel?.switchTab("registry");
   setResViewMode('detail');
 
   document.getElementById('res-detail').innerHTML=`
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
-      <button class="btn btn-sm" onclick="setResViewMode('list')">← Back to Registry</button>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-sm btn-primary" data-sf-action="open-apply-gate" data-res-id="${escapeHtml(res.id)}" data-res-url="${escapeHtml(res.url||'')}">🚀 Apply vào Dự án</button>
-        <button class="btn btn-sm" id="detail-enrich-btn" data-sf-action="trigger-enrich" data-res-id="${escapeHtml(res.id)}">⚡ Refresh GitHub/npm</button>
-        ${String(res.url||'').includes('github.com/')?`<button class="btn btn-sm" data-sf-action="distill-blueprint" data-res-url="${escapeHtml(res.url)}">🏛️ Distill Blueprint (0-Disk)</button>`:''}
-        ${String(res.url||'').includes('github.com/')?`<button class="btn btn-sm" data-sf-action="audit-resource" data-res-url="${escapeHtml(res.url)}">⚔️ Audit &amp; Sandbox Arena</button>`:''}
-        ${validAlts.length?`<button class="btn btn-sm" data-sf-action="quick-compare-alts" data-res-id="${escapeHtml(res.id)}">⚔️ Compare with Alternatives (${validAlts.length})</button>`:''}
-        <button class="btn btn-sm" data-sf-action="toggle-res-tier" data-res-id="${escapeHtml(res.id)}" data-next-tier="${res.leverage_tier==='baseline'?'high_leverage':'baseline'}">${res.leverage_tier==='baseline'?'💎 Đưa lên High-Leverage':'🧱 Ẩn vào stack căn bản'}</button>
-        <button class="btn btn-sm" data-sf-action="rate-resource" data-res-id="${escapeHtml(res.id)}">🧪 Add Manual Evidence</button>
+      <button type="button" class="btn btn-sm" onclick="setResViewMode('list')">← Quay lại danh sách</button>
+      <div style="display:flex;gap:6px;align-items:center">
+        ${res.url?`<a class="btn btn-sm" href="${escapeHtml(safeHref(res.url))}" target="_blank" rel="noopener noreferrer">Mở liên kết ↗</a>`:''}
+        <details class="ri-overflow-menu">
+          <summary class="btn btn-sm ri-overflow-trigger" aria-label="Thao tác khác">⋯</summary>
+          <div class="ri-overflow-panel" role="menu">
+            <button type="button" class="ri-overflow-item" id="detail-enrich-btn" data-sf-action="trigger-enrich" data-res-id="${escapeHtml(res.id)}">Làm mới GitHub / npm</button>
+            ${String(res.url||'').includes('github.com/')?`<button type="button" class="ri-overflow-item" data-sf-action="distill-blueprint" data-res-url="${escapeHtml(res.url)}">Trích xuất lại Blueprint (0-Disk)</button>`:''}
+            ${String(res.url||'').includes('github.com/')?`<button type="button" class="ri-overflow-item" data-sf-action="audit-resource" data-res-url="${escapeHtml(res.url)}">Chạy lại Audit &amp; Arena</button>`:''}
+            ${validAlts.length?`<button type="button" class="ri-overflow-item" data-sf-action="quick-compare-alts" data-res-id="${escapeHtml(res.id)}">So sánh với giải pháp thay thế (${validAlts.length})</button>`:''}
+            <div class="ri-overflow-sep"></div>
+            <button type="button" class="ri-overflow-item" data-sf-action="toggle-res-tier" data-res-id="${escapeHtml(res.id)}" data-next-tier="${res.leverage_tier==='baseline'?'high_leverage':'baseline'}">${res.leverage_tier==='baseline'?'Đưa lên High-Leverage':'Ẩn vào Stack căn bản'}</button>
+            <button type="button" class="ri-overflow-item" data-sf-action="rate-resource" data-res-id="${escapeHtml(res.id)}">Ghi chú đánh giá thủ công</button>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -1914,18 +2027,32 @@ function showResDetail(id){
               ${(fp.main_dirs||[]).length?`<div style="margin-bottom:6px;color:var(--muted)">📁 Cấu trúc code: ${fp.main_dirs.map(d=>`<code>${escapeHtml(d)}</code>`).join(' ')}</div>`:''}
               ${how.quick_start_cmd?`<div style="margin-bottom:6px">⚡ Cài/chạy nhanh (<code>${escapeHtml(how.mode||'apply')}</code>): <code style="background:var(--bg2);padding:2px 6px;border-radius:4px">${escapeHtml(how.quick_start_cmd)}</code></div>`:''}
               ${fit.length?`<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-                <div style="font-weight:600;margin-bottom:5px;color:var(--cyan)">🎯 Mở cổng Apply ngay vào dự án hiện tại phù hợp:</div>
+                <div style="font-weight:600;margin-bottom:5px;color:var(--cyan)">🤖 Dự án AI tự động ưu tiên khớp khi làm việc:</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  ${fit.map(f=>`<button type="button" class="btn btn-xs" data-sf-action="open-apply-gate" data-res-id="${escapeHtml(res.id)}" data-res-url="${escapeHtml(res.url||'')}" data-target-project="${escapeHtml(f.project)}" title="${escapeHtml(f.reason||'')}">🚀 ${escapeHtml(f.project)} (${escapeHtml(f.status)})</button>`).join('')}
-                  <button type="button" class="btn btn-xs" data-sf-action="open-apply-gate" data-res-id="${escapeHtml(res.id)}" data-res-url="${escapeHtml(res.url||'')}" data-target-project="__future__">🔮 Lưu cho dự án tương lai</button>
+                  ${fit.map(f=>`<span class="tag" title="${escapeHtml(f.reason||'')}">🎯 ${escapeHtml(f.project)} (${escapeHtml(f.status)})</span>`).join('')}
                 </div>
               </div>`:''}
               ${fut.length?`<div style="margin-top:7px;font-size:11px;color:var(--muted)">🔮 Ứng dụng tương lai: ${fut.map(u=>`<span class="tag">${escapeHtml(u)}</span>`).join(' ')}</div>`:''}
             </div>`;
           })():''}
+          ${(()=>{
+            const autoSel=res.auto_selection||null;
+            if(autoSel&&autoSel.count){
+              return `<div style="margin-top:10px;padding:9px 11px;background:var(--bg);border:1px solid rgba(56,189,248,.35);border-left:3px solid var(--cyan);border-radius:6px;font-size:11.5px">
+                <strong>🤖 Lịch sử AI tự động chọn (${autoSel.count} lần):</strong>
+                ${(autoSel.recent||[]).slice(0,5).map(ev=>`<div style="margin-top:4px;color:var(--muted)"><span class="mono">${escapeHtml((ev.created_at||'').slice(0,16).replace('T',' '))}</span> · <strong>${escapeHtml(ev.project_slug||'factory')}</strong> (<code>${escapeHtml(ev.surface||'chat')}</code>)${ev.query_snippet?` — "${escapeHtml(ev.query_snippet.slice(0,80))}"`:''}</div>`).join('')}
+              </div>`;
+            }
+            const eligible=res.leverage_tier!=='baseline'&&res.verdict!=='replaced'&&res.verdict!=='ineffective'&&!(amData&&amData.archived);
+            return eligible?`<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px;color:var(--muted)">🤖 <strong>AI Auto-Select sẵn sàng:</strong> AI trong Chat, Planning, Director, Review, Fix &amp; Mission sẽ tự động rút tài nguyên này khi yêu cầu liên quan (không cần bấm Apply thủ công).</div>`:'';
+          })()}
           ${(res.applied_gates||[]).length?`<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px">
             <strong>🚀 Lịch sử cổng Apply (${res.applied_gates.length}):</strong>
             ${res.applied_gates.slice(0,4).map(g=>`<div style="margin-top:4px;display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${escapeHtml(g.date)} → <strong>${escapeHtml(g.target_project)}</strong> (<code>${escapeHtml(g.apply_mode)}</code>) · <code>${escapeHtml(g.playbook_path||'')}</code></span>${g.conversation_id?`<button type="button" class="btn btn-xs" data-sf-action="open-conv" data-conv-id="${escapeHtml(g.conversation_id)}">💬 Mở Chat ↗</button>`:''}</div>`).join('')}
+          </div>`:''}
+          ${(res.drift_remediations||[]).length?`<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid rgba(210,153,34,.4);border-radius:6px;font-size:11.5px">
+            <strong>🔧 Lịch sử Fix Drift / CVE (${res.drift_remediations.length}):</strong>
+            ${res.drift_remediations.slice(0,4).map(g=>`<div style="margin-top:4px;display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${escapeHtml(g.date)} · <strong>${escapeHtml(g.target_project)}</strong> (<code>${escapeHtml(g.current_version||'?')} → ${escapeHtml(g.target_version||'?')}</code>)</span>${g.conversation_id?`<button type="button" class="btn btn-xs" data-sf-action="open-conv" data-conv-id="${escapeHtml(g.conversation_id)}">💬 Mở Chat ↗</button>`:''}</div>`).join('')}
           </div>`:''}
           ${sc.autoOnly?`<div style="margin-top:12px;padding:10px 12px;background:rgba(210,153,34,.1);border:1px solid var(--yellow);border-radius:6px;font-size:12px;color:var(--yellow)">⚡ <strong>Auto only</strong> — Chưa phát hiện dùng thực tế trong project nào. Hệ thống không bao giờ bịa điểm Experience.</div>`:''}
         </div>
@@ -1974,6 +2101,28 @@ function showResDetail(id){
               <div class="meta-box"><div class="k">npm / week</div><div class="v">${fmtNum(amData.npm_weekly_downloads)}</div></div>
               <div class="meta-box"><div class="k">License / CVE</div><div class="v">${escapeHtml(amData.license||'—')}${amData.highest_cve_severity&&amData.highest_cve_severity!=='none'?` · ⚠ ${escapeHtml(amData.highest_cve_severity)}`:''}</div></div>
             </div>
+            ${(amData.applicable_advisories||[]).length?`<div style="margin:10px 0;padding:10px 12px;background:rgba(248,81,73,.09);border:1px solid rgba(248,81,73,.45);border-radius:6px;font-size:12px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+                <strong style="color:var(--red)">🛡️ Security Advisories ảnh hưởng dự án (${amData.applicable_advisories.length})</strong>
+                <button type="button" class="btn btn-xs" style="border-color:var(--red);color:var(--red)" data-sf-action="open-drift-fix" data-res-id="${escapeHtml(res.id)}" data-drift-kind="security_advisory">🔧 Fix CVE</button>
+              </div>
+              ${amData.applicable_advisories.slice(0,5).map(adv=>{
+                const aid=adv.cve_id||adv.ghsa_id||'GHSA';
+                const projs=(adv.affected_projects||[]).map(p=>`${p.project} (${p.version})`).join(', ');
+                return `<div style="margin-top:5px;padding-top:5px;border-top:1px solid rgba(248,81,73,.2)">
+                  <div><strong>[${escapeHtml(String(adv.severity||'').toUpperCase())}]</strong> ${adv.html_url?`<a href="${escapeHtml(safeHref(adv.html_url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(aid)} ↗</a>`:escapeHtml(aid)} <span class="mono" style="color:var(--muted)">(${escapeHtml(adv.vulnerable_version_range||'—')}${adv.first_patched_version?' → fix: '+escapeHtml(adv.first_patched_version):''})</span></div>
+                  ${adv.summary?`<div style="color:var(--text);margin-top:2px">${escapeHtml(adv.summary)}</div>`:''}
+                  ${projs?`<div style="color:var(--muted);font-size:11px;margin-top:2px">Ảnh hưởng: ${escapeHtml(projs)}</div>`:''}
+                </div>`;
+              }).join('')}
+            </div>`:(amData.repo_advisories_count>0?`<div style="margin:8px 0;padding:7px 10px;background:rgba(63,185,80,.08);border:1px solid rgba(63,185,80,.35);border-radius:6px;font-size:11.5px;color:var(--green)">✓ Đã kiểm tra ${amData.repo_advisories_count} GHSA trên repo — phiên bản đang dùng không bị ảnh hưởng.</div>`:'')}
+            ${(amData.project_drifts||[]).length?`<div style="margin:10px 0;padding:10px 12px;background:rgba(210,153,34,.08);border:1px solid rgba(210,153,34,.45);border-radius:6px;font-size:12px">
+              <div style="font-weight:600;color:var(--yellow);margin-bottom:6px">📦 Version Drift theo từng project (${amData.project_drifts.length})</div>
+              ${amData.project_drifts.map(pd=>`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-top:1px solid rgba(210,153,34,.18);flex-wrap:wrap">
+                <span><strong>${escapeHtml(pd.project)}</strong> <code class="mono">${escapeHtml(pd.version)}</code> → <code class="mono">${escapeHtml(pd.latest)}</code> <span class="badge ${pd.drift==='major_behind'?'badge-danger':'badge-paused'}" style="font-size:10px;padding:1px 5px">${escapeHtml(pd.drift)}</span></span>
+                <button type="button" class="btn btn-xs" data-sf-action="open-drift-fix" data-res-id="${escapeHtml(res.id)}" data-drift-kind="version_drift" data-target-project="${escapeHtml(pd.project)}">🔧 Upgrade</button>
+              </div>`).join('')}
+            </div>`:''}
             ${Object.entries(amBreak).map(([k,v])=>`
               <div class="bar-container">
                 <div class="bar-label"><span>${escapeHtml(AUTO_LABELS[k]||k)}</span><span style="color:var(--muted)">${escapeHtml(v)}/10</span></div>
@@ -2530,9 +2679,10 @@ function closeStorageDoc(){
   }
 }
 
-// ── Health, KB, Chrome, Releases, Standards, New Project ──
+// ── Health, Security Guard, KB, Chrome, Releases, Standards, New Project ──
 async function loadHealth(){
   document.getElementById('health-checks').innerHTML='<div class="loading"><div class="spinner"></div> Running unified checks...</div>';
+  loadSecurityAudit({refresh:false}).catch(()=>{});
   healthData=await api('/api/health');
   const s=healthData.summary||{};
   const bk=healthData.backup||{};
@@ -2542,10 +2692,28 @@ async function loadHealth(){
   const warnCnt=healthData.failed_warnings||0;
 
   document.getElementById('health-summary').innerHTML=`
-    <div class="card"><h3>Checks Passed</h3><div class="big" style="color:${errCnt>0?'var(--red)':warnCnt>0?'var(--yellow)':'var(--green)'}">${healthData.passed}/${healthData.total}</div><div class="label">${errCnt} errors · ${warnCnt} warnings</div></div>
-    <div class="card"><h3>Active Avg Health</h3><div class="big" style="color:${(s.avg_active_health_score||0)>=80?'var(--green)':'var(--yellow)'}">${s.avg_active_health_score!=null?s.avg_active_health_score:'—'}<span style="font-size:15px;color:var(--muted)">/100</span></div><div class="label">${s.active_healthy||0} healthy · ${s.active_warning||0} warn · ${s.active_critical||0} critical</div></div>
-    <div class="card"><h3>Backup Off-Host</h3><div class="big" style="color:${bk.ok?'var(--green)':'var(--red)'};font-size:22px">${bk.ok?'✅ Verified':'❌ Action Needed'}</div><div class="label">${escapeHtml(bk.detail||'No backup data')}</div></div>
-    <div class="card"><h3>Manifest & Disk</h3><div class="big" style="color:${driftCount>0?'var(--yellow)':'var(--text)'}">${healthData.disk_total||'?'}</div><div class="label">${driftCount===0?'✓ Manifest in sync':`⚠ ${driftCount} manifest drift item(s)`}</div></div>
+    <div class="cp-sys-strip" style="margin-bottom:14px">
+      <div class="cp-sys-cell">
+        <div class="kz-kpi-k"><span>Checks Passed</span><span class="mono">${errCnt} err · ${warnCnt} warn</span></div>
+        <div class="kz-kpi-v mono" style="color:${errCnt>0?'var(--red)':warnCnt>0?'var(--yellow)':'var(--green)'}">${healthData.passed}/${healthData.total}</div>
+        <div class="kz-kpi-sub">Factory-wide checks</div>
+      </div>
+      <div class="cp-sys-cell">
+        <div class="kz-kpi-k"><span>Active Avg Health</span><span class="mono">/100</span></div>
+        <div class="kz-kpi-v mono" style="color:${(s.avg_active_health_score||0)>=80?'var(--green)':'var(--yellow)'}">${s.avg_active_health_score!=null?s.avg_active_health_score:'—'}</div>
+        <div class="kz-kpi-sub">${s.active_healthy||0} healthy · ${s.active_warning||0} warn · ${s.active_critical||0} crit</div>
+      </div>
+      <div class="cp-sys-cell">
+        <div class="kz-kpi-k"><span>Backup Off-Host</span><span class="mono">Status</span></div>
+        <div class="kz-kpi-v mono" style="color:${bk.ok?'var(--green)':'var(--red)'}">${bk.ok?'Verified':'Action Needed'}</div>
+        <div class="kz-kpi-sub" title="${escapeHtml(bk.detail||'')}">${escapeHtml(bk.detail||'No backup data')}</div>
+      </div>
+      <div class="cp-sys-cell">
+        <div class="kz-kpi-k"><span>Manifest &amp; Disk</span><span class="mono">${driftCount===0?'In sync':driftCount+' drift'}</span></div>
+        <div class="kz-kpi-v mono" style="color:${driftCount>0?'var(--yellow)':'var(--text)'}">${healthData.disk_total||'?'} projects</div>
+        <div class="kz-kpi-sub">factory.yaml vs disk</div>
+      </div>
+    </div>
   `;
 
   // Manifest drift panel
@@ -2561,29 +2729,23 @@ async function loadHealth(){
     driftCard.style.display='none';
   }
 
-  // Per-project health matrix
-  const ph=healthData.project_health||[];
+  // Only surface projects that currently have actionable issues (avoid duplicating the full Projects page)
+  const ph=(healthData.project_health||[]).filter(p=>(p.issues||[]).length>0);
+  const issTitle=document.getElementById('health-project-issues-title');
+  if(issTitle){
+    issTitle.textContent=ph.length
+      ? `⚠️ Projects Needing Attention (${ph.length})`
+      : '✅ Projects Needing Attention (0 — tất cả sạch)';
+  }
   document.getElementById('health-projects-table').innerHTML=ph.map(p=>{
-    const issuesHtml=(p.issues||[]).length
-      ? p.issues.map(i=>`<div style="font-size:11px;color:${i.severity==='critical'?'var(--red)':i.severity==='warn'?'var(--yellow)':'var(--muted)'}">• ${escapeHtml(i.msg)}</div>`).join('')
-      : '<span class="check-pass" style="font-size:12px">✓ Clean</span>';
-    const docCell=p.doc_age_days!=null
-      ? `<span style="color:${p.doc_stale?'var(--yellow)':'var(--green)'}">${p.doc_age_days}d</span>`
-      : '<span style="color:var(--muted)">—</span>';
-    const gitCell=p.has_git
-      ? (p.git_dirty>0?`<span style="color:var(--yellow)">${p.git_dirty} dirty</span>`:'<span style="color:var(--green)">clean</span>')
-      : '<span style="color:var(--muted)">no git</span>';
+    const issuesHtml=(p.issues||[]).map(i=>`<div style="font-size:11px;color:${i.severity==='critical'?'var(--red)':i.severity==='warn'?'var(--yellow)':'var(--muted)'}">• ${escapeHtml(i.msg)}</div>`).join('');
     return `<tr class="clickable" data-sf-action="nav-project" data-project="${escapeHtml(p.name)}" title="Mở Project Dashboard của ${escapeHtml(p.name)}">
       <td><strong>${escapeHtml(p.name)}</strong><br><span style="font-size:11px;color:var(--muted)">${escapeHtml(p.category||'')}</span></td>
       <td style="white-space:nowrap"><span class="badge badge-${escapeHtml(p.status)}">${escapeHtml(p.status)}</span></td>
       <td style="white-space:nowrap">${renderHealthBadge(p.health_score,p.health_status)}</td>
-      <td style="white-space:nowrap">${renderGatePills(p.gates_summary)}</td>
-      <td style="font-size:12px;white-space:nowrap">${renderFeatureBadge(p)}</td>
-      <td style="font-size:12px;white-space:nowrap">${docCell}</td>
-      <td style="font-size:12px;white-space:nowrap">${gitCell}</td>
       <td>${issuesHtml}</td>
     </tr>`;
-  }).join('')||'<tr><td colspan="8" style="color:var(--muted)">No projects found</td></tr>';
+  }).join('')||'<tr><td colspan="4" style="color:var(--green)">✓ Không có dự án nào có cảnh báo sức khỏe.</td></tr>';
 
   document.getElementById('health-checks').innerHTML=(healthData.checks||[]).map(c=>{
     const icon=c.pass?'✅':(c.severity==='warn'?'⚠️':'❌');
@@ -2604,43 +2766,325 @@ async function triggerHealthSnapshot(){
   finally{btn.disabled=false;btn.textContent='💾 Save Snapshot';}
 }
 
-async function loadKB(){
-  kbData=await api('/api/knowledge');
-  const total=Object.values(kbData).reduce((s,a)=>s+a.length,0);
-  document.getElementById('nav-kb-count').textContent=total;
+function setSecurityAuditFilter(f){
+  securityAuditFilter=f;
+  renderSecurityAudit();
+}
+
+async function loadSecurityAudit(opts={}){
+  const remote=!!opts.remote;
+  const refresh=!!opts.refresh;
+  const btn=document.getElementById(remote?'sec-remote-btn':'sec-audit-btn');
+  const checksEl=document.getElementById('sec-audit-checks');
+  if(btn){btn.disabled=true;}
+  if(refresh&&checksEl){
+    checksEl.innerHTML=`<div class="loading"><div class="spinner"></div> ${remote?'Checking local security + Cloudflare Access...':'Running 5-layer security audit...'}</div>`;
+  }
+  try{
+    const qs=`?remote=${remote?1:0}&refresh=${refresh?1:0}`;
+    const res=await api('/api/security/audit'+qs);
+    if(!res||!res.ok){
+      if(checksEl) checksEl.innerHTML=`<div class="check-item"><span class="check-fail">❌</span><span>${escapeHtml((res&&res.error)||'Failed to run security audit')}</span></div>`;
+      return;
+    }
+    securityAuditData=res;
+    const sum=res.summary||{};
+    if((sum.FAIL||0)===0&&(sum.WARN||0)===0&&(sum.UNVERIFIED||0)===0){
+      securityAuditFilter='all';
+    }
+    renderSecurityAudit();
+    if(refresh){
+      toast(`🛡️ Security Audit: ${sum.PASS||0} PASS · ${sum.FAIL||0} FAIL · ${sum.WARN||0} WARN`,(sum.FAIL||0)>0?'var(--red)':'var(--green)');
+    }
+  }catch(e){
+    if(checksEl) checksEl.innerHTML=`<div class="check-item"><span class="check-fail">❌</span><span>${escapeHtml(String(e))}</span></div>`;
+  }finally{
+    if(btn){btn.disabled=false;}
+  }
+}
+
+function renderSecurityAudit(){
+  const d=securityAuditData;
+  if(!d) return;
+  const sum=d.summary||{PASS:0,FAIL:0,WARN:0,UNVERIFIED:0};
+  const checks=d.checks||[];
+  const auth=d.auth||{};
+  const tokens=d.tokens||[];
+  const issuesCnt=(sum.FAIL||0)+(sum.WARN||0)+(sum.UNVERIFIED||0);
+  const subEl=document.getElementById('sec-audit-subtitle');
+  if(subEl){
+    subEl.textContent=`Last checked: ${d.checked_at||'now'} · Mode: ${d.check_remote?'Local + Cloudflare Access':'Local 5-Layer'}`;
+  }
+  const kpiEl=document.getElementById('sec-audit-kpis');
+  if(kpiEl){
+    const authOk=auth.auth_mode==='scrypt';
+    kpiEl.innerHTML=`
+      <div class="cp-sys-strip" style="margin-bottom:12px">
+        <div class="cp-sys-cell">
+          <div class="kz-kpi-k"><span>PASS</span><span class="mono">Verified</span></div>
+          <div class="kz-kpi-v mono" style="color:var(--green)">${sum.PASS||0}</div>
+          <div class="kz-kpi-sub">of ${checks.length} checks</div>
+        </div>
+        <div class="cp-sys-cell">
+          <div class="kz-kpi-k"><span>FAIL</span><span class="mono">Violations</span></div>
+          <div class="kz-kpi-v mono" style="color:${(sum.FAIL||0)>0?'var(--red)':'var(--green)'}">${sum.FAIL||0}</div>
+          <div class="kz-kpi-sub">${(sum.FAIL||0)===0?'Zero critical gaps':'Action required'}</div>
+        </div>
+        <div class="cp-sys-cell">
+          <div class="kz-kpi-k"><span>WARN / UNVERIFIED</span><span class="mono">Review</span></div>
+          <div class="kz-kpi-v mono" style="color:${(sum.WARN||0)>0?'var(--yellow)':'var(--cyan)'}">${sum.WARN||0} / ${sum.UNVERIFIED||0}</div>
+          <div class="kz-kpi-sub">Cloudflare / FileVault / Ops</div>
+        </div>
+        <div class="cp-sys-cell">
+          <div class="kz-kpi-k"><span>Auth &amp; Tokens</span><span class="mono">${escapeHtml(auth.config_mode||'—')}</span></div>
+          <div class="kz-kpi-v mono" style="color:${authOk?'var(--green)':'var(--red)'}">${escapeHtml(auth.auth_mode||'unknown')}</div>
+          <div class="kz-kpi-sub">${auth.tokens_active||0} active · ${auth.tokens_revoked||0} revoked</div>
+        </div>
+      </div>
+    `;
+  }
+  const filtEl=document.getElementById('sec-audit-filters');
+  if(filtEl){
+    filtEl.innerHTML=`
+      <button class="btn btn-xs ${securityAuditFilter==='issues'?'btn-primary':''}" onclick="setSecurityAuditFilter('issues')">⚠️ Attention (${issuesCnt})</button>
+      <button class="btn btn-xs ${securityAuditFilter==='all'?'btn-primary':''}" onclick="setSecurityAuditFilter('all')">All (${checks.length})</button>
+      <button class="btn btn-xs ${securityAuditFilter==='PASS'?'btn-primary':''}" onclick="setSecurityAuditFilter('PASS')">✓ PASS (${sum.PASS||0})</button>
+    `;
+  }
+  const shown=checks.filter(c=>{
+    if(securityAuditFilter==='all') return true;
+    if(securityAuditFilter==='PASS') return c.status==='PASS';
+    return c.status!=='PASS';
+  });
+  const checksEl=document.getElementById('sec-audit-checks');
+  if(checksEl){
+    if(!shown.length){
+      checksEl.innerHTML='<div class="check-item"><span class="check-pass">✅</span><span>Không có cảnh báo hoặc vi phạm nào trong bộ lọc này.</span></div>';
+    }else{
+      const statusBadge=st=>{
+        if(st==='PASS') return '<span class="tag" style="color:var(--green);border-color:rgba(63,185,80,.35)">PASS</span>';
+        if(st==='FAIL') return '<span class="tag" style="color:var(--red);border-color:rgba(248,81,73,.45)">FAIL</span>';
+        if(st==='WARN') return '<span class="tag" style="color:var(--yellow);border-color:rgba(210,153,34,.45)">WARN</span>';
+        return '<span class="tag" style="color:var(--cyan);border-color:rgba(88,166,255,.4)">UNVERIFIED</span>';
+      };
+      checksEl.innerHTML=shown.map(c=>`
+        <div class="check-item" style="justify-content:space-between;gap:10px">
+          <span style="display:flex;align-items:center;gap:8px;min-width:0">
+            ${statusBadge(c.status)}
+            <span class="mono" style="font-size:11px;color:var(--muted)">[${escapeHtml(c.category||'')}]</span>
+            <span>${escapeHtml(c.title||'')}</span>
+          </span>
+          <span style="margin-left:auto;font-size:12px;color:var(--muted);text-align:right">${escapeHtml(c.detail||'')}</span>
+        </div>
+      `).join('');
+    }
+  }
+  const tokEl=document.getElementById('sec-auth-tokens');
+  if(tokEl){
+    const tokRows=tokens.length
+      ? tokens.map(t=>`
+          <tr>
+            <td class="mono">${escapeHtml(t.id)}</td>
+            <td>${escapeHtml(t.name)}</td>
+            <td>${escapeHtml(t.consumer)}</td>
+            <td class="mono">${escapeHtml((t.scopes||[]).join(', '))}</td>
+            <td><span class="tag" style="color:${t.status==='active'?'var(--green)':'var(--muted)'}">${escapeHtml(t.status)}</span></td>
+            <td>${t.status==='active'?`<button class="btn btn-xs" style="color:var(--red);border-color:rgba(248,81,73,.4)" onclick="revokeBearerTokenUI('${escapeHtml(t.id)}','${escapeHtml(t.name)}')">Revoke</button>`:'—'}</td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="6" style="color:var(--muted)">Chưa tạo Scoped Bearer token nào (dùng <code>sf auth token create --name ... --scopes health,read</code> trên Terminal khi cần).</td></tr>';
+    tokEl.innerHTML=`
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+        Config: <code class="mono">${escapeHtml(auth.config_path||'')}</code> (${escapeHtml(auth.config_mode||'—')}) ·
+        State dir: <code class="mono">${escapeHtml(auth.auth_state_dir||'')}</code>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Name</th><th>Consumer</th><th>Scopes</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>${tokRows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+}
+
+async function runSecurityBackupDrill(){
+  const btn=document.getElementById('sec-backup-btn');
+  const box=document.getElementById('sec-backup-result');
+  btn.disabled=true;btn.textContent='⏳ Verifying backup...';
+  box.style.display='';
+  box.innerHTML='<div class="loading"><div class="spinner"></div> Running read-only SHA-256 + AES-256-GCM + pg_restore --list drill...</div>';
+  try{
+    const res=await api('/api/security/backup-drill',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const ok=!!res.ok;
+    const border=ok?'var(--green)':'var(--red)';
+    const linesHtml=(res.lines||[]).map(l=>`<div class="mono" style="font-size:12px;margin-top:3px">${escapeHtml(l)}</div>`).join('');
+    const errHtml=res.error?`<div class="mono" style="font-size:12px;color:var(--red);margin-top:4px">${escapeHtml(res.error)}</div>`:'';
+    box.innerHTML=`
+      <div style="padding:10px 12px;border-radius:8px;border:1px solid ${border};background:rgba(255,255,255,.02)">
+        <div style="font-size:12.5px;font-weight:600;color:${border}">${ok?'✅ OnlyDict Read-Only Backup Restore Drill PASSED':'❌ OnlyDict Backup Restore Drill FAILED'} <span style="font-weight:400;color:var(--muted)">(${escapeHtml(res.checked_at||'')})</span></div>
+        ${linesHtml}${errHtml}
+      </div>
+    `;
+    toast(ok?'✅ Backup restore drill PASSED':'❌ Backup restore drill FAILED',ok?'var(--green)':'var(--red)');
+  }catch(e){
+    box.innerHTML=`<div class="check-item"><span class="check-fail">❌</span><span>${escapeHtml(String(e))}</span></div>`;
+  }finally{
+    btn.disabled=false;btn.textContent='📦 Verify Backup Restore';
+  }
+}
+
+async function revokeBearerTokenUI(id,name){
+  if(!confirm(`Thu hồi ngay Bearer token "${name}" (${id})? Token này sẽ bị từ chối 401 lập tức.`)) return;
+  try{
+    const res=await api('/api/security/tokens/revoke',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({identifier:id}),
+    });
+    if(res.ok){
+      toast(`✅ Đã thu hồi token ${id}`);
+      loadSecurityAudit({refresh:true});
+    }else{
+      toast('❌ '+(res.error||'Revoke failed'),'var(--red)');
+    }
+  }catch(e){toast('❌ '+e,'var(--red)');}
+}
+
+const KB_CAT_META={
+  standards:{icon:'📐',label:'Standard',dir:'standards',tagClass:'kb-tag-standard'},
+  lessons:{icon:'💡',label:'Lesson',dir:'knowledge-base/lessons-learned'},
+  patterns:{icon:'🔧',label:'Pattern',dir:'knowledge-base/patterns'},
+  tech_radar:{icon:'🗺️',label:'Tech Radar',dir:'knowledge-base/tech-radar'},
+  postmortems:{icon:'🔥',label:'Postmortem',dir:'knowledge-base/postmortems'},
+};
+
+function syncKBFilter(cat){
+  currentKBFilter=KB_VALID_FILTERS.has(cat)?cat:'all';
+  document.querySelectorAll('#kb-filters [data-kb-filter]').forEach(b=>{
+    b.classList.toggle('btn-primary',b.dataset.kbFilter===currentKBFilter);
+  });
+  const viewerWrap=document.getElementById('doc-viewer-container');
+  const grid=document.getElementById('kb-grid');
+  if(viewerWrap) viewerWrap.style.display='none';
+  if(grid) grid.style.display='';
+}
+
+function updateKBCounts(){
+  if(!kbData) return;
+  const total=KB_CATEGORIES.reduce((s,cat)=>s+(kbData[cat]?.length||0),0);
+  const navBadge=document.getElementById('nav-kb-count');
+  if(navBadge) navBadge.textContent=total;
+  const setCount=(key,val)=>{
+    const el=document.querySelector(`#kb-filters [data-kb-count="${key}"]`);
+    if(el) el.textContent=`(${val})`;
+  };
+  setCount('all',total);
+  KB_CATEGORIES.forEach(cat=>setCount(cat,kbData[cat]?.length||0));
+}
+
+async function loadKB(force=false){
+  const grid=document.getElementById('kb-grid');
+  if(!kbData&&grid){
+    grid.innerHTML='<div class="kb-empty">Đang tải Knowledge &amp; Standards...</div>';
+  }
+  const qs=force?'?refresh=1':'';
+  const [stdResp,kbResp]=await Promise.all([
+    api('/api/standards'+qs).catch(()=>null),
+    api('/api/knowledge'+qs).catch(()=>null),
+  ]);
+  const stdOk=Array.isArray(stdResp);
+  const kbOk=Boolean(kbResp&&typeof kbResp==='object'&&!kbResp.error);
+  if(!stdOk&&!kbOk){
+    if(!kbData&&grid){
+      grid.innerHTML='<div class="kb-empty">Không tải được danh sách tài liệu. Bấm Refresh để thử lại.</div>';
+    }
+    toast('❌ Không tải được Knowledge & Standards','var(--red)');
+    return;
+  }
+  kbData={
+    standards:stdOk?stdResp:(kbData?.standards||[]),
+    lessons:kbOk&&Array.isArray(kbResp.lessons)?kbResp.lessons:(kbData?.lessons||[]),
+    patterns:kbOk&&Array.isArray(kbResp.patterns)?kbResp.patterns:(kbData?.patterns||[]),
+    tech_radar:kbOk&&Array.isArray(kbResp.tech_radar)?kbResp.tech_radar:(kbData?.tech_radar||[]),
+    postmortems:kbOk&&Array.isArray(kbResp.postmortems)?kbResp.postmortems:(kbData?.postmortems||[]),
+  };
+  updateKBCounts();
   renderKB();
+  if(force) toast('✅ Đã làm mới Knowledge & Standards');
 }
 function filterKB(cat,btn){
-  currentKBFilter=cat;
-  document.querySelectorAll('#page-knowledge .btn-sm').forEach(b=>b.classList.remove('btn-primary'));
-  if(btn)btn.classList.add('btn-primary');
-  document.getElementById('doc-viewer-container').style.display='none';
-  document.getElementById('kb-grid').style.display='';
+  syncKBFilter(cat);
+  renderKB();
+}
+function setKBSearch(val){
+  kbSearchQ=(val||'').trim().toLowerCase();
+  const viewerWrap=document.getElementById('doc-viewer-container');
+  const grid=document.getElementById('kb-grid');
+  if(viewerWrap&&viewerWrap.style.display!=='none'){
+    viewerWrap.style.display='none';
+    if(grid) grid.style.display='';
+  }
   renderKB();
 }
 function renderKB(){
   if(!kbData)return;
-  const icons={lessons:'💡',patterns:'🔧',tech_radar:'🗺️',postmortems:'🔥'};
-  const labels={lessons:'Lesson',patterns:'Pattern',tech_radar:'Tech Radar',postmortems:'Postmortem'};
   let items=[];
-  for(const[cat,entries]of Object.entries(kbData)){
+  for(const cat of KB_CATEGORIES){
     if(currentKBFilter!=='all'&&currentKBFilter!==cat)continue;
+    const entries=kbData[cat]||[];
     entries.forEach(e=>items.push({...e,category:cat}));
   }
-  document.getElementById('kb-grid').innerHTML=items.map(e=>`
-    <div class="kb-card" data-sf-action="view-doc" data-path="${escapeHtml(e.path)}">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-        <span class="tag">${icons[e.category]||''} ${escapeHtml(labels[e.category]||e.category)}</span>
-        <span style="font-size:11px;color:var(--muted)">${escapeHtml(e.file)}</span>
+  if(kbSearchQ){
+    items=items.filter(e=>{
+      const meta=KB_CAT_META[e.category]||{};
+      const hay=`${e.title||''} ${e.file||''} ${meta.label||''} ${meta.dir||''} ${e.preview||''}`.toLowerCase();
+      return hay.includes(kbSearchQ);
+    });
+  }
+  const grid=document.getElementById('kb-grid');
+  if(!items.length){
+    grid.innerHTML='<div class="kb-empty">Không tìm thấy tài liệu phù hợp.</div>';
+    return;
+  }
+  grid.innerHTML=items.map(e=>{
+    const meta=KB_CAT_META[e.category]||{icon:'',label:e.category};
+    const tagCls=meta.tagClass?`tag ${meta.tagClass}`:'tag';
+    return `
+      <div class="kb-card" data-sf-action="view-doc" data-path="${escapeHtml(e.path)}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <span class="${tagCls}">${meta.icon} ${escapeHtml(meta.label)}</span>
+          <span style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(e.file)}</span>
+        </div>
+        <h4>${escapeHtml(e.title)}</h4>
+        <div class="preview">${escapeHtml(e.preview||'').slice(0,200)}</div>
       </div>
-      <h4>${escapeHtml(e.title)}</h4>
-      <div class="preview">${escapeHtml(e.preview||'').slice(0,200)}</div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+}
+function findKBEntryByPath(path){
+  if(!kbData||!path) return null;
+  for(const cat of KB_CATEGORIES){
+    const hit=(kbData[cat]||[]).find(e=>e.path===path);
+    if(hit) return {...hit,category:cat};
+  }
+  return null;
 }
 async function viewDoc(path){
   document.getElementById('kb-grid').style.display='none';
   document.getElementById('doc-viewer-container').style.display='';
+  const metaEl=document.getElementById('doc-viewer-meta');
+  if(metaEl){
+    const entry=findKBEntryByPath(path);
+    const meta=entry?(KB_CAT_META[entry.category]||{}):null;
+    const tagCls=meta&&meta.tagClass?`tag ${meta.tagClass}`:'tag';
+    const relPath=entry&&meta?`${meta.dir}/${entry.file}`:String(path||'').replace(/^.*\/SoftwareFactory\//,'');
+    metaEl.innerHTML=`
+      ${meta?`<span class="${tagCls}">${meta.icon} ${escapeHtml(meta.label)}</span>`:''}
+      <strong>${escapeHtml(entry?.title||relPath)}</strong>
+      <span class="doc-viewer-path">${escapeHtml(relPath)}</span>
+    `;
+  }
   document.getElementById('doc-viewer').textContent='Loading...';
   const data=await api('/api/read-file?path='+encodeURIComponent(path));
   document.getElementById('doc-viewer').textContent=data.ok?data.content:'Error: '+data.error;
@@ -2649,18 +3093,107 @@ function closeDocViewer(){document.getElementById('doc-viewer-container').style.
 
 let chromeOverviewData=null;
 
-async function loadChrome(){
+async function loadChrome(force=false){
   const grid=document.getElementById('chrome-grid');
   const tbl=document.getElementById('chrome-routes-table');
+  const liveTbl=document.getElementById('chrome-live-table');
   if(!chromeOverviewData&&grid) grid.innerHTML='<div class="card"><div class="loading">Đang tải Chrome profiles...</div></div>';
-  const data=await api('/api/chrome-profiles/overview');
+  if(!chromeOverviewData&&liveTbl) liveTbl.innerHTML='<div class="loading">Đang quét tiến trình Chrome/Chromium...</div>';
+  const data=await api(force?'/api/chrome-profiles/overview?refresh=1':'/api/chrome-profiles/overview');
   if(!data||!data.ok){
     if(grid) grid.innerHTML=`<div class="card"><div class="loading">Lỗi tải Chrome profiles: ${escapeHtml((data&&data.error)||'unknown')}</div></div>`;
+    if(liveTbl) liveTbl.innerHTML='';
     if(tbl) tbl.innerHTML='';
     return;
   }
   chromeOverviewData=data;
   renderChromeOverview(data);
+}
+
+function renderChromeLiveTable(data){
+  const liveTbl=document.getElementById('chrome-live-table');
+  const liveSum=document.getElementById('chrome-live-summary');
+  if(!liveTbl) return;
+  const browsers=Array.isArray(data.live_browsers)?data.live_browsers:[];
+  const s=data.live_summary||{};
+  if(liveSum){
+    if(!browsers.length){
+      liveSum.textContent=`0 phiên · Quét ${data.live_scanned_at||'—'}`;
+      liveSum.style.color='var(--muted)';
+    }else{
+      const orphNote=s.orphan_count?` · ⚠️ ${s.orphan_count} mồ côi (${s.orphan_mem_human||''})`:'';
+      liveSum.textContent=`${s.total_clusters||browsers.length} cụm (${s.total_procs||0} proc) · ${s.total_mem_human||'0 MB'}${orphNote}`;
+      liveSum.style.color=s.orphan_count?'var(--yellow)':'var(--muted)';
+    }
+  }
+  if(!browsers.length){
+    liveTbl.innerHTML='<div style="font-size:12.5px;color:var(--green);padding:8px 2px">✓ Không có tiến trình Chrome / Chromium nào đang chạy nền.</div>';
+    return;
+  }
+  const catBadge=(b)=>{
+    if(b.category==='sf_preview_orphan') return '<span class="badge badge-danger">PREVIEW MỒ CÔI</span>';
+    if(b.category==='sf_preview_active') return '<span class="badge" style="background:rgba(0,188,212,.16);color:#4dd0e1">PREVIEW LIVE</span>';
+    if(b.category==='registered_profile') return '<span class="badge" style="background:rgba(33,150,243,.18);color:#64b5f6">PROFILE</span>';
+    if(b.category==='playwright_test') return b.is_orphan
+      ? '<span class="badge badge-danger">TEST MỒ CÔI</span>'
+      : '<span class="badge" style="background:rgba(156,39,176,.18);color:#ce93d8">TEST BROWSER</span>';
+    return '<span class="badge badge-archived">CÁ NHÂN</span>';
+  };
+  const modeBadge=(m)=>m==='headless'
+    ? '<span class="tag tag-muted" style="font-size:10.5px">headless</span>'
+    : '<span class="tag" style="font-size:10.5px">có cửa sổ</span>';
+  liveTbl.innerHTML=`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12.5px">
+    <thead>
+      <tr style="border-bottom:1px solid var(--border);text-align:left;color:var(--muted);font-size:11.5px">
+        <th style="padding:7px 9px">Phiên / Profile</th>
+        <th style="padding:7px 9px">Luồng khởi chạy (Caller)</th>
+        <th style="padding:7px 9px">PID / Helpers</th>
+        <th style="padding:7px 9px">RAM / CPU</th>
+        <th style="padding:7px 9px">Thời gian</th>
+        <th style="padding:7px 9px;text-align:right">Thao tác</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${browsers.map(b=>{
+        const memCol=b.mem_mb>=700?'var(--red)':(b.mem_mb>=300?'var(--yellow)':'var(--text)');
+        const chainTip=(Array.isArray(b.caller_chain)&&b.caller_chain.length)
+          ? b.caller_chain.map(c=>`[${c.pid}] ${c.label}: ${c.cmd}`).join('\n')
+          : (b.cmd||'');
+        let actionHtml='<span class="tag tag-muted" style="font-size:11px">Cá nhân</span>';
+        if(b.stop_mode==='profile_close'){
+          actionHtml=`<button type="button" class="btn btn-xs" data-sf-action="chrome-close" data-profile="${escapeHtml(b.profile)}" title="Đóng êm profile (flush cookie)">⏹ Đóng êm</button>`;
+        }else if(b.stop_mode==='sigterm'){
+          actionHtml=`<button type="button" class="btn btn-xs" style="border-color:var(--red);color:var(--red)" data-sf-action="chrome-stop-process" data-pid="${escapeHtml(b.root_pid)}" data-label="${escapeHtml(b.profile)} (${escapeHtml(b.mem_human)})">⏹ Dừng</button>`;
+        }else if(b.stop_mode==='protected'){
+          actionHtml='<span class="tag tag-muted" style="font-size:11px">🔒 Đang chạy</span>';
+        }
+        return `<tr style="border-bottom:1px solid rgba(255,255,255,.06);${b.is_orphan?'background:rgba(241,91,88,.045)':''}">
+          <td style="padding:8px 9px" title="${escapeHtml(b.user_data_dir||b.cmd||'')}">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <strong>${escapeHtml(b.profile)}</strong>
+              ${catBadge(b)}
+              ${modeBadge(b.mode)}
+            </div>
+            <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">${escapeHtml(b.browser)}${b.debug_port?` · CDP :${escapeHtml(b.debug_port)}`:''}</div>
+          </td>
+          <td style="padding:8px 9px;max-width:300px" title="${escapeHtml(chainTip)}">
+            <div style="font-weight:500;color:${b.is_orphan?'var(--yellow)':'var(--text)'}">${escapeHtml(b.caller_label||'—')}</div>
+            ${b.user_data_dir?`<div class="mono" style="font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:290px">${escapeHtml(b.user_data_dir)}</div>`:''}
+          </td>
+          <td class="mono" style="padding:8px 9px;white-space:nowrap">
+            <div>PID ${escapeHtml(b.root_pid)}${b.ppid===1?' <span style="color:var(--yellow)">(PPID=1)</span>':''}</div>
+            <div style="font-size:11px;color:var(--muted)">+${escapeHtml(b.helper_count||0)} helpers</div>
+          </td>
+          <td class="mono" style="padding:8px 9px;white-space:nowrap">
+            <strong style="color:${memCol}">${escapeHtml(b.mem_human)}</strong>
+            <div style="font-size:11px;color:var(--muted)">CPU ${escapeHtml(b.cpu)}%</div>
+          </td>
+          <td class="mono" style="padding:8px 9px;white-space:nowrap">${escapeHtml(b.etime_human||b.etime||'—')}</td>
+          <td style="padding:8px 9px;text-align:right;white-space:nowrap">${actionHtml}</td>
+        </tr>`;
+      }).join('')}
+    </tbody>
+  </table></div>`;
 }
 
 function renderChromeOverview(data){
@@ -2672,20 +3205,15 @@ function renderChromeOverview(data){
   const banner=document.getElementById('chrome-doctor-banner');
   if(banner){
     const docOk=doctor.ok&&(!doctor.warnings||!doctor.warnings.length);
-    const borderCol=doctor.ok?(docOk?'rgba(76,175,80,.35)':'rgba(255,183,77,.4)'):'rgba(244,67,54,.5)';
-    const bgCol=doctor.ok?(docOk?'rgba(76,175,80,.08)':'rgba(255,183,77,.08)'):'rgba(244,67,54,.08)';
+    const borderCol=doctor.ok?(docOk?'rgba(56,193,114,.32)':'rgba(224,168,53,.4)'):'rgba(241,91,88,.48)';
+    const bgCol=doctor.ok?(docOk?'rgba(56,193,114,.06)':'rgba(224,168,53,.07)'):'rgba(241,91,88,.07)';
     const docText=doctor.ok
-      ? (docOk?`✅ Doctor PASS · ${profiles.length} profiles · 0 lỗi · 0 stray project profiles`:`⚠️ Doctor PASS (có ${doctor.warnings.length} cảnh báo): ${doctor.warnings.join(' | ')}`)
-      : `❌ Doctor FAIL: ${(doctor.errors||[]).join(' | ')}`;
-    banner.innerHTML=`<div class="card" style="padding:10px 14px;border-color:${borderCol};background:${bgCol};display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      ? (docOk?`✓ Doctor PASS · ${profiles.length} profiles · 0 lỗi`:`⚠ Doctor PASS (${doctor.warnings.length} cảnh báo): ${doctor.warnings.join(' | ')}`)
+      : `✕ Doctor FAIL: ${(doctor.errors||[]).join(' | ')}`;
+    const policyTip=`Keychain: ${policy.keychain_mode||'mock'} · Flush ${policy.cookie_flush_settle_seconds??3}s · Close ${policy.graceful_close_timeout_seconds??15}s · Cooldown ${policy.restart_cooldown_seconds??2.5}s · Delay ${policy.request_delay_min_seconds??1.5}–${policy.request_delay_max_seconds??3.5}s`;
+    banner.innerHTML=`<div class="card" style="padding:9px 14px;border-color:${borderCol};background:${bgCol};display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap" title="${escapeHtml(policyTip)}">
       <div style="font-size:12.5px">${escapeHtml(docText)}</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">
-        <span class="tag">🔑 ${escapeHtml(policy.keychain_mode||'mock')}</span>
-        <span class="tag">⏱ Flush ${escapeHtml(policy.cookie_flush_settle_seconds??3)}s</span>
-        <span class="tag">🛑 Close ${escapeHtml(policy.graceful_close_timeout_seconds??15)}s</span>
-        <span class="tag">⏳ Cooldown ${escapeHtml(policy.restart_cooldown_seconds??2.5)}s</span>
-        <span class="tag">🐢 Delay ${escapeHtml(policy.request_delay_min_seconds??1.5)}–${escapeHtml(policy.request_delay_max_seconds??3.5)}s</span>
-      </div>
+      <span class="mono" style="font-size:11px;color:var(--muted)">Policy: ${escapeHtml(policy.keychain_mode||'mock')} · Close ${escapeHtml(policy.graceful_close_timeout_seconds??15)}s</span>
     </div>`;
   }
 
@@ -2702,27 +3230,24 @@ function renderChromeOverview(data){
     grid.innerHTML=profiles.map(p=>{
       const scopeBadge=p.scope==='shared'?'<span class="badge" style="background:rgba(33,150,243,.18);color:#64b5f6">SHARED</span>':'<span class="badge" style="background:rgba(156,39,176,.18);color:#ce93d8">DEDICATED</span>';
       const statusBadge=p.running?'<span class="badge badge-active">🟢 RUNNING</span>':(!p.valid_structure?'<span class="badge badge-archived">INVALID</span>':(p.has_stale_lock?'<span class="badge badge-paused">STALE LOCK</span>':(!p.initialized?'<span class="badge" style="background:rgba(76,175,80,.15);color:#81c784">READY</span>':'<span class="badge badge-active">OK</span>')));
-      const portInfo=p.debug_port?`<span>🔌 CDP :${escapeHtml(p.debug_port)}</span>`:'';
-      const kcInfo=p.keychain_mode?`<span>🔑 ${escapeHtml(p.keychain_mode)}</span>`:'';
+      const portInfo=p.debug_port?`<span class="mono">CDP :${escapeHtml(p.debug_port)}</span>`:'';
       const routedList=routesByProfile[p.name]||[];
       const routedHtml=routedList.length
-        ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:8px;align-items:center"><span style="font-size:11.5px;color:var(--muted)">🔀 Dự án:</span>${routedList.map(pn=>`<span class="tag" style="font-size:11px">${escapeHtml(pn)}</span>`).join('')}</div>`
-        : `<div style="font-size:11.5px;color:var(--muted);margin-top:8px">🔀 Chưa có dự án nào route vào profile này</div>`;
-      const warnLine=(Array.isArray(p.warnings)&&p.warnings.length)?`<div style="font-size:12px;color:#ffb74d;margin-top:6px">⚠️ ${escapeHtml(p.warnings.join(', '))}</div>`:'';
-      const pathLine=p.path?`<div style="font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all;font-family:monospace">${escapeHtml(p.path)}</div>`:'';
-      const updatedLine=p.last_used?`<div style="font-size:12px;color:var(--muted);margin-top:4px">🕒 ${escapeHtml(p.last_used)}${p.orphaned_temp_files?` · crash_tmp:${escapeHtml(p.orphaned_temp_files)}`:''}</div>`:'';
-      const openLabel=p.running?'▶ Đang chạy':'▶ Mở Chrome';
-      const closeLabel=p.running?'⏹ Đóng êm':(p.has_stale_lock?'🧹 Dọn Lock':'⏹ Đóng êm');
+        ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:8px;align-items:center"><span style="font-size:11px;color:var(--muted)">Dự án:</span>${routedList.map(pn=>`<span class="tag" style="font-size:11px">${escapeHtml(pn)}</span>`).join('')}</div>`
+        : `<div style="font-size:11px;color:var(--muted);margin-top:8px">Chưa gắn dự án</div>`;
+      const warnLine=(Array.isArray(p.warnings)&&p.warnings.length)?`<div style="font-size:11.5px;color:var(--yellow);margin-top:6px">⚠ ${escapeHtml(p.warnings.join(', '))}</div>`:'';
+      const updatedLine=p.last_used?`<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px">${escapeHtml(p.last_used)}${p.orphaned_temp_files?` · crash_tmp:${escapeHtml(p.orphaned_temp_files)}`:''}</div>`:'';
+      const openLabel=p.running?'Đang chạy':'Mở Chrome';
+      const closeLabel=p.running?'Đóng êm':(p.has_stale_lock?'Dọn Lock':'Đóng êm');
       const closeDisabled=(!p.running&&!p.has_stale_lock)?'disabled':'';
-      return `<div class="card" style="display:flex;flex-direction:column;justify-content:space-between">
+      return `<div class="card" style="display:flex;flex-direction:column;justify-content:space-between" title="${escapeHtml(p.path||'')}">
         <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">🌐 ${escapeHtml(p.name)}</h3><div style="display:flex;gap:6px">${scopeBadge}${statusBadge}</div></div>
-          <div class="label" style="margin:8px 0">${escapeHtml(p.description||'Centralized Chrome profile')}</div>
-          <div style="display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--muted);margin-top:6px"><span>📦 ${escapeHtml(p.size)}</span><span>📄 ${escapeHtml(p.files)} files</span>${portInfo}${kcInfo}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">${escapeHtml(p.name)}</h3><div style="display:flex;gap:5px">${scopeBadge}${statusBadge}</div></div>
+          <div class="label" style="margin:6px 0">${escapeHtml(p.description||'Centralized Chrome profile')}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted);margin-top:4px"><span>${escapeHtml(p.size)}</span><span>${escapeHtml(p.files)} files</span>${portInfo}</div>
           ${updatedLine}
           ${routedHtml}
           ${warnLine}
-          ${pathLine}
         </div>
         <div style="display:flex;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
           <button type="button" class="btn btn-sm ${p.running?'':'btn-primary'}" style="flex:1" data-sf-action="chrome-open" data-profile="${escapeHtml(p.name)}">${openLabel}</button>
@@ -2731,6 +3256,8 @@ function renderChromeOverview(data){
       </div>`;
     }).join('');
   }
+
+  renderChromeLiveTable(data);
 
   const tbl=document.getElementById('chrome-routes-table');
   if(!routes.length){
@@ -2901,7 +3428,7 @@ async function chromeRunDoctor(triggerBtn){
   if(triggerBtn) triggerBtn.disabled=true;
   try{
     const res=await api('/api/chrome-profiles/doctor',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-    await loadChrome();
+    await loadChrome(true);
     if(res&&res.ok){
       const w=(res.warnings||[]).length;
       toast(w?`⚠️ Doctor PASS (có ${w} cảnh báo)`:`✅ Doctor PASS (${res.profile_count} profiles, 0 lỗi)`);
@@ -2910,6 +3437,30 @@ async function chromeRunDoctor(triggerBtn){
     }
   }finally{
     if(triggerBtn) triggerBtn.disabled=false;
+  }
+}
+
+async function chromeStopLiveProcess(pid,label,triggerBtn){
+  const numPid=Number(pid);
+  if(!numPid) return;
+  if(!window.confirm(`Xác nhận gửi SIGTERM dừng cụm Chrome "${label||('PID '+numPid)}"?`)) return;
+  const orig=triggerBtn?triggerBtn.textContent:'';
+  if(triggerBtn){triggerBtn.disabled=true;triggerBtn.textContent='⏳ Đang dừng...';}
+  try{
+    const res=await api('/api/chrome-profiles/processes/stop',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({pid:numPid}),
+    });
+    if(res&&res.ok){
+      toast(`✅ Đã dừng PID ${res.stopped_pid} (${res.profile||''} · giải phóng ~${res.freed_ram_human||'0 MB'})`);
+      if(res.overview){chromeOverviewData=res.overview;renderChromeOverview(res.overview);}
+      else await loadChrome(true);
+    }else{
+      toast('❌ '+((res&&res.error)||'Không dừng được tiến trình Chrome'),'var(--red)');
+    }
+  }finally{
+    if(triggerBtn&&document.body.contains(triggerBtn)){triggerBtn.disabled=false;triggerBtn.textContent=orig;}
   }
 }
 
@@ -2967,34 +3518,189 @@ async function submitCreateChromeProfile(){
   }
 }
 
-async function loadReleases(){
-  const data=await api('/api/releases');
-  let html='';
-  for(const[project,manifest]of Object.entries(data)){
-    const releases=(manifest.releases||[]).slice().reverse();
-    html+=`<div class="card" style="margin-bottom:16px"><h3>📦 ${escapeHtml(project)} <span class="badge badge-active">${releases.length} releases</span></h3>
-      ${releases.map(r=>`<div class="release-item"><div class="release-dot"></div><div class="release-info"><div class="release-date">${escapeHtml(r.date)}</div><div class="release-desc"><strong>${escapeHtml(r.version)}</strong> — ${escapeHtml(r.description||'')}</div></div></div>`).join('')}
-    </div>`;
-  }
-  document.getElementById('releases-container').innerHTML=html||'<div class="card"><div class="loading">No releases found</div></div>';
+function safeExternalUrl(u){
+  const s=String(u||'').trim();
+  return /^https?:\/\//i.test(s)?s:'';
 }
 
-async function loadStandards(){
-  const data=await api('/api/standards');
-  document.getElementById('standards-grid').innerHTML=data.map(s=>`
-    <div class="kb-card" data-sf-action="view-std-doc" data-path="${escapeHtml(s.path)}">
-      <h4>📐 ${escapeHtml(s.title)}</h4>
-      <div class="preview">${escapeHtml(s.preview||'').slice(0,150)}</div>
+function getReleasesTotalCount(data){
+  if(!data||typeof data!=='object') return 0;
+  return Object.values(data).reduce((sum,m)=>sum+(Array.isArray(m?.releases)?m.releases.length:0),0);
+}
+
+function updateReleasesCountBadge(){
+  const el=document.getElementById('rel-tab-count');
+  if(!el) return;
+  el.textContent=releasesData?getReleasesTotalCount(releasesData):'—';
+}
+
+async function ensureReleasesData(force=false){
+  if(releasesData&&!force) return releasesData;
+  const qs=force?'?refresh=1':'';
+  const data=await api('/api/releases'+qs).catch(()=>null);
+  if(data&&typeof data==='object'&&!data.error){
+    releasesData=data;
+    updateReleasesCountBadge();
+  }
+  return releasesData;
+}
+
+function switchProjectsSubTab(tab,opts={}){
+  projectsSubTab=tab==='releases'?'releases':'projects';
+  document.querySelectorAll('#projects-subtabs [data-proj-subtab]').forEach(btn=>{
+    const on=btn.dataset.projSubtab===projectsSubTab;
+    btn.classList.toggle('is-active',on);
+    btn.setAttribute('aria-selected',on?'true':'false');
+  });
+  const projView=document.getElementById('projects-subview-projects');
+  const relView=document.getElementById('projects-subview-releases');
+  const relRefresh=document.getElementById('projects-rel-refresh-btn');
+  if(projView) projView.style.display=projectsSubTab==='projects'?'':'none';
+  if(relView) relView.style.display=projectsSubTab==='releases'?'':'none';
+  if(relRefresh) relRefresh.style.display=projectsSubTab==='releases'?'':'none';
+  if(projectsSubTab==='releases'&&!opts.skipLoad){
+    loadReleases(false);
+  }
+}
+
+function setReleasesFilter(proj){
+  releasesFilter=proj||'all';
+  renderReleasesView();
+}
+
+function setReleasesSearch(val){
+  releasesSearchQ=(val||'').trim().toLowerCase();
+  renderReleasesView();
+}
+
+function renderReleaseItemHtml(r){
+  const status=String(r.status||'').trim();
+  const statusLow=status.toLowerCase();
+  const dotColor=statusLow==='failed'||statusLow==='rolled_back'?'var(--red)'
+    :(statusLow==='deployed'||statusLow==='live'||statusLow==='released'||!status)?'var(--green)':'var(--yellow)';
+  const statusCls=statusLow==='failed'||statusLow==='rolled_back'?'badge-danger'
+    :(statusLow==='deployed'||statusLow==='live'||statusLow==='released')?'badge-active':'badge-paused';
+  const liveUrl=safeExternalUrl(r.url);
+  const chips=[];
+  if(liveUrl){
+    const label=liveUrl.replace(/^https?:\/\//i,'').replace(/\/+$/,'');
+    chips.push(`<a class="release-chip release-chip-link" href="${escapeHtml(liveUrl)}" target="_blank" rel="noopener noreferrer" title="Mở ${escapeHtml(liveUrl)}">🌐 ${escapeHtml(label)} ↗</a>`);
+  }
+  if(r.port!=null&&r.port!=='') chips.push(`<span class="release-chip">:${escapeHtml(r.port)}</span>`);
+  if(r.service) chips.push(`<span class="release-chip" title="Service">${escapeHtml(r.service)}</span>`);
+  if(r.commit) chips.push(`<span class="release-chip" title="Commit">⎇ ${escapeHtml(String(r.commit).slice(0,10))}</span>`);
+  if(r.worker_version) chips.push(`<span class="release-chip" title="Cloudflare Worker version">☁️ ${escapeHtml(String(r.worker_version).slice(0,12))}</span>`);
+  if(r.validation&&typeof r.validation==='object'){
+    const v=r.validation;
+    if(v.tests_passed!=null){
+      const tot=v.tests_total!=null?`/${v.tests_total}`:'';
+      chips.push(`<span class="release-chip release-chip-ok">✓ tests ${escapeHtml(v.tests_passed)}${escapeHtml(tot)}</span>`);
+    }
+    const passChecks=['typecheck','build','http_smoke','clean_room_audit'].filter(k=>String(v[k]||'').toLowerCase().startsWith('passed'));
+    if(passChecks.length){
+      chips.push(`<span class="release-chip release-chip-ok">✓ ${escapeHtml(passChecks.join(' · '))}</span>`);
+    }
+  }
+  return `
+    <div class="release-item">
+      <div class="release-dot" style="background:${dotColor}"></div>
+      <div class="release-info">
+        <div class="release-head">
+          <span class="release-date">${escapeHtml(r.date||'—')}</span>
+          <strong style="font-size:13px">${escapeHtml(r.version||'—')}</strong>
+          ${status?`<span class="badge ${statusCls}">${escapeHtml(status)}</span>`:''}
+        </div>
+        ${r.description?`<div class="release-desc">${escapeHtml(r.description)}</div>`:''}
+        ${chips.length?`<div class="release-meta">${chips.join('')}</div>`:''}
+        ${r.notes?`<div class="release-notes">📝 ${escapeHtml(r.notes)}</div>`:''}
+      </div>
     </div>
-  `).join('');
+  `;
 }
-async function viewStdDoc(path){
-  document.getElementById('standards-grid').style.display='none';
-  document.getElementById('std-doc-container').style.display='';
-  const data=await api('/api/read-file?path='+encodeURIComponent(path));
-  document.getElementById('std-doc-viewer').textContent=data.ok?data.content:'Error: '+data.error;
+
+function renderReleasesListHtml(releases,{collapseAfter=0}={}){
+  if(!releases.length){
+    return '<div style="font-size:12.5px;color:var(--muted);padding:6px 0">Chưa có release nào được ghi nhận.</div>';
+  }
+  if(!collapseAfter||releases.length<=collapseAfter){
+    return releases.map(renderReleaseItemHtml).join('');
+  }
+  const head=releases.slice(0,collapseAfter).map(renderReleaseItemHtml).join('');
+  const rest=releases.slice(collapseAfter);
+  return `${head}<details class="release-more"><summary>Xem thêm ${rest.length} bản release cũ hơn</summary>${rest.map(renderReleaseItemHtml).join('')}</details>`;
 }
-function closeStdDoc(){document.getElementById('std-doc-container').style.display='none';document.getElementById('standards-grid').style.display=''}
+
+function renderReleasesView(){
+  const chipsHost=document.getElementById('rel-filter-chips');
+  const container=document.getElementById('releases-container');
+  if(!container) return;
+  if(!releasesData){
+    container.innerHTML='<div class="kb-empty">Không tải được dữ liệu releases. Bấm Refresh để thử lại.</div>';
+    return;
+  }
+  const entries=Object.entries(releasesData)
+    .map(([project,manifest])=>{
+      const list=Array.isArray(manifest?.releases)?manifest.releases.slice().reverse():[];
+      const latestDate=(list[0]&&list[0].date)||'';
+      return {project,manifest:manifest||{},releases:list,latestDate};
+    })
+    .sort((a,b)=>b.latestDate.localeCompare(a.latestDate)||a.project.localeCompare(b.project));
+
+  const validProjects=new Set(entries.map(e=>e.project));
+  if(releasesFilter!=='all'&&!validProjects.has(releasesFilter)) releasesFilter='all';
+
+  const totalCount=entries.reduce((s,e)=>s+e.releases.length,0);
+  if(chipsHost){
+    chipsHost.innerHTML=`
+      <button type="button" class="btn btn-sm ${releasesFilter==='all'?'btn-primary':''}" data-sf-action="filter-releases" data-project="all">All <span class="kb-filter-count">(${totalCount})</span></button>
+      ${entries.map(e=>`<button type="button" class="btn btn-sm ${releasesFilter===e.project?'btn-primary':''}" data-sf-action="filter-releases" data-project="${escapeHtml(e.project)}">${escapeHtml(e.project)} <span class="kb-filter-count">(${e.releases.length})</span></button>`).join('')}
+    `;
+  }
+
+  let html='';
+  for(const item of entries){
+    if(releasesFilter!=='all'&&releasesFilter!==item.project) continue;
+    let rels=item.releases;
+    if(releasesSearchQ){
+      rels=rels.filter(r=>{
+        const hay=`${item.project} ${r.version||''} ${r.date||''} ${r.status||''} ${r.description||''} ${r.url||''} ${r.port??''} ${r.service||''} ${r.commit||''} ${r.worker_version||''} ${r.notes||''}`.toLowerCase();
+        return hay.includes(releasesSearchQ);
+      });
+      if(!rels.length) continue;
+    }
+    const collapseAfter=(releasesFilter==='all'&&!releasesSearchQ)?5:0;
+    const latestChip=item.latestDate?`<span style="font-size:11.5px;color:var(--muted)">Mới nhất: ${escapeHtml(item.latestDate)}</span>`:'';
+    html+=`
+      <div class="card" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 style="margin:0">📦 ${escapeHtml(item.project)}</h3>
+            <span class="badge badge-active">${rels.length} releases</span>
+            ${latestChip}
+          </div>
+          <button type="button" class="btn btn-xs" data-sf-action="nav-project-quality" data-project="${escapeHtml(item.project)}" title="Mở Quality &amp; Release Gates của ${escapeHtml(item.project)}">🛡️ Quality &amp; Gates →</button>
+        </div>
+        ${renderReleasesListHtml(rels,{collapseAfter})}
+      </div>
+    `;
+  }
+  container.innerHTML=html||'<div class="kb-empty">Không tìm thấy release phù hợp.</div>';
+}
+
+async function loadReleases(force=false){
+  const container=document.getElementById('releases-container');
+  if(!releasesData&&container){
+    container.innerHTML='<div class="kb-empty">Đang tải lịch sử releases...</div>';
+  }
+  const data=await ensureReleasesData(force);
+  if(!data){
+    if(container) container.innerHTML='<div class="kb-empty">Không tải được dữ liệu releases. Bấm Refresh để thử lại.</div>';
+    if(force) toast('❌ Không tải được dữ liệu releases','var(--red)');
+    return;
+  }
+  renderReleasesView();
+  if(force) toast('✅ Đã làm mới Releases');
+}
 
 async function showNewProject(){
   document.getElementById('new-project-modal').classList.add('show');
@@ -4364,6 +5070,7 @@ function onPwProjectSwitch(name){
 async function refreshProjectWorkspace(){
   if(!pwProject) return;
   toast(`↻ Đang quét lại ${pwProject}...`);
+  if(pwTab==='quality') await ensureReleasesData(true);
   await loadProjectOverview(pwProject,true);
   if(pwTab==='feature-map'){
     await loadProjectFeatures(pwProject,wbSelectedId);
@@ -4488,141 +5195,100 @@ function renderProjectOverview(data){
   const topFeats=(fm.top_attention||[]).slice(0,3).map(f=>`<div style="display:flex;justify-content:space-between;gap:8px"><span class="mono" style="color:var(--text)">${escapeHtml(f.id)}</span><span>${f.open_notes?`📝 ${f.open_notes}`:escapeHtml(f.human_status)}</span></div>`).join('');
 
   document.getElementById('pw-view-overview').innerHTML=`
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px">
-      <div>
-        <div style="font-size:13.5px;color:var(--text)">${escapeHtml(p.description||'Project Workspace tổng hợp — bấm vào từng module bên dưới để mở màn chi tiết.')}</div>
-        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+      <div style="min-width:0;flex:1">
+        <div style="font-size:13px;color:var(--text)">${escapeHtml(p.description||'Chọn module bên dưới để xem chi tiết.')}</div>
+        <div style="margin-top:5px;display:flex;gap:4px;flex-wrap:wrap;align-items:center">
           ${(p.tech||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join('')}
-          <span class="mono" style="margin-left:6px;font-size:11px">📁 ${escapeHtml(p.path||'')}</span>
+          <span class="mono" style="margin-left:4px;font-size:11px;color:var(--muted)">${escapeHtml(p.path||'')}</span>
         </div>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;font-size:11px;color:var(--muted)">
-        <span>Nguồn dữ liệu:</span>
-        ${provBadge('observed')} ${provBadge('declared')} ${provBadge('verified')}
-      </div>
+      ${p.health_score!=null?`<div style="display:flex;gap:6px;align-items:center;flex-shrink:0"><span class="kz-pill mono" title="${escapeHtml(rMeta.sub)}">Health ${p.health_score}/100</span></div>`:''}
     </div>
 
     ${attentions.length?`
       <div class="pw-attention">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <strong style="color:var(--yellow)">⚡ Cần chú ý trên ${escapeHtml(p.name)}:</strong>
+          <strong style="color:var(--yellow)">Cần chú ý:</strong>
           ${attentions.join('')}
         </div>
       </div>
     `:''}
 
-    <div class="grid grid-4" style="margin-bottom:16px">
-      <div class="card" style="cursor:pointer" onclick="switchProjectTab('quality')">
-        <h3>Release Readiness</h3>
-        <div class="big" style="font-size:22px;color:${rMeta.color}">${rMeta.label}</div>
-        <div class="label">${rMeta.sub} · Health ${p.health_score!=null?p.health_score+'/100':'—'}</div>
-      </div>
-      <div class="card" style="cursor:pointer" onclick="switchProjectTab('feature-map')">
-        <h3>Feature Map</h3>
-        <div class="big">${fst.total||0} <span style="font-size:14px;color:var(--green)">(${fst.approved||0} ok)</span></div>
-        <div class="label">${fst.covered||0} covered · ${fst.needs_fix||0} needs fix · ${fst.open_notes||0} notes</div>
-      </div>
-      <div class="card" style="cursor:pointer" onclick="switchProjectTab('changes')">
-        <h3>Working Tree &amp; Impact</h3>
-        <div class="big" style="color:${ch.dirty_count?'var(--yellow)':'var(--green)'}">${ch.dirty_count||0} <span style="font-size:14px;color:var(--muted)">dirty</span></div>
-        <div class="label">Branch <span class="mono">${escapeHtml(ch.branch||'—')}</span> · ${(ch.impacted_features||[]).length} features bị chạm</div>
-      </div>
-      <div class="card" style="cursor:pointer" onclick="switchProjectTab('database')">
-        <h3>Codebase Footprint</h3>
-        <div class="big" style="font-size:24px">${db.table_count||0} <span style="font-size:13px;color:var(--muted)">tables</span> · ${ap.total||0} <span style="font-size:13px;color:var(--muted)">APIs</span></div>
-        <div class="label">${qa.test_file_count||0} test files · ${(ar.surfaces||[]).length} surfaces · ${ar.env_var_count||0} env keys</div>
-      </div>
-    </div>
-
     <div class="pw-module-grid">
       <!-- 1. Feature Map -->
       <div class="pw-mod-card" onclick="switchProjectTab('feature-map')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">🗺️ Feature Map &amp; Review</div>
-            <div style="margin-top:4px;display:flex;gap:5px">${provBadge('declared')} ${provBadge('verified')}</div>
-          </div>
-          <span class="pw-mod-arrow">Mở Workbench →</span>
+          <div class="pw-mod-title">Feature Map &amp; Review</div>
+          <span class="pw-mod-arrow">Mở →</span>
         </div>
         <div class="pw-mod-metrics">
           <div class="pw-mod-metric"><span class="v">${fst.total||0}</span><span class="k">Features</span></div>
           <div class="pw-mod-metric"><span class="v" style="color:var(--green)">${fst.approved||0}</span><span class="k">Approved</span></div>
           <div class="pw-mod-metric"><span class="v" style="color:${fst.needs_fix?'var(--red)':'var(--muted)'}">${fst.needs_fix||0}</span><span class="k">Needs Fix</span></div>
-          <div class="pw-mod-metric"><span class="v" style="color:${fst.open_notes?'var(--yellow)':'var(--muted)'}">${fst.open_notes||0}</span><span class="k">Open Notes</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:${fst.open_notes?'var(--yellow)':'var(--muted)'}">${fst.open_notes||0}</span><span class="k">Notes</span></div>
         </div>
         <div class="pw-mod-preview">
-          ${topFeats||'<span>Chưa có feature nào trong feature-index.json — bấm vào để khởi tạo bằng prompt mẫu.</span>'}
+          ${topFeats||'<span>Chưa có feature trong feature-index.json.</span>'}
         </div>
       </div>
 
       <!-- 2. Changes & Blast Radius -->
       <div class="pw-mod-card" onclick="switchProjectTab('changes')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">⚡ Changes &amp; Blast Radius</div>
-            <div style="margin-top:4px">${provBadge('observed')}</div>
-          </div>
-          <span class="pw-mod-arrow">Xem chi tiết →</span>
+          <div class="pw-mod-title">Changes &amp; Blast Radius</div>
+          <span class="pw-mod-arrow">Chi tiết →</span>
         </div>
         <div class="pw-mod-metrics">
-          <div class="pw-mod-metric"><span class="v" style="color:${ch.dirty_count?'var(--yellow)':'var(--green)'}">${ch.dirty_count||0}</span><span class="k">Dirty Files</span></div>
-          <div class="pw-mod-metric"><span class="v" style="color:var(--accent)">${(ch.impacted_features||[]).length}</span><span class="k">Impacted Feat</span></div>
-          <div class="pw-mod-metric"><span class="v" style="color:${(ch.unmapped_dirty_files||[]).length?'var(--orange)':'var(--muted)'}">${(ch.unmapped_dirty_files||[]).length}</span><span class="k">Unmapped Drift</span></div>
-          <div class="pw-mod-metric"><span class="v">${(ch.shared_hotspots||[]).length}</span><span class="k">Shared Hotspots</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:${ch.dirty_count?'var(--yellow)':'var(--green)'}">${ch.dirty_count||0}</span><span class="k">Dirty</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:var(--accent)">${(ch.impacted_features||[]).length}</span><span class="k">Impacted</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:${(ch.unmapped_dirty_files||[]).length?'var(--orange)':'var(--muted)'}">${(ch.unmapped_dirty_files||[]).length}</span><span class="k">Unmapped</span></div>
+          <div class="pw-mod-metric"><span class="v">${(ch.shared_hotspots||[]).length}</span><span class="k">Hotspots</span></div>
         </div>
         <div class="pw-mod-preview">
-          ${topImpact?`<div>Feature bị chạm: ${topImpact}</div>`:`<span>${ch.has_git?'Working tree sạch — bấm để xem commit gần nhất &amp; shared files.':'Repo chưa khởi tạo git.'}</span>`}
+          ${topImpact?`<div>Bị chạm: ${topImpact}</div>`:`<span>${ch.has_git?`Branch ${escapeHtml(ch.branch||'—')} · Working tree sạch.`:'Chưa khởi tạo git.'}</span>`}
         </div>
       </div>
 
       <!-- 3. Database & Schema -->
       <div class="pw-mod-card" onclick="switchProjectTab('database')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">🗄️ Database &amp; Schema</div>
-            <div style="margin-top:4px">${provBadge('observed')}</div>
-          </div>
-          <span class="pw-mod-arrow">Xem bảng &amp; quan hệ →</span>
+          <div class="pw-mod-title">Database &amp; Schema</div>
+          <span class="pw-mod-arrow">Chi tiết →</span>
         </div>
         <div class="pw-mod-metrics">
           <div class="pw-mod-metric"><span class="v">${db.table_count||0}</span><span class="k">Tables</span></div>
-          <div class="pw-mod-metric"><span class="v" style="color:var(--cyan)">${db.relation_count||0}</span><span class="k">Foreign Keys</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:var(--cyan)">${db.relation_count||0}</span><span class="k">FKs</span></div>
           <div class="pw-mod-metric"><span class="v">${db.migration_count||0}</span><span class="k">Migrations</span></div>
         </div>
         <div class="pw-mod-preview">
           ${(db.engines||[]).length?`<div>Engine: <strong style="color:var(--text)">${escapeHtml(db.engines.join(', '))}</strong></div>`:''}
-          ${topTables?`<div style="display:flex;gap:4px;flex-wrap:wrap">${topTables}${(db.table_count||0)>5?`<span class="mono">+${db.table_count-5}</span>`:''}</div>`:'<span>Không phát hiện file SQL / Prisma schema trong repo này.</span>'}
+          ${topTables?`<div style="display:flex;gap:4px;flex-wrap:wrap">${topTables}${(db.table_count||0)>5?`<span class="mono">+${db.table_count-5}</span>`:''}</div>`:'<span>Không phát hiện SQL / Prisma schema.</span>'}
         </div>
       </div>
 
       <!-- 4. API & Auth Boundary -->
       <div class="pw-mod-card" onclick="switchProjectTab('api')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">🔌 API &amp; Auth Boundary</div>
-            <div style="margin-top:4px">${provBadge('observed')}</div>
-          </div>
-          <span class="pw-mod-arrow">Soi Endpoints →</span>
+          <div class="pw-mod-title">API &amp; Auth Boundary</div>
+          <span class="pw-mod-arrow">Endpoints →</span>
         </div>
         <div class="pw-mod-metrics">
           <div class="pw-mod-metric"><span class="v">${ap.total||0}</span><span class="k">Endpoints</span></div>
-          <div class="pw-mod-metric"><span class="v" style="color:var(--green)">${ap.with_auth||0}</span><span class="k">Auth Signal</span></div>
+          <div class="pw-mod-metric"><span class="v" style="color:var(--green)">${ap.with_auth||0}</span><span class="k">Auth</span></div>
           <div class="pw-mod-metric"><span class="v" style="color:var(--accent)">${ap.mapped||0}</span><span class="k">Mapped</span></div>
           <div class="pw-mod-metric"><span class="v" style="color:${ap.unmapped?'var(--yellow)':'var(--muted)'}">${ap.unmapped||0}</span><span class="k">Unmapped</span></div>
         </div>
         <div class="pw-mod-preview">
-          ${ap.total?`<span>Quét từ route handlers (Next.js / Router / Python). Lưu ý: Auth Signal là suy luận tĩnh từ code, cần kiểm chứng bằng test H2.</span>`:'<span>Không phát hiện HTTP API route trong repo này.</span>'}
+          ${ap.total?'<span>Quét tĩnh từ route handlers (Next.js / Router / Python).</span>':'<span>Không phát hiện HTTP API route.</span>'}
         </div>
       </div>
 
       <!-- 5. Architecture & Env -->
       <div class="pw-mod-card" onclick="switchProjectTab('architecture')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">🏗️ Architecture &amp; Env</div>
-            <div style="margin-top:4px">${provBadge('observed')}</div>
-          </div>
-          <span class="pw-mod-arrow">Xem Topology →</span>
+          <div class="pw-mod-title">Architecture &amp; Env</div>
+          <span class="pw-mod-arrow">Topology →</span>
         </div>
         <div class="pw-mod-metrics">
           <div class="pw-mod-metric"><span class="v">${(ar.surfaces||[]).length}</span><span class="k">Surfaces</span></div>
@@ -4630,18 +5296,15 @@ function renderProjectOverview(data){
           <div class="pw-mod-metric"><span class="v">${ar.env_var_count||0}</span><span class="k">Env Keys</span></div>
         </div>
         <div class="pw-mod-preview">
-          ${topSurfaces?`<div style="display:flex;gap:4px;flex-wrap:wrap">${topSurfaces}</div>`:'<span>Chưa phát hiện surface từ package.json / wrangler / pyproject.</span>'}
+          ${topSurfaces?`<div style="display:flex;gap:4px;flex-wrap:wrap">${topSurfaces}</div>`:'<span>Chưa phát hiện surface.</span>'}
         </div>
       </div>
 
       <!-- 6. Quality & Release Readiness -->
       <div class="pw-mod-card" onclick="switchProjectTab('quality')">
         <div class="pw-mod-head">
-          <div>
-            <div class="pw-mod-title">🛡️ Quality &amp; Release Gates</div>
-            <div style="margin-top:4px;display:flex;gap:5px">${provBadge('verified')} ${provBadge('observed')}</div>
-          </div>
-          <span class="pw-mod-arrow">Xem Checklist →</span>
+          <div class="pw-mod-title">Quality &amp; Release Gates</div>
+          <span class="pw-mod-arrow">Checklist →</span>
         </div>
         <div class="pw-mod-metrics">
           <div class="pw-mod-metric"><span class="v" style="color:var(--green)">${qa.pass_count||0}</span><span class="k">Pass</span></div>
@@ -4650,7 +5313,7 @@ function renderProjectOverview(data){
           <div class="pw-mod-metric"><span class="v">${qa.test_file_count||0}</span><span class="k">Tests</span></div>
         </div>
         <div class="pw-mod-preview">
-          ${(qa.checks||[]).slice(0,2).map(c=>`<div>${c.status==='pass'?'✅':c.status==='fail'?'❌':'⚠️'} ${escapeHtml(c.label)}</div>`).join('')}
+          ${(qa.checks||[]).slice(0,2).map(c=>`<div>${c.status==='pass'?'✓':c.status==='fail'?'✕':'⚠'} ${escapeHtml(c.label)}</div>`).join('')}
         </div>
       </div>
     </div>
@@ -5052,7 +5715,7 @@ function renderProjectQuality(data){
 
     ${gateCards?`<div class="grid grid-3" style="margin-bottom:16px">${gateCards}</div>`:''}
 
-    <div class="card">
+    <div class="card" style="margin-bottom:16px">
       <details ${(qa.test_files||[]).length<=15?'open':''}>
         <summary style="cursor:pointer;font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:600">🧪 Discovered Test Files (${qa.test_file_count||0})</summary>
         <div style="margin-top:10px;display:flex;flex-direction:column;gap:4px">
@@ -5060,6 +5723,49 @@ function renderProjectQuality(data){
         </div>
       </details>
     </div>
+
+    <div class="card" id="pw-quality-releases"></div>
+  `;
+  renderProjectQualityReleases((data.project&&data.project.name)||pwProject);
+}
+
+function renderProjectQualityReleases(projectName,opts={}){
+  const host=document.getElementById('pw-quality-releases');
+  if(!host||!projectName) return;
+  if(!releasesData){
+    if(opts.fromFetch){
+      host.innerHTML=`
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h3 style="margin:0">📦 Release History</h3>
+          <button type="button" class="btn btn-xs" data-sf-action="retry-quality-releases" data-project="${escapeHtml(projectName)}">↻ Thử lại</button>
+        </div>
+        <div style="font-size:12.5px;color:var(--muted)">Không tải được lịch sử release.</div>
+      `;
+      return;
+    }
+    host.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><h3 style="margin:0">📦 Release History</h3></div><div style="font-size:12.5px;color:var(--muted)">Đang tải lịch sử release...</div>';
+    ensureReleasesData(false).then(()=>{
+      if(pwProject===projectName&&pwTab==='quality'){
+        renderProjectQualityReleases(projectName,{fromFetch:true});
+      }
+    });
+    return;
+  }
+  const manifest=releasesData[projectName];
+  const rels=Array.isArray(manifest?.releases)?manifest.releases.slice().reverse():[];
+  const safeProjAttr=escapeHtml(projectName);
+  host.innerHTML=`
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h3 style="margin:0">📦 Release History</h3>
+        <span class="badge ${rels.length?'badge-active':'badge-paused'}">${rels.length} releases</span>
+      </div>
+      <button type="button" class="btn btn-xs" data-sf-action="nav-all-releases" data-project="${safeProjAttr}" title="Xem toàn bộ timeline releases">Xem tất cả Releases ↗</button>
+    </div>
+    ${rels.length
+      ? renderReleasesListHtml(rels,{collapseAfter:6})
+      : `<div style="font-size:12.5px;color:var(--muted)">Chưa có bản release nào được ghi nhận trong <code>releases/${safeProjAttr}/manifest.json</code>.</div>`
+    }
   `;
 }
 
@@ -6393,6 +7099,18 @@ document.addEventListener('click',e=>{
     case 'nav-project':
       navigateTo('project',{project:el.dataset.project,tab:'overview'});
       break;
+    case 'nav-project-quality':
+      openProjectWorkspace(el.dataset.project,'quality');
+      break;
+    case 'nav-all-releases':
+      navigateTo('projects',{tab:'releases',releaseProject:el.dataset.project||'all'});
+      break;
+    case 'filter-releases':
+      setReleasesFilter(el.dataset.project||'all');
+      break;
+    case 'retry-quality-releases':
+      renderProjectQualityReleases(el.dataset.project||pwProject);
+      break;
     case 'nav-workspace':
       e.stopPropagation();
       navigateTo('workspace',{project:el.dataset.project});
@@ -6429,11 +7147,11 @@ document.addEventListener('click',e=>{
         toggleResourceTier(el.dataset.resId,el.dataset.nextTier);
       }
       break;
-    case 'open-apply-gate':
+    case 'open-drift-fix':
       if(window.sfResourceIntel){
-        window.sfResourceIntel.openApplyModal({
+        window.sfResourceIntel.openDriftFixModal({
           resourceId:el.dataset.resId||'',
-          repoUrl:el.dataset.resUrl||'',
+          kind:el.dataset.driftKind||'',
           targetProject:el.dataset.targetProject||'',
         });
       }
@@ -6457,9 +7175,6 @@ document.addEventListener('click',e=>{
     case 'view-doc':
       viewDoc(el.dataset.path);
       break;
-    case 'view-std-doc':
-      viewStdDoc(el.dataset.path);
-      break;
     case 'chrome-open-create-modal':
       openCreateChromeModal();
       break;
@@ -6470,7 +7185,7 @@ document.addEventListener('click',e=>{
       submitCreateChromeProfile();
       break;
     case 'chrome-refresh':
-      loadChrome();
+      loadChrome(true);
       break;
     case 'chrome-doctor':
       chromeRunDoctor(el);
@@ -6480,6 +7195,15 @@ document.addEventListener('click',e=>{
       break;
     case 'chrome-close':
       chromeCloseProfile(el.dataset.profile,el);
+      break;
+    case 'chrome-stop-process':
+      chromeStopLiveProcess(el.dataset.pid,el.dataset.label,el);
+      break;
+    case 'chrome-open-ram-tab':
+      navigateTo('storage');
+      if(window.sfHostCleanup&&typeof window.sfHostCleanup.switchSubTab==='function'){
+        window.sfHostCleanup.switchSubTab('cleanup');
+      }
       break;
     case 'chrome-save-all-routes':
       chromeSaveRoutes(getPendingChromeRouteChanges(),el);
@@ -6630,6 +7354,10 @@ document.addEventListener('keydown',e=>{
     closeMobileNav();
     closeAiCliModelMenus();
     hideCreateChromeModal();
+    const docWrap=document.getElementById('doc-viewer-container');
+    if(docWrap&&docWrap.style.display!=='none'&&document.getElementById('page-knowledge')?.classList.contains('active')){
+      closeDocViewer();
+    }
   }
 });
 
@@ -6663,10 +7391,10 @@ document.addEventListener('keydown',e=>{
 })();
 </script>
 <script type="module" src="/static/control-plane.js?v=6"></script>
-<script type="module" src="/static/control-plane-pages.js?v=53"></script>
-<script type="module" src="/static/vscode-workspace.js?v=25"></script>
-<script type="module" src="/static/tools-hub.js?v=9"></script>
-<script type="module" src="/static/resource-intelligence.js?v=4"></script>
-<script type="module" src="/static/host-cleanup.js?v=2"></script>
+<script type="module" src="/static/control-plane-pages.js?v=65"></script>
+<script type="module" src="/static/vscode-workspace.js?v=27"></script>
+<script type="module" src="/static/tools-hub.js?v=11"></script>
+<script type="module" src="/static/resource-intelligence.js?v=12"></script>
+<script type="module" src="/static/host-cleanup.js?v=4"></script>
 </body>
 </html>

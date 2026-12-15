@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from resource_drift import parse_semver_tuple, recompute_resource_drift
 from resource_scoring import compute_combined_score
 
 
@@ -138,6 +139,26 @@ TRACKED_PACKAGES = {
     # Services
     "@supabase/supabase-js": "supabase",
     "@supabase/ssr": "supabase",
+}
+
+# Canonical primary package names whose version represents the framework/tool itself
+# (so auxiliary plugins like @tailwindcss/typography or expo-font never shadow tailwindcss/expo)
+PRIMARY_PACKAGES = {
+    "plasmo",
+    "next",
+    "hono",
+    "fastapi",
+    "expo",
+    "tailwindcss",
+    "playwright",
+    "@playwright/test",
+    "cloakbrowser",
+    "patchright",
+    "wrangler",
+    "turbo",
+    "@biomejs/biome",
+    "vitest",
+    "@supabase/supabase-js",
 }
 
 # Seed metadata for tracked non-library resources that may be auto-discovered
@@ -418,16 +439,59 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
       - tool config footprints (.gstack, wrangler/D1, turbo, biome)
       - cloned third-party GitHub repos (tools & references)
     """
-    detected = {}        # rid -> {version, dev_only, found_in, purpose, notes}
+    detected = {}        # rid -> {version, dev_only, found_in, purpose, notes, _ver_rank}
     import_files = Counter()
     pyproj_res = [
-        (cid, re.compile(rf'["\']{re.escape(raw_pkg)}(?:[>=<!\[;\s"\'])', re.IGNORECASE))
+        (cid, raw_pkg, re.compile(rf'["\']({re.escape(raw_pkg)}(?:\[[^\]]+\])?\s*(?:[>=<!~^][^"\']*)?)["\']', re.IGNORECASE))
         for raw_pkg, cid in TRACKED_PACKAGES.items()
     ]
 
+    def _record_detected(
+        cid: str,
+        *,
+        version: str,
+        dev_only: bool,
+        found_in: str,
+        purpose: str,
+        notes: str,
+        ver_rank: int,
+        depth: int = 0,
+        repo_meta: dict | None = None,
+    ) -> None:
+        prev = detected.get(cid)
+        if prev is None:
+            entry = {
+                "version": version,
+                "dev_only": dev_only,
+                "found_in": found_in,
+                "purpose": purpose,
+                "notes": notes,
+                "_ver_rank": ver_rank,
+            }
+            if depth:
+                entry["depth"] = depth
+            if repo_meta:
+                entry["repo_meta"] = repo_meta
+            detected[cid] = entry
+            return
+        if not dev_only:
+            prev["dev_only"] = False
+        if depth > prev.get("depth", 0):
+            prev["depth"] = depth
+        if repo_meta and not prev.get("repo_meta"):
+            prev["repo_meta"] = repo_meta
+        if ver_rank > prev.get("_ver_rank", 0):
+            prev["version"] = version
+            prev["found_in"] = found_in
+            prev["purpose"] = purpose
+            prev["notes"] = notes
+            prev["_ver_rank"] = ver_rank
+
     # 1. Discover cloned third-party GitHub repos (fast pruned scandir)
     cloned_repos = scan_cloned_third_party_repos(project_path)
+    cloned_abs_dirs: set[str] = set()
     for cr in cloned_repos:
+        cloned_abs_dirs.add(str(project_path / cr["rel_path"]))
         detected[cr["id"]] = {
             "version": "cloned repo",
             "dev_only": False,
@@ -463,6 +527,8 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
                                     "notes": ", ".join(sorted(artifacts)[:6]),
                                     "depth": max(3, len(artifacts) * 3),
                                 }
+                                continue
+                            if de.path in cloned_abs_dirs:
                                 continue
                             if not _is_pruned_dir(name, SKIP_DIRS):
                                 subdirs.append(de.path)
@@ -509,16 +575,25 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
                                 cid = "vitest"
                             if not cid:
                                 continue
-                            if cid not in detected:
-                                detected[cid] = {
-                                    "version": str(ver),
-                                    "dev_only": is_dev,
-                                    "found_in": rel_file,
-                                    "purpose": f"Used in {rel_file}",
-                                    "notes": f"Version: {ver}",
-                                }
-                            elif not is_dev:
-                                detected[cid]["dev_only"] = False
+                            ver_str = str(ver)
+                            has_semver = parse_semver_tuple(ver_str) is not None
+                            if raw_name in PRIMARY_PACKAGES and has_semver:
+                                rank = 4
+                            elif raw_name in PRIMARY_PACKAGES:
+                                rank = 3
+                            elif has_semver:
+                                rank = 2
+                            else:
+                                rank = 1
+                            _record_detected(
+                                cid,
+                                version=ver_str,
+                                dev_only=is_dev,
+                                found_in=rel_file,
+                                purpose=f"Used in {rel_file}",
+                                notes=f"Version: {ver_str}",
+                                ver_rank=rank,
+                            )
                 except Exception:
                     pass
 
@@ -531,14 +606,18 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
                                 continue
                             raw = re.split(r"[>=<!\[;\s]", line)[0].strip().lower()
                             cid = TRACKED_PACKAGES.get(raw)
-                            if cid and cid not in detected:
-                                detected[cid] = {
-                                    "version": line,
-                                    "dev_only": False,
-                                    "found_in": rel_file,
-                                    "purpose": f"Used in {rel_file}",
-                                    "notes": line,
-                                }
+                            if cid:
+                                has_semver = parse_semver_tuple(line) is not None
+                                rank = 4 if (raw in PRIMARY_PACKAGES and has_semver) else (2 if has_semver else 1)
+                                _record_detected(
+                                    cid,
+                                    version=line,
+                                    dev_only=False,
+                                    found_in=rel_file,
+                                    purpose=f"Used in {rel_file}",
+                                    notes=line,
+                                    ver_rank=rank,
+                                )
                 except Exception:
                     pass
 
@@ -546,61 +625,75 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
                 try:
                     with open(fpath_str, "r", encoding="utf-8", errors="ignore") as fh:
                         content = fh.read(256_000)
-                    for cid, pat in pyproj_res:
-                        if cid not in detected and pat.search(content):
-                            detected[cid] = {
-                                "version": "pyproject.toml",
-                                "dev_only": False,
-                                "found_in": rel_file,
-                                "purpose": f"Used in {rel_file}",
-                                "notes": "pyproject.toml",
-                            }
+                    for cid, raw_pkg, pat in pyproj_res:
+                        m_py = pat.search(content)
+                        if m_py:
+                            spec = m_py.group(1).strip()
+                            has_semver = parse_semver_tuple(spec) is not None
+                            rank = 4 if (raw_pkg in PRIMARY_PACKAGES and has_semver) else (2 if has_semver else 1)
+                            _record_detected(
+                                cid,
+                                version=spec if has_semver else "pyproject.toml",
+                                dev_only=False,
+                                found_in=rel_file,
+                                purpose=f"Used in {rel_file}",
+                                notes=spec or "pyproject.toml",
+                                ver_rank=rank,
+                            )
                 except Exception:
                     pass
 
             elif fname in ("wrangler.toml", "wrangler.jsonc", "wrangler.json"):
-                detected["wrangler"] = {
-                    "version": "configured",
-                    "dev_only": False,
-                    "found_in": rel_file,
-                    "purpose": f"Cloudflare Workers config ({rel_file})",
-                    "notes": "Wrangler deployment config",
-                    "depth": 8,
-                }
+                _record_detected(
+                    "wrangler",
+                    version="configured",
+                    dev_only=False,
+                    found_in=rel_file,
+                    purpose=f"Cloudflare Workers config ({rel_file})",
+                    notes="Wrangler deployment config",
+                    ver_rank=1,
+                    depth=8,
+                )
                 try:
                     with open(fpath_str, "r", encoding="utf-8", errors="ignore") as fh:
                         txt = fh.read(128_000)
                     if "d1_databases" in txt:
-                        detected["cloudflare-d1"] = {
-                            "version": "D1 binding",
-                            "dev_only": False,
-                            "found_in": rel_file,
-                            "purpose": f"Cloudflare D1 database in {rel_file}",
-                            "notes": "d1_databases binding active",
-                            "depth": 10,
-                        }
+                        _record_detected(
+                            "cloudflare-d1",
+                            version="D1 binding",
+                            dev_only=False,
+                            found_in=rel_file,
+                            purpose=f"Cloudflare D1 database in {rel_file}",
+                            notes="d1_databases binding active",
+                            ver_rank=1,
+                            depth=10,
+                        )
                 except Exception:
                     pass
 
             elif fname == "turbo.json":
-                detected["turborepo"] = {
-                    "version": "configured",
-                    "dev_only": False,
-                    "found_in": rel_file,
-                    "purpose": f"Monorepo pipeline ({rel_file})",
-                    "notes": "turbo.json",
-                    "depth": 8,
-                }
+                _record_detected(
+                    "turborepo",
+                    version="configured",
+                    dev_only=False,
+                    found_in=rel_file,
+                    purpose=f"Monorepo pipeline ({rel_file})",
+                    notes="turbo.json",
+                    ver_rank=1,
+                    depth=8,
+                )
 
             elif fname in ("biome.json", "biome.jsonc"):
-                detected["biomejs"] = {
-                    "version": "configured",
-                    "dev_only": False,
-                    "found_in": rel_file,
-                    "purpose": f"Biome config ({rel_file})",
-                    "notes": "biome.json",
-                    "depth": 8,
-                }
+                _record_detected(
+                    "biomejs",
+                    version="configured",
+                    dev_only=False,
+                    found_in=rel_file,
+                    purpose=f"Biome config ({rel_file})",
+                    notes="biome.json",
+                    ver_rank=1,
+                    depth=8,
+                )
 
             if is_code:
                 try:
@@ -862,13 +955,11 @@ def scan_wd_black_system_tools() -> dict:
             else:
                 try:
                     txt = entry.read_text(encoding="utf-8", errors="ignore")[:2048]
-                    m_gh = re.search(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", txt)
-                    if "github.com" in txt:
-                        owner, repo = parse_github_remote(txt)
-                    elif m_gh and "(" in txt:
-                        parts = m_gh.group(1).split("/")
-                        if len(parts) == 2:
-                            owner, repo = parts[0], parts[1]
+                    # Only trust an explicit GitHub remote or our generated wrapper header.
+                    header = re.search(
+                        r"(?m)^# SoftwareFactory Slot Champion wrapper \([\w.-]+: ([\w.-]+)/([\w.-]+)\)$", txt
+                    )
+                    owner, repo = header.groups() if header else parse_github_remote(txt)
                     if owner and repo:
                         rid = re.sub(r"[^a-z0-9-]+", "-", f"{owner.lower()}-{repo.lower()}").strip("-")[:48]
                 except OSError:
@@ -1122,11 +1213,6 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
         if "auto-discovered" in r.get("tags", []) and not r.get("curated") and r["id"] not in all_res:
             removed_libraries += 1
             continue
-        # Only keep auto-discovered tools if they are in our focused tracked set or cloned repos
-        if "auto-discovered" in r.get("tags", []) and not r.get("curated") and r["id"] not in all_res and r["id"] not in AUTO_SEED_META:
-            removed_libraries += 1
-            continue
-
         if "auto-discovered" not in r.get("tags", []):
             r["curated"] = True
 
@@ -1151,6 +1237,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
         ]
         if r["id"] not in all_res and r.get("auto_experience"):
             r["auto_experience"] = {}
+            recompute_resource_drift(r)
             r["combined_score"] = compute_combined_score(r)
 
         kept.append(r)
@@ -1192,6 +1279,11 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
         bug_density = round(total_fix_commits / max(usage_spread, 1), 2)
         health_rate = round(sig["build_healthy_count"] / max(sig["build_total_count"], 1), 2) if sig["build_total_count"] else 0.0
 
+        project_versions = {
+            p["project"]: str(p["version"])
+            for p in sorted(sig["projects"], key=lambda x: x["project"])
+            if p.get("project") and p.get("version")
+        }
         auto_experience = {
             "usage_spread": usage_spread,
             "total_imports": total_imports,
@@ -1202,12 +1294,22 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             "build_health_rate": health_rate,
             "always_dev_dep": sig["always_dev_dep"],
             "projects_list": sorted(p["project"] for p in sig["projects"]),
-            "versions_used": sorted(sig["versions"])[:6],
+            "versions_used": sorted(sig["versions"])[:12],
+            "project_versions": project_versions,
         }
         exp_score, exp_breakdown = calc_experience_from_signals(cid, rtype, auto_experience)
         auto_experience["experience_score"] = exp_score
         auto_experience["score_breakdown"] = exp_breakdown
         auto_experience["scanned_at"] = now_str
+
+        verdict = "not_tested"
+        if removed_list and usage_spread == 0:
+            verdict = "replaced"
+        elif exp_score is not None:
+            if rtype != "reference" and exp_score >= 7.8 and (usage_spread >= 2 or rtype == "agent-skill"):
+                verdict = "essential"
+            else:
+                verdict = "effective" if exp_score >= 5.8 else ("partial" if exp_score >= 4.0 else "ineffective")
 
         if cid in existing_by_id:
             r = existing_by_id[cid]
@@ -1224,19 +1326,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
                     })
 
             if r.get("verdict_source") not in ("manual", "trial"):
-                if removed_list and usage_spread == 0:
-                    r["verdict"] = "replaced"
-                elif exp_score is not None:
-                    if rtype == "reference":
-                        r["verdict"] = "effective" if exp_score >= 5.8 else ("partial" if exp_score >= 4.0 else "ineffective")
-                    elif exp_score >= 7.8 and (usage_spread >= 2 or rtype == "agent-skill"):
-                        r["verdict"] = "essential"
-                    elif exp_score >= 5.8:
-                        r["verdict"] = "effective"
-                    elif exp_score >= 4.0:
-                        r["verdict"] = "partial"
-                    else:
-                        r["verdict"] = "ineffective"
+                r["verdict"] = verdict
                 r["verdict_source"] = "auto"
 
             r["resource_role"] = (
@@ -1246,6 +1336,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             if r.get("leverage_tier_source") != "manual":
                 r["leverage_tier"] = "baseline" if cid in BASELINE_COMMODITY_IDS else "high_leverage"
                 r["leverage_tier_source"] = "auto"
+            recompute_resource_drift(r)
             r["combined_score"] = compute_combined_score(r)
             updated += 1
         else:
@@ -1283,19 +1374,6 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
                 curated = True
             else:
                 continue
-
-            verdict = "not_tested"
-            if exp_score is not None:
-                if rtype == "reference":
-                    verdict = "effective" if exp_score >= 5.8 else ("partial" if exp_score >= 4.0 else "ineffective")
-                elif exp_score >= 7.8 and (usage_spread >= 2 or rtype == "agent-skill"):
-                    verdict = "essential"
-                elif exp_score >= 5.8:
-                    verdict = "effective"
-                elif exp_score >= 4.0:
-                    verdict = "partial"
-                else:
-                    verdict = "ineffective"
 
             new_r = {
                 "id": cid,

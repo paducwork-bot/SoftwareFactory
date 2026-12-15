@@ -29,6 +29,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from resource_drift import (
+    compute_project_drifts,
+    compute_version_drift,
+    evaluate_advisories,
+    is_enrichable_resource,
+    normalize_github_advisories,
+    parse_semver_tuple as _parse_semver_tuple,
+)
 from resource_scoring import compute_combined_score
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
@@ -240,30 +248,6 @@ def calc_auto_score(metrics: dict) -> tuple[float | None, dict]:
     if str(metrics.get("highest_cve_severity") or "").lower() == "critical":
         score = max(1.0, score - 1.0)
     return round(score, 1), breakdown
-
-
-def _parse_semver_tuple(raw: str) -> tuple[int, int, int] | None:
-    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", str(raw or ""))
-    if not m:
-        return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
-
-
-def compute_version_drift(used_versions: list[str], latest_tag: str) -> str:
-    latest = _parse_semver_tuple(latest_tag)
-    if not latest or not used_versions:
-        return "unknown"
-    parsed_used = [v for v in (_parse_semver_tuple(u) for u in used_versions) if v is not None]
-    if not parsed_used:
-        return "unknown"
-    newest_used = max(parsed_used)
-    if newest_used >= latest:
-        return "up_to_date"
-    if latest[0] > newest_used[0]:
-        return "major_behind"
-    if latest[1] > newest_used[1]:
-        return "minor_behind"
-    return "patch_behind"
 
 
 def update_star_history(resource: dict, stars: int, today_str: str) -> tuple[list[dict], int | None, str]:
@@ -553,21 +537,13 @@ def fetch_github_metrics(owner: str, repo: str, token: str = "") -> dict:
                 authors.add(str(au).lower())
         metrics["active_committers_90d"] = len(authors)
 
-    # Public GitHub Security Advisories (GHSA / CVE awareness)
+    # Public GitHub Security Advisories (structured GHSA/CVE metadata for version-range matching)
     if token:
-        advisories, _ = fetch_json_with_headers(f"{base}/security-advisories?per_page=5", token=token)
+        advisories, _ = fetch_json_with_headers(f"{base}/security-advisories?per_page=10", token=token)
         if isinstance(advisories, list):
-            sev_order = {"critical": 4, "high": 3, "medium": 2, "moderate": 2, "low": 1}
-            published = [a for a in advisories if isinstance(a, dict) and a.get("state") in ("published", None, "")]
-            metrics["security_advisories_count"] = len(published)
-            top_sev = "none"
-            top_rank = 0
-            for adv in published:
-                sv = str(adv.get("severity") or "").lower()
-                if sev_order.get(sv, 0) > top_rank:
-                    top_rank = sev_order[sv]
-                    top_sev = sv
-            metrics["highest_cve_severity"] = top_sev
+            normalized = normalize_github_advisories(advisories, limit=10)
+            metrics["security_advisories"] = normalized
+            metrics["repo_advisories_count"] = len(normalized)
 
     return metrics
 
@@ -1069,8 +1045,14 @@ def enrich_one(resource: dict, token: str = "", dry_run: bool = False) -> tuple[
     if pypi_pkg:
         metrics.update(fetch_pypi_metrics(pypi_pkg))
 
-    # Compare latest version against versions actually used in projects
-    used_versions = list((resource.get("auto_experience") or {}).get("versions_used") or [])
+    package_names = [p for p in (npm_pkg, pypi_pkg) if p]
+    if package_names:
+        metrics["package_names"] = package_names
+
+    # Compare latest version against versions actually used in each project
+    ae = resource.get("auto_experience") if isinstance(resource.get("auto_experience"), dict) else {}
+    project_versions = ae.get("project_versions") if isinstance(ae.get("project_versions"), dict) else {}
+    used_versions = list(ae.get("versions_used") or [])
     latest_ver = (
         metrics.get("npm_latest_version")
         or metrics.get("pypi_latest_version")
@@ -1078,7 +1060,26 @@ def enrich_one(resource: dict, token: str = "", dry_run: bool = False) -> tuple[
         or ""
     )
     if latest_ver:
-        metrics["version_drift"] = compute_version_drift(used_versions, str(latest_ver))
+        metrics["version_drift"] = compute_version_drift(
+            used_versions, str(latest_ver), project_versions=project_versions
+        )
+        metrics["project_drifts"] = compute_project_drifts(project_versions, str(latest_ver))
+    else:
+        metrics["version_drift"] = "unknown"
+        metrics["project_drifts"] = []
+
+    # Filter GHSA security advisories against locally installed project versions (no false alarms on patched/unused repos)
+    if "security_advisories" in metrics:
+        adv_eval = evaluate_advisories(
+            metrics["security_advisories"],
+            package_names=package_names,
+            project_versions=project_versions,
+            used_versions=used_versions,
+        )
+        metrics["applicable_advisories"] = adv_eval["applicable_advisories"]
+        metrics["security_advisories_count"] = adv_eval["security_advisories_count"]
+        metrics["highest_cve_severity"] = adv_eval["highest_cve_severity"]
+        metrics["repo_advisories_count"] = adv_eval["repo_advisories_count"]
 
     # License change detection (e.g., permissive -> proprietary/copyleft)
     cur_license = str(metrics.get("license") or "").strip()
@@ -1177,10 +1178,16 @@ def main():
     resources = data["resources"]
     if args.id:
         targets = [r for r in resources if r["id"] == args.id]
+        run_mode = "single"
     elif args.only_missing:
-        targets = [r for r in resources if (r.get("auto_metrics") or {}).get("auto_score") is None]
+        targets = [
+            r for r in resources
+            if (r.get("auto_metrics") or {}).get("auto_score") is None and is_enrichable_resource(r)
+        ]
+        run_mode = "only_missing"
     else:
-        targets = resources
+        targets = [r for r in resources if is_enrichable_resource(r) or r["id"] in NPM_MAP or r["id"] in PYPI_MAP]
+        run_mode = "full"
 
     if args.id and not targets:
         print(f"❌ Resource '{args.id}' not found")
@@ -1191,6 +1198,7 @@ def main():
     print(f"   ETag Cache  : {'✅ ' + str(CACHE_PATH) if _USE_CACHE else 'disabled'}")
     print(f"   Targets     : {len(targets)} resources\n")
 
+    failed_ids = {r["id"] for r in targets}
     enriched = 0
     with ThreadPoolExecutor(max_workers=6) as ex:
         futs = {ex.submit(enrich_one, r, token, args.dry_run): r for r in targets}
@@ -1201,6 +1209,7 @@ def main():
                 print(msg)
                 if ok:
                     enriched += 1
+                    failed_ids.discard(res_obj["id"])
             except Exception as exc:
                 rid = res_obj.get("id", "unknown") if isinstance(res_obj, dict) else "unknown"
                 print(f"  ❌ {rid}: enrich error: {exc}", file=sys.stderr)
@@ -1208,12 +1217,20 @@ def main():
     save_http_cache()
 
     if not args.dry_run:
+        now_stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
-        data["last_enriched"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        # Never overwrite last_enriched / last_full_enriched when a targeted/only-missing run enriches 0 resources!
+        if enriched > 0:
+            data["last_enriched"] = now_stamp
+            if run_mode == "full":
+                data["last_full_enriched"] = now_stamp
         data["last_enrich_stats"] = {
             **dict(_ENRICH_STATS),
+            "mode": run_mode,
             "enriched": enriched,
             "targets": len(targets),
+            "failed_ids": sorted(failed_ids),
+            "skipped": len(resources) - len(targets) if run_mode == "full" else 0,
             "cache_path": str(CACHE_PATH),
         }
         tmp_reg = REGISTRY.with_name(f".{REGISTRY.name}.tmp.{os.getpid()}")

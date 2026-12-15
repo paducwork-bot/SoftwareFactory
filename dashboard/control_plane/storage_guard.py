@@ -38,6 +38,13 @@ WARN_MIN_FREE_BYTES = 200 * (1024 ** 3)            # 200 GiB alert threshold (AG
 FINALIZE_MIN_FREE_BYTES = 256 * (1024 ** 2)        # 256 MiB minimal reserve for finalize/cleanup
 
 
+def wd_temp_root() -> Path:
+    """Inherit a sandbox's private scratch directory only within WD_BLACK Temp."""
+    root = Path(DEFAULT_VOLUME_ROOT) / "System" / "Temp"
+    candidate = Path(os.environ.get("TMPDIR") or root).resolve()
+    return candidate if candidate.is_relative_to(root) and candidate.is_dir() else root
+
+
 @dataclass
 class StorageGuardConfig:
     volume_root: Path = field(

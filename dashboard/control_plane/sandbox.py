@@ -51,8 +51,15 @@ ADAPTER_SANDBOX_SCOPES: dict[str, dict[str, list[str]]] = {
             str(HOME_DIR / ".gemini" / "antigravity"),
             str(HOME_DIR / ".gemini" / "antigravity-cli"),
             str(HOME_DIR / ".gemini" / "config"),
-            str(HOME_DIR / "Library" / "Keychains"),
             str(HOME_DIR / "Library" / "Preferences" / "com.apple.security.plist"),
+            # Read-only access to login.keychain-db only (needed by Antigravity CLI OAuth;
+            # blocking it makes macOS SecurityAgent pop up "Keychain Not Found -> Reset To Defaults").
+            # iCloud/Local Items Keychain UUID subdirs, metadata.keychain-db, and ALL writes remain hard-denied below.
+            *(
+                []
+                if str(os.environ.get("SF_AGY_DENY_KEYCHAINS") or "").strip().lower() in ("1", "true", "yes")
+                else [str(HOME_DIR / "Library" / "Keychains")]
+            ),
         ],
         "write_dirs": [
             str(HOME_DIR / ".gemini" / "antigravity"),
@@ -111,6 +118,7 @@ def build_sbpl_profile(
     extra_read_paths: list[str] | None = None,
     extra_write_paths: list[str] | None = None,
     extra_deny_paths: list[str] | None = None,
+    allow_docker_socket: bool = False,
 ) -> str:
     """Build an enforceable macOS Seatbelt SBPL profile for read-only or writable worktree runs."""
     home = Path.home().resolve()
@@ -142,20 +150,79 @@ def build_sbpl_profile(
     if extra_write_paths:
         write_allow.extend(extra_write_paths)
 
+    raw_docker_sockets = [
+        "/var/run/docker.sock",
+        "/private/var/run/docker.sock",
+        str(home / ".docker" / "run" / "docker.sock"),
+        str(home / "Library" / "Containers" / "com.docker.docker" / "Data" / "docker-cli.sock"),
+    ]
+    docker_socket_literals: list[str] = []
+    for sock_p in raw_docker_sockets:
+        if sock_p not in docker_socket_literals:
+            docker_socket_literals.append(sock_p)
+        try:
+            resolved_sock = str(Path(sock_p).resolve(strict=False))
+            if resolved_sock not in docker_socket_literals:
+                docker_socket_literals.append(resolved_sock)
+        except OSError:
+            pass
+
+    if allow_docker_socket:
+        docker_cfg_dir = str(home / ".docker")
+        read_allow.append(docker_cfg_dir)
+        read_allow.append("/Applications/Docker.app")
+        write_allow.append(docker_cfg_dir)
+        write_allow.extend(docker_socket_literals)
+        read_allow.extend(docker_socket_literals)
+
     keychains_path = str(home / "Library" / "Keychains")
+    sf_docs_root = vol / "Documents" / "SoftwareFactory"
+    projects_dir = (sf_docs_root / "projects").resolve(strict=False)
+    cwd_inside_projects = False
+    try:
+        cwd_path.relative_to(projects_dir)
+        cwd_inside_projects = (cwd_path != projects_dir)
+    except ValueError:
+        cwd_inside_projects = False
+
     hard_deny_read: list[str] = [
         str(home / ".ssh"),
         str(home / ".aws"),
         str(home / ".gnupg"),
         str(home / ".kube"),
         str(home / ".netrc"),
+        str(home / ".cloudflared"),
+        str(home / ".config" / "gh"),
+        str(home / ".npmrc"),
+        str(home / ".pypirc"),
+        str(home / ".git-credentials"),
         str(vol / "System" / "SoftwareFactory"),
-        str(vol / "Documents" / "SoftwareFactory" / "shared" / "credentials"),
-        str(vol / "Documents" / "SoftwareFactory" / "shared" / "chrome-profiles"),
-        str(vol / "Documents" / "SoftwareFactory" / "projects"),
+        str(vol / "System" / "SoftwareFactory" / "auth"),
+        str(vol / "System" / "Environments" / "rclone"),
+        str(sf_docs_root / "dashboard" / "data"),
+        str(sf_docs_root / "Backups"),
+        str(sf_docs_root / "factory.yaml"),
+        str(sf_docs_root / "shared" / "credentials"),
+        str(sf_docs_root / "shared" / "chrome-profiles"),
     ]
+    if not cwd_inside_projects:
+        hard_deny_read.append(str(projects_dir))
     if keychains_path not in own_paths:
         hard_deny_read.append(keychains_path)
+    else:
+        # Even when agy_local has read-only access to login.keychain-db, hard-deny iCloud/Local Items
+        # Keychain UUID subdirectories and metadata.keychain-db, and ALWAYS deny all Keychain writes.
+        kc_dir = Path(keychains_path)
+        hard_deny_read.append(str(kc_dir / "metadata.keychain-db"))
+        try:
+            if kc_dir.is_dir():
+                for child in sorted(kc_dir.iterdir()):
+                    if child.is_dir():
+                        hard_deny_read.append(str(child))
+        except OSError:
+            pass
+    if not allow_docker_socket:
+        hard_deny_read.append(str(home / ".docker"))
 
     # Phase 3 cross-adapter credential isolation: hard-deny unrelated adapters' credential directories!
     for other_id, other_scope in ADAPTER_SANDBOX_SCOPES.items():
@@ -209,6 +276,9 @@ def build_sbpl_profile(
     lines.append(";; 2. Default-deny reading user home data and external WD_BLACK volume data")
     lines.append(f"(deny file-read-data (subpath {_sbpl_quote(str(home))}))")
     lines.append(f"(deny file-read-data (subpath {_sbpl_quote(str(vol))}))")
+    if cwd_inside_projects:
+        lines.append(f"(deny file-read* (subpath {_sbpl_quote(str(projects_dir))}))")
+        lines.append(f"(deny file-write* (subpath {_sbpl_quote(str(projects_dir))}))")
     lines.append("")
     lines.append(";; 3. Explicitly allow reading ONLY scoped workspace, runtimes, and selected adapter auth")
     lines.append("(allow file-read-data")
@@ -219,6 +289,8 @@ def build_sbpl_profile(
     for p in read_allow:
         lines.append(f"    {_path_rule(p)}")
     lines.append(")")
+    if cwd_inside_projects and not readonly_workspace:
+        lines.append(f"(allow file-write* {_path_rule(str(cwd_path))})")
     lines.append("")
     lines.append(";; 4. Hard-deny sensitive host, factory, live repo, and cross-adapter credential paths (last-rule wins)")
     lines.append("(deny file-read*")
@@ -232,6 +304,8 @@ def build_sbpl_profile(
     lines.append("(deny file-write*")
     for p in hard_deny_read:
         lines.append(f"    {_path_rule(p)}")
+    if keychains_path not in hard_deny_read:
+        lines.append(f"    {_path_rule(keychains_path)}")
     lines.append(")")
     if readonly_workspace:
         lines.append("")
@@ -243,10 +317,25 @@ def build_sbpl_profile(
         lines.append("(deny network-outbound)")
     elif network_policy == "adapter_only":
         lines.append("")
-        lines.append(";; 6. Enforce adapter_only network policy (deny outbound localhost except Ollama for ollama_local)")
+        lines.append(";; 6. Enforce adapter_only network policy (deny outbound localhost & internal LAN/Tailscale service ports)")
         lines.append('(deny network-outbound (remote ip "localhost:*"))')
+        lines.append("(deny network-outbound")
+        for blocked_port in (22, 88, 445, 3283, 3456, 3457, 4200, 5432, 5900, 9220, 9222, 9224, 9226, 20128, 59672):
+            lines.append(f'    (remote tcp "*:{blocked_port}")')
+        lines.append(")")
         if adapter_id == "ollama_local":
             lines.append('(allow network-outbound (remote tcp "localhost:11434"))')
+    if docker_socket_literals:
+        lines.append("")
+        if allow_docker_socket:
+            lines.append(";; 7. Opt-in per-project Docker daemon socket exception (docker_policy.access=agent_allowed)")
+            lines.append("(allow network-outbound")
+        else:
+            lines.append(";; 7. Default-deny Docker daemon sockets (requires per-project docker_policy.access=agent_allowed)")
+            lines.append("(deny network-outbound")
+        for sock_p in docker_socket_literals:
+            lines.append(f"    (literal {_sbpl_quote(sock_p)})")
+        lines.append(")")
     lines.append("")
     return "\n".join(lines)
 
@@ -274,6 +363,7 @@ class MacOSSeatbeltSandbox:
         extra_read_paths: list[str] | None = None,
         extra_write_paths: list[str] | None = None,
         extra_deny_paths: list[str] | None = None,
+        allow_docker_socket: bool = False,
     ) -> Path:
         sbpl = build_sbpl_profile(
             adapter_id=adapter_id,
@@ -286,6 +376,7 @@ class MacOSSeatbeltSandbox:
             extra_read_paths=extra_read_paths,
             extra_write_paths=extra_write_paths,
             extra_deny_paths=extra_deny_paths,
+            allow_docker_socket=allow_docker_socket,
         )
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = profile_path.with_suffix(".sb.tmp")
@@ -302,6 +393,112 @@ class MacOSSeatbeltSandbox:
         if not self.is_available():
             raise RuntimeError(f"macOS sandbox binary not found: {SANDBOX_EXEC_BIN}")
         return [SANDBOX_EXEC_BIN, "-f", str(profile_path), *cmd]
+
+
+_SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "CI",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
+    "VIRTUAL_ENV",
+    "NODE_ENV",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "PNPM_HOME",
+    "PNPM_STORE_DIR",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "SF_ROOT",
+    "SF_STORAGE_VOLUME",
+})
+
+
+def build_allowlisted_subprocess_env(
+    source_env: dict[str, str] | None = None,
+    *,
+    extra_env: dict[str, str] | None = None,
+    volume_root: Path | str = "/Volumes/WD_BLACK",
+) -> dict[str, str]:
+    """Construct a clean allowlisted env stripping dashboard auth, Telegram, Gmail, and API secrets."""
+    src = source_env if source_env is not None else os.environ
+    out: dict[str, str] = {}
+    for k in _SAFE_SUBPROCESS_ENV_KEYS:
+        val = src.get(k)
+        if val is not None:
+            out[k] = str(val)
+    vol = Path(volume_root)
+    if (vol / "System").is_dir():
+        out.setdefault("TMPDIR", str(vol / "System" / "Temp"))
+        out.setdefault("NPM_CONFIG_CACHE", str(vol / "System" / "Caches" / "npm_cache"))
+        out.setdefault("NPM_CONFIG_PREFIX", str(vol / "System" / "Environments" / "npm-global"))
+    extra_paths = [
+        str(vol / "System" / "Environments" / "npm-global" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur_parts = [p for p in out.get("PATH", "").split(":") if p]
+    for p in reversed(extra_paths):
+        if p not in cur_parts:
+            cur_parts.insert(0, p)
+    out["PATH"] = ":".join(cur_parts)
+    out.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    if extra_env:
+        for k, v in extra_env.items():
+            if v is not None:
+                out[str(k)] = str(v)
+    return out
+
+
+def wrap_cmd_in_seatbelt(
+    cmd: list[str],
+    *,
+    execution_cwd: Path | str,
+    scratch_dir: Path | str,
+    adapter_id: str = "custom_cli",
+    readonly_workspace: bool = False,
+    network_policy: str = "deny_all",
+    live_repo_root: Path | str | None = None,
+    volume_root: Path | str = "/Volumes/WD_BLACK",
+    extra_read_paths: list[str] | None = None,
+    extra_write_paths: list[str] | None = None,
+    extra_deny_paths: list[str] | None = None,
+) -> tuple[list[str], Path]:
+    """Build a per-invocation Seatbelt profile and wrap `cmd`. Fails closed if sandbox-exec is unavailable."""
+    if not MacOSSeatbeltSandbox.is_available():
+        raise SandboxGateError(
+            f"macOS Seatbelt binary unavailable ({SANDBOX_EXEC_BIN}); refusing unsandboxed execution."
+        )
+    scratch = Path(scratch_dir).resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    sb = MacOSSeatbeltSandbox(volume_root=volume_root)
+    prof_path = scratch / f"sf_exec_{os.getpid()}_{secrets.token_hex(6)}.sb"
+    sb.prepare_profile(
+        profile_path=prof_path,
+        adapter_id=adapter_id,
+        execution_cwd=execution_cwd,
+        run_scratch_dir=scratch,
+        readonly_workspace=readonly_workspace,
+        network_policy=network_policy,
+        live_repo_root=live_repo_root,
+        extra_read_paths=extra_read_paths,
+        extra_write_paths=extra_write_paths,
+        extra_deny_paths=extra_deny_paths,
+        allow_docker_socket=False,
+    )
+    return sb.wrap_command(cmd, profile_path=prof_path), prof_path
 
 
 def verify_host_sandbox_enforcement(

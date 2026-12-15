@@ -798,7 +798,15 @@ async def _tool_read_messages(args: dict[str, Any]) -> dict[str, Any]:
 
 async def _tool_list_my_bots(args: dict[str, Any]) -> dict[str, Any]:
     profile_id = str(args.get("profile_id") or "").strip()
-    env_map, _, _ = _resolve_profile_env("telegram_mtproto", profile_id)
+    env_map, _, from_cfg = _resolve_profile_env("telegram_mtproto", profile_id)
+    if not _is_write_allowed(env_map, from_config=from_cfg):
+        return {
+            "ok": False,
+            "error": (
+                "Quyền ghi / gửi lệnh tới @BotFather đang TẮT (TELEGRAM_ALLOW_WRITE=false). "
+                "Bật quyền ghi trong Tools & MCP -> Telegram Account (MTProto) nếu bạn thật sự muốn gọi /mybots."
+            ),
+        }
 
     async def _op(client):
         me = await client.get_me()
@@ -1187,6 +1195,27 @@ def _tool_check_bot_health(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "checked": len(results), "bots": results}
 
 
+def _is_chat_allowed_for_write(env_map: dict[str, str], target_chat: str | int) -> tuple[bool, str]:
+    raw_allow = str(
+        env_map.get("TELEGRAM_ALLOWED_WRITE_CHATS")
+        or os.environ.get("TELEGRAM_ALLOWED_WRITE_CHATS")
+        or ""
+    ).strip()
+    if not raw_allow:
+        return True, ""
+    allowed = {
+        tok.strip().lstrip("@").lower()
+        for tok in re.split(r"[\s,;]+", raw_allow)
+        if tok.strip()
+    }
+    if not allowed:
+        return True, ""
+    norm = str(target_chat or "").strip().lstrip("@").lower()
+    if norm in allowed:
+        return True, ""
+    return False, f"chat_id `{target_chat}` không nằm trong danh sách được phép TELEGRAM_ALLOWED_WRITE_CHATS."
+
+
 async def _tool_send_message_async(args: dict[str, Any]) -> dict[str, Any]:
     mode = str(args.get("mode") or "bot_api").strip().lower()
     profile_id = str(args.get("profile_id") or "").strip()
@@ -1205,6 +1234,9 @@ async def _tool_send_message_async(args: dict[str, Any]) -> dict[str, Any]:
         target_chat = str(chat_id or env_map.get("TELEGRAM_CHAT_ID") or "").strip()
         if not tok or not target_chat:
             return {"ok": False, "error": "Thiếu TELEGRAM_BOT_TOKEN hoặc chat_id"}
+        chat_ok, chat_err = _is_chat_allowed_for_write(env_map, target_chat)
+        if not chat_ok:
+            return {"ok": False, "error": chat_err}
         payload: dict[str, Any] = {"chat_id": target_chat, "text": text[:4000]}
         if thread_id:
             payload["message_thread_id"] = int(thread_id)
@@ -1219,6 +1251,9 @@ async def _tool_send_message_async(args: dict[str, Any]) -> dict[str, Any]:
     target_chat_mt = _normalize_chat_id(chat_id)
     if not str(target_chat_mt):
         return {"ok": False, "error": "chat_id is required"}
+    chat_ok, chat_err = _is_chat_allowed_for_write(env_map, target_chat_mt)
+    if not chat_ok:
+        return {"ok": False, "error": chat_err}
 
     async def _op(client):
         msg = await client.send_message(target_chat_mt, text[:4000])

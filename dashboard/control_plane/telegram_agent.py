@@ -14,6 +14,7 @@ Connects a dedicated SoftwareFactory Telegram Bot directly to the local Control 
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -644,8 +645,11 @@ class SoftwareFactoryTelegramAgent:
             self._send_text(token, admin_id, msg)
             return {"ok": True, "handled": True, "callback_data": data}
         if data.startswith("cb:approve:"):
-            rid = data[len("cb:approve:"):].strip()
-            return self._dispatch_command_or_task(token, admin_id, f"/approve {rid}")
+            payload_rest = data[len("cb:approve:"):].strip()
+            if ":" in payload_rest:
+                rid, h8 = payload_rest.rsplit(":", 1)
+                return self._dispatch_command_or_task(token, admin_id, f"/approve {rid.strip()} {h8.strip()}")
+            return self._dispatch_command_or_task(token, admin_id, f"/approve {payload_rest}")
         if data.startswith("cb:reject:"):
             rid = data[len("cb:reject:"):].strip()
             return self._dispatch_command_or_task(token, admin_id, f"/reject {rid} Rejected via Telegram button")
@@ -967,28 +971,64 @@ class SoftwareFactoryTelegramAgent:
             proj = self.cp.db.get_project_by_id(r["project_id"])
             pslug = proj["slug"] if proj else r["project_id"]
             feat = r.get("feature_id") or "-"
-            lines.append(f"• {rid}\n  Project: {pslug} · Feature: {feat}")
+            hash8 = ""
+            try:
+                d_info = self.cp.approval.get_run_diff(rid)
+                hash8 = str((d_info or {}).get("diff_hash") or "").strip()[:8]
+            except Exception:
+                hash8 = ""
+            hash_hint = f" · hash: `{hash8}`\n  Duyệt: `/approve {rid} {hash8}`" if hash8 else ""
+            lines.append(f"• {rid}\n  Project: {pslug} · Feature: {feat}{hash_hint}")
             short = rid[-12:]
+            approve_cb = f"cb:approve:{rid}:{hash8}" if hash8 else f"cb:approve:{rid}"
             buttons.append([
-                {"text": f"✅ Approve {short}", "callback_data": f"cb:approve:{rid}"},
+                {"text": f"✅ Approve {short}" + (f" ({hash8})" if hash8 else ""), "callback_data": approve_cb},
                 {"text": f"❌ Reject {short}", "callback_data": f"cb:reject:{rid}"},
             ])
         self._send_text(token, admin_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
         return {"ok": True, "command": "/approvals", "count": len(pending)}
 
     def _cmd_decide_approval(self, token: str, admin_id: str, arg_str: str, *, approve: bool) -> dict[str, Any]:
-        parts = arg_str.split(None, 1)
+        parts = arg_str.split()
         run_id = parts[0].strip() if parts else ""
-        reason = parts[1].strip() if len(parts) > 1 else ("Approved via Telegram Admin" if approve else "Rejected via Telegram Admin")
         if not run_id:
-            self._send_text(token, admin_id, f"Cú pháp: `/{'approve' if approve else 'reject'} <run_id> [lý do]`")
+            syntax = "`/approve <run_id> <hash8> [lý do]`" if approve else "`/reject <run_id> [lý do]`"
+            self._send_text(token, admin_id, f"Cú pháp: {syntax}")
             return {"ok": False, "command": "/approve" if approve else "/reject"}
+        supplied_hash = ""
+        if approve:
+            supplied_hash = parts[1].strip().lower() if len(parts) > 1 else ""
+            reason = " ".join(parts[2:]).strip() if len(parts) > 2 else "Approved via Telegram Admin"
+            if not supplied_hash or not re.fullmatch(r"[0-9a-f]{8,64}", supplied_hash):
+                self._send_text(
+                    token,
+                    admin_id,
+                    f"⚠️ Để chống duyệt nhầm diff cũ, bắt buộc xác nhận kèm mã hash hiện hành:\n"
+                    f"`/approve {run_id} <hash8>`\n"
+                    f"Gõ `/approvals` để xem `<hash8>` mới nhất.",
+                )
+                return {"ok": False, "command": "/approve", "error": "missing_or_invalid_hash8"}
+        else:
+            reason = " ".join(parts[1:]).strip() if len(parts) > 1 else "Rejected via Telegram Admin"
         self.cp.ensure_initialized()
         try:
             expected_hash = None
             if approve:
                 diff_info = self.cp.approval.get_run_diff(run_id)
-                expected_hash = diff_info.get("diff_hash")
+                actual_hash = str((diff_info or {}).get("diff_hash") or "").strip().lower()
+                if not actual_hash:
+                    self._send_text(token, admin_id, f"❌ Không lấy được diff_hash hiện hành cho `{run_id}`.")
+                    return {"ok": False, "command": "/approve", "error": "missing_diff_hash"}
+                actual_prefix = actual_hash[: len(supplied_hash)]
+                if not hmac.compare_digest(supplied_hash, actual_prefix):
+                    self._send_text(
+                        token,
+                        admin_id,
+                        f"⚠️ Từ chối duyệt `{run_id}`: mã hash `{supplied_hash}` KHÔNG KHỚP với diff hiện tại (`{actual_hash[:8]}`).\n"
+                        f"Bản diff đã thay đổi sau thông báo trước — hãy kiểm tra lại rồi dùng `/approve {run_id} {actual_hash[:8]}`.",
+                    )
+                    return {"ok": False, "command": "/approve", "error": "diff_hash_mismatch"}
+                expected_hash = actual_hash
             res = self.cp.approval.decide_approval(
                 run_id=run_id,
                 action="approve_merge" if approve else "reject",

@@ -30,6 +30,11 @@ fi
 echo "🔍 Pre-deploy syntax verification..."
 python3 -m py_compile \
   "$SF_ROOT/dashboard/server.py" \
+  "$SF_ROOT/dashboard/auth_store.py" \
+  "$SF_ROOT/dashboard/ssrf_policy.py" \
+  "$SF_ROOT/dashboard/preview_browser.py" \
+  "$SF_ROOT/dashboard/workspace_api.py" \
+  "$SF_ROOT/dashboard/tool_connectors.py" \
   "$SF_ROOT/dashboard/cli_adapters.py" \
   "$SF_ROOT/dashboard/adapters/http_agent_tools.py" \
   "$SF_ROOT/dashboard/adapters/http_provider.py" \
@@ -40,19 +45,33 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/control_plane/routines.py" \
   "$SF_ROOT/dashboard/control_plane/autonomous_director.py" \
   "$SF_ROOT/dashboard/control_plane/deploy_coordinator.py" \
+  "$SF_ROOT/dashboard/control_plane/docker_manager.py" \
   "$SF_ROOT/dashboard/control_plane/factory_self_optimizer.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_benchmark.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_pareto.py" \
   "$SF_ROOT/dashboard/control_plane/github_scout.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_intelligence.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_feedback.py" \
+  "$SF_ROOT/dashboard/control_plane/mission_backend.py" \
+  "$SF_ROOT/dashboard/control_plane/backend_competition.py" \
+  "$SF_ROOT/dashboard/control_plane/backend_service.py" \
+  "$SF_ROOT/dashboard/control_plane/backend_adapter.py" \
+  "$SF_ROOT/dashboard/control_plane/backend_docker.py" \
+  "$SF_ROOT/dashboard/control_plane/backend_sandbox.py" \
+  "$SF_ROOT/dashboard/control_plane/mission_checks.py" \
+  "$SF_ROOT/dashboard/control_plane/mission_pacing.py" \
   "$SF_ROOT/dashboard/control_plane/mission_engine.py" \
   "$SF_ROOT/dashboard/control_plane/mission_playbooks.py" \
   "$SF_ROOT/dashboard/control_plane/runtime.py" \
   "$SF_ROOT/dashboard/control_plane/telegram_agent.py" \
   "$SF_ROOT/dashboard/routes/control_plane.py"
 if command -v node >/dev/null 2>&1; then
+  node --check "$SF_ROOT/dashboard/static/mission-control.js"
+  node --check "$SF_ROOT/dashboard/static/resource-intelligence.js"
   node --check "$SF_ROOT/dashboard/static/kaizen-control.js"
   node --check "$SF_ROOT/dashboard/static/control-plane-pages.js"
   node --check "$SF_ROOT/dashboard/static/agent-chat.js"
+  node --check "$SF_ROOT/dashboard/static/tools-hub.js"
 fi
 
 OLD_PIDS=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" || true)
@@ -176,8 +195,7 @@ PY
     fi
     sleep 1
   done
-  WROTE_BARRIER=0
-  trap - EXIT INT TERM
+  # Keep abort cleanup armed until the replacement listener is healthy.
 fi
 
 LAUNCHD_LABEL="com.softwarefactory.dashboard"
@@ -220,6 +238,8 @@ fi
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:${PORT}/api/health" || echo "000")
   if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "401" ]]; then
+    WROTE_BARRIER=0
+    trap - EXIT INT TERM
     LIVE_PID=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" | head -n 1 || echo "?")
     echo "✅ SoftwareFactory Dashboard deployed & listening (PID: ${LIVE_PID}, HTTP ${HTTP_CODE})"
     exit 0

@@ -193,10 +193,13 @@ class TestAuditCriticalAndHighFixes(unittest.TestCase):
             "_ = sys.stdin.readline(); "
             "print(json.dumps({'jsonrpc':'2.0','id':1,'error':{'code':-32000,'message':'boom'}}), flush=True)"
         )
+        # Use a file fixture so the handshake runs under the default stdio policy.
+        fixture = self.vol / "fixture_mcp.py"
+        fixture.write_text(err_script, encoding="utf-8")
         status, msg, _ = mcp_probe._probe_stdio_mcp(
-            sys.executable, ["-c", err_script], os.environ.copy(), timeout=3.0
+            sys.executable, [str(fixture)], os.environ.copy(), timeout=3.0
         )
-        self.assertNotEqual(status, "pass", f"JSON-RPC error falsely reported pass: {msg}")
+        self.assertIn(status, ("warn", "fail"), msg)
 
         # 2) Noisy stderr + timeout while alive must return cleanly without hanging
         noisy_script = (
@@ -204,9 +207,10 @@ class TestAuditCriticalAndHighFixes(unittest.TestCase):
             "sys.stderr.write('boot log line\\n'); sys.stderr.flush(); "
             "time.sleep(10)"
         )
+        fixture.write_text(noisy_script, encoding="utf-8")
         t0 = time.monotonic()
         status2, _msg2, _err2 = mcp_probe._probe_stdio_mcp(
-            sys.executable, ["-c", noisy_script], os.environ.copy(), timeout=0.6
+            sys.executable, [str(fixture)], os.environ.copy(), timeout=0.6
         )
         self.assertLess(time.monotonic() - t0, 3.5, "_probe_stdio_mcp hung on live stderr!")
         self.assertIn(status2, ("warn", "fail"))

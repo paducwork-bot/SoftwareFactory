@@ -154,6 +154,25 @@ class TestSharedCooldowns(unittest.TestCase):
         models = self.m.gateway_quota_status()["cooled_models"]
         self.assertEqual([row["reason"] for row in models], ["permission_denied"])
 
+    def test_local_codex_route_uses_verified_api_without_shared_cooldown(self):
+        import os
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/Volumes/WD_BLACK/System/Temp") as td, \
+                patch.dict(os.environ, {"CODEX_HOME": td, "SF_DISABLE_CLI_SANDBOX": "0"}), \
+                patch.object(self.director, "_get_codex_quota_snapshot", return_value={}), \
+                patch.object(self.director, "_resolve_fallback_critic_targets", return_value=[("custom_api_9router", "cx/gpt-6.3-astra")]), \
+                patch.object(self.director, "_invoke_pre_execution_astra_critic", return_value=dict(ok=True, parsed={"decision": "proceed"})) as invoke:
+            config = Path(td) / "config.toml"
+            config.write_text('model_provider="9router"\n[model_providers.9router]\nbase_url="http://localhost:20128/v1"\n')
+            result = self.director._invoke_critic_with_quota_failover(
+                invoker=invoke, critic_agent=dict(model_gateway=GW), invoke_kwargs={},
+            )
+            self.assertEqual(result["attempted_gateways"], ["custom_api_9router"])
+            self.assertIsNone(cd.observe_gateway(self.db, GW))
+            config.write_text('model_provider="openai"\n[model_providers.9router]\nbase_url="http://localhost:20128/v1"\n')
+            self.assertIsNone(self.director._is_critic_gateway_cooled_down(GW, use_live_quota_probe=True))
+
     def test_director_rechecks_first_fallback_before_invoking_it(self):
         self.write(_expiry(900))
         self.director._record_critic_gateway_cooldown("busy", "quota")

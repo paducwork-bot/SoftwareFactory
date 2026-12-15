@@ -1,19 +1,13 @@
-/**
- * SoftwareFactory — Unified Resource Intelligence Module
- * ======================================================
- * Connects the `/resources` page to the full GitHub Scout, Capability Slot Matrix,
- * Goal-to-GitHub Finder, Personal Stars Sync, Track B Idea Watchlist, Drift/CVE Alerts,
- * and the AI Agent Tooling Brief preview.
- */
-
+// Resource Intelligence. Registry, slots and Radar share one data refresh.
 const state = {
-  activeTab: 'registry', // registry | blueprints | slots | discovery | watchlist
+  activeTab: 'overview',
+  radarSubTab: 'radar',  // radar | watchlist | arena | autoselect
+  radarSource: 'all',
   intel: null,
-  goalResult: null,
-  applyCtx: null,
+  driftCtx: null,
+  driftExpanded: false,
+  intakeBanner: null, // { tone, text, repoUrl, targetTab }
   busy: false,
-  lastActionMsg: '',
-  lastActionTone: 'muted',
 };
 
 function esc(v) {
@@ -38,6 +32,12 @@ function fmtNum(n) {
   return String(v);
 }
 
+function fmtShortIso(iso) {
+  const s = String(iso || '').trim();
+  if (!s) return '';
+  return s.slice(0, 16).replace('T', ' ');
+}
+
 function showToast(msg, color) {
   if (typeof window.toast === 'function') {
     window.toast(msg, color);
@@ -58,35 +58,75 @@ async function riApi(url, opts = {}) {
   return { ok: resp.ok && data.ok !== false, status: resp.status, data };
 }
 
-function pill(text, color = 'var(--muted)') {
-  return `<span class="mono" style="display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;border:1px solid color-mix(in srgb, ${color} 40%, var(--border));color:${color};background:color-mix(in srgb, ${color} 11%, transparent)">${esc(text)}</span>`;
+function kzPill(label, tone = '', title = '') {
+  const titleAttr = title ? ` title="${esc(title)}"` : '';
+  return `<span class="kz-pill ${tone}"${titleAttr}>${esc(label)}</span>`;
 }
 
 function statusPill(status) {
   const s = String(status || 'unknown');
-  if (s === 'promoted' || s === 'completed') return pill(s, 'var(--green)');
-  if (s === 'trial_passed' || s === 'discovered') return pill(s, 'var(--accent)');
-  if (s === 'safety_failed' || s === 'failed') return pill(s, 'var(--red)');
-  if (s === 'lost_arena' || s === 'rejected' || s === 'stale') return pill(s, 'var(--yellow)');
-  return pill(s, 'var(--muted)');
+  if (s === 'promoted' || s === 'completed') return kzPill(s, 'is-ok');
+  if (s === 'trial_passed' || s === 'discovered') return kzPill(s, 'is-accent');
+  if (s === 'safety_failed' || s === 'failed') return kzPill(s, 'is-err');
+  if (s === 'lost_arena' || s === 'rejected' || s === 'stale' || s === 'partial') return kzPill(s, 'is-warn');
+  return kzPill(s);
 }
 
 function tierPill(tier) {
   const t = String(tier || '');
   if (!t) return '';
-  if (t === 'slot_benchmark') return pill('🏆 slot_benchmark', 'var(--green)');
-  if (t === 'unit_tests') return pill('🧪 unit_tests', 'var(--cyan)');
-  if (t === 'cli_exec') return pill('⚡ cli_exec', 'var(--accent)');
-  if (t === 'skill_verified') return pill('🤖 skill_verified', 'var(--cyan)');
-  if (t === 'syntax_only') return pill('⚠ syntax_only (needs benchmark)', 'var(--yellow)');
-  return pill(t, 'var(--red)');
+  if (t === 'slot_benchmark') return kzPill('slot_benchmark', 'is-ok');
+  if (t === 'unit_tests' || t === 'skill_verified') return kzPill(t, 'is-cyan');
+  if (t === 'cli_exec') return kzPill('cli_exec', 'is-accent');
+  if (t === 'syntax_only') return kzPill('syntax_only', 'is-warn');
+  return kzPill(t, 'is-err');
 }
 
 function axisBadge(axis) {
-  const a = String(axis || 'time');
-  const map = { space: ['SPACE', 'var(--cyan)'], time: ['TIME', 'var(--accent)'], energy: ['ENERGY', 'var(--green)'] };
-  const [lbl, col] = map[a] || [a.toUpperCase(), 'var(--muted)'];
-  return pill(lbl, col);
+  const a = String(axis || 'time').toLowerCase();
+  const map = { space: ['Space', 'is-cyan'], time: ['Time', 'is-warn'], energy: ['Energy', 'is-ok'] };
+  const [lbl, tone] = map[a] || [a.toUpperCase(), ''];
+  return kzPill(lbl, tone);
+}
+
+const RADAR_SOURCE_META = {
+  github: { label: 'GitHub', tone: 'is-cyan' },
+  hackernews: { label: 'Hacker News', tone: 'is-warn' },
+  huggingface: { label: 'HuggingFace', tone: 'is-ok' },
+  arxiv: { label: 'arXiv', tone: 'is-accent' },
+};
+
+function radarSourcePill(source) {
+  const k = String(source || '').toLowerCase();
+  const m = RADAR_SOURCE_META[k] || { label: source || 'other', tone: '' };
+  return kzPill(m.label, m.tone);
+}
+
+function renderIntakeBanner() {
+  const host = document.getElementById('ri-intake-status');
+  if (!host) return;
+  const b = state.intakeBanner;
+  if (!b) {
+    host.style.display = 'none';
+    host.innerHTML = '';
+    return;
+  }
+  host.style.display = 'flex';
+  host.className = `ri-intake-status ${b.tone || ''}`;
+  host.innerHTML = `
+    <div class="ri-intake-status-text">${esc(b.text)}</div>
+    <div class="ri-intake-status-actions">
+      ${b.targetTab ? `<button type="button" class="btn btn-xs" id="ri-intake-jump-btn">Xem kết quả →</button>` : ''}
+      ${!b.pending ? `<button type="button" class="btn btn-xs" id="ri-intake-dismiss-btn" aria-label="Đóng thông báo">✕</button>` : ''}
+    </div>
+  `;
+  host.querySelector('#ri-intake-jump-btn')?.addEventListener('click', () => {
+    switchTab(b.targetTab, b.targetSubTab ? { subTab: b.targetSubTab } : {});
+  });
+  host.querySelector('#ri-intake-dismiss-btn')?.addEventListener('click', () => {
+    state.intakeBanner = null;
+    renderIntakeBanner();
+  });
 }
 
 function renderTabsBar() {
@@ -95,40 +135,54 @@ function renderTabsBar() {
   const d = state.intel || {};
   const slots = Array.isArray(d.slot_matrix) ? d.slot_matrix : [];
   const bps = Array.isArray(d.blueprints) ? d.blueprints : [];
-  const cands = Array.isArray(d.direct_code_candidates) ? d.direct_code_candidates : [];
   const wl = Array.isArray(d.watchlist) ? d.watchlist : [];
-  const pendingReview = cands.filter((c) => c.status === 'trial_passed' || c.status === 'discovered').length;
+  const kr = d.knowledge_radar || {};
+  const krTotal = Number(kr.total_items || (Array.isArray(kr.items) ? kr.items.length : 0) || 0);
   const regMeta = (window.resData && window.resData.meta) || {};
   const regHighLev = regMeta.high_leverage_count != null ? regMeta.high_leverage_count : (regMeta.total || 0);
 
+  const tools = ['registry','slots','blueprints','radar'];
+  const mainTab = tools.includes(state.activeTab) ? 'registry' : state.activeTab;
   const tabs = [
-    { id: 'registry', label: `💎 High-Leverage (${regHighLev})` },
-    { id: 'blueprints', label: `🏛️ Blueprints (${bps.length})` },
-    { id: 'slots', label: `⚔️ Capability Slots (${slots.length})` },
-    { id: 'discovery', label: `🔎 Feature & Goal Finder${pendingReview ? ` (${pendingReview})` : ''}` },
-    { id: 'watchlist', label: `📝 Watchlist & Agent Brief (${wl.length})` },
+    { id: 'overview', label: 'Tổng quan' },
+    { id: 'registry', label: 'Tài nguyên', count: regHighLev },
+    { id: 'learning', label: 'AI đang học', count: d.intelligence?.coverage.analyzed },
+    { id: 'history', label: 'Lịch sử' },
+  ];
+  const subtabs = [
+    { id: 'registry', label: 'Tài nguyên', count: regHighLev },
+    { id: 'slots', label: 'Capability Slots', count: slots.length },
+    { id: 'blueprints', label: 'Blueprints', count: bps.length },
+    { id: 'radar', label: 'Radar & Watchlist', count: krTotal + wl.length || null },
   ];
 
+  const cs = d.cache_stats || null;
+  const cacheHits = cs ? (cs.cache_hits || 0) + (cs.not_modified_304 || 0) : 0;
+
   host.innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:12px 0 14px;padding-bottom:10px;border-bottom:1px solid var(--border)">
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <div class="ri-tabs-bar">
+      <div class="kz-tabs" role="tablist" aria-label="Khu vực Resources" style="border-bottom:none;padding:0;background:transparent">
         ${tabs.map((t) => `
-          <button type="button" class="btn btn-sm ${state.activeTab === t.id ? 'btn-primary' : ''}" data-ri-tab="${t.id}">
-            ${esc(t.label)}
+          <button type="button" role="tab" aria-selected="${mainTab === t.id ? 'true' : 'false'}" class="kz-tab ${mainTab === t.id ? 'is-active' : ''}" data-ri-tab="${t.id}">
+            ${esc(t.label)}${t.count != null ? ` <span class="kz-tab-count mono">${t.count}</span>` : ''}
           </button>
         `).join('')}
       </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)">
-        ${d.cache_stats ? `
-          <span title="WD_BLACK ETag Cache">
-            ${d.cache_stats.github_token_active ? '🔑 GitHub Token OK' : '⚠ No GH Token'}
-            ${d.cache_stats.rate_limit_remaining != null ? ` · Quota ${d.cache_stats.rate_limit_remaining}` : ''}
-            ${(d.cache_stats.cache_hits || d.cache_stats.not_modified_304) ? ` · Cache/304: ${(d.cache_stats.cache_hits || 0) + (d.cache_stats.not_modified_304 || 0)}` : ''}
+      <div class="mono ri-quota-meta">
+        ${cs ? `
+          <span title="GitHub API ETag 304 Cache trên WD_BLACK">
+            ${cs.github_token_active ? 'GitHub Token ✓' : 'Chưa có GH Token'}
+            ${cs.rate_limit_remaining != null ? ` · Quota ${cs.rate_limit_remaining}` : ''}
+            ${cacheHits > 0 ? ` · 304 Cache ${cacheHits}` : ''}
           </span>
         ` : ''}
       </div>
     </div>
   `;
+  if (mainTab === 'registry') {
+    host.innerHTML += '<div class="ri-tabs-bar">' + subtabs.map(t =>
+      `<button type="button" data-ri-tab="${t.id}" aria-pressed="${state.activeTab===t.id}" class="btn btn-sm ${state.activeTab===t.id?'btn-primary':''}">${esc(t.label)} · ${t.count || 0}</button>`).join('') + '</div>';
+  }
   host.querySelectorAll('[data-ri-tab]').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.riTab));
   });
@@ -143,22 +197,167 @@ function renderDriftBanner() {
     host.innerHTML = '';
     return;
   }
+  const visible = state.driftExpanded ? alerts : alerts.slice(0, 4);
+  const hiddenCnt = Math.max(0, alerts.length - visible.length);
   host.style.display = 'flex';
   host.innerHTML = `
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <strong style="color:var(--yellow)">⚠️ GitHub Drift &amp; Security Alerts (${alerts.length}):</strong>
-      ${alerts.slice(0, 5).map((a) => {
-        const col = a.severity === 'critical' || a.severity === 'high' ? 'var(--red)' : 'var(--yellow)';
-        return `<button type="button" class="btn btn-xs" style="border-color:${col};color:${col}" data-ri-open-res="${esc(a.id)}">${esc(a.name)}: ${esc(a.message)}</button>`;
-      }).join('')}
+    <div style="display:flex;flex-direction:column;gap:8px;width:100%">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <strong style="color:var(--yellow);font-size:12.5px">Cảnh báo Drift &amp; Security (${alerts.length})</strong>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${alerts.length > 4 ? `<button type="button" class="btn btn-xs" id="ri-drift-toggle-btn">${state.driftExpanded ? 'Thu gọn' : `Xem tất cả (+${hiddenCnt})`}</button>` : ''}
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        ${visible.map((a, idx) => {
+          const col = a.severity === 'critical' || a.severity === 'high' ? 'var(--red)' : 'var(--yellow)';
+          const canFix = (Array.isArray(a.affected_projects) && a.affected_projects.length > 0) || a.kind === 'version_drift' || a.kind === 'security_advisory' || a.kind === 'archived';
+          return `
+            <span style="display:inline-flex;align-items:center;gap:3px;max-width:100%">
+              <button type="button" class="btn btn-xs" style="border-color:${col};color:${col}" data-ri-open-res="${esc(a.id)}" title="Xem chi tiết ${esc(a.name)}">${esc(a.name)}: ${esc(a.message)}</button>
+              ${canFix ? `<button type="button" class="btn btn-xs" style="border-color:${col};color:${col};padding:2px 6px" data-ri-fix-idx="${idx}" title="Mở Playbook nâng cấp / vá ${esc(a.name)}">Fix</button>` : ''}
+            </span>
+          `;
+        }).join('')}
+      </div>
     </div>
   `;
+  host.querySelector('#ri-drift-toggle-btn')?.addEventListener('click', () => {
+    state.driftExpanded = !state.driftExpanded;
+    renderDriftBanner();
+  });
   host.querySelectorAll('[data-ri-open-res]').forEach((btn) => {
     btn.addEventListener('click', () => {
       switchTab('registry');
       if (typeof window.showResDetail === 'function') window.showResDetail(btn.dataset.riOpenRes);
     });
   });
+  host.querySelectorAll('[data-ri-fix-idx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const a = visible[Number(btn.dataset.riFixIdx)];
+      if (!a) return;
+      openDriftFixModal({
+        resourceId: a.id,
+        kind: a.kind,
+        targetProject: (a.affected_projects && a.affected_projects[0] && a.affected_projects[0].project) || '',
+      });
+    });
+  });
+}
+
+function renderSlotsTab() {
+  const host = document.getElementById('res-tab-slots');
+  if (!host) return;
+  const d = state.intel || {};
+  const slots = Array.isArray(d.slot_matrix) ? d.slot_matrix : [];
+  const backends = Array.isArray(d.backend_registry) ? d.backend_registry : [];
+  const bm = d.backend_metrics || {};
+  const upstreamLabels = {
+    review: 'Có commit mới',
+    current: 'Đúng commit mới nhất',
+    unavailable: 'Chưa kiểm tra upstream',
+  };
+
+  host.innerHTML = `
+    <div class="card ri-table-card" style="margin-bottom:14px">
+      <div class="ri-card-head">
+        <div>
+          <h3 style="margin:0">Capability Slot Matrix</h3>
+          <div class="ri-card-sub">Mỗi nhóm có tối đa một công cụ chính và một dự phòng. Điểm mặc định có thể chưa qua Arena.</div>
+        </div>
+        <span class="mono kz-subbar-hint">${slots.length} slots · Anti-Entropy auto</span>
+      </div>
+      <div class="table-wrap">
+        <table class="ri-table">
+          <thead>
+            <tr>
+              <th>Capability Slot</th>
+              <th>Active Champion</th>
+              <th style="width:100px;text-align:right">Arena</th>
+              <th style="width:190px">Runtime &amp; Evidence</th>
+              <th style="width:200px">Fallback</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${slots.map((s) => {
+              if (!s.primary) return `<tr><td class="mono">${esc(s.slot_key)}</td><td colspan="4">Chưa có công cụ chính đủ điều kiện.</td></tr>`;
+              const p = s.primary;
+              const fb = (s.fallbacks || [])[0];
+              const ev = p.evidence || {};
+              return `
+                <tr>
+                  <td>
+                    <div class="ri-res-head">
+                      ${axisBadge(s.axis_focus)}
+                      <strong class="mono" style="font-size:12px">${esc(s.slot_key)}</strong>
+                    </div>
+                    <div class="ri-res-desc">${esc(s.display_name || s.description)}</div>
+                  </td>
+                  <td>
+                    ${p.repo_url
+                      ? `<a href="${esc(safeUrl(p.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(p.display_name || p.resource_id)}</a>`
+                      : `<strong>${esc(p.display_name || p.resource_id || 'empty')}</strong>`}
+                    <div class="mono ri-res-meta" style="margin-top:3px">
+                      ${p.install_path ? esc(p.install_path) : (p.repo_url ? 'GitHub verified' : 'Builtin')}
+                    </div>
+                  </td>
+                  <td style="text-align:right">
+                    <div class="mono" style="font-size:15px;font-weight:700;color:var(--green)">${Number(p.arena_score || 0).toFixed(1)}</div>
+                    <div class="mono" style="font-size:10px;color:var(--muted)">/100</div>
+                  </td>
+                  <td>
+                    <div class="mono" style="font-size:11.5px;color:var(--text)">
+                      ${p.execution_ms != null ? `${p.execution_ms}ms` : '—'} · ${Number(p.footprint_kb || 0).toFixed(0)}KB · ${p.dependency_count ?? 0} deps
+                    </div>
+                    ${ev.verification_tier ? `<div style="margin-top:4px">${tierPill(ev.verification_tier)}</div>` : ''}
+                  </td>
+                  <td style="font-size:12px">
+                    ${fb ? `<div class="mono" style="font-size:11.5px">${esc(fb.resource_id)} <span style="color:var(--muted)">(${Number(fb.arena_score || 0).toFixed(1)})</span></div>` : '<span style="color:var(--muted)">—</span>'}
+                    ${s.retired_count ? `<div class="mono" style="color:var(--muted);font-size:10.5px;margin-top:2px">${s.retired_count} retired</div>` : ''}
+                  </td>
+                </tr>
+              `;
+            }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px">Chưa có Capability Slot nào.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="ri-card-head" style="margin-bottom:10px">
+        <div>
+          <h3 style="margin:0">Mission Backend Registry</h3>
+          <div class="ri-card-sub">
+            ${bm.missions
+              ? `${Number(bm.integrated)}/${Number(bm.missions)} Mission tích hợp · ${Number(bm.coverage_pct)}% coverage · ${Number(bm.trials || 0)} trials · ${Number(bm.cache_hits || 0)} cache hits`
+              : 'Các repo backend đã được Mission tự kiểm chứng & tích hợp.'}
+          </div>
+        </div>
+        <span class="mono kz-subbar-hint">${backends.length} repos · upstream auto 6h</span>
+      </div>
+      ${backends.length ? `
+        <div class="kz-list" style="border:1px solid var(--border);border-radius:8px;background:var(--bg)">
+          ${backends.map((b) => `
+            <details class="ri-backend-item">
+              <summary class="ri-backend-summary">
+                <span class="mono" style="font-weight:600">${esc(b.repo)}@${esc(String(b.sha || '').slice(0, 8))}</span>
+                <span class="ri-backend-tags">
+                  ${kzPill(b.archetype || 'backend', 'is-cyan')}
+                  ${kzPill(b.runtime || b.kind || 'service')}
+                  ${b.license ? kzPill(b.license) : ''}
+                  ${b.upstream === 'review' ? kzPill(upstreamLabels.review, 'is-warn') : kzPill(upstreamLabels[b.upstream] || upstreamLabels.unavailable)}
+                </span>
+              </summary>
+              <div class="ri-backend-body mono">
+                <div>Tích hợp thành công: ${Number(b.successes || 0)} · Tự xây lại: ${Number(b.fallbacks || 0)}${b.mean_trial_ms != null ? ` · Trial TB: ${Number(b.mean_trial_ms)}ms` : ''}${b.mean_mission_tokens ? ` · Token TB: ${fmtNum(b.mean_mission_tokens)}` : ''}</div>
+                ${(b.routes || []).length ? `<div style="margin-top:4px;color:var(--muted)">Routes: ${esc(b.routes.join(' · '))}</div>` : ''}
+              </div>
+            </details>
+          `).join('')}
+        </div>
+      ` : '<div class="kz-empty">Chưa có kết quả backend từ Mission hoàn tất.</div>'}
+    </div>
+  `;
 }
 
 function renderBlueprintsTab() {
@@ -168,488 +367,374 @@ function renderBlueprintsTab() {
   const bps = Array.isArray(d.blueprints) ? d.blueprints : [];
 
   const modeBadge = (m) => {
-    if (m === 'drop_in_tool') return pill('🔧 drop_in_tool', 'var(--green)');
-    if (m === 'hybrid_fork_or_learn') return pill('⚡ hybrid_fork_or_learn', 'var(--cyan)');
-    return pill('🏛️ extract_pattern_blueprint', 'var(--accent)');
+    if (m === 'drop_in_tool') return kzPill('drop_in_tool', 'is-ok');
+    if (m === 'hybrid_fork_or_learn') return kzPill('hybrid', 'is-cyan');
+    return kzPill('pattern_blueprint', 'is-accent');
   };
 
   host.innerHTML = `
-    <div class="card" style="margin-bottom:14px">
-      <h3 style="margin-top:0">🏛️ Trích xuất Architectural Blueprint từ GitHub (0-Disk · Kiểu học cấu trúc Paperclip)</h3>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
-        Dán bất kỳ repo GitHub nào có kiến trúc / tính năng xuất sắc (VD: <code>paperclipai/paperclip</code>, <code>garrytan/gstack</code>, <code>fishjar/kiss-translator</code>). Hệ thống đọc Git Tree + README qua API (0 byte disk), rút ra <strong>tầng kiến trúc</strong>, <strong>pattern học được</strong>, <strong>hook cho tính năng tương lai</strong>, lưu thành thẻ Markdown vào Knowledge Base và tự bơm vào AI Agent khi bạn build tính năng liên quan!
-      </div>
-      <div class="ri-bp-form">
-        <input id="ri-bp-repo" class="input-dark" placeholder="https://github.com/owner/repo hoặc owner/repo" />
-        <input id="ri-bp-note" class="input-dark" placeholder="Ý tưởng hay muốn ghi nhớ (optional — VD: học cấu trúc control plane + budget cap)" />
-        <button type="button" class="btn btn-primary" id="ri-bp-distill-btn" ${state.busy ? 'disabled' : ''}>Distill Blueprint</button>
-      </div>
+    <div class="ri-section-intro">
+      <span>Tự động trích xuất kiến trúc 0-Disk từ các repo nổi bật &amp; link bạn gửi — AI tự rút ra áp dụng khi gặp bài toán tương tự.</span>
+      <span class="mono kz-subbar-hint">${bps.length} blueprints</span>
     </div>
 
     <div class="grid grid-2">
       ${bps.map((bp) => `
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:6px">
-            <div>
-              <a href="${esc(safeUrl(bp.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-size:15px;font-weight:700">${esc(bp.repo_full_name)}</a>
-              <div style="font-size:11.5px;color:var(--muted);margin-top:2px">⭐ ${fmtNum(bp.stars)} · ${esc(bp.language || 'Multi')} · License: ${esc(bp.license || '—')}</div>
+        <div class="card ri-bp-card">
+          <div class="ri-bp-head">
+            <div style="min-width:0">
+              <a href="${esc(safeUrl(bp.repo_url))}" target="_blank" rel="noopener noreferrer" class="ri-bp-title">${esc(bp.repo_full_name)}</a>
+              <div class="mono ri-res-meta" style="margin-top:2px">★ ${fmtNum(bp.stars)} · ${esc(bp.language || 'Multi')} · ${esc(bp.license || '—')}</div>
             </div>
-            <div>${modeBadge(bp.reuse_mode)}</div>
+            ${modeBadge(bp.reuse_mode)}
           </div>
-          <div style="font-size:12.5px;line-height:1.45;margin-bottom:8px">${esc(bp.summary)}</div>
+          <div class="ri-bp-summary">${esc(bp.summary)}</div>
           ${(bp.architecture_layers || []).length ? `
             <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
-              ${bp.architecture_layers.map((l) => pill(l, 'var(--cyan)')).join('')}
+              ${bp.architecture_layers.map((l) => kzPill(l, 'is-cyan')).join('')}
             </div>
           ` : ''}
-          <div style="font-size:12px;margin-bottom:8px">
-            <strong>💡 Học &amp; áp dụng lại được gì:</strong>
-            <ul style="margin:4px 0 0 18px;line-height:1.45">
-              ${(bp.borrowable_patterns || []).slice(0, 4).map((p) => `<li>${esc(p)}</li>`).join('')}
-            </ul>
-          </div>
+          ${(bp.borrowable_patterns || []).length ? `
+            <div style="font-size:12px;margin-bottom:8px">
+              <div class="ri-mini-k">Pattern học &amp; áp dụng lại</div>
+              <ul class="ri-bp-list">
+                ${bp.borrowable_patterns.slice(0, 4).map((p) => `<li>${esc(p)}</li>`).join('')}
+              </ul>
+            </div>
+          ` : ''}
           ${(bp.future_feature_hooks || []).length ? `
-            <div style="font-size:11.5px;margin-bottom:6px">
-              <strong style="color:var(--muted)">🎯 Tính năng tương lai:</strong>
-              ${bp.future_feature_hooks.slice(0, 8).map((h) => `<span class="tag">${esc(h)}</span>`).join(' ')}
+            <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+              ${bp.future_feature_hooks.slice(0, 7).map((h) => `<span class="tag">${esc(h)}</span>`).join('')}
             </div>
           ` : ''}
           ${(bp.avoid_copying || []).length ? `
-            <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ ${esc(bp.avoid_copying[0])}</div>
+            <div class="ri-bp-guard">Guardrail: ${esc(bp.avoid_copying[0])}</div>
           ` : ''}
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)">
-            <span>📄 <code>${esc(bp.kb_doc_path || '—')}</code></span>
-            <div style="display:flex;gap:4px">
-              <button type="button" class="btn btn-xs btn-primary" data-ri-bp-apply="${esc(bp.repo_url)}" data-ri-bp-name="${esc(bp.repo_full_name)}" ${state.busy ? 'disabled' : ''}>🚀 Apply vào Dự án</button>
-              <button type="button" class="btn btn-xs" data-ri-bp-refresh="${esc(bp.repo_full_name)}" ${state.busy ? 'disabled' : ''}>🔄 Re-Distill</button>
-            </div>
+          <div class="ri-bp-foot mono">
+            <span>${esc(bp.kb_doc_path || '—')}</span>
+            <span>AI Auto-Pick</span>
           </div>
         </div>
       `).join('') || `
-        <div class="card" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:28px">
-          Chưa có Architectural Blueprint nào được trích xuất. Hãy dán 1 repo bạn ấn tượng (VD: <code>paperclipai/paperclip</code> hoặc <code>garrytan/gstack</code>) ở khung trên để rút gọn ngay thành Blueprint tái sử dụng!
+        <div class="card" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:32px">
+          Chưa có Blueprint nào. Dán link một repo GitHub hay ở thanh phía trên (hoặc bấm Star trên GitHub) — hệ thống sẽ tự phân tích kiến trúc 0-Disk và lưu tại đây.
         </div>
       `}
     </div>
   `;
-
-  const submit = () => {
-    const repo = host.querySelector('#ri-bp-repo')?.value?.trim() || '';
-    const note = host.querySelector('#ri-bp-note')?.value?.trim() || '';
-    distillBlueprint(repo, note);
-  };
-  host.querySelector('#ri-bp-distill-btn')?.addEventListener('click', submit);
-  host.querySelector('#ri-bp-repo')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submit();
-  });
-  host.querySelectorAll('[data-ri-bp-apply]').forEach((btn) => {
-    btn.addEventListener('click', () => openApplyModal({
-      repoUrl: btn.dataset.riBpApply,
-      name: btn.dataset.riBpName,
-      defaultMode: 'adopt_pattern',
-    }));
-  });
-  host.querySelectorAll('[data-ri-bp-refresh]').forEach((btn) => {
-    btn.addEventListener('click', () => distillBlueprint(btn.dataset.riBpRefresh, ''));
-  });
 }
 
-function renderSlotsTab() {
-  const host = document.getElementById('res-tab-slots');
+function renderRadarTab() {
+  const host = document.getElementById('res-tab-radar');
   if (!host) return;
   const d = state.intel || {};
-  const slots = Array.isArray(d.slot_matrix) ? d.slot_matrix : [];
-
-  host.innerHTML = `
-    <div class="card" style="margin-bottom:14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-        <div>
-          <h3 style="margin:0">⚔️ Capability Slot Matrix (Anti-Entropy: Tối đa 1 Primary + 1 Fallback / Slot)</h3>
-          <div style="font-size:12px;color:var(--muted);margin-top:3px">Mọi công cụ chỉ là Champion tạm thời — bất kỳ repo GitHub nào an toàn hơn, nhanh hơn, gọn hơn và pass kiểm thử thật đều có thể thay thế.</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm" id="ri-slots-prune-btn" ${state.busy ? 'disabled' : ''}>🧹 Prune Anti-Entropy</button>
-          <button type="button" class="btn btn-sm btn-primary" id="ri-slots-scout-btn" ${state.busy ? 'disabled' : ''}>🚀 Chạy Scout + Arena</button>
-        </div>
-      </div>
-
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Capability Slot</th>
-              <th>👑 Active Champion (Primary)</th>
-              <th style="text-align:center">Arena Score</th>
-              <th>Install / Wrapper</th>
-              <th>Fallback &amp; Retired</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            ${slots.map((s) => {
-              const p = s.primary || {};
-              const fb = (s.fallbacks || [])[0];
-              const ev = p.evidence || {};
-              const hasPath = Boolean(p.install_path);
-              const canInstall = Boolean(p.repo_url) && !hasPath;
-              return `
-                <tr>
-                  <td>
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      ${axisBadge(s.axis_focus)}
-                      <strong class="mono">${esc(s.slot_key)}</strong>
-                    </div>
-                    <div style="font-size:11.5px;color:var(--muted);margin-top:3px">${esc(s.display_name || s.description)}</div>
-                  </td>
-                  <td>
-                    ${p.repo_url
-                      ? `<a href="${esc(safeUrl(p.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:700">${esc(p.display_name || p.resource_id)}</a>`
-                      : `<strong>${esc(p.display_name || p.resource_id || 'empty')}</strong>`}
-                    <div class="mono" style="font-size:11px;color:var(--muted);margin-top:3px">
-                      ${p.execution_ms != null ? `${p.execution_ms}ms` : '—'} · ${Number(p.footprint_kb || 0).toFixed(0)}KB · deps: ${p.dependency_count ?? 0}
-                      ${ev.verification_tier ? ' · ' + tierPill(ev.verification_tier) : ''}
-                    </div>
-                  </td>
-                  <td style="text-align:center">
-                    <span style="font-size:16px;font-weight:700;color:var(--green)">${Number(p.arena_score || 0).toFixed(1)}</span>
-                    <div style="font-size:10px;color:var(--muted)">/100</div>
-                  </td>
-                  <td style="font-size:11.5px">
-                    ${hasPath
-                      ? `<code style="background:var(--bg);padding:2px 6px;border-radius:4px">${esc(p.install_path)}</code>`
-                      : (p.repo_url
-                        ? `<span style="color:var(--yellow)">⏳ Chưa cài wrapper trên WD_BLACK</span>`
-                        : '<span style="color:var(--muted)">Builtin</span>')}
-                  </td>
-                  <td style="font-size:11.5px">
-                    ${fb ? `<div>FB: <strong>${esc(fb.resource_id)}</strong> (${Number(fb.arena_score || 0).toFixed(1)})</div>` : '<span style="color:var(--muted)">No fallback</span>'}
-                    ${s.retired_count ? `<div style="color:var(--muted);font-size:10.5px;margin-top:2px">Retired: ${s.retired_count}</div>` : ''}
-                  </td>
-                  <td style="white-space:nowrap">
-                    ${canInstall ? `<button type="button" class="btn btn-xs btn-primary" data-ri-install-slot="${esc(s.slot_key)}" data-ri-install-res="${esc(p.resource_id)}" ${state.busy ? 'disabled' : ''}>📦 Install Wrapper</button>` : ''}
-                    <button type="button" class="btn btn-xs" data-ri-find-slot="${esc(s.slot_key)}">🔎 Tìm đối thủ</button>
-                  </td>
-                </tr>
-              `;
-            }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px">Chưa có Capability Slot nào.</td></tr>'}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  `;
-
-  host.querySelector('#ri-slots-prune-btn')?.addEventListener('click', () => pruneEntropy());
-  host.querySelector('#ri-slots-scout-btn')?.addEventListener('click', () => runDailyScout({ dryRun: false }));
-  host.querySelectorAll('[data-ri-install-slot]').forEach((btn) => {
-    btn.addEventListener('click', () => installWrapper(btn.dataset.riInstallSlot, btn.dataset.riInstallRes));
-  });
-  host.querySelectorAll('[data-ri-find-slot]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      switchTab('discovery');
-      const inp = document.getElementById('ri-goal-input');
-      if (inp) {
-        inp.value = btn.dataset.riFindSlot.replace(/-/g, ' ');
-        inp.focus();
-      }
-    });
-  });
-}
-
-function renderDiscoveryTab() {
-  const host = document.getElementById('res-tab-discovery');
-  if (!host) return;
-  const d = state.intel || {};
-  const slots = Array.isArray(d.slot_matrix) ? d.slot_matrix : [];
-  const cands = Array.isArray(d.direct_code_candidates) ? d.direct_code_candidates : [];
-  const runs = Array.isArray(d.recent_runs) ? d.recent_runs : [];
-  const gr = state.goalResult;
-
-  const slotOptions = slots
-    .map((s) => `<option value="${esc(s.slot_key)}">${esc(s.slot_key)} — ${esc(s.display_name)}</option>`)
-    .join('');
-
-  host.innerHTML = `
-    <div class="grid grid-2" style="margin-bottom:14px">
-      <!-- Goal-to-GitHub Finder -->
-      <div class="card">
-        <h3 style="margin-top:0">🧭 Goal-to-GitHub Finder (Tìm theo mục tiêu dự án)</h3>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Nhập mục tiêu bằng tiếng Việt hoặc Anh — hệ thống tự kiểm tra Slot Champion sẵn có, Watchlist cũ và tìm repo GitHub mới nhất.</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <input id="ri-goal-input" class="input-dark" style="flex:1;min-width:200px" placeholder="VD: nén context AST cho agent / headless browser vượt cloudflare" value="${esc(gr?.goal || '')}" />
-          <button type="button" class="btn btn-primary" id="ri-goal-search-btn" ${state.busy ? 'disabled' : ''}>🔎 Tìm trên GitHub</button>
-        </div>
-        ${gr ? `
-          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:12px">
-            <div style="color:var(--muted);margin-bottom:6px">Query: <code>${esc(gr.normalized_query || '')}</code></div>
-            ${(gr.blueprint_matches || []).length ? `
-              <div style="margin-bottom:8px">
-                <strong style="color:var(--cyan)">🏛️ Architectural Blueprints đã trích xuất (học &amp; áp dụng ngay):</strong>
-                ${gr.blueprint_matches.map((b) => `
-                  <div style="margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-left:3px solid var(--cyan);border-radius:6px">
-                    <a href="${esc(safeUrl(b.repo_url))}" target="_blank" rel="noopener noreferrer"><strong>${esc(b.repo_full_name)}</strong></a>
-                    <span style="color:var(--muted)"> (⭐ ${fmtNum(b.stars)} · ${esc(b.reuse_mode)})</span>
-                    <div style="margin-top:2px">${esc((b.borrowable_patterns || []).join(' · '))}</div>
-                    ${b.kb_doc_path ? `<div style="font-size:11px;color:var(--muted);margin-top:2px">📄 <code>${esc(b.kb_doc_path)}</code></div>` : ''}
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-            ${(gr.local_recommendations || []).length ? `
-              <div style="margin-bottom:8px">
-                <strong style="color:var(--green)">✅ Đã có sẵn trong SoftwareFactory:</strong>
-                ${gr.local_recommendations.map((r) => `
-                  <div style="margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">
-                    <strong>${esc(r.name)}</strong> ${r.slot_key ? pill(r.slot_key, 'var(--cyan)') : ''} · ${esc(r.reason)}
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-            ${(gr.watchlist_matches || []).length ? `
-              <div style="margin-bottom:8px">
-                <strong style="color:var(--yellow)">📝 Khớp Track B Watchlist đã lưu:</strong>
-                ${gr.watchlist_matches.map((w) => `
-                  <div style="margin-top:4px;padding:6px 8px;border:1px solid var(--border);border-radius:6px">
-                    <a href="${esc(safeUrl(w.repo_url))}" target="_blank" rel="noopener noreferrer"><strong>${esc(w.repo_full_name)}</strong></a> (⭐ ${fmtNum(w.stars)}) — ${esc(w.why_useful)}
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-            ${(gr.github_candidates || []).length ? `
-              <div>
-                <strong>🌐 Kết quả GitHub mới (${gr.github_candidates.length}):</strong>
-                ${gr.github_candidates.slice(0, 6).map((c) => `
-                  <div style="margin-top:5px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:8px">
-                    <div style="min-width:0">
-                      <a href="${esc(safeUrl(c.repo_url))}" target="_blank" rel="noopener noreferrer"><strong>${esc(c.repo_full_name)}</strong></a>
-                      <span style="color:var(--muted)"> · ⭐ ${fmtNum(c.stars)} · ${esc(c.language || '—')}</span>
-                      ${c.slot_key ? ' ' + pill(c.slot_key, 'var(--cyan)') : ''}
-                      <div style="color:var(--muted);font-size:11px;margin-top:2px">${esc((c.description || c.why_useful || '').slice(0, 110))}</div>
-                    </div>
-                    <div style="display:flex;gap:4px;flex-shrink:0">
-                      <button type="button" class="btn btn-xs" data-ri-bp-repo="${esc(c.repo_full_name)}" ${state.busy ? 'disabled' : ''} title="Trích xuất Architectural Blueprint (0-Disk)">🏛️ Blueprint</button>
-                      <button type="button" class="btn btn-xs btn-primary" data-ri-eval-repo="${esc(c.repo_full_name)}" data-ri-eval-slot="${esc(c.slot_key || (gr.matched_slots && gr.matched_slots[0]) || '')}" ${state.busy ? 'disabled' : ''}>⚔️ Arena</button>
-                    </div>
-                  </div>
-                `).join('')}
-              </div>
-            ` : (gr.error ? `<div style="color:var(--red)">${esc(gr.error)}</div>` : '<div style="color:var(--muted)">Không tìm thấy repo GitHub mới phù hợp.</div>')}
-          </div>
-        ` : ''}
-      </div>
-
-      <!-- Direct Repo Auditor & Arena Evaluator -->
-      <div class="card">
-        <h3 style="margin-top:0">⚔️ Test &amp; So sánh Repo GitHub trực tiếp</h3>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:10px">Dán URL GitHub hoặc <code>owner/repo</code> để chạy Zero-Trust Safety Audit + Sandbox Arena đối đầu Champion hiện tại (clone xong tự xóa).</div>
-        <div style="display:flex;flex-direction:column;gap:8px">
-          <input id="ri-manual-repo" class="input-dark" placeholder="https://github.com/owner/repo hoặc owner/repo" />
-          <select id="ri-manual-slot" class="input-dark">
-            <option value="">Tự phân loại Capability Slot / Track B Watchlist</option>
-            ${slotOptions}
-          </select>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary" id="ri-eval-arena-btn" ${state.busy ? 'disabled' : ''}>⚔️ Audit + Chạy Arena</button>
-            <button type="button" class="btn" id="ri-eval-preaudit-btn" ${state.busy ? 'disabled' : ''}>🛡️ Pre-Audit (0-Disk)</button>
-            <button type="button" class="btn" id="ri-scout-dry-btn" ${state.busy ? 'disabled' : ''}>🔎 Scout Dry-Run</button>
-          </div>
-        </div>
-        ${runs.length ? `
-          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:11.5px;color:var(--muted)">
-            <strong>Lần Scout gần nhất:</strong> ${statusPill(runs[0].status)} · ${esc(runs[0].trigger_source)} · ${esc(String(runs[0].started_at || '').slice(0, 16).replace('T', ' '))}
-            · Tìm thấy <strong>${runs[0].candidates_found || 0}</strong> (Track A: ${runs[0].direct_code_count || 0}, Watchlist: ${runs[0].watchlist_count || 0}, Arena wins: ${runs[0].arena_wins || 0})
-          </div>
-        ` : ''}
-      </div>
-    </div>
-
-    <!-- Track A Discovery Queue Table -->
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
-        <h3 style="margin:0">🔎 Track A · Discovery Queue (${cands.length} challengers)</h3>
-        <span style="font-size:11.5px;color:var(--muted)">Candidate có <code>syntax_only</code> sẽ dừng ở <code>trial_passed</code> để bạn duyệt benchmark thật — không tự lật đổ Champion.</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Repository</th>
-              <th>Target Slot</th>
-              <th>Status &amp; Safety</th>
-              <th style="text-align:center">Arena / Tier</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${cands.map((c) => {
-              const ar = c.arena_report || {};
-              const sr = c.safety_report || {};
-              const risk = sr.risk_level || '—';
-              const riskCol = risk === 'low' ? 'var(--green)' : risk === 'critical' || risk === 'high' ? 'var(--red)' : 'var(--muted)';
-              const score = ar.challenger_score != null ? Number(ar.challenger_score).toFixed(1) : '—';
-              return `
-                <tr>
-                  <td>
-                    <a href="${esc(safeUrl(c.repo_url))}" target="_blank" rel="noopener noreferrer"><strong>${esc(c.repo_full_name)}</strong></a>
-                    <span style="margin-left:6px;font-size:11px;color:var(--muted)">⭐ ${fmtNum(c.stars)}${c.star_velocity > 0 ? ` (+${c.star_velocity})` : ''} · ${esc(c.language || '—')} · ${esc(c.license || '—')}</span>
-                    <div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc((c.description || c.triage_reason || '').slice(0, 110))}</div>
-                  </td>
-                  <td>${c.slot_key ? pill(c.slot_key, 'var(--cyan)') : '<span style="color:var(--muted)">—</span>'}</td>
-                  <td>
-                    <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
-                      ${statusPill(c.status)}
-                      ${sr.risk_level ? pill('risk:' + risk, riskCol) : ''}
-                    </div>
-                  </td>
-                  <td style="text-align:center">
-                    <div style="font-weight:700">${score !== '—' ? score + '/100' : '—'}</div>
-                    <div style="margin-top:2px">${tierPill(ar.verification_tier || (ar.smoke && ar.smoke.verification_tier))}</div>
-                  </td>
-                  <td style="white-space:nowrap">
-                    <button type="button" class="btn btn-xs btn-primary" data-ri-apply-url="${esc(c.repo_url)}" data-ri-apply-name="${esc(c.repo_full_name)}" ${state.busy ? 'disabled' : ''} title="Mở cổng Apply vào dự án">🚀</button>
-                    <button type="button" class="btn btn-xs" data-ri-bp-repo="${esc(c.repo_full_name)}" ${state.busy ? 'disabled' : ''} title="Trích xuất Blueprint học kiến trúc (0-Disk)">🏛️</button>
-                    <button type="button" class="btn btn-xs" data-ri-eval-repo="${esc(c.repo_full_name)}" data-ri-eval-slot="${esc(c.slot_key || '')}" ${state.busy ? 'disabled' : ''}>⚔️ Arena</button>
-                    ${c.status !== 'safety_failed' && c.status !== 'promoted' && c.slot_key ? `<button type="button" class="btn btn-xs btn-primary" data-ri-promote-repo="${esc(c.repo_full_name)}" data-ri-promote-slot="${esc(c.slot_key)}" ${state.busy ? 'disabled' : ''}>🏆 Promote</button>` : ''}
-                    ${c.status !== 'rejected' ? `<button type="button" class="btn btn-xs" data-ri-reject-repo="${esc(c.repo_full_name)}" ${state.busy ? 'disabled' : ''}>🚫</button>` : ''}
-                  </td>
-                </tr>
-              `;
-            }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px">Chưa có candidate Track A nào. Bấm <strong>🚀 Daily Scout</strong> hoặc <strong>⭐ Sync Stars</strong> ở góc trên để quét GitHub!</td></tr>'}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  `;
-
-  host.querySelector('#ri-goal-search-btn')?.addEventListener('click', () => {
-    const val = host.querySelector('#ri-goal-input')?.value?.trim() || '';
-    findByGoal(val);
-  });
-  host.querySelector('#ri-goal-input')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') findByGoal(e.target.value.trim());
-  });
-  host.querySelector('#ri-eval-arena-btn')?.addEventListener('click', () => {
-    const repo = host.querySelector('#ri-manual-repo')?.value?.trim() || '';
-    const slot = host.querySelector('#ri-manual-slot')?.value || '';
-    evaluateRepo(repo, slot, { runArena: true });
-  });
-  host.querySelector('#ri-eval-preaudit-btn')?.addEventListener('click', () => {
-    const repo = host.querySelector('#ri-manual-repo')?.value?.trim() || '';
-    evaluateRepo(repo, '', { preAuditOnly: true });
-  });
-  host.querySelector('#ri-scout-dry-btn')?.addEventListener('click', () => runDailyScout({ dryRun: true }));
-
-  host.querySelectorAll('[data-ri-apply-url]').forEach((btn) => {
-    btn.addEventListener('click', () => openApplyModal({
-      repoUrl: btn.dataset.riApplyUrl,
-      name: btn.dataset.riApplyName,
-    }));
-  });
-  host.querySelectorAll('[data-ri-bp-repo]').forEach((btn) => {
-    btn.addEventListener('click', () => distillBlueprint(btn.dataset.riBpRepo, ''));
-  });
-  host.querySelectorAll('[data-ri-eval-repo]').forEach((btn) => {
-    btn.addEventListener('click', () => evaluateRepo(btn.dataset.riEvalRepo, btn.dataset.riEvalSlot, { runArena: true }));
-  });
-  host.querySelectorAll('[data-ri-promote-repo]').forEach((btn) => {
-    btn.addEventListener('click', () => promoteCandidate(btn.dataset.riPromoteRepo, btn.dataset.riPromoteSlot));
-  });
-  host.querySelectorAll('[data-ri-reject-repo]').forEach((btn) => {
-    btn.addEventListener('click', () => rejectCandidate(btn.dataset.riRejectRepo));
-  });
-}
-
-function renderWatchlistTab() {
-  const host = document.getElementById('res-tab-watchlist');
-  if (!host) return;
-  const d = state.intel || {};
+  const kr = d.knowledge_radar || {};
+  const krItems = Array.isArray(kr.items) ? kr.items : [];
+  const krCounts = kr.sources_counts || {};
+  const krTotal = Number(kr.total_items || krItems.length || 0);
   const wl = Array.isArray(d.watchlist) ? d.watchlist : [];
-  const slots = Array.isArray(d.slot_matrix) ? d.slot_matrix : [];
+  const cands = Array.isArray(d.direct_code_candidates) ? d.direct_code_candidates : [];
+  const runs = (Array.isArray(d.recent_runs) ? d.recent_runs : []).filter((run) => !run.dry_run);
+  const coverage = d.arena_coverage || {};
+  const total = Number(coverage.total ?? cands.length);
+  const autoSel = d.auto_selections || {};
+  const recentAuto = Array.isArray(autoSel.recent) ? autoSel.recent : [];
   const brief = String(d.tooling_brief_preview || '');
-  const briefTok = d.tooling_brief_tokens_est || 0;
+  const briefTok = Number(d.tooling_brief_tokens_est || 0);
+  const aiIndexPath = String(d.ai_index_md_path || 'shared/resource-registry/AI_TOOLING_INDEX.md');
 
-  host.innerHTML = `
-    <div class="grid grid-2" style="align-items:start">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+  const subTabs = [
+    { id: 'radar', label: 'Tech Radar', count: krTotal },
+    { id: 'watchlist', label: 'Idea Watchlist', count: wl.length },
+    { id: 'arena', label: 'Arena Pipeline', count: total },
+    { id: 'autoselect', label: 'AI Auto-Select', count: Number(autoSel.total_count || 0) },
+  ];
+  const activeSub = subTabs.some((t) => t.id === state.radarSubTab) ? state.radarSubTab : 'radar';
+
+  let bodyHtml = '';
+  if (activeSub === 'radar') {
+    const krSources = Array.from(new Set([
+      ...Object.keys(RADAR_SOURCE_META).filter((k) => Number(krCounts[k] || 0) > 0),
+      ...Object.keys(krCounts).filter((k) => Number(krCounts[k] || 0) > 0),
+    ]));
+    const activeSrc = state.radarSource === 'all' || krSources.includes(state.radarSource)
+      ? state.radarSource
+      : 'all';
+    const filtered = activeSrc === 'all'
+      ? krItems
+      : krItems.filter((it) => String(it.source || '').toLowerCase() === activeSrc);
+
+    bodyHtml = `
+      <div class="card ri-table-card">
+        <div class="ri-card-head">
           <div>
-            <h3 style="margin:0">📝 Track B · Idea Watchlist (${wl.length}/50 · Zero-Clone)</h3>
-            <div style="font-size:11.5px;color:var(--muted);margin-top:2px">Các repo ngoài lề hay để tham khảo khi mở dự án mới — tuyệt đối không clone/cài cho tới khi bạn chọn Promote. Lưu đồng bộ tại <code>${esc(d.watchlist_md_path || 'knowledge-base/tech-radar/github-watchlist.md')}</code>.</div>
+            <h3 style="margin:0">Multi-Source Tech Radar</h3>
+            <div class="ri-card-sub">Tự thu thập mỗi 6h (0-token) từ GitHub, Hacker News, HuggingFace Papers và arXiv — tự nạp vào ngữ cảnh AI.</div>
           </div>
-          <button type="button" class="btn btn-xs" id="ri-wl-sync-stars-btn" ${state.busy ? 'disabled' : ''}>⭐ Sync My GitHub Stars</button>
+          <span class="mono kz-subbar-hint">${kr.last_updated_at ? `Cập nhật ${esc(fmtShortIso(kr.last_updated_at))}` : 'Đang chờ lượt quét đầu'}</span>
         </div>
-        <div style="display:flex;flex-direction:column;gap:8px;max-height:520px;overflow:auto">
-          ${wl.map((w) => `
-            <div style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;font-size:12px">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <div>
-                  <a href="${esc(safeUrl(w.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:700">${esc(w.repo_full_name)}</a>
-                  <span style="color:var(--muted);margin-left:6px">⭐ ${fmtNum(w.stars)}${w.star_velocity > 0 ? ` (+${w.star_velocity})` : ''} · ${esc(w.language || '—')}</span>
+        ${krSources.length ? `
+          <div class="kz-subbar" style="padding:10px 14px">
+            <div class="kz-filter-group" role="group" aria-label="Lọc nguồn Tech Radar">
+              <button type="button" class="kz-filter-chip ${activeSrc === 'all' ? 'is-active' : ''}" data-ri-radar-src="all" aria-pressed="${activeSrc === 'all' ? 'true' : 'false'}">Tất cả <span class="mono">${krTotal}</span></button>
+              ${krSources.map((src) => {
+                const lbl = (RADAR_SOURCE_META[src] && RADAR_SOURCE_META[src].label) || src;
+                return `<button type="button" class="kz-filter-chip ${activeSrc === src ? 'is-active' : ''}" data-ri-radar-src="${esc(src)}" aria-pressed="${activeSrc === src ? 'true' : 'false'}">${esc(lbl)} <span class="mono">${Number(krCounts[src] || 0)}</span></button>`;
+              }).join('')}
+            </div>
+            <span class="mono kz-subbar-hint">Hiển thị ${filtered.length}/${krTotal}</span>
+          </div>
+        ` : ''}
+        <div class="kz-list ri-feed-scroll">
+          ${filtered.map((it) => {
+            const scoreNum = Number(it.score || 0);
+            const dateLabel = fmtShortIso(it.published_at || it.last_seen_at).slice(0, 10);
+            return `
+              <div class="kz-row">
+                <div class="kz-row-main">
+                  <div class="kz-row-top">
+                    ${radarSourcePill(it.source)}
+                    <a href="${esc(safeUrl(it.url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(it.title)}</a>
+                  </div>
+                  ${it.summary ? `<div class="kz-row-sub">${esc(it.summary)}</div>` : ''}
                 </div>
-                <div style="display:flex;gap:4px">
-                  <button type="button" class="btn btn-xs btn-primary" data-ri-wl-apply="${esc(w.repo_url)}" data-ri-wl-name="${esc(w.repo_full_name)}" ${state.busy ? 'disabled' : ''} title="Mở cổng Apply vào dự án hiện tại/tương lai">🚀 Apply</button>
-                  <button type="button" class="btn btn-xs" data-ri-wl-bp="${esc(w.repo_full_name)}" ${state.busy ? 'disabled' : ''} title="Rút gọn thành Architectural Blueprint (0-Disk)">🏛️ Blueprint</button>
-                  <button type="button" class="btn btn-xs" data-ri-wl-trial="${esc(w.repo_full_name)}" ${state.busy ? 'disabled' : ''}>⚔️ Trial</button>
-                  <button type="button" class="btn btn-xs" data-ri-wl-dismiss="${esc(w.repo_full_name)}" ${state.busy ? 'disabled' : ''}>🚫</button>
+                <div class="kz-row-end">
+                  <span class="mono kz-metric-meta">${scoreNum > 0 ? `▲ ${fmtNum(Math.round(scoreNum))}` : ''}${scoreNum > 0 && dateLabel ? ' · ' : ''}${esc(dateLabel)}</span>
                 </div>
               </div>
-              <div style="color:var(--text);margin-top:4px">${esc(w.why_useful || '—')}</div>
-              ${w.future_trigger ? `<div style="font-size:11px;color:var(--yellow);margin-top:3px">⚡ Trigger: ${esc(w.future_trigger)}</div>` : ''}
-            </div>
-          `).join('') || '<div style="color:var(--muted);font-size:12px;padding:16px;text-align:center">Chưa có repo nào trong Track B Watchlist. Bấm <strong>⭐ Sync My GitHub Stars</strong> hoặc <strong>🚀 Daily Scout</strong> để thu thập!</div>'}
+            `;
+          }).join('') || '<div class="kz-empty">Chưa có tín hiệu Tech Radar — hệ thống sẽ tự thu thập định kỳ mỗi 6h.</div>'}
         </div>
       </div>
+    `;
+  } else if (activeSub === 'watchlist') {
+    bodyHtml = `
+      <div class="card ri-table-card">
+        <div class="ri-card-head">
+          <div>
+            <h3 style="margin:0">Track B · Idea Watchlist &amp; GitHub Stars</h3>
+            <div class="ri-card-sub">Zero-clone · Tự động tổng hợp từ GitHub Scout 24h, Stars của bạn (6h) và link bạn gửi.</div>
+          </div>
+          <span class="mono kz-subbar-hint">${wl.length}/50 · ${esc(d.watchlist_md_path || 'knowledge-base/tech-radar/github-watchlist.md')}</span>
+        </div>
+        <div class="kz-list ri-feed-scroll">
+          ${wl.map((w) => `
+            <div class="kz-row">
+              <div class="kz-row-main">
+                <div class="kz-row-top">
+                  <a href="${esc(safeUrl(w.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(w.repo_full_name)}</a>
+                  <span class="mono kz-subbar-hint">★ ${fmtNum(w.stars)}${w.star_velocity > 0 ? ` (+${w.star_velocity})` : ''} · ${esc(w.language || '—')}</span>
+                  ${w.future_trigger ? `<span class="kz-tag is-warn">${esc(w.future_trigger)}</span>` : ''}
+                </div>
+                <div class="kz-row-sub">${esc(w.why_useful || '—')}</div>
+              </div>
+            </div>
+          `).join('') || '<div class="kz-empty">Chưa có repo nào trong Watchlist. Dán link repo hay ở trên hoặc bấm Star trên GitHub để tự nạp.</div>'}
+        </div>
+      </div>
+    `;
+  } else if (activeSub === 'arena') {
+    bodyHtml = `
+      <div class="card ri-table-card">
+        <div class="ri-card-head">
+          <div>
+            <h3 style="margin:0">Track A · Sandbox Arena Pipeline</h3>
+            <div class="ri-card-sub">
+              ${runs.length
+                ? `Lượt Scout gần nhất: ${esc(runs[0].status)} (${esc(runs[0].trigger_source)}) · ${esc(fmtShortIso(runs[0].started_at))} · ${runs[0].candidates_found || 0} repos, ${runs[0].arena_wins || 0} wins`
+                : 'Tự động audit an toàn & benchmark đối đầu Champion trong Sandbox WD_BLACK — không cần duyệt tay.'}
+            </div>
+          </div>
+          <span class="mono kz-subbar-hint">${coverage.execution_disabled ? "Chỉ kiểm tra tĩnh · " : ""}Đã kiểm tra an toàn ${Number(coverage.audited || 0)}/${total} · Đã chấm điểm ${Number(coverage.scored || 0)}/${total} · Hiển thị ${cands.length}/${total}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="ri-table">
+            <thead>
+              <tr>
+                <th>Repository</th>
+                <th style="width:180px">Target Slot</th>
+                <th style="width:150px">Trạng thái</th>
+                <th style="width:150px;text-align:right">Arena / Tier</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${cands.map((c) => {
+                const ar = c.arena_report || {};
+                const sr = c.safety_report || {};
+                const risk = sr.risk_level || '';
+                const riskTone = risk === 'low' ? 'is-ok' : (risk === 'critical' || risk === 'high' ? 'is-err' : '');
+                const score = ar.challenger_score != null ? Number(ar.challenger_score).toFixed(1) : '—';
+                return `
+                  <tr>
+                    <td>
+                      <div class="ri-res-head">
+                        <a href="${esc(safeUrl(c.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(c.repo_full_name)}</a>
+                        <span class="mono ri-res-meta">★ ${fmtNum(c.stars)}${c.star_velocity > 0 ? ` (+${c.star_velocity})` : ''} · ${esc(c.language || '—')} · ${esc(c.license || '—')}</span>
+                      </div>
+                      <div class="ri-res-desc">${esc((c.description || c.triage_reason || '').slice(0, 120))}</div>
+                    </td>
+                    <td>${c.slot_key ? kzPill(c.slot_key, 'is-cyan') : '<span style="color:var(--muted)">—</span>'}</td>
+                    <td>
+                      <div style="display:flex;gap:4px;flex-wrap:wrap">
+                        ${statusPill(c.status)}
+                        ${risk ? kzPill(`risk:${risk}`, riskTone) : ''}
+                      </div>
+                    </td>
+                    <td style="text-align:right">
+                      <div class="mono" style="font-weight:700">${score !== '—' ? `${score}/100` : '—'}</div>
+                      <div style="margin-top:3px">${tierPill(ar.verification_tier || (ar.smoke && ar.smoke.verification_tier))}</div>
+                    </td>
+                  </tr>
+                `;
+              }).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:24px">Chưa có lịch sử thử nghiệm Track A nào.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } else {
+    bodyHtml = `
+      <div class="card" style="margin-bottom:12px">
+        <div class="ri-card-head" style="margin-bottom:10px">
+          <div>
+            <h3 style="margin:0">AI Auto-Select Log</h3>
+            <div class="ri-card-sub">Ghi nhận gợi ý đã đưa vào ngữ cảnh AI. Mỗi lượt gợi ý chưa xác nhận công cụ đã chạy thành công.</div>
+          </div>
+          <span class="mono kz-subbar-hint">${Number(autoSel.total_count || 0)} auto-picks · ${esc(aiIndexPath)}</span>
+        </div>
+        ${recentAuto.length ? `
+          <div class="kz-list" style="border:1px solid var(--border);border-radius:8px;background:var(--bg);max-height:320px;overflow-y:auto">
+            ${recentAuto.slice(0, 20).map((ev) => `
+              <div class="kz-row">
+                <div class="kz-row-main">
+                  <div class="kz-row-top">
+                    <strong>${esc(ev.resource_name || ev.resource_id)}</strong>
+                    ${kzPill(ev.project_slug || 'factory', 'is-cyan')}
+                    ${kzPill(ev.surface || 'chat')}
+                  </div>
+                  ${ev.query_snippet ? `<div class="kz-row-sub">"${esc(ev.query_snippet.slice(0, 96))}"</div>` : ''}
+                </div>
+                <div class="kz-row-end">
+                  <span class="mono kz-metric-meta">${esc(fmtShortIso(ev.created_at))}</span>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : '<div class="kz-empty">Chưa có lượt AI tự chọn nào được ghi nhận.</div>'}
+      </div>
 
-      <!-- AI Agent Tooling Brief Preview -->
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <h3 style="margin:0">🤖 Factory Tooling Brief (Injected vào AI Agents)</h3>
-          ${pill(`~${briefTok} tokens`, 'var(--cyan)')}
+      <details class="cp-history-details">
+        <summary class="cp-history-summary">
+          <div style="display:flex;align-items:center;gap:8px">
+            <strong>AI Agent Tooling Brief (ngữ cảnh tự động nạp cho AI)</strong>
+            ${kzPill(`~${briefTok} tok`, 'is-cyan')}
+          </div>
+          <span class="cp-history-chevron">▾</span>
+        </summary>
+        <div class="cp-history-body">
+          <pre style="white-space:pre-wrap;font-size:11.5px;line-height:1.5;background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:10px;max-height:340px;overflow:auto;margin:0">${esc(brief || '(Chưa có dữ liệu)')}</pre>
         </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
-          Đoạn tóm tắt siêu gọn này được tự động bơm vào <code>ContextCompiler</code> &amp; <code>Planning Chat</code> để mọi AI Agent ưu tiên dùng đúng Slot Champions + Essential stack và tránh các tool đã thua Trial / bị chặn bảo mật.
-        </div>
-        <pre style="white-space:pre-wrap;font-size:11.5px;line-height:1.5;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:420px;overflow:auto;margin:0">${esc(brief || '(Chưa có dữ liệu)')}</pre>
+      </details>
+    `;
+  }
+
+  host.innerHTML = `
+    <div class="ri-subtab-bar" role="group" aria-label="Phân mục Radar & Watchlist">
+      <div class="kz-filter-group">
+        ${subTabs.map((t) => `
+          <button type="button" class="kz-filter-chip ${activeSub === t.id ? 'is-active' : ''}" data-ri-radar-sub="${t.id}" aria-pressed="${activeSub === t.id ? 'true' : 'false'}">
+            ${esc(t.label)} <span class="mono">${t.count}</span>
+          </button>
+        `).join('')}
       </div>
     </div>
+    ${bodyHtml}
   `;
 
-  host.querySelector('#ri-wl-sync-stars-btn')?.addEventListener('click', () => syncStarred());
-  host.querySelectorAll('[data-ri-wl-apply]').forEach((btn) => {
-    btn.addEventListener('click', () => openApplyModal({
-      repoUrl: btn.dataset.riWlApply,
-      name: btn.dataset.riWlName,
-      defaultMode: 'adopt_pattern',
-    }));
-  });
-  host.querySelectorAll('[data-ri-wl-bp]').forEach((btn) => {
-    btn.addEventListener('click', () => distillBlueprint(btn.dataset.riWlBp, ''));
-  });
-  host.querySelectorAll('[data-ri-wl-trial]').forEach((btn) => {
+  host.querySelectorAll('[data-ri-radar-sub]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const repo = btn.dataset.riWlTrial;
-      const defaultSlot = slots[0]?.slot_key || 'agent-skills-orchestration';
-      const chosen = window.prompt(
-        `Chọn Capability Slot cho ${repo} (${slots.map((s) => s.slot_key).join(', ')}):`,
-        defaultSlot,
-      );
-      if (chosen && chosen.trim()) {
-        evaluateRepo(repo, chosen.trim(), { runArena: true });
-      }
+      state.radarSubTab = btn.dataset.riRadarSub || 'radar';
+      renderRadarTab();
     });
   });
-  host.querySelectorAll('[data-ri-wl-dismiss]').forEach((btn) => {
-    btn.addEventListener('click', () => rejectCandidate(btn.dataset.riWlDismiss));
+  host.querySelectorAll('[data-ri-radar-src]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.radarSource = btn.dataset.riRadarSrc || 'all';
+      renderRadarTab();
+    });
   });
+}
+
+function renderIntelligence() {
+  const host = document.getElementById('res-intelligence-panel');
+  if (!host) return;
+  const tab = state.activeTab;
+  host.hidden = !['overview','learning','history'].includes(tab);
+  if (host.hidden) return;
+  const d = state.intel || {};
+  const v = d.intelligence;
+  if (!v) {
+    host.textContent = 'Chưa tải được báo cáo tài nguyên.';
+    return;
+  }
+  const date = value => value ? new Date(value).toLocaleString('vi-VN', {dateStyle:'short', timeStyle:'short'}) : 'Chưa chạy';
+  const table = (title, columns, rows) => `<section class="card ri-table-card"><div class="ri-card-head"><strong>${esc(title)}</strong></div>
+    <div style="overflow-x:auto"><table class="ri-table"><thead><tr>${columns.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(row=>`<tr>${row.map(x=>`<td>${esc(x)}</td>`).join('')}</tr>`).join('') ||
+    `<tr><td colspan="${columns.length}">Chưa có dữ liệu.</td></tr>`}</tbody></table></div></section>`;
+  if (tab === 'history') {
+    const aiCadence = v.ai_interval_hours && v.ai_interval_hours !== 6
+      ? (v.ai_interval_hours < 1 ? `${Math.round(v.ai_interval_hours * 60)} phút` : `${v.ai_interval_hours} giờ`)
+      : '6 giờ';
+    const labels = {ai:`Phân tích AI · ${aiCadence}`, demand:'Tìm theo nhu cầu · 6 giờ', screen:'Sàng lọc · 6 giờ', weekly:'Dọn dẹp · 7 ngày',feedback:'Đối chiếu kết quả · 30 phút'};
+    host.innerHTML = table('Chu kỳ gần nhất', ['Tác vụ','Lần thử','Thành công gần nhất','Chi tiết'],
+      v.cycles.filter(r=>r.kind!=='ai_budget').map(r=>[labels[r.kind] || r.kind,date(r.last_attempt),date(r.last_success),
+        Object.entries(r.report).map(([k,x])=>k+' '+x).join(' · ') || 'Không có mục đến hạn'])) +
+      table('Lịch sử tìm repo', ['Bắt đầu','Trạng thái','Repo','Số lượt Arena','Lỗi'],
+        (d.recent_runs||[]).map(r=>[date(r.started_at),r.dry_run?'Chạy thử':r.status,r.candidates_found,r.summary?.arena_results?.length || 0,r.error]));
+    return;
+  }
+  const c = v.coverage;
+  const budget = v.cycles.find(r=>r.kind==="ai_budget");
+  const calls = budget && new Date(budget.last_attempt).toDateString()===new Date().toDateString() ? budget.report.calls : 0;
+  const a = d.arena_coverage || {};
+  const active = (d.slot_matrix || []).filter(s=>s.primary).length;
+  const labels = {screened:'Đã sàng lọc',blocked:'Đã chặn',license_review:'Chờ xác minh giấy phép',archived:'Đã lưu trữ',incomplete:'Đang chờ dữ liệu'};
+  const expanded = new Set(Array.from(host.querySelectorAll('details[open]'), el=>el.dataset.repo));
+  const records = v.reviews.slice(0,tab==='overview'?5:200).map(r=>{
+    const ai = r.ai || {};
+    const e = r.evidence || {};
+    const fields = [['Mục đích',ai.purpose],['Kiến trúc',ai.architecture],['Rủi ro',ai.risk],['Phép thử đề xuất',ai.proposed_test],
+      ['Nguồn phân tích',ai.at ? [ai.adapter === 'agy_local' ? 'agy CLI' : ai.adapter, ai.model, ai.fallback_from ? 'dự phòng' : ''].filter(Boolean).join(' · ') : ''],
+      ['Mẫu đã đọc',ai.at ? (ai.samples || []).length+' tệp · '+(ai.issues_read||0)+' issue' : ''],
+      ['Cảnh báo',e.truncated ? 'GitHub trả thiếu cây tệp. Tạm loại khỏi lựa chọn tự động.' : (e.flags||[]).join(', ')],['Thử lại',r.retry_at && date(r.retry_at)]];
+    return `<details data-repo="${esc(r.repo)}" ${expanded.has(r.repo)?'open':''}>
+      <summary><b>${esc(r.repo)}</b> · ${esc(labels[r.decision] || r.decision)} · ${esc(e.license || 'Chưa rõ giấy phép')}${ai.at?' · Có phân tích AI':''}</summary>
+      <div class="ri-card-sub">${esc(date(r.checked_at))} · ${esc(r.slot_key || r.track || 'Registry')} ·
+      <a href="https://github.com/${esc(r.repo)}${r.sha?'/tree/'+esc(r.sha):''}" target="_blank" rel="noopener noreferrer">${esc(r.sha.slice(0,10) || 'GitHub')}</a></div>
+      ${fields.filter(([,x])=>x).map(([k,x])=>`<p><b>${k}</b> · ${esc(x)}</p>`).join('')}</details>`;
+  }).join('');
+  const metrics = [['Sàng lọc từ xa',c.checked+'/'+c.scope],['AI đã phân tích',c.analyzed],['Cần xem giấy phép',c.licenses],
+      ['Có điểm Arena', (a.scored||0)+'/'+(a.total||0)],['Nhóm có công cụ chính',active+'/'+(d.slot_matrix||[]).length],
+      ['Tự động có kiểm chứng', v.automation_pct == null ? 'Chưa đủ dữ liệu' : v.automation_pct+'%']];
+  host.innerHTML = (tab==='overview' ? `<div class="ri-summary-grid">${metrics.map(([k,x])=>
+    `<div class="card"><div class="ri-card-sub">${k}</div><strong>${esc(x)}</strong></div>`).join('')}</div>
+    <p>${a.execution_disabled?'Đang khóa chạy mã bên ngoài. ':''}Sàng lọc từ xa và nhận xét AI không thay thế kiểm thử. ${v.preferred_adapter==='agy_local'?'Ưu tiên agy CLI. ':''}Hôm nay đã gọi AI ${calls}/${v.ai_daily_limit ?? 16} lượt. Có ${c.retries} mục cần thử lại, ${c.overdue} mục quá 7 ngày.</p>` : '') +
+    table('Hiệu quả theo luồng trong 30 ngày', ['Luồng','Nhiệm vụ','Có gợi ý','Đã dùng','Đã kiểm chứng','Tự động đạt','Hoàn tác'],
+      v.surfaces.map(r=>[r.surface,r.tasks,r.suggested,r.used,r.verified,r.automated,r.rollbacks])) +
+    `<p class="ri-card-sub">Mục tiêu 99% · ${v.automated}/${v.tasks} nhiệm vụ được ghi nhận có dùng tài nguyên được gợi ý, kiểm thử đạt, không can thiệp và không hoàn tác. Chat và Planning ghi nhận khi có gợi ý hoặc bằng chứng chạy công cụ.</p>
+    <section class="card"><b>${tab==='overview'?'Repo mới và link đã gửi':'Đánh giá theo phiên bản'} · ${v.reviews.slice(0,tab==='overview'?5:200).length}/${c.total}</b>
+    ${records || '<p>Chưa có repo.</p>'}</section>`;
 }
 
 function syncTabVisibility() {
+  renderIntelligence();
   const isReg = state.activeTab === 'registry';
   const show = (id, visible) => {
     const el = document.getElementById(id);
     if (el) el.style.display = visible ? '' : 'none';
   };
   if (isReg) {
-    // Respect current detail/compare/list subview inside registry tab
     const det = document.getElementById('res-detail');
     const cmp = document.getElementById('res-compare');
     const inSub = (det && det.style.display !== 'none') || (cmp && cmp.style.display !== 'none');
@@ -663,20 +748,31 @@ function syncTabVisibility() {
     show('res-detail', false);
     show('res-compare', false);
   }
-  show('res-tab-blueprints', state.activeTab === 'blueprints');
   show('res-tab-slots', state.activeTab === 'slots');
-  show('res-tab-discovery', state.activeTab === 'discovery');
-  show('res-tab-watchlist', state.activeTab === 'watchlist');
+  show('res-tab-blueprints', state.activeTab === 'blueprints');
+  show('res-tab-radar', state.activeTab === 'radar');
 }
 
-export function switchTab(tabId) {
-  state.activeTab = tabId || 'registry';
+function normalizeTab(tabId, opts = {}) {
+  const t = String(tabId || 'registry').toLowerCase();
+  if (t === 'discovery') return { tab: 'radar', subTab: opts.subTab || 'radar' };
+  if (t === 'watchlist') return { tab: 'radar', subTab: opts.subTab || 'watchlist' };
+  if (t === 'backends') return { tab: 'slots', subTab: null };
+  if (['overview','learning','history','registry','slots','blueprints','radar'].includes(t)) {
+    return { tab: t, subTab: opts.subTab || null };
+  }
+  return { tab: 'registry', subTab: null };
+}
+
+export function switchTab(tabId, opts = {}) {
+  const resolved = normalizeTab(tabId, opts);
+  state.activeTab = resolved.tab;
+  if (resolved.subTab) state.radarSubTab = resolved.subTab;
   renderTabsBar();
   syncTabVisibility();
-  if (state.activeTab === 'blueprints') renderBlueprintsTab();
-  else if (state.activeTab === 'slots') renderSlotsTab();
-  else if (state.activeTab === 'discovery') renderDiscoveryTab();
-  else if (state.activeTab === 'watchlist') renderWatchlistTab();
+  if (state.activeTab === 'slots') renderSlotsTab();
+  else if (state.activeTab === 'blueprints') renderBlueprintsTab();
+  else if (state.activeTab === 'radar') renderRadarTab();
 }
 
 export async function refresh() {
@@ -686,21 +782,29 @@ export async function refresh() {
       state.intel = data;
       renderTabsBar();
       renderDriftBanner();
-      if (state.activeTab === 'blueprints') renderBlueprintsTab();
-      else if (state.activeTab === 'slots') renderSlotsTab();
-      else if (state.activeTab === 'discovery') renderDiscoveryTab();
-      else if (state.activeTab === 'watchlist') renderWatchlistTab();
+      syncTabVisibility();
+      if (state.activeTab === 'slots') renderSlotsTab();
+      else if (state.activeTab === 'blueprints') renderBlueprintsTab();
+      else if (state.activeTab === 'radar') renderRadarTab();
     }
-  } catch (_) {}
+  } catch (_) {
+    const host = document.getElementById('res-intelligence-panel');
+    if (host) host.textContent = 'Lỗi cập nhật dữ liệu. Hệ thống sẽ tự thử lại.';
+  }
+}
+
+function closeOverflowMenus() {
+  document.querySelectorAll('details.ri-overflow-menu[open]').forEach((d) => d.removeAttribute('open'));
 }
 
 async function runBusy(btnId, busyText, fn) {
+  closeOverflowMenus();
   state.busy = true;
   const btn = btnId ? document.getElementById(btnId) : null;
   const orig = btn ? btn.textContent : '';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = busyText;
+    if (busyText) btn.textContent = busyText;
   }
   try {
     return await fn();
@@ -710,30 +814,79 @@ async function runBusy(btnId, busyText, fn) {
       btn.disabled = false;
       btn.textContent = orig;
     }
-    await refresh();
-    if (typeof window.loadResources === 'function') {
-      await window.loadResources();
-    }
+    if (typeof window.loadResources === 'function') await window.loadResources();
+    else await refresh();
+  }
+}
+
+export async function ingestRepo(repoUrl, note = '') {
+  const cleaned = String(repoUrl || '').trim();
+  if (!cleaned) {
+    showToast('Dán link GitHub hoặc owner/repo trước nhé', 'var(--yellow)');
+    return;
+  }
+  const input = document.getElementById('ri-intake-input');
+  state.intakeBanner = {
+    tone: 'is-pending',
+    pending: true,
+    text: `Đang kiểm tra phiên bản, giấy phép và cấu trúc của ${cleaned}…`,
+  };
+  renderIntakeBanner();
+  if (input) input.disabled = true;
+  try {
+    return await runBusy('ri-intake-submit-btn', 'Đang xử lý...', async () => {
+      const { ok, data } = await riApi('/api/resources/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo_url: cleaned, note }),
+      });
+      if (!ok) {
+        state.intakeBanner = {
+          tone: 'is-err',
+          pending: false,
+          text: `Không thể nạp ${cleaned}: ${data.error || 'URL GitHub không hợp lệ'}`,
+        };
+        renderIntakeBanner();
+        showToast(state.intakeBanner.text, 'var(--red)');
+        return;
+      }
+      if (input) input.value = '';
+      const outcome = String(data.outcome || '');
+      const tone = ['blocked','blocked_safety','license_review','archived','incomplete'].includes(outcome) ? 'is-err' : 'is-ok';
+      const targetTab = 'learning';
+      const targetSubTab = null;
+      state.intakeBanner = {
+        tone,
+        pending: false,
+        text: data.summary_vi || `Đã nạp ${data.repo_full_name || cleaned} vào pipeline tự động.`,
+        targetTab,
+        targetSubTab,
+      };
+      renderIntakeBanner();
+      showToast(state.intakeBanner.text, tone === 'is-err' ? 'var(--red)' : undefined);
+    });
+  } finally {
+    if (input) input.disabled = false;
   }
 }
 
 export async function syncStarred() {
-  return runBusy('sync-stars-btn', '⏳ Syncing Stars...', async () => {
+  return runBusy('sync-stars-btn', 'Đang đồng bộ...', async () => {
     const { ok, data } = await riApi('/api/resources/sync-starred', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ limit: 30 }),
     });
     if (ok) {
-      showToast(`⭐ Đã đồng bộ ${data.fetched || 0} repo starred (Track A: ${data.direct_code || 0}, Watchlist: ${data.watchlisted || 0})`);
+      showToast(`Đã đồng bộ ${data.fetched || 0} repo starred (Track A: ${data.direct_code || 0}, Watchlist: ${data.watchlisted || 0})`);
     } else {
-      showToast('❌ Sync Stars lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Đồng bộ Stars lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
     }
   });
 }
 
 export async function runDailyScout({ dryRun = false } = {}) {
-  return runBusy('daily-scout-btn', dryRun ? '⏳ Dry-Run...' : '⏳ Scouting...', async () => {
+  return runBusy('daily-scout-btn', dryRun ? 'Dry-Run...' : 'Đang quét...', async () => {
     const { ok, data } = await riApi('/api/resources/scout/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -741,44 +894,30 @@ export async function runDailyScout({ dryRun = false } = {}) {
     });
     if (ok) {
       const r = data.run || {};
-      showToast(`🚀 Scout xong (${r.status}): ${r.candidates_found || 0} repo · Arena wins: ${r.arena_wins || 0} · Watchlist: ${r.watchlist_count || 0}`);
+      showToast(`Scout xong (${r.status}): ${r.candidates_found || 0} repo · Arena wins: ${r.arena_wins || 0}`);
     } else {
-      showToast('❌ Daily Scout lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Daily Scout lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
     }
   });
 }
 
-export async function findByGoal(goal) {
-  if (!goal) {
-    showToast('Nhập mục tiêu cần tìm trước nhé', 'var(--yellow)');
-    return;
-  }
-  state.busy = true;
-  renderDiscoveryTab();
-  try {
-    const { ok, data } = await riApi('/api/resources/scout/goal', {
+export async function refreshKnowledgeRadar(limitPerSource = 8) {
+  return runBusy('ri-menu-radar-btn', 'Đang làm mới...', async () => {
+    const { ok, data } = await riApi('/api/resources/radar/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ goal, max_results: 8, run_pre_audit: false }),
+      body: JSON.stringify({ limit_per_source: limitPerSource }),
     });
-    state.goalResult = data;
     if (ok) {
-      showToast(`🧭 Tìm thấy ${(data.github_candidates || []).length} repo GitHub + ${(data.local_recommendations || []).length} sẵn có`);
+      showToast(`Tech Radar: +${data.upserted || 0} tín hiệu mới (tổng ${data.total_items || 0})`);
     } else {
-      showToast('❌ Goal Finder lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Làm mới Radar lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
     }
-  } finally {
-    state.busy = false;
-    await refresh();
-    renderDiscoveryTab();
-  }
+  });
 }
 
 export async function evaluateRepo(repoUrl, slotKey = '', { runArena = true, preAuditOnly = false } = {}) {
-  if (!repoUrl) {
-    showToast('Nhập URL GitHub hoặc owner/repo', 'var(--yellow)');
-    return;
-  }
+  if (!repoUrl) return;
   return runBusy('', '', async () => {
     const { ok, data } = await riApi('/api/resources/scout/evaluate', {
       method: 'POST',
@@ -791,82 +930,17 @@ export async function evaluateRepo(repoUrl, slotKey = '', { runArena = true, pre
       }),
     });
     if (!ok) {
-      showToast('❌ Evaluate lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
-      return;
-    }
-    if (preAuditOnly) {
-      const pa = data.pre_audit || {};
-      const st = pa.structure || {};
-      showToast(
-        `🛡️ Pre-Audit ${data.repo_full_name}: risk=${pa.risk_level || 'low'} · files=${st.files_count || 0} · tests=${st.has_tests ? 'yes' : 'no'} · skill=${st.has_skill_md ? 'yes' : 'no'}`,
-        pa.ok ? undefined : 'var(--red)',
-      );
+      showToast('Audit lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
       return;
     }
     const verdict = (data.arena && data.arena.verdict) || (data.candidate && data.candidate.track) || 'done';
-    if (verdict === 'promoted_new_champion') {
-      showToast(`🏆 ${data.candidate.repo_full_name} thắng Arena & trở thành Champion mới!`);
-    } else if (verdict === 'smoke_passed_needs_benchmark') {
-      showToast(`🧪 ${data.candidate.repo_full_name} pass Smoke (syntax_only) — chờ benchmark thật hoặc duyệt Promote thủ công`, 'var(--yellow)');
-    } else if (verdict === 'safety_failed') {
-      showToast(`🚫 ${data.candidate.repo_full_name} bị chặn bởi Zero-Trust Safety Gate!`, 'var(--red)');
-    } else {
-      showToast(`⚔️ Đã đánh giá ${data.candidate?.repo_full_name || repoUrl}: ${verdict}`);
-    }
-  });
-}
-
-export async function promoteCandidate(repoFullName, slotKey) {
-  return runBusy('', '', async () => {
-    const { ok, data } = await riApi('/api/resources/scout/promote', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo_full_name: repoFullName, slot_key: slotKey, install_wrapper: false }),
-    });
-    if (ok) {
-      showToast(`🏆 Đã promote ${repoFullName} → Champion slot '${slotKey}' & đồng bộ Registry!`);
-    } else {
-      showToast('❌ Promote lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
-    }
-  });
-}
-
-export async function installWrapper(slotKey, resourceId) {
-  return runBusy('', '', async () => {
-    const { ok, data } = await riApi('/api/resources/scout/install', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ slot_key: slotKey, resource_id: resourceId }),
-    });
-    if (ok) {
-      showToast(`📦 Đã cài wrapper trên WD_BLACK: ${data.install_path}`);
-    } else {
-      showToast('❌ Install wrapper lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
-    }
-  });
-}
-
-export async function rejectCandidate(repoFullName) {
-  return runBusy('', '', async () => {
-    const { ok, data } = await riApi('/api/resources/scout/reject', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo_full_name: repoFullName }),
-    });
-    if (ok) {
-      showToast(`🚫 Đã ẩn ${repoFullName} (cooldown 60 ngày)`);
-    } else {
-      showToast('❌ Reject lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
-    }
+    showToast(`Đã đánh giá ${data.candidate?.repo_full_name || repoUrl}: ${verdict}`);
   });
 }
 
 export async function distillBlueprint(repoUrl, customTakeaway = '') {
-  if (!repoUrl) {
-    showToast('Nhập URL GitHub hoặc owner/repo để trích xuất Blueprint', 'var(--yellow)');
-    return;
-  }
-  return runBusy('ri-bp-distill-btn', '⏳ Distilling (0-Disk)...', async () => {
+  if (!repoUrl) return;
+  return runBusy('', '', async () => {
     const { ok, data } = await riApi('/api/resources/blueprint/distill', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -878,10 +952,9 @@ export async function distillBlueprint(repoUrl, customTakeaway = '') {
       }),
     });
     if (ok && data.blueprint) {
-      const bp = data.blueprint;
-      showToast(`🏛️ Đã trích xuất Blueprint ${bp.repo_full_name} (${(bp.architecture_layers || []).length} tầng kiến trúc · lưu KB)`);
+      showToast(`Đã trích xuất Blueprint ${data.blueprint.repo_full_name} (lưu KB)`);
     } else {
-      showToast('❌ Distill Blueprint lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Trích xuất Blueprint lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
     }
   });
 }
@@ -894,9 +967,9 @@ export async function pruneEntropy() {
       body: JSON.stringify({}),
     });
     if (ok) {
-      showToast(`🧹 Anti-Entropy xong · Dọn ${data.sandbox_clones_swept || 0} clone rác · Retired: ${(data.retired_overflow || []).length}`);
+      showToast(`Anti-Entropy xong · Dọn ${data.sandbox_clones_swept || 0} clone tạm`);
     } else {
-      showToast('❌ Prune lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Prune lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
     }
   });
 }
@@ -919,21 +992,50 @@ export function getSlotForResource(res) {
   return null;
 }
 
-export async function openApplyModal({ resourceId = '', repoUrl = '', name = '', targetProject = '', defaultMode = '' } = {}) {
-  const modal = document.getElementById('apply-resource-modal');
-  if (!modal) return;
-  const regList = (window.resData && window.resData.resources) || [];
-  const res = regList.find((r) => (resourceId && r.id === resourceId) || (repoUrl && r.url && r.url.toLowerCase() === repoUrl.toLowerCase())) || null;
+export async function runDriftCheck() {
+  return runBusy('', '', async () => {
+    const { ok, data } = await riApi('/api/resources/drift/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rescan: true, enrich: true }),
+    });
+    if (ok) {
+      const cnt = (data.drift_alerts || []).length;
+      showToast(`Kiểm tra Drift xong: ${cnt} cảnh báo`);
+    } else {
+      showToast('Drift Check lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+    }
+  });
+}
 
-  const displayName = name || (res && res.name) || repoUrl || resourceId;
-  const finalUrl = repoUrl || (res && res.url) || '';
-  const ds = (res && res.deep_summary) || {};
-  const how = ds.how_to_apply || {};
-  const fitList = Array.isArray(ds.applicable_projects) ? ds.applicable_projects : [];
+export async function openDriftFixModal({ resourceId = '', kind = '', targetProject = '' } = {}) {
+  const modal = document.getElementById('drift-remediate-modal');
+  if (!modal || !resourceId) return;
 
-  state.applyCtx = { resourceId: (res && res.id) || resourceId, repoUrl: finalUrl, name: displayName };
+  const alerts = (state.intel && state.intel.drift_alerts) || (window.resData && window.resData.meta && window.resData.meta.drift_alerts) || [];
+  let alert = alerts.find((a) => a.id === resourceId && (!kind || a.kind === kind)) || alerts.find((a) => a.id === resourceId) || null;
 
-  // Fetch project list if not already cached in global `projects`
+  let res = ((window.resData && window.resData.resources) || []).find((r) => r.id === resourceId) || null;
+  if (!res) {
+    try {
+      const r = await riApi('/api/resources?id=' + encodeURIComponent(resourceId));
+      res = (r.data && (r.data.resource || (Array.isArray(r.data.resources) && r.data.resources[0]))) || null;
+    } catch (_) {}
+  }
+
+  const amData = (res && res.auto_metrics && res.auto_metrics.data) || {};
+  const effKind = kind || (alert && alert.kind) || 'version_drift';
+  const resName = (alert && alert.name) || (res && res.name) || resourceId;
+  const latestVer = (alert && alert.latest_version) || amData.npm_latest_version || amData.pypi_latest_version || amData.latest_release_tag || 'latest';
+  const advisories = (alert && Array.isArray(alert.advisories) && alert.advisories.length)
+    ? alert.advisories
+    : (Array.isArray(amData.applicable_advisories) ? amData.applicable_advisories : []);
+  const affProjs = (alert && Array.isArray(alert.affected_projects) && alert.affected_projects.length)
+    ? alert.affected_projects
+    : (Array.isArray(amData.project_drifts) ? amData.project_drifts : []);
+
+  state.driftCtx = { resourceId, kind: effKind, name: resName };
+
   let projList = Array.isArray(window.projects) && window.projects.length ? window.projects : [];
   if (!projList.length) {
     try {
@@ -942,59 +1044,79 @@ export async function openApplyModal({ resourceId = '', repoUrl = '', name = '',
     } catch (_) {}
   }
 
-  const titleEl = document.getElementById('ap-title');
-  if (titleEl) titleEl.textContent = `🚀 Mở cổng Apply: ${displayName}`;
-  const sumEl = document.getElementById('ap-summary');
+  const kindLabel = effKind === 'security_advisory'
+    ? 'Vá Security Advisory / CVE'
+    : effKind === 'archived'
+      ? 'Thay thế Repo Archived'
+      : effKind === 'license_changed'
+        ? 'Kiểm tra đổi License'
+        : 'Nâng cấp Version Drift';
+
+  const titleEl = document.getElementById('dr-title');
+  if (titleEl) titleEl.textContent = `${kindLabel}: ${resName}`;
+  const sumEl = document.getElementById('dr-summary');
   if (sumEl) {
     sumEl.innerHTML = `
-      <div>${esc(ds.tldr || (res && res.description) || 'Tạo Playbook tích hợp sạch & mở Planning Chat để AI Agent áp dụng vào dự án.')}</div>
-      ${how.quick_start_cmd ? `<div style="margin-top:4px">⚡ Quick cmd: <code style="background:var(--bg);padding:2px 6px;border-radius:4px">${esc(how.quick_start_cmd)}</code></div>` : ''}
+      <div>${esc((alert && alert.message) || `Nâng cấp ${resName} lên bản mới nhất (${latestVer}) an toàn và verify test/build.`)}</div>
+      <div class="mono" style="margin-top:4px;font-size:11px">Target version: <strong>${esc(latestVer)}</strong> · Affected projects: <strong>${affProjs.length}</strong></div>
     `;
   }
 
-  const sel = document.getElementById('ap-project');
+  const advEl = document.getElementById('dr-advisories');
+  if (advEl) {
+    if (advisories.length) {
+      advEl.style.display = 'block';
+      advEl.innerHTML = `
+        <div style="font-weight:700;color:var(--red);margin-bottom:4px">Advisories ảnh hưởng (${advisories.length}):</div>
+        ${advisories.slice(0, 4).map((a) => {
+          const aid = a.cve_id || a.ghsa_id || 'GHSA';
+          return `<div style="margin-top:3px">
+            <strong>[${esc(String(a.severity || '').toUpperCase())}]</strong>
+            ${a.html_url ? `<a href="${esc(safeUrl(a.html_url))}" target="_blank" rel="noopener noreferrer">${esc(aid)} ↗</a>` : esc(aid)}
+            <span class="mono" style="color:var(--muted)">(${esc(a.vulnerable_version_range || '—')}${a.first_patched_version ? ' → fix: ' + esc(a.first_patched_version) : ''})</span>
+          </div>`;
+        }).join('')}
+      `;
+    } else {
+      advEl.style.display = 'none';
+      advEl.innerHTML = '';
+    }
+  }
+
+  const sel = document.getElementById('dr-project');
   if (sel) {
-    const fitNames = new Set(fitList.map((f) => f.project));
+    const affNames = new Set(affProjs.map((p) => p.project));
     const opts = [];
-    if (fitList.length) {
-      opts.push('<optgroup label="⭐ Gợi ý khớp tự động từ README/Code">');
-      fitList.forEach((f) => {
-        opts.push(`<option value="${esc(f.project)}">⭐ ${esc(f.project)} [${esc(f.status)}] — ${esc(f.reason || '')}</option>`);
+    if (affProjs.length) {
+      opts.push('<optgroup label="Dự án đang bị drift / ảnh hưởng">');
+      affProjs.forEach((p) => {
+        const targetHint = p.patched || p.latest || latestVer;
+        opts.push(`<option value="${esc(p.project)}">${esc(p.project)} (${esc(p.version || '?')} → ${esc(targetHint)})</option>`);
       });
       opts.push('</optgroup>');
     }
-    opts.push('<optgroup label="📁 Các dự án SoftwareFactory hiện tại">');
+    opts.push('<optgroup label="Dự án khác trong SoftwareFactory">');
     projList
-      .filter((p) => p.status !== 'archived' && !fitNames.has(p.name))
-      .sort((a, b) => (a.status === 'active' ? -1 : 1) - (b.status === 'active' ? -1 : 1) || a.name.localeCompare(b.name))
+      .filter((p) => p.status !== 'archived' && !affNames.has(p.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
       .forEach((p) => {
-        opts.push(`<option value="${esc(p.name)}">${esc(p.name)} [${esc(p.status)}]${p.category ? ' · ' + esc(p.category) : ''}</option>`);
+        opts.push(`<option value="${esc(p.name)}">${esc(p.name)} [${esc(p.status)}]</option>`);
       });
-    if (!fitNames.has('factory')) {
-      opts.push('<option value="factory">🏭 factory (SoftwareFactory Control Plane)</option>');
+    if (!affNames.has('factory')) {
+      opts.push('<option value="factory">factory (SoftwareFactory Control Plane)</option>');
     }
-    opts.push('</optgroup>');
-    opts.push('<optgroup label="🔮 Tương lai">');
-    opts.push('<option value="__future__">🔮 Dự án / Tính năng tương lai (Lưu Apply Playbook tái sử dụng)</option>');
     opts.push('</optgroup>');
     sel.innerHTML = opts.join('');
-    if (targetProject) {
+    if (targetProject && [...sel.options].some((o) => o.value === targetProject)) {
       sel.value = targetProject;
-    } else if (fitList.length) {
-      sel.value = fitList[0].project;
+    } else if (affProjs.length) {
+      sel.value = affProjs[0].project;
     }
   }
 
-  const modeSel = document.getElementById('ap-mode');
-  if (modeSel) {
-    if (defaultMode) modeSel.value = defaultMode;
-    else if (how.mode === 'direct_cli_or_pkg' || how.mode === 'agent_skill_plugin') modeSel.value = 'integrate_tool';
-    else modeSel.value = 'adopt_pattern';
-  }
-
-  const goalEl = document.getElementById('ap-goal');
+  const goalEl = document.getElementById('dr-goal');
   if (goalEl) goalEl.value = '';
-  const resEl = document.getElementById('ap-result');
+  const resEl = document.getElementById('dr-result');
   if (resEl) {
     resEl.style.display = 'none';
     resEl.innerHTML = '';
@@ -1003,66 +1125,68 @@ export async function openApplyModal({ resourceId = '', repoUrl = '', name = '',
   modal.classList.add('show');
 }
 
-export function hideApplyModal() {
-  document.getElementById('apply-resource-modal')?.classList.remove('show');
+export function hideDriftFixModal() {
+  document.getElementById('drift-remediate-modal')?.classList.remove('show');
 }
 
-export async function submitApplyGate(action = 'open_agent_chat') {
-  const ctx = state.applyCtx;
+export async function submitDriftRemediation(action = 'open_agent_chat') {
+  const ctx = state.driftCtx;
   if (!ctx) return;
-  const targetProject = document.getElementById('ap-project')?.value || '__future__';
-  const applyMode = document.getElementById('ap-mode')?.value || 'adopt_pattern';
-  const customGoal = document.getElementById('ap-goal')?.value?.trim() || '';
-  const effAction = targetProject === '__future__' ? 'save_playbook' : action;
+  const targetProject = document.getElementById('dr-project')?.value || '';
+  const customGoal = document.getElementById('dr-goal')?.value?.trim() || '';
+  if (!targetProject) {
+    showToast('Chọn dự án cần xử lý trước nhé', 'var(--yellow)');
+    return;
+  }
 
-  const btnId = effAction === 'open_agent_chat' ? 'ap-open-chat-btn' : 'ap-save-pb-btn';
+  const btnId = action === 'open_agent_chat' ? 'dr-open-chat-btn' : 'dr-save-pb-btn';
   const btn = document.getElementById(btnId);
   const orig = btn ? btn.textContent : '';
   if (btn) {
     btn.disabled = true;
-    btn.textContent = '⏳ Đang tạo cổng Apply...';
+    btn.textContent = 'Đang tạo Playbook Fix...';
   }
   try {
-    const { ok, data } = await riApi('/api/resources/apply', {
+    const { ok, data } = await riApi('/api/resources/drift/remediate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         resource_id: ctx.resourceId,
-        repo_url: ctx.repoUrl,
+        kind: ctx.kind,
         target_project: targetProject,
-        apply_mode: applyMode,
+        action,
         custom_goal: customGoal,
-        action: effAction,
       }),
     });
-    const resEl = document.getElementById('ap-result');
+    const resEl = document.getElementById('dr-result');
     if (!ok) {
-      showToast('❌ Apply lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      showToast('Tạo Fix Playbook lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
       return;
     }
-    showToast(`🚀 Đã mở cổng Apply → ${targetProject}!`);
+    showToast(`Đã tạo Upgrade Playbook cho ${targetProject}`);
     if (resEl) {
       resEl.style.display = 'block';
       resEl.innerHTML = `
-        <div style="font-weight:700;color:var(--green);margin-bottom:6px">✅ Đã tạo Apply Playbook thành công!</div>
-        <div style="margin-bottom:6px">📄 Playbook: <code>${esc(data.playbook_path)}</code></div>
+        <div style="font-weight:700;color:var(--green);margin-bottom:6px">Đã tạo Drift Remediation Playbook</div>
+        <div style="margin-bottom:4px"><strong>${esc(data.resource_name)}</strong>: <code class="mono">${esc(data.current_version || '?')} → ${esc(data.target_version || 'latest')}</code></div>
+        <div style="margin-bottom:6px">Playbook: <code>${esc(data.playbook_path)}</code></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-          ${data.conversation_id ? `<button type="button" class="btn btn-sm btn-primary" id="ap-go-chat-btn">💬 Mở Planning Chat ngay ↗</button>` : ''}
-          <button type="button" class="btn btn-sm" id="ap-copy-prompt-btn">📋 Copy Agent Prompt</button>
+          ${data.conversation_id ? `<button type="button" class="btn btn-sm btn-primary" id="dr-go-chat-btn">Mở Planning Chat ↗</button>` : ''}
+          <button type="button" class="btn btn-sm" id="dr-copy-prompt-btn">Copy Prompt</button>
         </div>
       `;
-      resEl.querySelector('#ap-go-chat-btn')?.addEventListener('click', () => {
-        hideApplyModal();
+      resEl.querySelector('#dr-go-chat-btn')?.addEventListener('click', () => {
+        hideDriftFixModal();
         if (typeof window.navigateTo === 'function') {
           window.navigateTo('dashboard', { convId: data.conversation_id });
         } else if (data.conversation_url) {
           window.location.href = data.conversation_url;
         }
       });
-      resEl.querySelector('#ap-copy-prompt-btn')?.addEventListener('click', async () => {
+      resEl.querySelector('#dr-copy-prompt-btn')?.addEventListener('click', async () => {
         try {
-          await navigator.clipboard.writeText(data.apply_prompt || '');
-          showToast('📋 Đã copy Agent Prompt vào clipboard!');
+          await navigator.clipboard.writeText(data.remediation_prompt || '');
+          showToast('Đã copy prompt xử lý drift vào clipboard');
         } catch (_) {
           showToast('Không thể copy tự động — xem trong Playbook', 'var(--yellow)');
         }
@@ -1080,26 +1204,56 @@ export async function submitApplyGate(action = 'open_agent_chat') {
 window.sfResourceIntel = {
   refresh,
   switchTab,
+  ingestRepo,
   syncStarred,
   runDailyScout,
-  findByGoal,
+  refreshKnowledgeRadar,
+  runDriftCheck,
   evaluateRepo,
   distillBlueprint,
-  openApplyModal,
-  hideApplyModal,
-  submitApplyGate,
-  promoteCandidate,
-  installWrapper,
-  rejectCandidate,
   pruneEntropy,
+  openDriftFixModal,
+  hideDriftFixModal,
+  submitDriftRemediation,
   getSlotForResource,
 };
 
-// Wire top-bar & Apply modal buttons once DOM is ready
 document.addEventListener('DOMContentLoaded', () => {
+  setInterval(() => {
+    if (!document.hidden && !state.busy && document.getElementById('page-resources')?.getClientRects().length) refresh();
+  }, 60000);
+  const intakeForm = document.getElementById('ri-intake-form');
+  intakeForm?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const val = document.getElementById('ri-intake-input')?.value || '';
+    ingestRepo(val);
+  });
+
   document.getElementById('sync-stars-btn')?.addEventListener('click', () => syncStarred());
   document.getElementById('daily-scout-btn')?.addEventListener('click', () => runDailyScout({ dryRun: false }));
-  document.getElementById('ap-cancel-btn')?.addEventListener('click', () => hideApplyModal());
-  document.getElementById('ap-save-pb-btn')?.addEventListener('click', () => submitApplyGate('save_playbook'));
-  document.getElementById('ap-open-chat-btn')?.addEventListener('click', () => submitApplyGate('open_agent_chat'));
+  document.getElementById('ri-menu-radar-btn')?.addEventListener('click', () => refreshKnowledgeRadar());
+  document.getElementById('dr-cancel-btn')?.addEventListener('click', () => hideDriftFixModal());
+  document.getElementById('dr-save-pb-btn')?.addEventListener('click', () => submitDriftRemediation('save_playbook'));
+  document.getElementById('dr-open-chat-btn')?.addEventListener('click', () => submitDriftRemediation('open_agent_chat'));
+
+  // Close overflow menus when clicking outside or selecting an action
+  document.addEventListener('click', (ev) => {
+    const inside = ev.target.closest?.('details.ri-overflow-menu');
+    document.querySelectorAll('details.ri-overflow-menu[open]').forEach((menu) => {
+      if (menu !== inside || ev.target.closest?.('.ri-overflow-item')) {
+        menu.removeAttribute('open');
+      }
+    });
+  });
+
+  // Keyboard accessibility for clickable Resource rows
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    const row = ev.target.closest?.('tr.ri-row-clickable[data-res-id]');
+    if (!row) return;
+    ev.preventDefault();
+    if (typeof window.showResDetail === 'function') {
+      window.showResDetail(row.dataset.resId);
+    }
+  });
 });

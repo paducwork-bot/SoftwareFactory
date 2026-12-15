@@ -54,8 +54,18 @@ _FALLBACK_SENSITIVE_RE = re.compile(
 _FALLBACK_SAFE_EXAMPLE_RE = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECASE)
 
 _SECRET_REDACT_RE = re.compile(
-    r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|"
-    r"AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._\-]{16,})",
+    r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"sk-[A-Za-z0-9_\-]{12,}|"
+    r"AIza[0-9A-Za-z_\-]{20,}|"
+    r"ya29\.[0-9A-Za-z._\-]{20,}|"
+    r"1//[0-9A-Za-z._\-]{20,}|"
+    r"GOCSPX-[0-9A-Za-z_\-]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"\b\d{8,10}:[A-Za-z0-9_\-]{35}\b|"
+    r"Bearer\s+[A-Za-z0-9._\-]{16,})",
     re.IGNORECASE,
 )
 
@@ -1274,83 +1284,126 @@ def _tool_run_command(
     except (TypeError, ValueError):
         timeout_s = 30.0
 
-    env = dict(tool_env) if isinstance(tool_env, dict) and tool_env else dict(os.environ)
-    if Path("/Volumes/WD_BLACK/System/Temp").is_dir():
-        env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
+    # P1.3: Allowlisted subprocess env + Seatbelt kernel isolation (fail-closed)
+    import tempfile
+    from control_plane.sandbox import (
+        SandboxGateError,
+        build_allowlisted_subprocess_env,
+        wrap_cmd_in_seatbelt,
+    )
+
+    if str(os.environ.get("SF_HTTP_AGENT_REQUIRE_SHELL_APPROVAL") or "").strip().lower() in ("1", "true", "yes"):
+        if not bool(args.get("approved", False)):
+            return False, "Lệnh `run_command` yêu cầu phê duyệt tường minh (approved=true) theo chính sách bảo mật."
+
+    base_source = tool_env if isinstance(tool_env, dict) and tool_env else os.environ
+    env = build_allowlisted_subprocess_env(base_source)
     env.setdefault("PYTHONUNBUFFERED", "1")
+    # Also collect secret env values from host/tool_env so redact_tool_output scrubs them if echoed
+    dynamic_secrets = list(extra_secrets)
+    for sk, sv in os.environ.items():
+        if sv and len(sv) >= 8 and any(tok in sk.upper() for tok in ("SECRET", "TOKEN", "PASSWORD", "API_KEY", "SESSION_STRING")):
+            dynamic_secrets.append(sv)
+    redaction_secrets = tuple(dynamic_secrets)
 
     shell_bin = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/sh"
+    tmp_root = Path("/Volumes/WD_BLACK/System/Temp")
+    sb_base = tmp_root if tmp_root.is_dir() else root.parent
     try:
-        proc = subprocess.Popen(
-            [shell_bin, "-c", cmd],
-            cwd=str(cwd_path),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
+        sb_td = tempfile.TemporaryDirectory(dir=sb_base, prefix="sf_agent_cmd_")
     except OSError as exc:
-        return False, f"Không thể khởi chạy lệnh: {exc}"
+        return False, f"Không thể khởi tạo thư mục sandbox tạm: {exc}"
 
-    out_buf: list[str] = []
-    err_buf: list[str] = []
-
-    def _drain(stream: Any, target_list: list[str]) -> None:
-        if stream is None:
-            return
-        total = 0
-        cap = MAX_CMD_OUTPUT_CHARS * 2
+    try:
+        env["TMPDIR"] = sb_td.name
         try:
-            for chunk in iter(lambda: stream.read(4096), ""):
-                if total < cap:
-                    target_list.append(chunk[: cap - total])
-                    total += len(chunk)
-        except Exception:
-            pass
-        finally:
+            wrapped_cmd, _ = wrap_cmd_in_seatbelt(
+                [shell_bin, "-c", cmd],
+                execution_cwd=root,
+                scratch_dir=sb_td.name,
+                adapter_id="custom_cli",
+                readonly_workspace=False,
+                network_policy="adapter_only",
+            )
+        except SandboxGateError as exc:
+            return False, f"Lệnh bị chặn vì sandbox không khả dụng (fail-closed): {exc}"
+
+        try:
+            proc = subprocess.Popen(
+                wrapped_cmd,
+                cwd=str(cwd_path),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, f"Không thể khởi chạy lệnh: {exc}"
+
+        out_buf: list[str] = []
+        err_buf: list[str] = []
+
+        def _drain(stream: Any, target_list: list[str]) -> None:
+            if stream is None:
+                return
+            total = 0
+            cap = MAX_CMD_OUTPUT_CHARS * 2
             try:
-                stream.close()
+                for chunk in iter(lambda: stream.read(4096), ""):
+                    if total < cap:
+                        target_list.append(chunk[: cap - total])
+                        total += len(chunk)
             except Exception:
                 pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
-    t_out.start()
-    t_err.start()
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
 
-    started = time.monotonic()
-    timed_out = False
-    cancelled = False
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            _terminate_proc_group(proc)
-            break
-        if (time.monotonic() - started) >= timeout_s:
-            timed_out = True
-            _terminate_proc_group(proc)
-            break
-        time.sleep(0.08)
+        started = time.monotonic()
+        timed_out = False
+        cancelled = False
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                _terminate_proc_group(proc)
+                break
+            if (time.monotonic() - started) >= timeout_s:
+                timed_out = True
+                _terminate_proc_group(proc)
+                break
+            time.sleep(0.08)
 
-    t_out.join(timeout=1.5)
-    t_err.join(timeout=1.5)
+        t_out.join(timeout=1.5)
+        t_err.join(timeout=1.5)
 
-    stdout_txt = redact_tool_output("".join(out_buf).strip(), extra_secrets)
-    stderr_txt = redact_tool_output("".join(err_buf).strip(), extra_secrets)
-    rc = proc.returncode if proc.returncode is not None else -1
+        stdout_txt = redact_tool_output("".join(out_buf).strip(), redaction_secrets)
+        stderr_txt = redact_tool_output("".join(err_buf).strip(), redaction_secrets)
+        rc = proc.returncode if proc.returncode is not None else -1
 
-    if cancelled:
-        return False, "Lệnh đã dừng theo yêu cầu người dùng."
-    parts: list[str] = [f"Command `{cmd}` exited with code {rc}" + (f" (TIMED OUT after {int(timeout_s)}s)" if timed_out else "")]
-    if stdout_txt:
-        parts.append(f"STDOUT:\n{_cap_output(stdout_txt, MAX_CMD_OUTPUT_CHARS)}")
-    if stderr_txt:
-        parts.append(f"STDERR:\n{_cap_output(stderr_txt, MAX_CMD_OUTPUT_CHARS // 2)}")
-    ok = (not timed_out) and rc == 0
-    return ok, _cap_output("\n\n".join(parts), MAX_TOOL_OUTPUT_CHARS)
+        if cancelled:
+            return False, "Lệnh đã dừng theo yêu cầu người dùng."
+        parts: list[str] = [f"Command `{cmd}` exited with code {rc}" + (f" (TIMED OUT after {int(timeout_s)}s)" if timed_out else "")]
+        if stdout_txt:
+            parts.append(f"STDOUT:\n{_cap_output(stdout_txt, MAX_CMD_OUTPUT_CHARS)}")
+        if stderr_txt:
+            parts.append(f"STDERR:\n{_cap_output(stderr_txt, MAX_CMD_OUTPUT_CHARS // 2)}")
+        ok = (not timed_out) and rc == 0
+        return ok, _cap_output("\n\n".join(parts), MAX_TOOL_OUTPUT_CHARS)
+    finally:
+        try:
+            sb_td.cleanup()
+        except Exception:
+            pass
 
 
 # ── Unified Dispatcher ────────────────────────────────────────────────────────

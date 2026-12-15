@@ -46,6 +46,10 @@ DEFAULT_CLEANUP_POLICY: dict[str, Any] = {
     "interval_hours": 6,
     "auto_clean_orphan_verify": True,
     "orphan_verify_min_age_minutes": 30,
+    "auto_clean_orphan_browsers": True,
+    "orphan_browser_min_age_minutes": 30,
+    "auto_clean_orphan_tests": True,
+    "orphan_test_min_age_minutes": 30,
     "auto_clean_agy_cli": True,
     "agy_cli_max_age_hours": 48,
     "auto_clean_ide_oversized_logs": True,
@@ -59,6 +63,8 @@ DEFAULT_CLEANUP_POLICY: dict[str, Any] = {
 
 SAFE_AUTO_IDS: frozenset[str] = frozenset({
     "orphan_verify_servers",
+    "orphan_preview_chrome",
+    "orphan_test_runners",
     "agy_cli_old_sessions",
     "ide_oversized_logs_scratch",
     "factory_retention",
@@ -208,6 +214,8 @@ def sanitize_cleanup_policy(raw: dict[str, Any] | None, *, base: dict[str, Any] 
     for bool_key in (
         "auto_enabled",
         "auto_clean_orphan_verify",
+        "auto_clean_orphan_browsers",
+        "auto_clean_orphan_tests",
         "auto_clean_agy_cli",
         "auto_clean_ide_oversized_logs",
         "auto_run_factory_retention",
@@ -217,6 +225,12 @@ def sanitize_cleanup_policy(raw: dict[str, Any] | None, *, base: dict[str, Any] 
     src["interval_hours"] = _clamp_int(raw.get("interval_hours", src["interval_hours"]), 6, 1, 168)
     src["orphan_verify_min_age_minutes"] = _clamp_int(
         raw.get("orphan_verify_min_age_minutes", src["orphan_verify_min_age_minutes"]), 30, 5, 1440
+    )
+    src["orphan_browser_min_age_minutes"] = _clamp_int(
+        raw.get("orphan_browser_min_age_minutes", src["orphan_browser_min_age_minutes"]), 30, 5, 1440
+    )
+    src["orphan_test_min_age_minutes"] = _clamp_int(
+        raw.get("orphan_test_min_age_minutes", src["orphan_test_min_age_minutes"]), 30, 5, 1440
     )
     src["agy_cli_max_age_hours"] = _clamp_int(
         raw.get("agy_cli_max_age_hours", src["agy_cli_max_age_hours"]), 48, 6, 720
@@ -357,7 +371,7 @@ def default_probe_processes() -> list[dict[str, Any]]:
     procs: dict[int, dict[str, Any]] = {}
     try:
         res = subprocess.run(
-            ["ps", "-axo", "pid,ppid,user,etime,pcpu,rss,command"],
+            ["ps", "-axww", "-o", "pid,ppid,user,etime,pcpu,rss,command"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -438,13 +452,32 @@ def default_probe_processes() -> list[dict[str, Any]]:
     except Exception:
         pass
 
-    # Enrich CWD for node / next-server / npm / python / postgres / cloudflared PIDs
+    # Enrich CWD for node / next-server / npm / python / postgres / cloudflared / test runner PIDs
     interesting_pids = [
         str(p["pid"])
         for p in procs.values()
         if any(
             k in p["cmd"].lower()
-            for k in ("next-server", "next dev", "npm ", "expo", "cloudflared", "postgres", "dashboard_server", "dist/cli.js")
+            for k in (
+                "next-server",
+                "next dev",
+                "npm ",
+                "expo",
+                "cloudflared",
+                "postgres",
+                "dashboard_server",
+                "dist/cli.js",
+                ".test.",
+                ".spec.",
+                "tests/",
+                "vitest",
+                "jest",
+                "pytest",
+                "unittest",
+                "playwright",
+                "feedcrawler",
+                "agent-scroll",
+            )
         )
     ]
     if interesting_pids:
@@ -792,6 +825,590 @@ class HostCleanupEngine:
         items.sort(key=lambda x: -x["mem_mb"])
         return items
 
+    @staticmethod
+    def _extract_user_data_dir(cmd: str) -> str:
+        m = re.search(r"--user-data-dir=(.+?)(?=\s+--|\s+about:|\s+https?://|\s*$)", cmd or "")
+        if not m:
+            return ""
+        return m.group(1).strip().strip('"').strip("'")
+
+    @staticmethod
+    def _extract_debug_port(cmd: str) -> int | None:
+        m = re.search(r"--remote-debugging-port=(\d+)", cmd or "")
+        if not m:
+            return None
+        try:
+            port = int(m.group(1))
+            return port if port > 0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _is_browser_helper_cmd(cmd: str) -> bool:
+        c = cmd or ""
+        return "--type=" in c or "chrome_crashpad_handler" in c or "crashpad_handler" in c
+
+    @classmethod
+    def _detect_browser_flavor(cls, cmd: str) -> str | None:
+        """Return canonical browser family if cmd is a Chrome/Chromium main binary, else None."""
+        c = cmd or ""
+        if cls._is_browser_helper_cmd(c):
+            return None
+        if "/Google Chrome for Testing.app/Contents/MacOS/" in c:
+            return "Chrome for Testing"
+        if "/chrome-headless-shell" in c or "chrome-headless-shell" in Path(c.split()[0]).name if c.strip() else False:
+            return "Chrome Headless Shell"
+        if "/Chromium.app/Contents/MacOS/Chromium" in c:
+            return "Chromium (Playwright)"
+        if "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" in c:
+            return "Google Chrome"
+        if (
+            ("/ms-playwright/" in c or "/Caches/playwright/" in c or "/Caches/cloakbrowser/" in c)
+            and any(k in c.lower() for k in ("chrome", "chromium", "headless-shell"))
+        ):
+            return "Chromium (Playwright)"
+        return None
+
+    @staticmethod
+    def _short_caller_label(cmd: str, pid: int, la_info: dict[str, Any], self_pid: int) -> str | None:
+        c = cmd or ""
+        low = c.lower()
+        pid_to_label = la_info.get("pid_to_label") or {}
+        if pid == self_pid or "SoftwareFactory/dashboard/server.py" in c or "dashboard/server.py" in c:
+            return "SoftwareFactory Dashboard"
+        if pid in pid_to_label:
+            lbl = pid_to_label[pid]
+            if "antigravity" in lbl.lower():
+                return "Antigravity IDE"
+            return f"LaunchAgent ({lbl})"
+        if "/Applications/Antigravity.app/" in c:
+            return "Antigravity Agent" if "language_server" in c else "Antigravity IDE"
+        if "/Applications/ChatGPT.app/" in c or "/.codex/" in c or "codex-cli" in low:
+            return "Codex / ChatGPT"
+        if "feedcrawler" in low or "run_daily.py" in low or "run_account_pools.py" in low:
+            if "run_account_pools.py" in low:
+                return "FeedControlBot (30s poller)"
+            if "run_daily.py" in low:
+                return "FeedControlBot (daily)"
+            return "FeedControlBot"
+        if "agent-scroll" in low or "dist/cli.js facebook" in low or "dist/cli.js threads" in low or "npm start facebook" in low or "npm start threads" in low:
+            m_sub = re.search(r"\b(facebook|threads|run|login)\b", low)
+            sub = m_sub.group(1) if m_sub else ""
+            return f"agent-scroll ({sub})" if sub else "agent-scroll"
+        if "web_qa_flow.py" in low:
+            return "Web QA Flow"
+        if "chrome_profiles.py" in low:
+            return "sf chrome CLI"
+        if any(k in low for k in ("--test", "vitest", "jest", "pytest", "unittest", "playwright test", "npm test")):
+            m_tf = re.search(r"([A-Za-z0-9_.-]+\.(?:test|spec)\.[cm]?[jt]sx?|test_[A-Za-z0-9_]+\.py)", c)
+            return f"Test Runner ({m_tf.group(1)})" if m_tf else "Test Runner"
+        if low.startswith(("npm ", "pnpm ", "npx ", "node ", "python", "/opt/homebrew/bin/node")):
+            short = Path(c.split()[0]).name
+            rest = " ".join(c.split()[1:4])
+            return f"{short} {rest}".strip()[:60]
+        if c.strip() in ("-zsh", "-bash", "zsh", "bash") or "/Terminal.app/" in c or "/iTerm.app/" in c:
+            return "Terminal"
+        return None
+
+    def _find_attached_automation_clients(self, procs: list[dict[str, Any]], profile_name: str) -> list[str]:
+        """Detect live automation CLI processes likely attached to a shared/registered Chrome profile."""
+        clients: list[str] = []
+        seen: set[str] = set()
+        for p in procs:
+            if p["user"] != self._current_user:
+                continue
+            cmd = p["cmd"]
+            low = cmd.lower()
+            if self._is_browser_helper_cmd(cmd) or self._detect_browser_flavor(cmd):
+                continue
+            label = ""
+            if "dist/cli.js facebook" in low:
+                label = "agent-scroll (facebook)"
+            elif "dist/cli.js threads" in low:
+                label = "agent-scroll (threads)"
+            elif "feedcrawler" in low and ("run_daily.py" in low or "run_account_pools.py" in low or "crawl_target.py" in low):
+                label = "FeedControlBot"
+            elif "web_qa_flow.py" in low:
+                label = "Web QA Flow"
+            if label and label not in seen:
+                # Match explicit profile flag if present; otherwise associate with shared profile
+                m_prof = re.search(r"--profile(?:\s+|=)([A-Za-z0-9._-]+)", cmd)
+                if m_prof and m_prof.group(1) != profile_name:
+                    continue
+                if not m_prof and profile_name not in ("shared", "feedcontrolbot"):
+                    continue
+                seen.add(label)
+                clients.append(label)
+        return clients
+
+    def summarize_live_browsers(
+        self,
+        procs: list[dict[str, Any]],
+        protected: set[int],
+        la_info: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Group all live Chrome/Chromium/Playwright processes with caller attribution & RAM totals."""
+        by_pid = {p["pid"]: p for p in procs}
+        children: dict[int, list[int]] = {}
+        for p in procs:
+            children.setdefault(p["ppid"], []).append(p["pid"])
+
+        profiles_root_str = str((self.sf_root / "shared" / "chrome-profiles").resolve())
+        profiles_root_raw = str(self.sf_root / "shared" / "chrome-profiles")
+
+        # 1) Find all main browser root processes owned by current user
+        roots: list[tuple[dict[str, Any], str]] = []
+        for p in procs:
+            if p["user"] != self._current_user:
+                continue
+            flavor = self._detect_browser_flavor(p["cmd"])
+            if flavor:
+                roots.append((p, flavor))
+
+        # 2) Build clusters by collecting direct child helpers + helpers matching exact user-data-dir
+        claimed_pids: set[int] = set()
+        clusters: list[dict[str, Any]] = []
+
+        for root, flavor in roots:
+            rpid = root["pid"]
+            if rpid in claimed_pids:
+                continue
+            cmd = root["cmd"]
+            udd = self._extract_user_data_dir(cmd)
+            debug_port = self._extract_debug_port(cmd)
+            mode = "headless" if ("--headless" in cmd or flavor == "Chrome Headless Shell") else "headed"
+
+            cluster_pids: list[int] = [rpid]
+            claimed_pids.add(rpid)
+            stack = [rpid]
+            while stack:
+                cur = stack.pop()
+                for ch in children.get(cur, ()):
+                    if ch not in claimed_pids and ch in by_pid:
+                        claimed_pids.add(ch)
+                        cluster_pids.append(ch)
+                        stack.append(ch)
+
+            if udd:
+                needle = f"--user-data-dir={udd}"
+                for p in procs:
+                    pid = p["pid"]
+                    if pid in claimed_pids or p["user"] != self._current_user:
+                        continue
+                    if self._is_browser_helper_cmd(p["cmd"]) and needle in p["cmd"]:
+                        claimed_pids.add(pid)
+                        cluster_pids.append(pid)
+
+            mem_mb = round(sum(by_pid[g]["mem_mb"] for g in cluster_pids if g in by_pid), 1)
+            cpu_sum = round(sum(by_pid[g]["cpu"] for g in cluster_pids if g in by_pid), 1)
+            ports = sorted({
+                pt
+                for g in cluster_pids
+                if g in by_pid
+                for pt in by_pid[g].get("ports", ())
+            })
+            if debug_port and debug_port not in ports:
+                ports.append(debug_port)
+                ports.sort()
+
+            # Classify category & profile name
+            udd_norm = udd.rstrip("/")
+            prof_name = Path(udd_norm).name if udd_norm else "default"
+            low_cmd = cmd.lower()
+            low_udd = udd_norm.lower()
+            is_protected = rpid in protected
+
+            if udd_norm and (
+                udd_norm.startswith(profiles_root_str + "/")
+                or udd_norm.startswith(profiles_root_raw + "/")
+                or "/shared/chrome-profiles/" in udd_norm
+            ):
+                category = "registered_profile"
+            elif "sf-preview-chrome-" in low_udd:
+                category = "sf_preview_orphan" if (root["ppid"] == 1 and not is_protected) else "sf_preview_active"
+            elif (
+                flavor in ("Chrome for Testing", "Chromium (Playwright)", "Chrome Headless Shell")
+                or "playwright" in low_udd
+                or "playwright" in low_cmd
+                or "sf-webqa-" in low_udd
+                or "sf-chrome-test" in low_udd
+                or "--test-type" in low_cmd
+                or "--enable-automation" in low_cmd
+            ):
+                category = "playwright_test"
+                if prof_name == "default" or not udd_norm:
+                    prof_name = "playwright-temp"
+            else:
+                category = "other_chrome"
+                if not udd_norm:
+                    prof_name = "personal"
+
+            # Trace ancestry chain for Caller / Origin attribution
+            caller_chain: list[dict[str, Any]] = []
+            labels_seen: list[str] = []
+            cur_ppid = root["ppid"]
+            visited_anc: set[int] = {rpid}
+            for _ in range(8):
+                if cur_ppid <= 1 or cur_ppid in visited_anc or cur_ppid not in by_pid:
+                    break
+                visited_anc.add(cur_ppid)
+                anc = by_pid[cur_ppid]
+                lbl = self._short_caller_label(anc["cmd"], cur_ppid, la_info, self._self_pid)
+                if lbl and lbl not in labels_seen:
+                    labels_seen.append(lbl)
+                    caller_chain.append({
+                        "pid": cur_ppid,
+                        "label": lbl,
+                        "cmd": anc["cmd"][:140],
+                    })
+                cur_ppid = anc["ppid"]
+
+            # Order outermost caller -> immediate launcher (e.g. Antigravity Agent -> agent-scroll (facebook))
+            caller_chain.reverse()
+            labels_ordered = [c_item["label"] for c_item in caller_chain]
+
+            if labels_ordered:
+                # De-duplicate "Antigravity IDE" when "Antigravity Agent" is already in the chain
+                if "Antigravity Agent" in labels_ordered and "Antigravity IDE" in labels_ordered:
+                    labels_ordered = [x for x in labels_ordered if x != "Antigravity IDE"]
+                caller_label = " → ".join(labels_ordered[:3])
+            elif category == "sf_preview_orphan":
+                caller_label = "Orphaned Dashboard Preview (PPID=1)"
+            elif category == "registered_profile":
+                attached = self._find_attached_automation_clients(procs, prof_name)
+                if attached:
+                    caller_label = "Attached: " + ", ".join(attached[:2])
+                else:
+                    caller_label = "Mở thủ công / Detached (PPID=1)"
+            elif category == "playwright_test":
+                caller_label = "Orphaned Test Browser (PPID=1)" if root["ppid"] == 1 else "Automated Test"
+            else:
+                caller_label = "Người dùng / LaunchServices (PPID=1)"
+
+            is_orphan = (
+                category == "sf_preview_orphan"
+                or (category == "playwright_test" and root["ppid"] == 1 and not is_protected)
+            )
+            if is_orphan:
+                status = "orphan"
+            elif is_protected:
+                status = "protected"
+            else:
+                status = "active"
+
+            if category == "registered_profile":
+                stop_mode = "profile_close"
+            elif not is_protected and category in ("sf_preview_orphan", "playwright_test"):
+                stop_mode = "sigterm"
+            elif is_protected:
+                stop_mode = "protected"
+            else:
+                stop_mode = "manual_only"
+
+            clusters.append({
+                "root_pid": rpid,
+                "ppid": root["ppid"],
+                "pids": cluster_pids,
+                "procs_count": len(cluster_pids),
+                "helper_count": max(0, len(cluster_pids) - 1),
+                "browser": flavor,
+                "mode": mode,
+                "category": category,
+                "profile": prof_name,
+                "user_data_dir": udd,
+                "debug_port": debug_port,
+                "ports": ports,
+                "mem_mb": mem_mb,
+                "mem_human": _fmt_mb(mem_mb),
+                "cpu": cpu_sum,
+                "etime": root["etime"],
+                "etime_seconds": root["etime_seconds"],
+                "etime_human": _fmt_age_seconds(root["etime_seconds"]),
+                "caller_label": caller_label,
+                "caller_chain": caller_chain,
+                "is_orphan": is_orphan,
+                "protected": is_protected,
+                "status": status,
+                "stop_mode": stop_mode,
+                "can_stop": stop_mode in ("profile_close", "sigterm"),
+                "cmd": cmd[:200],
+            })
+
+        # Sort: orphans first, then registered/playwright/preview by RAM descending
+        cat_rank = {
+            "sf_preview_orphan": 0,
+            "playwright_test": 1,
+            "registered_profile": 2,
+            "sf_preview_active": 3,
+            "other_chrome": 4,
+        }
+        clusters.sort(key=lambda b: (0 if b["is_orphan"] else 1, cat_rank.get(b["category"], 9), -b["mem_mb"]))
+
+        orphan_list = [b for b in clusters if b["is_orphan"]]
+        total_mem = round(sum(b["mem_mb"] for b in clusters), 1)
+        orphan_mem = round(sum(b["mem_mb"] for b in orphan_list), 1)
+        summary = {
+            "total_clusters": len(clusters),
+            "total_procs": sum(b["procs_count"] for b in clusters),
+            "total_mem_mb": total_mem,
+            "total_mem_human": _fmt_mb(total_mem),
+            "headed_count": sum(1 for b in clusters if b["mode"] == "headed"),
+            "headless_count": sum(1 for b in clusters if b["mode"] == "headless"),
+            "orphan_count": len(orphan_list),
+            "orphan_mem_mb": orphan_mem,
+            "orphan_mem_human": _fmt_mb(orphan_mem),
+            "registered_running_count": sum(1 for b in clusters if b["category"] == "registered_profile"),
+        }
+        return clusters, summary
+
+    def scan_live_browsers(self) -> dict[str, Any]:
+        """Fast standalone scan of live Chrome/Chromium/Playwright processes with caller attribution."""
+        procs = self._process_probe()
+        la_info = self._launch_agents_probe(self.home_dir)
+        protected = self._collect_protected_pids(procs, la_info)
+        browsers, summary = self.summarize_live_browsers(procs, protected, la_info)
+        return {
+            "ok": True,
+            "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "live_browsers": browsers,
+            "live_summary": summary,
+        }
+
+    def stop_browser_process(self, pid: int) -> dict[str, Any]:
+        """Safely stop a verified orphaned preview or test Chrome/Chromium root PID via SIGTERM."""
+        try:
+            target_pid = int(pid)
+        except (TypeError, ValueError):
+            return {"ok": False, "status": 400, "error": "PID không hợp lệ."}
+        if target_pid <= 1:
+            return {"ok": False, "status": 400, "error": "PID không hợp lệ."}
+
+        procs = self._process_probe()
+        la_info = self._launch_agents_probe(self.home_dir)
+        protected = self._collect_protected_pids(procs, la_info)
+        browsers, _ = self.summarize_live_browsers(procs, protected, la_info)
+
+        match = next((b for b in browsers if int(b["root_pid"]) == target_pid), None)
+        if not match:
+            return {
+                "ok": False,
+                "status": 404,
+                "error": f"Không tìm thấy tiến trình Chrome/Chromium chính PID {target_pid} đang chạy.",
+            }
+        if match["protected"] or target_pid in protected:
+            return {
+                "ok": False,
+                "status": 403,
+                "error": f"PID {target_pid} đang được bảo vệ bởi tiến trình hoạt động ({match['caller_label']}).",
+            }
+        if match["category"] == "registered_profile":
+            return {
+                "ok": False,
+                "status": 400,
+                "error": f"Profile '{match['profile']}' là profile đăng ký — hãy dùng nút Đóng êm (/api/chrome-profiles/close).",
+            }
+        if match["category"] == "other_chrome":
+            return {
+                "ok": False,
+                "status": 403,
+                "error": "Không tự ý tắt Chrome cá nhân ngoài phạm vi automation/preview.",
+            }
+
+        stopped, errs = self._terminate_pids_safely([target_pid], protected)
+        if errs or stopped == 0:
+            return {
+                "ok": False,
+                "status": 500,
+                "error": errs[0] if errs else f"Không gửi được SIGTERM tới PID {target_pid}.",
+            }
+
+        entry = {
+            "executed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp_epoch": self._now(),
+            "trigger": "manual",
+            "mode": "selected",
+            "proposal_ids": ["orphan_preview_chrome"],
+            "freed_ram_mb": round(float(match["mem_mb"]), 1),
+            "freed_disk_bytes": 0,
+            "freed_disk_human": "0 B",
+            "processes_stopped": match["procs_count"],
+            "files_removed": 0,
+            "errors_count": 0,
+            "results": [{
+                "id": "stop_browser_process",
+                "ok": True,
+                "root_pid": target_pid,
+                "profile": match["profile"],
+                "category": match["category"],
+                "freed_ram_mb": match["mem_mb"],
+            }],
+        }
+        self._record_history(entry)
+        self.invalidate_cache()
+        return {
+            "ok": True,
+            "stopped_pid": target_pid,
+            "profile": match["profile"],
+            "browser": match["browser"],
+            "procs_count": match["procs_count"],
+            "freed_ram_mb": match["mem_mb"],
+            "freed_ram_human": match["mem_human"],
+        }
+
+    def _detect_orphan_preview_chrome(
+        self,
+        procs: list[dict[str, Any]],
+        protected: set[int],
+        policy: dict[str, Any],
+        *,
+        live_browsers: list[dict[str, Any]] | None = None,
+        la_info: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect orphaned headless sf-preview-chrome-* and temp Playwright/test Chrome clusters (PPID=1)."""
+        min_age = int(policy.get("orphan_browser_min_age_minutes", 30)) * 60
+        if live_browsers is None:
+            live_browsers, _ = self.summarize_live_browsers(procs, protected, la_info or {})
+        items: list[dict[str, Any]] = []
+        for b in live_browsers:
+            if not b.get("is_orphan"):
+                continue
+            if b.get("protected") or b.get("category") == "registered_profile":
+                continue
+            if int(b.get("etime_seconds") or 0) < min_age:
+                continue
+            items.append({
+                "root_pid": b["root_pid"],
+                "pids": b["pids"],
+                "procs_count": b["procs_count"],
+                "helper_count": b["helper_count"],
+                "profile": b["profile"],
+                "browser": b["browser"],
+                "mode": b["mode"],
+                "category": b["category"],
+                "mem_mb": b["mem_mb"],
+                "etime": b["etime"],
+                "etime_seconds": b["etime_seconds"],
+                "etime_human": b["etime_human"],
+                "caller_label": b["caller_label"],
+                "user_data_dir": b["user_data_dir"],
+                "cmd": b["cmd"],
+            })
+        items.sort(key=lambda x: -x["mem_mb"])
+        return items
+
+    def _detect_orphan_test_runners(
+        self,
+        procs: list[dict[str, Any]],
+        protected: set[int],
+        policy: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Detect stuck orphaned test runner processes (PPID=1, node --test / vitest / jest / pytest / unittest)."""
+        min_age = int(policy.get("orphan_test_min_age_minutes", 30)) * 60
+        by_pid = {p["pid"]: p for p in procs}
+        children: dict[int, list[int]] = {}
+        for p in procs:
+            children.setdefault(p["ppid"], []).append(p["pid"])
+
+        server_exclude_tokens = (
+            "dashboard/server.py",
+            "dashboard_server.py",
+            "next-server",
+            "next dev",
+            "vite/bin/vite",
+            "expo/bin/cli",
+            "dist/cli.js serve",
+            "uvicorn",
+            "gunicorn",
+            "cloudflared",
+            "postgres",
+        )
+        test_file_re = re.compile(
+            r"(?:^|[\s/])([^\s/]*\.(?:test|spec)\.[cm]?[jt]sx?|test_[A-Za-z0-9_]+\.py)(?:\s|$)"
+        )
+
+        matched_pids: set[int] = set()
+        items: list[dict[str, Any]] = []
+
+        for p in procs:
+            pid = p["pid"]
+            if pid in protected or pid in matched_pids:
+                continue
+            if p["user"] != self._current_user or p["ppid"] != 1:
+                continue
+            if p["etime_seconds"] < min_age or p["cpu"] >= 15.0:
+                continue
+            cmd = p["cmd"]
+            low = cmd.lower()
+            if any(tok in low for tok in server_exclude_tokens):
+                continue
+            if self._is_browser_helper_cmd(cmd) or self._detect_browser_flavor(cmd):
+                continue
+
+            runner = ""
+            is_node = ("/node " in low or low.startswith("node ") or "/bin/node " in low)
+            is_python = ("python" in low)
+            m_tf = test_file_re.search(cmd)
+
+            if is_node and (
+                "--test-concurrency=" in low
+                or "--test-isolation=" in low
+                or " --test " in low
+                or m_tf is not None
+            ):
+                runner = "node --test"
+            elif "vitest" in low and ("vitest run" in low or "/vitest" in low or m_tf is not None):
+                runner = "vitest"
+            elif "jest" in low and ("/jest" in low or "jest " in low):
+                runner = "jest"
+            elif "playwright" in low and " test" in low:
+                runner = "playwright test"
+            elif "pytest" in low and ("/pytest" in low or low.startswith("pytest ") or "-m pytest" in low):
+                runner = "pytest"
+            elif is_python and ("-m unittest" in low or (m_tf is not None and m_tf.group(1).endswith(".py"))):
+                runner = "unittest"
+
+            if not runner:
+                continue
+
+            group_pids: list[int] = []
+            st = [pid]
+            while st:
+                cur = st.pop()
+                if cur in protected or cur in matched_pids:
+                    continue
+                matched_pids.add(cur)
+                group_pids.append(cur)
+                for ch in children.get(cur, ()):
+                    st.append(ch)
+
+            mem_mb = round(sum(by_pid[g]["mem_mb"] for g in group_pids if g in by_pid), 1)
+            cwd_sample = p.get("cwd") or ""
+            proj_name = Path(cwd_sample).name if cwd_sample else ""
+            m_proj = re.search(r"/projects/[^/]+/([^/]+)", cwd_sample or cmd)
+            if m_proj:
+                proj_name = m_proj.group(1)
+            elif not proj_name:
+                proj_name = "SoftwareFactory" if str(self.sf_root) in (cwd_sample or cmd) else runner
+
+            test_target = m_tf.group(1) if m_tf else cmd[-80:].strip()
+            items.append({
+                "root_pid": pid,
+                "pids": group_pids,
+                "runner": runner,
+                "project": proj_name,
+                "test_target": test_target,
+                "mem_mb": mem_mb,
+                "cpu": p["cpu"],
+                "etime": p["etime"],
+                "etime_seconds": p["etime_seconds"],
+                "etime_human": _fmt_age_seconds(p["etime_seconds"]),
+                "cwd": cwd_sample,
+                "cmd": cmd[:180],
+            })
+
+        items.sort(key=lambda x: -x["mem_mb"])
+        return items
+
     def _scan_agy_cli_old_sessions(self, policy: dict[str, Any]) -> dict[str, Any]:
         """Scan `~/.gemini/antigravity-cli/{conversations,brain}` for headless sessions older than TTL."""
         cli_root = self.home_dir / ".gemini" / "antigravity-cli"
@@ -1066,13 +1683,16 @@ class HostCleanupEngine:
                 })
 
         # 2) Chrome automation profiles (e.g. feedcontrolbot) when runner is NOT running
+        # Skip ephemeral sf-preview-chrome-* and temp playwright profiles (handled in Tier 1 safe_auto)
         label_to_pid = la_info.get("label_to_pid") or {}
         chrome_by_profile: dict[str, list[dict[str, Any]]] = {}
         for p in procs:
             if p["user"] != self._current_user or "Google Chrome" not in p["cmd"]:
                 continue
-            m = re.search(r"--user-data-dir=([^\s]+)", p["cmd"])
-            prof = Path(m.group(1)).name if m else "default"
+            udd = self._extract_user_data_dir(p["cmd"])
+            prof = Path(udd).name if udd else "default"
+            if prof.startswith("sf-preview-chrome-") or "playwright_chromiumdev_profile" in prof:
+                continue
             chrome_by_profile.setdefault(prof, []).append(p)
 
         for prof, plist in chrome_by_profile.items():
@@ -1200,6 +1820,9 @@ class HostCleanupEngine:
 
         proposals: list[dict[str, Any]] = []
 
+        # ── Live Browser & Automation Tracker ─────────────────────────────────
+        live_browsers, live_browser_summary = self.summarize_live_browsers(procs, protected, la_info)
+
         # ── Tier 1: safe_auto ─────────────────────────────────────────────────
         orphans = self._detect_orphan_verify_servers(procs, protected, policy)
         orphan_ram = round(sum(o["mem_mb"] for o in orphans), 1)
@@ -1221,6 +1844,56 @@ class HostCleanupEngine:
             "count": len(orphans),
             "evidence": orphans[:15],
             "impact": "An toàn 100% — bỏ qua hoàn toàn các vòng verify đang chạy của Dashboard và mọi Production LaunchAgent.",
+        })
+
+        orphan_browsers = self._detect_orphan_preview_chrome(
+            procs,
+            protected,
+            policy,
+            live_browsers=live_browsers,
+            la_info=la_info,
+        )
+        orphan_browser_ram = round(sum(b["mem_mb"] for b in orphan_browsers), 1)
+        proposals.append({
+            "id": "orphan_preview_chrome",
+            "tier": "safe_auto",
+            "title": "Chrome Preview / Test mồ côi (PPID=1 · headless/temp)",
+            "description": (
+                f"Phát hiện {len(orphan_browsers)} cụm Chrome preview/test bị sót không còn tiến trình cha "
+                f"(> {policy['orphan_browser_min_age_minutes']} phút, chiếm {_fmt_mb(orphan_browser_ram)})."
+                if orphan_browsers
+                else "Không có cụm Chrome preview/test mồ côi nào đang tồn đọng."
+            ),
+            "actionable": len(orphan_browsers) > 0,
+            "auto_enabled": bool(policy.get("auto_clean_orphan_browsers", True)),
+            "reclaim_ram_mb": orphan_browser_ram,
+            "reclaim_disk_bytes": 0,
+            "reclaim_disk_human": "0 B",
+            "count": len(orphan_browsers),
+            "evidence": orphan_browsers[:15],
+            "impact": "An toàn 100% — chỉ dừng Chrome headless/temp mồ côi (`sf-preview-chrome-*`, Playwright temp); tuyệt đối không đụng profile `shared/chrome-profiles/` hay Chrome cá nhân.",
+        })
+
+        orphan_tests = self._detect_orphan_test_runners(procs, protected, policy)
+        orphan_test_ram = round(sum(t["mem_mb"] for t in orphan_tests), 1)
+        proposals.append({
+            "id": "orphan_test_runners",
+            "tier": "safe_auto",
+            "title": "Tiến trình test bị treo mồ côi (PPID=1 · node/pytest)",
+            "description": (
+                f"Phát hiện {len(orphan_tests)} tiến trình test mồ côi treo > {policy['orphan_test_min_age_minutes']} phút "
+                f"(chiếm {_fmt_mb(orphan_test_ram)})."
+                if orphan_tests
+                else "Không có tiến trình test mồ côi nào đang treo."
+            ),
+            "actionable": len(orphan_tests) > 0,
+            "auto_enabled": bool(policy.get("auto_clean_orphan_tests", True)),
+            "reclaim_ram_mb": orphan_test_ram,
+            "reclaim_disk_bytes": 0,
+            "reclaim_disk_human": "0 B",
+            "count": len(orphan_tests),
+            "evidence": orphan_tests[:15],
+            "impact": "An toàn 100% — chỉ dừng tiến trình test mất tiến trình cha (`PPID=1`, CPU thấp); bỏ qua mọi test đang chạy từ IDE/Dashboard.",
         })
 
         agy_scan = self._scan_agy_cli_old_sessions(policy)
@@ -1490,6 +2163,8 @@ class HostCleanupEngine:
             "cached": False,
             "memory": memory,
             "top_ram_groups": top_consumers,
+            "live_browsers": live_browsers,
+            "live_browser_summary": live_browser_summary,
             "proposals": proposals,
             "summary": {
                 "actionable_total": len(actionable),
@@ -1620,6 +2295,10 @@ class HostCleanupEngine:
             req_ids: list[str] = []
             if policy.get("auto_clean_orphan_verify", True):
                 req_ids.append("orphan_verify_servers")
+            if policy.get("auto_clean_orphan_browsers", True):
+                req_ids.append("orphan_preview_chrome")
+            if policy.get("auto_clean_orphan_tests", True):
+                req_ids.append("orphan_test_runners")
             if policy.get("auto_clean_agy_cli", True):
                 req_ids.append("agy_cli_old_sessions")
             if policy.get("auto_clean_ide_oversized_logs", True):
@@ -1685,6 +2364,80 @@ class HostCleanupEngine:
                         "id": pid_key,
                         "ok": len(errs) == 0,
                         "count": len(orphans),
+                        "processes_stopped": stopped,
+                        "freed_ram_mb": est_ram if stopped else 0.0,
+                        "errors": errs,
+                    })
+
+            elif pid_key == "orphan_preview_chrome":
+                orphan_browsers = self._detect_orphan_preview_chrome(
+                    procs,
+                    protected,
+                    policy,
+                    la_info=la_info,
+                )
+                if sub_target_clean:
+                    orphan_browsers = [
+                        b for b in orphan_browsers
+                        if str(b["root_pid"]) == sub_target_clean
+                        or b["profile"].lower() == sub_target_clean.lower()
+                    ]
+                root_pids = [int(b["root_pid"]) for b in orphan_browsers]
+                est_ram = round(sum(b["mem_mb"] for b in orphan_browsers), 1)
+                est_procs = sum(int(b["procs_count"]) for b in orphan_browsers)
+                if dry_run:
+                    results.append({
+                        "id": pid_key,
+                        "ok": True,
+                        "dry_run": True,
+                        "count": len(orphan_browsers),
+                        "pids": root_pids,
+                        "freed_ram_mb": est_ram,
+                    })
+                    total_freed_ram += est_ram
+                else:
+                    stopped, errs = self._terminate_pids_safely(root_pids, protected)
+                    errors.extend(errs)
+                    total_procs_stopped += est_procs if stopped else 0
+                    total_freed_ram += est_ram if stopped else 0.0
+                    results.append({
+                        "id": pid_key,
+                        "ok": len(errs) == 0,
+                        "count": len(orphan_browsers),
+                        "processes_stopped": est_procs if stopped else 0,
+                        "freed_ram_mb": est_ram if stopped else 0.0,
+                        "errors": errs,
+                    })
+
+            elif pid_key == "orphan_test_runners":
+                orphan_tests = self._detect_orphan_test_runners(procs, protected, policy)
+                if sub_target_clean:
+                    orphan_tests = [
+                        t for t in orphan_tests
+                        if str(t["root_pid"]) == sub_target_clean
+                        or t["test_target"].lower() == sub_target_clean.lower()
+                    ]
+                all_pids = [p for t in orphan_tests for p in t["pids"]]
+                est_ram = round(sum(t["mem_mb"] for t in orphan_tests), 1)
+                if dry_run:
+                    results.append({
+                        "id": pid_key,
+                        "ok": True,
+                        "dry_run": True,
+                        "count": len(orphan_tests),
+                        "pids": all_pids,
+                        "freed_ram_mb": est_ram,
+                    })
+                    total_freed_ram += est_ram
+                else:
+                    stopped, errs = self._terminate_pids_safely(all_pids, protected)
+                    errors.extend(errs)
+                    total_procs_stopped += stopped
+                    total_freed_ram += est_ram if stopped else 0.0
+                    results.append({
+                        "id": pid_key,
+                        "ok": len(errs) == 0,
+                        "count": len(orphan_tests),
                         "processes_stopped": stopped,
                         "freed_ram_mb": est_ram if stopped else 0.0,
                         "errors": errs,

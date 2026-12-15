@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from .context_compiler import ContextCompiler
 from .contracts import CompositeCursor, DiskHeadroomMode, ExecutionProfile, utc_now_iso
 from .db import ControlPlaneDB
 from .deploy_coordinator import DeployCoordinator
+from .docker_manager import DockerEngineManager
 from .github_scout import GitHubScoutEngine
 from .governance_store import GovernanceStore
 from .host_cleanup import HostCleanupEngine
@@ -23,6 +26,7 @@ from .mission_engine import MissionEngine
 from .mission_playbooks import inspect_toolchain_status
 from .orchestrator import DAGOrchestrator
 from .proactive_observer import ProactiveObserver
+from .resource_intelligence import ResourceIntelligence
 from .resource_governor import ResourceGovernor
 from .retention import RetentionManager
 from .review_runner import ReviewRunner
@@ -60,11 +64,24 @@ class ControlPlaneRuntime:
             attestation_path=self.guard.config.state_dir / ".sandbox-gate-verified.json",
         )
         self.compiler = ContextCompiler()
+        self.scout = GitHubScoutEngine(
+            self.db,
+            self.guard,
+            sf_root=sf_root,
+        )
+        self.resources = ResourceIntelligence(self.scout, self.governor)
+        # Close the loop: inject task-aware Capability Champions, Auto-Selected Resources & Anti-list into all AI Agent contexts
+        self.compiler.resource_brief_provider = self.scout.build_agent_tooling_brief
         self.chat = ChatService(self.db, self.gov, self.compiler, governor=self.governor)
         self.retention = RetentionManager(self.db, self.guard, self.gov, self.wt)
         self.host_cleanup = HostCleanupEngine(
             sf_root=sf_root,
             retention_runner=self.retention.run_retention,
+        )
+        self.docker = DockerEngineManager(
+            sf_root=sf_root,
+            storage_guard=self.guard,
+            governor=self.governor,
         )
         self.kpi = KPIEngine(self.db)
         self.observer = ProactiveObserver(self.db, self.gov, sf_root=sf_root)
@@ -97,6 +114,7 @@ class ControlPlaneRuntime:
             self.run_manager,
             sf_root=sf_root,
             use_sandbox=use_sandbox,
+            compiler=self.compiler,
         )
         self.fix_runner = FixRunner(
             self.db,
@@ -108,6 +126,8 @@ class ControlPlaneRuntime:
             use_sandbox=use_sandbox,
             sandbox_gate_check=self.sandbox_gate.assert_unattended_repair_allowed,
             approval_router=self.approval.route_after_verification,
+            docker_manager=self.docker,
+            resource_brief_provider=self.scout.build_agent_tooling_brief,
         )
         self.harness = CapabilityVerificationHarness(
             self.db,
@@ -136,14 +156,9 @@ class ControlPlaneRuntime:
             notifier=self.notifier,
             deploy_coordinator=self.deploy_coord,
             defer_cooldown_load=True,
+            scout=self.scout,
+            docker_manager=self.docker,
         )
-        self.scout = GitHubScoutEngine(
-            self.db,
-            self.guard,
-            sf_root=sf_root,
-        )
-        # Close the loop: inject active Capability Slot Champions, Essential stack & Anti-list into all AI Agent contexts
-        self.compiler.resource_brief_provider = self.scout.build_agent_tooling_brief
         self.kaizen = FactoryMetaDirector(
             self.db,
             self.guard,
@@ -179,16 +194,23 @@ class ControlPlaneRuntime:
                             details=str(res.get("verification", {}).get("summary") or ""),
                         )
                     elif res.get("routed") == "awaiting_approval":
+                        full_hash = str(res.get("diff_hash") or "").strip()
+                        hash8 = full_hash[:8]
+                        approve_cb = f"cb:approve:{run_id}:{hash8}" if hash8 else f"cb:approve:{run_id}"
                         self.notifier.notify_exception(
                             category="awaiting_approval",
                             project_slug=pslug,
                             feature_id=run.get("feature_id"),
                             run_id=run_id,
                             title="Verified fix awaiting human approval",
-                            details=f"diff_hash={str(res.get('diff_hash', ''))[:16]}",
+                            details=(
+                                f"diff_hash={full_hash[:16]} · Lệnh duyệt: /approve {run_id} {hash8}"
+                                if hash8
+                                else f"diff_hash={full_hash[:16]}"
+                            ),
                             reply_markup={
                                 "inline_keyboard": [[
-                                    {"text": "✅ Approve & Merge", "callback_data": f"cb:approve:{run_id}"},
+                                    {"text": f"✅ Approve {hash8 or '& Merge'}", "callback_data": approve_cb},
                                     {"text": "❌ Reject", "callback_data": f"cb:reject:{run_id}"},
                                 ]]
                             },
@@ -294,7 +316,8 @@ class ControlPlaneRuntime:
         trigger_source: str = "scheduled_daily",
         force_resource: bool = False,
         dry_run: bool = False,
-        max_arena_trials: int = 2,
+        max_arena_trials: int | None = None,
+        include_starred: bool | None = None,
     ) -> dict[str, Any]:
         """Run Daily GitHub Scout through unified Resource Governor + SQLite lease enforcement.
 
@@ -311,11 +334,74 @@ class ControlPlaneRuntime:
                 "reason": defer_reason,
                 "governor": gov_eval,
             }
+        if max_arena_trials is None:
+            ram = gov_eval.get("ram_available_mb") or 0
+            max_arena_trials = 2 if ram < 8192 or self.governor.active_slot_count() else (4 if ram < 12288 else 6)
         return self.scout.run_daily_scout(
             trigger_source=trigger_source,
             dry_run=dry_run,
             max_arena_trials=max_arena_trials,
+            include_starred=include_starred,
         )
+
+    def run_scheduled_knowledge_radar(
+        self,
+        *,
+        interval_hours: float = 6.0,
+        limit_per_source: int = 8,
+        force: bool = False,
+        sync_starred: bool | None = None,
+    ) -> dict[str, Any]:
+        """Run independent 0-token multi-source Knowledge Radar + backend upstream + GitHub Stars auto-sync."""
+        self.ensure_initialized()
+        if not force and not self.scout.should_run_knowledge_radar_now(interval_hours=interval_hours):
+            return {"ok": True, "skipped": True, "reason": "fresh"}
+        kr_res = self.scout.refresh_multi_source_knowledge_radar(limit_per_source=limit_per_source)
+        upstream_res: dict[str, Any] | None = None
+        if hasattr(self.scout, "check_backend_upstreams"):
+            try:
+                upstream_res = self.scout.check_backend_upstreams()
+            except Exception as exc:
+                upstream_res = {"ok": False, "error": str(exc)[:200]}
+        starred_res: dict[str, Any] | None = None
+        auto_bp_res: dict[str, Any] | None = None
+        do_starred = (
+            bool(sync_starred)
+            if sync_starred is not None
+            else ("unittest" not in sys.modules)
+        )
+        if do_starred and hasattr(self.scout, "sync_user_starred_repos"):
+            try:
+                starred_res = self.scout.sync_user_starred_repos(limit=30)
+                if starred_res.get("ok") and hasattr(self.scout, "auto_distill_top_blueprints"):
+                    auto_bp_res = self.scout.auto_distill_top_blueprints(max_per_run=1)
+            except Exception as exc:
+                starred_res = {"ok": False, "error": str(exc)[:200]}
+        return {
+            **kr_res,
+            "backend_upstream": upstream_res,
+            "starred_sync": starred_res,
+            "auto_blueprints": auto_bp_res,
+        }
+
+    def _run_resource_updates(self) -> None:
+        self.ensure_initialized()
+        starred_synced = False
+        try:
+            result = self.run_scheduled_knowledge_radar()
+            starred_synced = bool((result.get("starred_sync") or {}).get("ok"))
+            if result.get("errors"):
+                logging.warning("Knowledge Radar partial refresh: %s", result["errors"])
+        except Exception:
+            logging.exception("Knowledge Radar failed")
+        if not self._sched_stop.is_set() and self.scout.should_run_daily_now():
+            # The Arena queue includes Radar's freshly synced stars.
+            try:
+                self.run_scheduled_daily_scout(include_starred=False if starred_synced else None)
+            except Exception:
+                logging.exception("Daily Scout failed")
+        if not self._sched_stop.is_set():
+            self.resources.tick(self.kaizen.check_resource_admission, self._sched_stop)
 
     def start_maintenance_scheduler(self, interval_seconds: float = 1800.0) -> None:
         """Start an opt-in background thread running resource-aware maintenance & retention cycles."""
@@ -326,37 +412,27 @@ class ControlPlaneRuntime:
             interval = max(60.0, float(interval_seconds))
 
             def _loop() -> None:
-                while not self._sched_stop.wait(timeout=interval):
+                # Catch up overdue feeds even when the dashboard restarts frequently.
+                first = interval > 60
+                delay = 60.0 if first else interval
+                while not self._sched_stop.wait(timeout=delay):
                     try:
-                        if self._sched_stop.is_set():
-                            break
-                        self.ensure_initialized()
-                        if self._sched_stop.is_set():
-                            break
-                        self.routines.run_maintenance_cycle(
-                            include_retention=True,
-                            attempt_proactive_repair=False,
-                            force=False,
-                        )
+                        self._run_resource_updates()
+                    except Exception:
+                        logging.exception("Resource scheduler failed")
+                    if first:
+                        first = False
+                        delay = interval - 60
+                        continue
+                    delay = interval
+                    for job in (self.routines.run_maintenance_cycle, self.host_cleanup.maybe_run_scheduled_cleanup,
+                                self.docker.maybe_auto_stop_idle, self.run_manager.dispatch_queued):
                         if self._sched_stop.is_set():
                             break
                         try:
-                            self.host_cleanup.maybe_run_scheduled_cleanup()
+                            job()
                         except Exception:
-                            pass
-                        if self._sched_stop.is_set():
-                            break
-                        self.run_manager.dispatch_queued()
-                        # Independent Daily GitHub Scout (0-token, unified SQLite lease guarded)
-                        if not self._sched_stop.is_set() and self.scout.should_run_daily_now():
-                            self.run_scheduled_daily_scout(
-                                trigger_source="scheduled_daily",
-                                force_resource=False,
-                                dry_run=False,
-                                max_arena_trials=2,
-                            )
-                    except Exception:
-                        pass
+                            logging.exception("Maintenance job failed: %s", job.__name__)
 
             t = threading.Thread(target=_loop, daemon=True, name="ControlPlaneMaintenance")
             self._sched_thread = t
@@ -419,7 +495,7 @@ class ControlPlaneRuntime:
             except Exception:
                 out["active_leases"] = []
         if include_toolchain:
-            out["toolchain"] = inspect_toolchain_status(self.sf_root)
+            out["toolchain"] = inspect_toolchain_status(self.sf_root, blocked=self.scout.safety_blocks())
         return out
 
     def list_capabilities(self) -> dict[str, Any]:

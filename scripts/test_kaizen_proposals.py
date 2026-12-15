@@ -61,6 +61,60 @@ class ProposalTests(unittest.TestCase):
         (self.f.sample_dir / "src/app.py").write_text('# add\nname = "add"\n')
         self.assertEqual(self.ingest(), 0)
 
+    def test_focus_spans_declaration_writes_and_distant_consumers(self):
+        path = self.f.sample_dir / "src/app.py"
+        gap = "# padding for a long file\n" * 1500
+        path.write_text(gap + "def collect():\n    mentioned_files = []\n"
+                        + gap + "    mentioned_files.extend(first)\n"
+                        + gap + "    mentioned_files.extend(second)\n"
+                        + gap + "    return unique(mentioned_files, limit=12)\n")
+        for opp in ({"title": "Giới hạn mentioned_files"},
+                    {"evidence": {"raw_suggestion": {"source_path": "src/app.py", "symbol": "mentioned_files"}}}):
+            pack = proposals.focused_context(self.f.sample_dir, dict(opp, target_paths=["src/app.py"]), 2200)
+            self.assertLessEqual(len(pack), 2200)
+            self.assertIn("L1502:     mentioned_files = []", pack)
+            for part in ("extend(first)", "extend(second)", "limit=12"):
+                self.assertEqual(pack.count(part), 1)
+
+    def test_focus_uses_both_line_ranges_and_redacts(self):
+        path = self.f.sample_dir / "src/app.py"
+        lines = ["# filler"] * 2000
+        lines[900], lines[1800] = "first = 1", "second = 2"
+        lines[1801] = "PASSWORD = " + "example_value"
+        path.write_text("\n".join(lines))
+        opp = {"description": "dòng 900–910 và L1798-1803", "target_paths": ["src/app.py"]}
+        pack = proposals.focused_context(self.f.sample_dir, opp, 1500)
+        self.assertIn("L901: first = 1", pack)
+        self.assertIn("L1801: second = 2", pack)
+        self.assertIn("[REDACTED]", pack)
+        self.assertNotIn("example_value", pack)
+
+    def test_focus_rejects_unsafe_paths_and_missing_symbols(self):
+        root = self.f.sample_dir
+        (root / "src/link.py").symlink_to("app.py")
+        (root / ".env").write_text("add = 1")
+        for rel in ("src/link.py", ".env", str(root / "src/app.py"), "src/../src/app.py"):
+            self.assertFalse(proposals.focused_context(root, {"title": "L1", "target_paths": [rel]}, 2000))
+        self.assertFalse(proposals.focused_context(root, {"title": "absent_var", "target_paths": ["src/app.py"]}, 2000))
+
+    def test_empty_diff_explanation_is_display_only(self):
+        for report, expected in [
+            ("### Decision: **NO-MERGE / Stop Per Acceptance Gate", "không đạt"),
+            ("NO_CHANGE: below_threshold", "không đạt"),
+            ("Optimization Already Present on Current Checkout", "đã có"),
+            ("I made no edits", "original"),
+        ]:
+            verdict = {"debate_transcript": [{"phase": "builder", "summary": report}]}
+            row = dict(status="discarded", outcome_class="REJECTED", failure_reason="empty_diff",
+                       summary="original", council_verdict_json=json.dumps(verdict))
+            for render in (self.d._cycle_summary, self.d._hydrate_cycle):
+                result = render(row)
+                self.assertIn(expected, result["summary"])
+                self.assertEqual(result["failure_reason"], "empty_diff")
+                self.assertEqual(result["outcome_class"], "REJECTED")
+                self.assertEqual(row["summary"], "original")
+                self.assertEqual(render(dict(row, failure_reason="other"))["summary"], "original")
+
     def test_saturation_does_not_create_false_support(self):
         for i in range(fixtures.MAX_OPEN_SUGGESTIONS_PER_FILE):
             self.d._upsert_opportunities("factory", [{

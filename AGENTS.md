@@ -63,3 +63,11 @@ Per `/Volumes/WD_BLACK/Memorry/prefect.md`, ONLY the lightweight **Prefect `laun
 - **Alert thresholds**: Internal SSD free `< 20GB` or `WD_BLACK` free `< 200GB`.
 - **RAM ceiling**: 24GB unified memory — avoid running heavy Chrome automation, video rendering, and Docker builds concurrently (see `/Volumes/WD_BLACK/Memorry/mac4infor.md`).
 - **Full standard**: See `standards/storage-and-resources.md`.
+
+## 6. Auto-Select SoftwareFactory Resources & Blueprints
+
+Before building new tooling, skills, workflows, or installing unfamiliar libraries, **automatically check** the compact verified index:
+- **AI Tooling Index**: `shared/resource-registry/AI_TOOLING_INDEX.md` (Active Capability Slot Champions, High-Leverage Gems, Architectural Blueprints, and Anti-List of replaced/blocked packages).
+- **Idea Watchlist (future projects)**: `knowledge-base/tech-radar/github-watchlist.md`.
+- Prefer matching Champions / proven Gems / Blueprints before reinventing; NEVER install anything in the Anti-List; keep all installs/caches strictly on `/Volumes/WD_BLACK`.
+

@@ -29,10 +29,11 @@ for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 import server as dash_server  # noqa: E402
-from test_control_plane_cp1 import _make_test_guard  # noqa: E402
+from test_control_plane_cp1 import _inside_benchmark_sandbox, _make_test_guard  # noqa: E402
 from test_control_plane_phase4 import _dispatch_handler  # noqa: E402
 from control_plane.autonomous_director import FactoryMetaDirector  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
+from control_plane.storage_guard import wd_temp_root  # noqa: E402
 from control_plane.kaizen_benchmark import compute_3d_scores, discover_opportunities, run_3d_benchmark  # noqa: E402
 from control_plane.kaizen_pareto import evaluate_pareto_ratchet  # noqa: E402
 from control_plane.mission_engine import evaluate_consensus_votes  # noqa: E402
@@ -152,9 +153,17 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(
             prefix="sf_kaizen_test_",
-            dir="/Volumes/WD_BLACK/System/Temp",
+            dir=wd_temp_root(),
         )
         self.tmp_root = Path(self._tmp.name)
+        if _inside_benchmark_sandbox():
+            # Only these generated fixture projects may inherit the outer offline sandbox.
+            # Still run the actual Node/Python commands and check their return codes.
+            def fixture_command(argv, *, execution_cwd, scratch_dir, **kwargs):
+                self.assertTrue(Path(execution_cwd).resolve().is_relative_to(self.tmp_root))
+                return argv, Path(scratch_dir)
+
+            self.enterContext(mock.patch("control_plane.sandbox.wrap_cmd_in_seatbelt", fixture_command))
         (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)
         (self.tmp_root / "knowledge-base" / "lessons-learned").mkdir(parents=True, exist_ok=True)
         self.sample_slug = "kaizen-pilot"
@@ -213,7 +222,7 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertIn("https://trade.mexxai.com", pilot_prof["reference_urls"])
         self.assertEqual(pilot_prof["verify_command"], "npm run typecheck && npm test")
         factory_prof = self.director.get_or_create_profile("factory")
-        self.assertEqual(factory_prof["merge_policy"], "auto_merge_main")
+        self.assertEqual(factory_prof["merge_policy"], "auto_branch")
 
     def test_02_3d_benchmark_and_opportunity_discovery(self) -> None:
         report = run_3d_benchmark(
@@ -2850,7 +2859,7 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             self.sample_dir,
             project_slug=self.sample_slug,
             run_checks=True,
-            verify_command=f"{sys.executable} -c \"import sys; sys.stderr.write('BOOM_TRACEBACK_SENTINEL\\n'); sys.exit(1)\"",
+            verify_command=f"{sys.executable} -c \"raise SystemExit('BOOM_TRACEBACK_SENTINEL')\"",
         )
         self.assertGreaterEqual(int(fail_rep["metrics"]["test_failed"]), 1)
         self.assertIn("BOOM_TRACEBACK_SENTINEL", fail_rep["details"].get("verify_output_tail", ""))

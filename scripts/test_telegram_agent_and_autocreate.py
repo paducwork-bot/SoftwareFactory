@@ -545,7 +545,8 @@ class TestTelegramAutoCreateAndAgent(unittest.TestCase):
     def test_06_dashboard_http_routes_for_telegram_agent(self) -> None:
         """Verify GET /api/telegram-agent/status and POST /api/tools/telegram/bot/create preflight guard."""
         csrf = {"X-SF-Requested-With": "SoftwareFactory"}
-        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+        with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")), \
+             mock.patch.dict(os.environ, {"SF_TELEGRAM_ADMIN_IDS": "5006934207"}, clear=False):
             st1, _, raw1 = _dispatch_handler(dash_server.DashboardHandler, "GET", "/api/telegram-agent/status")
             self.assertEqual(st1, 200)
             d1 = json.loads(raw1.decode("utf-8"))

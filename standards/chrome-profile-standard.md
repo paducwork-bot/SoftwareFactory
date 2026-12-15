@@ -12,19 +12,30 @@
 
 ---
 
-## 2. Mô hình dùng chung hợp nhất (`shared`) vs Profile Dự phòng / Riêng (`dedicated`)
+## 2. Kiến trúc bảo mật 3 vùng trình duyệt (3-Zone Browser Standard — P2.1)
 
-> **Trạng thái hiện tại**: Toàn bộ các dự án trong SoftwareFactory dùng chung 1 profile mặc định duy nhất **`shared`** (CDP port `9222`, `scope: shared`, `project: "*"` — chứa sẵn các phiên đăng nhập Gmail/OAuth, social media từ FeedControlBot) để giữ **1 tiến trình Chrome / 1 logo Dock** (tự tái sử dụng window rảnh khi chạy tuần tự và chỉ tách window mới qua `ProfileLeaseRegistry` khi có 2+ task chạy song song). Ngoài ra giữ `web-qa` (`:9226`) làm profile QA cô lập tuỳ chọn.
+Để cô lập tuyệt đối tài khoản cá nhân khỏi tiến trình tự động hoá và AI agents, toàn bộ trình duyệt trên Mac mini tuân thủ mô hình **3 vùng tách biệt**:
 
-| Profile | Phạm vi (`scope`) | Dự án sử dụng | CDP Port | Keychain Mode | Mục đích |
-|---|---|---|---|---|---|
-| `shared` | `shared` (mặc định) | Toàn bộ dự án (`*`) | `9222` | `mock` | Profile hợp nhất mặc định cho toàn bộ dự án SoftwareFactory, FeedControlBot, QA, Mission Control, Gmail/OAuth |
-| `web-qa` | `dedicated` (dự phòng) | Dự phòng | `9226` | `mock` | Profile QA cô lập tuỳ chọn khi cần tách khỏi phiên cá nhân (`--profile web-qa`) |
+| Vùng (Zone) | Trình duyệt / Profile | Mục đích | CDP | Keychain & Quyền |
+|---|---|---|---|---|
+| **Zone 1 — Personal** | **Safari** (mặc định đang dùng) hoặc Chrome cá nhân tách biệt | Gmail chính, GitHub, ngân hàng, Cloudflare, Apple ID | **TẮT hoàn toàn** | Keychain chuẩn macOS · KHÔNG nằm trong `shared/chrome-profiles/` |
+| **Zone 2 — Automation** | `shared/chrome-profiles/<bot>` trên `WD_BLACK` (vd: `shared`, `feedcontrolbot`) | `feedcontrolbot`, tài khoản bot / dịch vụ dự án | Chỉ loopback `127.0.0.1` | `--use-mock-keychain` · `chmod 0700` · **Cấm đăng nhập tài khoản cá nhân chính** |
+| **Zone 3 — Throwaway QA** | `shared/chrome-profiles/web-qa` (hoặc ephemeral context trên `WD_BLACK`) | Kiểm thử web hộp đen, tài khoản test tổng hợp (`synthetic`) | Chỉ loopback `127.0.0.1` theo phiên | `--use-mock-keychain` · `chmod 0700` · Dọn sạch định kỳ |
 
-### Khi nào dùng mặc định (`shared`) vs khi nào tách profile riêng?
+> **Quy tắc cứng (Zero Personal Overlap):**
+> 1. **Tuyệt đối không** dùng `shared` (hoặc bất kỳ profile nào có `--remote-debugging-port`) cho Gmail chính, GitHub admin, Cloudflare, hay tài khoản ngân hàng — các phiên đó thuộc **Zone 1 (Safari / Personal Browser)**.
+> 2. Mọi profile trong `shared/chrome-profiles/` phải có quyền `0700`, chạy `--remote-debugging-address=127.0.0.1` (chỉ loopback), `--use-mock-keychain`, và không bao giờ gắn `--remote-allow-origins=*`.
+> 3. Giữ mô hình **1 tiến trình Chrome / 1 logo Dock** cho từng profile Automation thông qua `ManagedChromeSession` + `ProfileLeaseRegistry` (tự tách window mới khi 2+ task chạy song song).
 
-- **Dùng mặc định (`shared`, port `9222`)** cho mọi dự án thường nhật để chỉ chạy 1 Chrome duy nhất, tận dụng phiên đăng nhập sẵn có và chia sẻ an toàn qua `ManagedChromeSession` + `ProfileLeaseRegistry` (tự tách window khi chạy song song, không đóng Chrome khi còn lease khác).
-- **Tạo hoặc route sang profile riêng (`sf chrome create <tên-dự-án>` / `sf chrome route-set <project> <profile>`)** chỉ khi thật sự cần cô lập hoàn toàn cookie/extension khỏi phiên dùng chung (ví dụ test tài khoản sạch bằng `--profile web-qa` hoặc `--fresh-context`).
+| Profile (`WD_BLACK`) | Vùng (`security_zone`) | Phạm vi (`scope`) | Dự án sử dụng | CDP Port | Keychain Mode | Mục đích |
+|---|---|---|---|---|---|---|
+| `shared` | `automation` | `shared` (mặc định) | Các dự án automation (`*`) | `9222` | `mock` | Profile automation mặc định cho bot/dịch vụ dự án (FeedControlBot, Mission Control) — **không chứa tài khoản cá nhân** |
+| `web-qa` | `throwaway_qa` | `dedicated` (QA cô lập) | Kiểm thử Web QA | `9226` | `mock` | Profile QA dùng một lần cho tài khoản test tổng hợp (`--profile web-qa`) |
+
+### Khi nào dùng `shared` (`automation`) vs profile riêng (`dedicated` / `throwaway_qa`)?
+
+- **Dùng `shared` (`automation`, port `9222`)** cho tác vụ automation bot/dịch vụ nội bộ để tận dụng `ManagedChromeSession` + `ProfileLeaseRegistry`.
+- **Dùng `web-qa` (`throwaway_qa`, port `9226`)** hoặc tạo profile riêng (`sf chrome create <tên-dự-án>`) khi kiểm thử ứng dụng mới hoặc cần cô lập cookie hoàn toàn khỏi bot automation.
 
 ---
 
@@ -79,8 +90,10 @@ Mọi điểm mở Chrome (mở tay để login, Dashboard, runner tự động,
   --use-mock-keychain \
   --no-first-run \
   --no-default-browser-check \
-  --new-window "<start-url>"
+  --new-window -- "<start-url>"
 ```
+
+- URL truyền vào bắt buộc chỉ thuộc `http://`, `https://`, hoặc `about:blank` (cấm truyền cờ mở đầu bằng `-`, `file://`, `javascript:`, hay ký tự shell).
 
 - **Cấm tuyệt đối** mở cùng 1 `--user-data-dir` lúc có `--use-mock-keychain`, lúc không có: macOS sẽ lệch khóa giải mã `OSCrypt` (`v10`/`v11`), gây `Failed to decrypt token for service` và mất sạch cookie/login session.
 

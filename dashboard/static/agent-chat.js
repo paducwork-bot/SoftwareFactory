@@ -3551,8 +3551,6 @@ export async function renderAntigravityChat(
     const cpCardTitle = `Control Plane: ${openFindingsCount} open findings · ${totalRuns} runs (${fmtTokShort(totalTok)} tok) · CLI: ${adaptersList.join(', ') || 'none'}${toolsSum.total > 0 ? ` · ${toolsSum.connected}/${toolsSum.total} MCP` : ''}`;
     const footMetaParts = [
       hiddenFindingsCount > 0 ? `+${hiddenFindingsCount} finding khác` : '',
-      totalRuns > 0 ? `${totalRuns} runs` : '',
-      sbVerified ? 'Sandbox OK' : '',
     ].filter(Boolean).join(' · ');
 
     return `
