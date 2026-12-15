@@ -2422,6 +2422,38 @@ class MissionEngine:
                     upserts.append(("gateway", adapter_id, "", "timeout", trips, cool_sec))
             self._persist_cooldown_ops(upserts)
 
+    def _insert_event_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        mission_id: str,
+        event_type: str,
+        message: str,
+        *,
+        severity: str = "info",
+        agent_role: str = "system",
+        iteration_number: int = 0,
+        payload: dict[str, Any] | None = None,
+        now_iso: str | None = None,
+    ) -> None:
+        now = str(now_iso or utc_now_iso())
+        conn.execute(
+            """
+            INSERT INTO mission_events(
+                mission_id, iteration_number, agent_role, event_type, severity, message, payload_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mission_id,
+                int(iteration_number),
+                str(agent_role or "system"),
+                str(event_type),
+                severity if severity in ("info", "warn", "error", "success") else "info",
+                str(message)[:1000],
+                json.dumps(payload or {}, ensure_ascii=False)[:8000],
+                now,
+            ),
+        )
+
     def _log_event(
         self,
         mission_id: str,
@@ -2433,24 +2465,16 @@ class MissionEngine:
         iteration_number: int = 0,
         payload: dict[str, Any] | None = None,
     ) -> None:
-        now = utc_now_iso()
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            conn.execute(
-                """
-                INSERT INTO mission_events(
-                    mission_id, iteration_number, agent_role, event_type, severity, message, payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    mission_id,
-                    int(iteration_number),
-                    str(agent_role or "system"),
-                    str(event_type),
-                    severity if severity in ("info", "warn", "error", "success") else "info",
-                    str(message)[:1000],
-                    json.dumps(payload or {}, ensure_ascii=False)[:8000],
-                    now,
-                ),
+            self._insert_event_on_conn(
+                conn,
+                mission_id,
+                event_type,
+                message,
+                severity=severity,
+                agent_role=agent_role,
+                iteration_number=iteration_number,
+                payload=payload,
             )
 
     @staticmethod
@@ -2483,30 +2507,37 @@ class MissionEngine:
         dep = live_summary.get("deployment") if isinstance(live_summary, dict) else None
         return dict(dep) if isinstance(dep, dict) else {}
 
+    def _update_mission_on_conn(self, conn: sqlite3.Connection, mission_id: str, **fields: Any) -> int:
+        if not fields:
+            return 0
+        updates = dict(fields)
+        updates.setdefault("updated_at", utc_now_iso())
+        if "summary_json" in updates and isinstance(updates["summary_json"], dict):
+            row = conn.execute("SELECT summary_json FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            if row is not None:
+                live_summary = _safe_json_loads(row["summary_json"], {})
+                if isinstance(live_summary, dict):
+                    updates["summary_json"] = self._merge_protected_summary_fields(
+                        live_summary,
+                        updates["summary_json"],
+                    )
+        cols = []
+        vals = []
+        for k, v in updates.items():
+            cols.append(f"{k} = ?")
+            if k.endswith("_json") and not isinstance(v, str):
+                vals.append(json.dumps(v, ensure_ascii=False))
+            else:
+                vals.append(v)
+        vals.append(mission_id)
+        res = conn.execute(f"UPDATE missions SET {', '.join(cols)} WHERE id = ?", vals)
+        return int(res.rowcount)
+
     def _update_mission(self, mission_id: str, **fields: Any) -> None:
         if not fields:
             return
-        fields["updated_at"] = utc_now_iso()
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            if "summary_json" in fields and isinstance(fields["summary_json"], dict):
-                row = conn.execute("SELECT summary_json FROM missions WHERE id = ?", (mission_id,)).fetchone()
-                if row is not None:
-                    live_summary = _safe_json_loads(row["summary_json"], {})
-                    if isinstance(live_summary, dict):
-                        fields["summary_json"] = self._merge_protected_summary_fields(
-                            live_summary,
-                            fields["summary_json"],
-                        )
-            cols = []
-            vals = []
-            for k, v in fields.items():
-                cols.append(f"{k} = ?")
-                if k.endswith("_json") and not isinstance(v, str):
-                    vals.append(json.dumps(v, ensure_ascii=False))
-                else:
-                    vals.append(v)
-            vals.append(mission_id)
-            conn.execute(f"UPDATE missions SET {', '.join(cols)} WHERE id = ?", vals)
+            self._update_mission_on_conn(conn, mission_id, **fields)
 
     def _effective_blackbox_runner(self) -> Callable[..., dict[str, Any]] | None:
         if self._blackbox_login_runner is not None:
@@ -7521,6 +7552,54 @@ class MissionEngine:
         res["resumed_consensus"] = True
         return res
 
+    def _verify_finalize_lease(
+        self,
+        *,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+        expected_acquired_at: dict[str, str] | None = None,
+        out_acquired_at: dict[str, str] | None = None,
+    ) -> bool:
+        """Verify execution lease ownership for mission finalization.
+
+        - Preserves non-leased direct calls when lease_hb, lease_keys, and lease_holder_id are all unset.
+        - Fails closed when lease enforcement is active and any required key is missing, expired,
+          reassigned, on a different boot, or re-acquired (ABA) after release.
+        - When `conn` is supplied (inside a BEGIN IMMEDIATE transaction), runs directly on `conn`
+          evaluating wall-clock expiry AFTER acquiring the writer lock.
+        """
+        if lease_hb is None and not lease_keys and not lease_holder_id:
+            return True
+        if lease_hb is not None and lease_hb.lost_event.is_set():
+            return False
+
+        eff_keys = lease_keys if lease_keys is not None else (lease_hb.keys if lease_hb is not None else [])
+        eff_holder = lease_holder_id if lease_holder_id is not None else (lease_hb.holder_id if lease_hb is not None else "")
+        eff_boot_id = lease_hb.host_boot_id if lease_hb is not None else None
+
+        ok = self.db.verify_execution_leases(
+            eff_keys,
+            eff_holder,
+            host_boot_id=eff_boot_id,
+            conn=conn,
+            expected_acquired_at=expected_acquired_at,
+            out_acquired_at=out_acquired_at,
+        )
+        if ok and lease_hb is not None:
+            norm_eff_keys = sorted({str(k).strip() for k in eff_keys if str(k).strip()})
+            if list(lease_hb.keys) != norm_eff_keys or str(lease_hb.holder_id) != str(eff_holder or "").strip():
+                ok = self.db.verify_execution_leases(
+                    lease_hb.keys,
+                    lease_hb.holder_id,
+                    host_boot_id=lease_hb.host_boot_id,
+                    conn=conn,
+                )
+        if not ok and lease_hb is not None:
+            lease_hb.lost_event.set()
+        return ok
+
     def _finalize_release_ready(
         self,
         mission_id: str,
@@ -7540,28 +7619,99 @@ class MissionEngine:
         latest_consensus = summary.get("latest_consensus") if isinstance(summary.get("latest_consensus"), dict) else {}
         acc_saved = summary.get("acceptance_report") if isinstance(summary.get("acceptance_report"), dict) else {}
 
-        # Verify lease is still valid before finalizing
-        if lease_hb is not None and not lease_hb.is_valid():
+        # Verify lease before external fingerprint read and capture acquired_at epoch for ABA protection.
+        expected_acquired_at: dict[str, str] = {}
+        if not self._verify_finalize_lease(
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+            out_acquired_at=expected_acquired_at,
+        ):
             return {"ok": True, "deferred": True, "reason": "lease_lost"}
-        if lease_keys and lease_holder_id and not self.db.verify_execution_leases(lease_keys, lease_holder_id):
-            return {"ok": True, "deferred": True, "reason": "lease_lost"}
+        lease_guard_acq = expected_acquired_at if expected_acquired_at else None
 
         current_fp = compute_delivery_fingerprint(ws_path)
         fp_ok = fingerprints_match(locked_fp, current_fp)
         consensus_ok = bool(latest_consensus.get("passed"))
         acc_inner = acc_saved.get("acceptance") if isinstance(acc_saved.get("acceptance"), dict) else {}
         acc_ok = bool(acc_inner.get("completed_100"))
-
-        if fp_ok and consensus_ok and acc_ok:
-            self._update_mission(
-                mission_id,
-                status="completed",
-                current_phase="release_ready",
-                completed_at=utc_now_iso(),
-                pending_consensus_json={},
+        verified_ok = bool(fp_ok and consensus_ok and acc_ok)
+        reason = (
+            ""
+            if verified_ok
+            else (
+                "delivery_version_changed"
+                if not fp_ok
+                else ("consensus_not_approved" if not consensus_ok else "acceptance_gates_incomplete")
             )
+        )
+
+        # Atomically verify lease & expected mission state inside BEGIN IMMEDIATE before mutating DB.
+        defer_reason = ""
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            if not self._verify_finalize_lease(
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                conn=conn,
+                expected_acquired_at=lease_guard_acq,
+            ):
+                defer_reason = "lease_lost"
+            else:
+                live_row = conn.execute(
+                    "SELECT status, current_phase FROM missions WHERE id = ?",
+                    (mission_id,),
+                ).fetchone()
+                if (
+                    live_row is None
+                    or str(live_row["status"] or "") not in ACTIVE_MISSION_STATUSES
+                    or str(live_row["current_phase"] or "") != "release_ready"
+                ):
+                    defer_reason = "mission_state_changed"
+                elif verified_ok:
+                    now_ts = utc_now_iso()
+                    self._update_mission_on_conn(
+                        conn,
+                        mission_id,
+                        status="completed",
+                        current_phase="release_ready",
+                        completed_at=now_ts,
+                        pending_consensus_json={},
+                        updated_at=now_ts,
+                    )
+                else:
+                    now_ts = utc_now_iso()
+                    self._update_mission_on_conn(
+                        conn,
+                        mission_id,
+                        status="running",
+                        current_phase="build_loop",
+                        pending_consensus_json={},
+                        delivery_fingerprint_json={},
+                        last_error=f"Release verification blocked ({reason}); re-verification required",
+                        updated_at=now_ts,
+                    )
+                    self._insert_event_on_conn(
+                        conn,
+                        mission_id,
+                        "delivery_version_mismatch",
+                        f"Từ chối chốt completed tại release_ready ({reason}): bằng chứng không còn khớp phiên bản bàn giao hiện tại.",
+                        severity="warn",
+                        payload={"reason": reason, "locked": locked_fp, "current": current_fp},
+                        now_iso=now_ts,
+                    )
+
+        if defer_reason:
+            return {"ok": True, "deferred": True, "reason": defer_reason}
+
+        if verified_ok:
             # Ensure completed website mission workspace has a clean git repo ready for 24/7 Kaizen branch optimization
-            if not (ws_path / ".git").exists():
+            if not (ws_path / ".git").exists() and self._verify_finalize_lease(
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                expected_acquired_at=lease_guard_acq,
+            ):
                 try:
                     from .autonomous_director import _ensure_project_git_repo
 
@@ -7575,26 +7725,6 @@ class MissionEngine:
                 "detail": self.get_mission_detail(mission_id),
             }
 
-        reason = (
-            "delivery_version_changed"
-            if not fp_ok
-            else ("consensus_not_approved" if not consensus_ok else "acceptance_gates_incomplete")
-        )
-        self._update_mission(
-            mission_id,
-            status="running",
-            current_phase="build_loop",
-            pending_consensus_json={},
-            delivery_fingerprint_json={},
-            last_error=f"Release verification blocked ({reason}); re-verification required",
-        )
-        self._log_event(
-            mission_id,
-            "delivery_version_mismatch",
-            f"Từ chối chốt completed tại release_ready ({reason}): bằng chứng không còn khớp phiên bản bàn giao hiện tại.",
-            severity="warn",
-            payload={"reason": reason, "locked": locked_fp, "current": current_fp},
-        )
         return {
             "ok": True,
             "phase": "release_ready",
@@ -7620,20 +7750,16 @@ class MissionEngine:
         m = detail["mission"]
         ws_path = Path(m["workspace_path"])
 
-        # Refuse completion if worker lost its execution lease mid-flight
-        lease_lost = False
-        if lease_hb is not None and not lease_hb.is_valid():
-            lease_lost = True
-        elif lease_keys and lease_holder_id and not self.db.verify_execution_leases(lease_keys, lease_holder_id):
-            lease_lost = True
-        if lease_lost:
-            self._log_event(
-                mission_id,
-                "lease_lost",
-                "Worker mất quyền thực thi (execution lease) trước khi chốt kết quả — hủy thao tác ghi hoàn tất.",
-                severity="warn",
-            )
+        # Refuse finalization without mutating DB if worker lost its execution lease mid-flight.
+        expected_acquired_at: dict[str, str] = {}
+        if not self._verify_finalize_lease(
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+            out_acquired_at=expected_acquired_at,
+        ):
             return {"ok": True, "deferred": True, "reason": "lease_lost"}
+        lease_guard_acq = expected_acquired_at if expected_acquired_at else None
 
         iter_id = str(pending_state["iteration_id"])
         next_iter = int(pending_state["iteration_number"])
@@ -7708,6 +7834,7 @@ class MissionEngine:
             and acceptance_report["acceptance"]["completed_100"]
         )
 
+        mismatch_msg = ""
         if version_mismatch_blocked:
             mismatch_msg = (
                 "DELIVERY VERSION CHANGED AFTER CONSENSUS: Phiên bản bàn giao đã thay đổi sau khi hội đồng bỏ phiếu "
@@ -7716,15 +7843,6 @@ class MissionEngine:
             )
             blocking_defects.insert(0, mismatch_msg)
             gaps.insert(0, mismatch_msg)
-            self._log_event(
-                mission_id,
-                "delivery_version_mismatch",
-                mismatch_msg,
-                severity="warn",
-                agent_role="system",
-                iteration_number=next_iter,
-                payload={"locked": locked_fp, "current": current_fp},
-            )
 
         improved = overall_pct > prev_overall + 0.05 or ob_stats["verified"] > int(m.get("obligations_verified") or 0)
         # An accepted intermediate increment can still leave every release gate blocked.
@@ -7734,14 +7852,32 @@ class MissionEngine:
         fewer_gates = (isinstance(old_failures, list) and isinstance(new_failures, list)
                        and set(new_failures) < set(old_failures))
         progressed = clean_ok and (improved or fewer_gates)
-        new_streak = 0 if progressed else int(m.get("no_progress_streak") or 0) + 1
+
+        # Re-verify lease right before external workspace side-effects (git commit / artifact prune).
+        if not self._verify_finalize_lease(
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+            expected_acquired_at=lease_guard_acq,
+        ):
+            return {"ok": True, "deferred": True, "reason": "lease_lost"}
 
         # Intermediate non-release milestone auto-commit (release candidates were already committed BEFORE voting!)
+        did_auto_commit = False
         if not mission_done_now and not version_mismatch_blocked and not commit_sha and clean_ok and (consensus_passed or improved):
             commit_sha = self._auto_commit_milestone(
                 ws_path,
                 f"feat(mission): iteration #{next_iter} parity={overall_pct:.1f}% (consensus {tally['score_pct']:.1f}%)",
             )
+            did_auto_commit = True
+
+        if did_auto_commit and not self._verify_finalize_lease(
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+            expected_acquired_at=lease_guard_acq,
+        ):
+            return {"ok": True, "deferred": True, "reason": "lease_lost"}
 
         prune_stats = _prune_mission_artifacts(
             ws_path,
@@ -7749,241 +7885,328 @@ class MissionEngine:
             mission_completed=mission_done_now,
         )
 
-        with self.db.connection() as conn:
-            tok_row = conn.execute("SELECT total_tokens FROM missions WHERE id = ?", (mission_id,)).fetchone()
-        iter_tokens_after = int(tok_row["total_tokens"] or 0) if tok_row else iter_tokens_before
-        round_tokens_used = max(0, iter_tokens_after - iter_tokens_before)
-
         iter_status = "approved" if (consensus_passed and not version_mismatch_blocked) else "rejected"
+        max_no_progress = int(m.get("max_no_progress_streak") or 5)
+        defer_reason = ""
+        paused_for_no_progress = False
+        new_streak = 0
+        iter_tokens_after = iter_tokens_before
+        eff_metrics: dict[str, Any] = {}
+        committed_summary: dict[str, Any] = {}
+
+        # Linearization point: acquire SQLite writer lock (BEGIN IMMEDIATE), re-verify lease & live
+        # mission/iteration state on the same connection, and commit mission_iterations + missions +
+        # mission_events in a single atomic transaction.
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            conn.execute(
-                """
-                UPDATE mission_iterations
-                   SET status = ?,
-                       functional_parity_pct = ?,
-                       ux_parity_pct = ?,
-                       overall_parity_pct = ?,
-                       rea_coverage_pct = ?,
-                       visual_diff_desktop = ?,
-                       visual_diff_mobile = ?,
-                       e2e_passed = ?,
-                       e2e_total = ?,
-                       clean_room_passed = ?,
-                       consensus_score_pct = ?,
-                       consensus_passed = ?,
-                       gaps_json = ?,
-                       artifacts_json = ?,
-                       completed_at = ?
-                 WHERE id = ?
-                """,
-                (
-                    iter_status,
-                    func_pct,
-                    ux_pct,
-                    overall_pct,
-                    rea_cov,
-                    vis_desk,
-                    vis_mob,
-                    e2e_passed,
-                    e2e_total,
-                    1 if clean_ok else 0,
-                    tally["score_pct"],
-                    1 if (consensus_passed and not version_mismatch_blocked) else 0,
-                    json.dumps(gaps[:25], ensure_ascii=False),
-                    json.dumps(
-                        {
-                            "commit_sha": commit_sha,
-                            "clean_room": clean_room,
-                            "round_duration_sec": round_duration_sec,
-                            "round_tokens_used": round_tokens_used,
-                            "artifact_prune": prune_stats,
-                            "checks": ws_evidence.get("checks", {}),
-                            "delivery_fingerprint": current_fp,
-                            "acceptance": acceptance_report["acceptance"],
-                        },
-                        ensure_ascii=False,
-                    ),
-                    utc_now_iso(),
-                    iter_id,
-                ),
-            )
+            if not self._verify_finalize_lease(
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                conn=conn,
+                expected_acquired_at=lease_guard_acq,
+            ):
+                defer_reason = "lease_lost"
+            else:
+                live_mission_row = conn.execute(
+                    "SELECT status, current_phase, total_tokens, no_progress_streak, summary_json FROM missions WHERE id = ?",
+                    (mission_id,),
+                ).fetchone()
+                live_iter_row = conn.execute(
+                    "SELECT status FROM mission_iterations WHERE id = ? AND mission_id = ?",
+                    (iter_id, mission_id),
+                ).fetchone()
+                if (
+                    live_mission_row is None
+                    or str(live_mission_row["status"] or "") not in ACTIVE_MISSION_STATUSES
+                ):
+                    defer_reason = "mission_state_changed"
+                elif (
+                    live_iter_row is not None
+                    and str(live_iter_row["status"] or "") in ("approved", "rejected", "blocked", "failed", "cancelled")
+                ):
+                    defer_reason = "iteration_already_finalized"
+                else:
+                    now_ts = utc_now_iso()
+                    iter_tokens_after = int(live_mission_row["total_tokens"] or 0)
+                    round_tokens_used = max(0, iter_tokens_after - iter_tokens_before)
+                    live_prev_streak = int(live_mission_row["no_progress_streak"] or 0)
+                    new_streak = 0 if progressed else live_prev_streak + 1
+                    paused_for_no_progress = bool(
+                        not mission_done_now and not version_mismatch_blocked and new_streak >= max_no_progress
+                    )
 
-        summary = dict(m.get("summary") or {})
-        live_dep_now = self._get_live_deployment(mission_id)
-        if live_dep_now:
-            summary = self._merge_protected_summary_fields({"deployment": live_dep_now}, summary)
-        summary["latest_iteration"] = next_iter
-        summary["latest_consensus"] = tally
-        summary["reality_audit"] = reality_audit
-        summary["acceptance_report"] = acceptance_report
-        summary["progress_pct"] = acceptance_report["progress_pct"]
-        summary["quality_score_pct"] = acceptance_report["quality_score_pct"]
-        prev_eff = dict(summary.get("efficiency_metrics") or {})
-        tracked_rounds = int(prev_eff.get("tracked_rounds") or 0) + 1
-        cum_sec = float(prev_eff.get("cum_round_seconds") or 0.0) + round_duration_sec
-        cum_tok = int(prev_eff.get("cum_round_tokens") or 0) + round_tokens_used
-        cum_pruned_mb = round(float(prev_eff.get("total_pruned_mb") or 0.0) + float(prune_stats.get("freed_mb") or 0.0), 2)
-        eff_metrics = {
-            "tracked_rounds": tracked_rounds,
-            "last_round_seconds": round_duration_sec,
-            "last_round_tokens": round_tokens_used,
-            "avg_round_seconds": round(cum_sec / tracked_rounds, 1),
-            "avg_round_tokens": int(cum_tok / tracked_rounds),
-            "cum_round_seconds": round(cum_sec, 1),
-            "cum_round_tokens": cum_tok,
-            "total_pruned_mb": cum_pruned_mb,
-            "artifacts_remaining_mb": prune_stats.get("remaining_mb", 0.0),
-        }
-        summary["efficiency_metrics"] = eff_metrics
-        if mission_done_now:
-            summary["top_gaps"] = []
-            summary["residual_notes"] = residual_notes[:8]
-            if dissent_notes:
-                summary["release_dissent_notes"] = dissent_notes[:6]
-            _write_efficiency_postmortem(
-                ws_path,
-                mission=m,
-                efficiency=eff_metrics,
-                final_parity=overall_pct,
-                total_iterations=next_iter,
-                total_tokens=iter_tokens_after,
-            )
-            # Refresh factory-level registry & release manifest OUTSIDE ws_path without mutating delivery tree!
-            try:
-                rel_dir = self.sf_root / "releases" / m["project_slug"]
-                rel_dir.mkdir(parents=True, exist_ok=True)
-                manifest_p = rel_dir / "manifest.json"
-                manifest_obj = {
-                    "project": m["project_slug"],
-                    "title": m["title"],
-                    "version": "1.0.0",
-                    "parity_pct": round(overall_pct, 2),
-                    "commit_sha": commit_sha or current_fp.get("git_head", ""),
-                    "delivery_fingerprint": current_fp,
-                    "released_at": utc_now_iso(),
-                }
-                manifest_p.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                fh_mod = _load_factory_health_module(self.sf_root)
-                if fh_mod is not None and hasattr(fh_mod, "refresh_factory_registry"):
-                    fh_mod.refresh_factory_registry(self.sf_root)
-            except Exception:
-                pass
-        else:
-            ordered_active_gaps = list(blocking_defects) + [g for g in gaps if g not in blocking_defects and g not in residual_notes]
-            summary["top_gaps"] = ordered_active_gaps[:10]
-            summary["residual_notes"] = residual_notes[:6]
-        summary["latest_commit"] = commit_sha
+                    live_summary = _safe_json_loads(live_mission_row["summary_json"], {})
+                    summary = dict(m.get("summary") or {})
+                    if isinstance(live_summary, dict):
+                        summary = self._merge_protected_summary_fields(live_summary, summary)
+                    summary["latest_iteration"] = next_iter
+                    summary["latest_consensus"] = tally
+                    summary["reality_audit"] = reality_audit
+                    summary["acceptance_report"] = acceptance_report
+                    summary["progress_pct"] = acceptance_report["progress_pct"]
+                    summary["quality_score_pct"] = acceptance_report["quality_score_pct"]
+                    prev_eff = dict(summary.get("efficiency_metrics") or {})
+                    tracked_rounds = int(prev_eff.get("tracked_rounds") or 0) + 1
+                    cum_sec = float(prev_eff.get("cum_round_seconds") or 0.0) + round_duration_sec
+                    cum_tok = int(prev_eff.get("cum_round_tokens") or 0) + round_tokens_used
+                    cum_pruned_mb = round(
+                        float(prev_eff.get("total_pruned_mb") or 0.0) + float(prune_stats.get("freed_mb") or 0.0),
+                        2,
+                    )
+                    eff_metrics = {
+                        "tracked_rounds": tracked_rounds,
+                        "last_round_seconds": round_duration_sec,
+                        "last_round_tokens": round_tokens_used,
+                        "avg_round_seconds": round(cum_sec / tracked_rounds, 1),
+                        "avg_round_tokens": int(cum_tok / tracked_rounds),
+                        "cum_round_seconds": round(cum_sec, 1),
+                        "cum_round_tokens": cum_tok,
+                        "total_pruned_mb": cum_pruned_mb,
+                        "artifacts_remaining_mb": prune_stats.get("remaining_mb", 0.0),
+                    }
+                    summary["efficiency_metrics"] = eff_metrics
+                    if mission_done_now:
+                        summary["top_gaps"] = []
+                        summary["residual_notes"] = residual_notes[:8]
+                        if dissent_notes:
+                            summary["release_dissent_notes"] = dissent_notes[:6]
+                    else:
+                        ordered_active_gaps = list(blocking_defects) + [
+                            g for g in gaps if g not in blocking_defects and g not in residual_notes
+                        ]
+                        summary["top_gaps"] = ordered_active_gaps[:10]
+                        summary["residual_notes"] = residual_notes[:6]
+                    summary["latest_commit"] = commit_sha
+                    committed_summary = summary
 
-        # Determine next mission state
+                    conn.execute(
+                        """
+                        UPDATE mission_iterations
+                           SET status = ?,
+                               functional_parity_pct = ?,
+                               ux_parity_pct = ?,
+                               overall_parity_pct = ?,
+                               rea_coverage_pct = ?,
+                               visual_diff_desktop = ?,
+                               visual_diff_mobile = ?,
+                               e2e_passed = ?,
+                               e2e_total = ?,
+                               clean_room_passed = ?,
+                               consensus_score_pct = ?,
+                               consensus_passed = ?,
+                               gaps_json = ?,
+                               artifacts_json = ?,
+                               completed_at = ?
+                         WHERE id = ? AND mission_id = ?
+                        """,
+                        (
+                            iter_status,
+                            func_pct,
+                            ux_pct,
+                            overall_pct,
+                            rea_cov,
+                            vis_desk,
+                            vis_mob,
+                            e2e_passed,
+                            e2e_total,
+                            1 if clean_ok else 0,
+                            tally["score_pct"],
+                            1 if (consensus_passed and not version_mismatch_blocked) else 0,
+                            json.dumps(gaps[:25], ensure_ascii=False),
+                            json.dumps(
+                                {
+                                    "commit_sha": commit_sha,
+                                    "clean_room": clean_room,
+                                    "round_duration_sec": round_duration_sec,
+                                    "round_tokens_used": round_tokens_used,
+                                    "artifact_prune": prune_stats,
+                                    "checks": ws_evidence.get("checks", {}),
+                                    "delivery_fingerprint": current_fp,
+                                    "acceptance": acceptance_report["acceptance"],
+                                },
+                                ensure_ascii=False,
+                            ),
+                            now_ts,
+                            iter_id,
+                            mission_id,
+                        ),
+                    )
+
+                    if version_mismatch_blocked:
+                        self._insert_event_on_conn(
+                            conn,
+                            mission_id,
+                            "delivery_version_mismatch",
+                            mismatch_msg,
+                            severity="warn",
+                            agent_role="system",
+                            iteration_number=next_iter,
+                            payload={"locked": locked_fp, "current": current_fp},
+                            now_iso=now_ts,
+                        )
+
+                    if mission_done_now:
+                        self._update_mission_on_conn(
+                            conn,
+                            mission_id,
+                            status="completed",
+                            current_phase="release_ready",
+                            current_functional_parity=func_pct,
+                            current_ux_parity=ux_pct,
+                            current_overall_parity=overall_pct,
+                            rea_coverage_pct=rea_cov,
+                            obligations_total=ob_stats["total"],
+                            obligations_verified=ob_stats["verified"],
+                            clean_room_verified=1,
+                            no_progress_streak=0,
+                            last_error="",
+                            summary_json=summary,
+                            pending_consensus_json={},
+                            delivery_fingerprint_json=current_fp,
+                            completed_at=now_ts,
+                            updated_at=now_ts,
+                        )
+                        self._insert_event_on_conn(
+                            conn,
+                            mission_id,
+                            "consensus_passed",
+                            f"HOÀN THÀNH MISSION! Đạt {overall_pct:.1f}% parity (>= {target_parity:.0f}%), toàn bộ cổng nghiệm thu G1–G8 PASS, khớp phiên bản bàn giao, đồng thuận hội đồng {tally['score_pct']:.1f}% (> {m['consensus_threshold_pct']:.0f}%).",
+                            severity="success",
+                            agent_role="ceo",
+                            iteration_number=next_iter,
+                            payload={"tally": tally, "delivery_fingerprint": current_fp},
+                            now_iso=now_ts,
+                        )
+                    elif paused_for_no_progress:
+                        self._update_mission_on_conn(
+                            conn,
+                            mission_id,
+                            status="paused",
+                            current_phase="build_loop",
+                            current_functional_parity=func_pct,
+                            current_ux_parity=ux_pct,
+                            current_overall_parity=overall_pct,
+                            rea_coverage_pct=rea_cov,
+                            obligations_total=ob_stats["total"],
+                            obligations_verified=ob_stats["verified"],
+                            clean_room_verified=1 if clean_ok else 0,
+                            no_progress_streak=new_streak,
+                            summary_json=summary,
+                            pending_consensus_json={},
+                            paused_at=now_ts,
+                            last_error=f"No measurable progress across {new_streak} consecutive iterations",
+                            updated_at=now_ts,
+                        )
+                        self._insert_event_on_conn(
+                            conn,
+                            mission_id,
+                            "blocker",
+                            f"Tạm dừng chống lãng phí token: {new_streak} vòng liên tiếp không tăng điểm, số nghĩa vụ đã xác minh hoặc số cổng đạt.",
+                            severity="error",
+                            agent_role="ceo",
+                            iteration_number=next_iter,
+                            now_iso=now_ts,
+                        )
+                    else:
+                        self._update_mission_on_conn(
+                            conn,
+                            mission_id,
+                            status="running",
+                            current_phase="build_loop",
+                            current_functional_parity=func_pct,
+                            current_ux_parity=ux_pct,
+                            current_overall_parity=overall_pct,
+                            rea_coverage_pct=rea_cov,
+                            obligations_total=ob_stats["total"],
+                            obligations_verified=ob_stats["verified"],
+                            clean_room_verified=1 if clean_ok else 0,
+                            no_progress_streak=new_streak if not version_mismatch_blocked else live_prev_streak,
+                            last_error="Delivery version changed after consensus; re-verification required" if version_mismatch_blocked else "",
+                            summary_json=summary,
+                            pending_consensus_json={},
+                            delivery_fingerprint_json={} if version_mismatch_blocked else current_fp,
+                            updated_at=now_ts,
+                        )
+                        self._insert_event_on_conn(
+                            conn,
+                            mission_id,
+                            "consensus_passed" if (consensus_passed and not version_mismatch_blocked) else "consensus_rejected",
+                            (
+                                f"Vòng #{next_iter} ĐƯỢC DUYỆT ({tally['score_pct']:.1f}% > {m['consensus_threshold_pct']:.0f}%) · "
+                                f"Parity: {overall_pct:.1f}% (Func {func_pct:.1f}% · UX {ux_pct:.1f}%) · Tự động chuyển sang vòng #{next_iter + 1}."
+                                if (consensus_passed and not version_mismatch_blocked)
+                                else f"Vòng #{next_iter} CHƯA ĐẠT CHỐT ({tally['score_pct']:.1f}%) · "
+                                f"Đã đưa {len(gaps)} phản biện/lỗ hổng vào backlog vòng #{next_iter + 1}."
+                            ),
+                            severity="success" if (consensus_passed and not version_mismatch_blocked) else "warn",
+                            agent_role="ceo",
+                            iteration_number=next_iter,
+                            payload={"tally": tally, "overall_parity_pct": overall_pct, "version_mismatch": version_mismatch_blocked},
+                            now_iso=now_ts,
+                        )
+
+        if defer_reason:
+            return {"ok": True, "deferred": True, "reason": defer_reason}
+
+        # Post-commit external side-effects execute ONLY after atomic DB finalization succeeded.
         if mission_done_now:
-            self._update_mission(
-                mission_id,
-                status="completed",
-                current_phase="release_ready",
-                current_functional_parity=func_pct,
-                current_ux_parity=ux_pct,
-                current_overall_parity=overall_pct,
-                rea_coverage_pct=rea_cov,
-                obligations_total=ob_stats["total"],
-                obligations_verified=ob_stats["verified"],
-                clean_room_verified=1,
-                no_progress_streak=0,
-                last_error="",
-                summary_json=summary,
-                pending_consensus_json={},
-                delivery_fingerprint_json=current_fp,
-                completed_at=utc_now_iso(),
-            )
-            self._log_event(
-                mission_id,
-                "consensus_passed",
-                f"HOÀN THÀNH MISSION! Đạt {overall_pct:.1f}% parity (>= {target_parity:.0f}%), toàn bộ cổng nghiệm thu G1–G8 PASS, khớp phiên bản bàn giao, đồng thuận hội đồng {tally['score_pct']:.1f}% (> {m['consensus_threshold_pct']:.0f}%).",
-                severity="success",
-                agent_role="ceo",
-                iteration_number=next_iter,
-                payload={"tally": tally, "delivery_fingerprint": current_fp},
-            )
-            existing_dep = summary.get("deployment") or {}
-            if self._run_external_tools and existing_dep.get("port"):
+            if self._verify_finalize_lease(
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                expected_acquired_at=lease_guard_acq,
+            ):
+                _write_efficiency_postmortem(
+                    ws_path,
+                    mission=m,
+                    efficiency=eff_metrics,
+                    final_parity=overall_pct,
+                    total_iterations=next_iter,
+                    total_tokens=iter_tokens_after,
+                )
+                # Refresh factory-level registry & release manifest OUTSIDE ws_path without mutating delivery tree!
                 try:
-                    self.deploy_mission_preview(
-                        mission_id,
-                        subdomain=str(existing_dep.get("subdomain") or ""),
-                        port=int(existing_dep.get("port") or 0),
-                        attach_mexxai_tunnel=bool(existing_dep.get("tunnel_attached", False)),
-                    )
-                except Exception as dep_exc:
-                    self._log_event(
-                        mission_id,
-                        "note",
-                        f"Auto-redeploy live preview gặp lỗi (có thể bấm Rebuild thủ công): {str(dep_exc)[:200]}",
-                        severity="warn",
-                        agent_role="system",
-                    )
-        elif not version_mismatch_blocked and new_streak >= int(m.get("max_no_progress_streak") or 5):
-            self._update_mission(
-                mission_id,
-                status="paused",
-                current_phase="build_loop",
-                current_functional_parity=func_pct,
-                current_ux_parity=ux_pct,
-                current_overall_parity=overall_pct,
-                rea_coverage_pct=rea_cov,
-                obligations_total=ob_stats["total"],
-                obligations_verified=ob_stats["verified"],
-                clean_room_verified=1 if clean_ok else 0,
-                no_progress_streak=new_streak,
-                summary_json=summary,
-                pending_consensus_json={},
-                paused_at=utc_now_iso(),
-                last_error=f"No measurable progress across {new_streak} consecutive iterations",
-            )
-            self._log_event(
-                mission_id,
-                "blocker",
-                f"Tạm dừng chống lãng phí token: {new_streak} vòng liên tiếp không tăng điểm, số nghĩa vụ đã xác minh hoặc số cổng đạt.",
-                severity="error",
-                agent_role="ceo",
-                iteration_number=next_iter,
-            )
+                    rel_dir = self.sf_root / "releases" / m["project_slug"]
+                    rel_dir.mkdir(parents=True, exist_ok=True)
+                    manifest_p = rel_dir / "manifest.json"
+                    manifest_obj = {
+                        "project": m["project_slug"],
+                        "title": m["title"],
+                        "version": "1.0.0",
+                        "parity_pct": round(overall_pct, 2),
+                        "commit_sha": commit_sha or current_fp.get("git_head", ""),
+                        "delivery_fingerprint": current_fp,
+                        "released_at": utc_now_iso(),
+                    }
+                    manifest_p.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    fh_mod = _load_factory_health_module(self.sf_root)
+                    if fh_mod is not None and hasattr(fh_mod, "refresh_factory_registry"):
+                        fh_mod.refresh_factory_registry(self.sf_root)
+                except Exception:
+                    pass
+                existing_dep = committed_summary.get("deployment") or {}
+                if self._run_external_tools and existing_dep.get("port"):
+                    try:
+                        self.deploy_mission_preview(
+                            mission_id,
+                            subdomain=str(existing_dep.get("subdomain") or ""),
+                            port=int(existing_dep.get("port") or 0),
+                            attach_mexxai_tunnel=bool(existing_dep.get("tunnel_attached", False)),
+                        )
+                    except Exception as dep_exc:
+                        self._log_event(
+                            mission_id,
+                            "note",
+                            f"Auto-redeploy live preview gặp lỗi (có thể bấm Rebuild thủ công): {str(dep_exc)[:200]}",
+                            severity="warn",
+                            agent_role="system",
+                        )
+        elif paused_for_no_progress:
             self.notifier.notify_exception(
                 category="work_item_blocked",
                 project_slug=m.get("project_slug") or "factory",
                 title=f"Mission không tiến triển sau {new_streak} vòng — {m['title']}",
                 details=f"Parity hiện tại: {overall_pct:.1f}% / {target_parity:.0f}%. Top gaps: {'; '.join(gaps[:3])}",
-            )
-        else:
-            self._update_mission(
-                mission_id,
-                status="running",
-                current_phase="build_loop",
-                current_functional_parity=func_pct,
-                current_ux_parity=ux_pct,
-                current_overall_parity=overall_pct,
-                rea_coverage_pct=rea_cov,
-                obligations_total=ob_stats["total"],
-                obligations_verified=ob_stats["verified"],
-                clean_room_verified=1 if clean_ok else 0,
-                no_progress_streak=new_streak if not version_mismatch_blocked else int(m.get("no_progress_streak") or 0),
-                last_error="Delivery version changed after consensus; re-verification required" if version_mismatch_blocked else "",
-                summary_json=summary,
-                pending_consensus_json={},
-                delivery_fingerprint_json={} if version_mismatch_blocked else current_fp,
-            )
-            self._log_event(
-                mission_id,
-                "consensus_passed" if (consensus_passed and not version_mismatch_blocked) else "consensus_rejected",
-                (
-                    f"Vòng #{next_iter} ĐƯỢC DUYỆT ({tally['score_pct']:.1f}% > {m['consensus_threshold_pct']:.0f}%) · "
-                    f"Parity: {overall_pct:.1f}% (Func {func_pct:.1f}% · UX {ux_pct:.1f}%) · Tự động chuyển sang vòng #{next_iter + 1}."
-                    if (consensus_passed and not version_mismatch_blocked)
-                    else f"Vòng #{next_iter} CHƯA ĐẠT CHỐT ({tally['score_pct']:.1f}%) · "
-                    f"Đã đưa {len(gaps)} phản biện/lỗ hổng vào backlog vòng #{next_iter + 1}."
-                ),
-                severity="success" if (consensus_passed and not version_mismatch_blocked) else "warn",
-                agent_role="ceo",
-                iteration_number=next_iter,
-                payload={"tally": tally, "overall_parity_pct": overall_pct, "version_mismatch": version_mismatch_blocked},
             )
 
         return {

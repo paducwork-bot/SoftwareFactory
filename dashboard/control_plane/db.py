@@ -1441,6 +1441,51 @@ class ControlPlaneDB:
                 "expires_at": expires_at,
             }
 
+    def _verify_execution_leases_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        norm_keys: list[str],
+        holder: str,
+        *,
+        host_boot_id: str | None = None,
+        now_iso: str | None = None,
+        expected_acquired_at: dict[str, str] | None = None,
+        out_acquired_at: dict[str, str] | None = None,
+    ) -> bool:
+        """Verify all normalized lease keys on an existing SQLite connection."""
+        now = str(now_iso or utc_now_iso())
+        boot_id = str(_default_host_boot_id() if host_boot_id is None else host_boot_id).strip()
+        cur_boot_base = boot_id.split("|pid=", 1)[0].strip()
+        placeholders = ", ".join("?" for _ in norm_keys)
+        rows = conn.execute(
+            f"""
+            SELECT lease_key, holder_id, host_boot_id, acquired_at, expires_at
+              FROM factory_execution_leases
+             WHERE lease_key IN ({placeholders})
+            """,
+            norm_keys,
+        ).fetchall()
+        if len(rows) != len(norm_keys):
+            return False
+        acquired_map: dict[str, str] = {}
+        for r in rows:
+            key = str(r["lease_key"])
+            if str(r["holder_id"]) != holder:
+                return False
+            if str(r["expires_at"] or "") <= now:
+                return False
+            row_boot = str(r["host_boot_id"] or "").strip().split("|pid=", 1)[0].strip()
+            if cur_boot_base and row_boot and row_boot != cur_boot_base:
+                return False
+            acq = str(r["acquired_at"] or "")
+            if expected_acquired_at is not None and expected_acquired_at.get(key) != acq:
+                return False
+            acquired_map[key] = acq
+        if out_acquired_at is not None:
+            out_acquired_at.clear()
+            out_acquired_at.update(acquired_map)
+        return True
+
     def verify_execution_leases(
         self,
         keys: list[str] | tuple[str, ...] | set[str],
@@ -1448,36 +1493,39 @@ class ControlPlaneDB:
         *,
         host_boot_id: str | None = None,
         now_iso: str | None = None,
+        conn: sqlite3.Connection | None = None,
+        expected_acquired_at: dict[str, str] | None = None,
+        out_acquired_at: dict[str, str] | None = None,
     ) -> bool:
-        """Return True iff every key is currently held by holder_id with an unexpired, same-boot lease."""
+        """Return True iff every key is currently held by holder_id with an unexpired, same-boot lease.
+
+        When `conn` is provided, executes directly on that connection without opening a new
+        connection or nested transaction, allowing atomic checks inside BEGIN IMMEDIATE blocks.
+        """
         norm_keys = sorted({str(k).strip() for k in keys if str(k).strip()})
         holder = str(holder_id or "").strip()
         if not norm_keys or not holder:
             return False
-        now = str(now_iso or utc_now_iso())
-        boot_id = str(_default_host_boot_id() if host_boot_id is None else host_boot_id).strip()
-        placeholders = ", ".join("?" for _ in norm_keys)
-        with self.connection() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT lease_key, holder_id, host_boot_id, expires_at
-                  FROM factory_execution_leases
-                 WHERE lease_key IN ({placeholders})
-                """,
+        if conn is not None:
+            return self._verify_execution_leases_on_conn(
+                conn,
                 norm_keys,
-            ).fetchall()
-        if len(rows) != len(norm_keys):
-            return False
-        for r in rows:
-            if str(r["holder_id"]) != holder:
-                return False
-            if str(r["expires_at"] or "") <= now:
-                return False
-            row_boot = str(r["host_boot_id"] or "").strip().split("|pid=", 1)[0].strip()
-            cur_boot_base = boot_id.split("|pid=", 1)[0].strip()
-            if cur_boot_base and row_boot and row_boot != cur_boot_base:
-                return False
-        return True
+                holder,
+                host_boot_id=host_boot_id,
+                now_iso=now_iso,
+                expected_acquired_at=expected_acquired_at,
+                out_acquired_at=out_acquired_at,
+            )
+        with self.connection() as read_conn:
+            return self._verify_execution_leases_on_conn(
+                read_conn,
+                norm_keys,
+                holder,
+                host_boot_id=host_boot_id,
+                now_iso=now_iso,
+                expected_acquired_at=expected_acquired_at,
+                out_acquired_at=out_acquired_at,
+            )
 
     def release_execution_leases(
         self,
