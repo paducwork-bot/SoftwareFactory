@@ -4,7 +4,7 @@
 import { openDiffApprovalModal } from './diff-approval.js?v=4';
 import { renderAntigravityChat } from './agent-chat.js?v=33';
 import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=17';
-import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=28';
+import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=29';
 import { apiJson as cpApi } from './api-json.js?v=1';
 
 function esc(s) {

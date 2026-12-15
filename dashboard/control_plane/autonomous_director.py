@@ -6488,9 +6488,9 @@ class FactoryMetaDirector:
                 ]
             fields = (
                 "id, axis, status, outcome_class, failure_reason, summary, rollback_reason, "
-                "tokens_used, cached_input_tokens, billable_tokens, rounds_completed, "
+                "tokens_used, cached_input_tokens, billable_tokens, duration_ms, rounds_completed, "
                 "checkpoint_path, resumed_from_cycle_id, merged_sha, exported_branch, "
-                "approval_status, pushed_remote, pr_url, council_verdict_json" if compact else "*"
+                "approval_status, pushed_remote, pr_url, started_at, finished_at, council_verdict_json" if compact else "*"
             )
 
             def load_cycles(success_only: bool) -> list[dict[str, Any]]:

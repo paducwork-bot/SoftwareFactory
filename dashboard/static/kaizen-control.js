@@ -50,6 +50,73 @@ function fmtElapsed(ms) {
   return `${hrs}h ${String(mins % 60).padStart(2, '0')}m`;
 }
 
+function parseIsoDate(iso) {
+  if (!iso) return null;
+  const raw = String(iso).trim();
+  if (!raw) return null;
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function fmtFullDateTime(iso) {
+  const d = parseIsoDate(iso);
+  if (!d) return '';
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())} ${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;
+}
+
+function fmtCycleStart(iso, now = new Date()) {
+  const d = parseIsoDate(iso);
+  if (!d) return '';
+  const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const sameDay =
+    d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth()
+    && d.getDate() === now.getDate();
+  if (sameDay) return `${hhmm}:${pad2(d.getSeconds())}`;
+  const ddmm = `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}`;
+  return d.getFullYear() === now.getFullYear() ? `${ddmm} ${hhmm}` : `${ddmm}/${d.getFullYear()} ${hhmm}`;
+}
+
+function fmtDuration(ms) {
+  if (ms == null || Number.isNaN(Number(ms))) return '';
+  const n = Math.max(0, Number(ms));
+  if (n > 0 && n < 1000) return '<1s';
+  return fmtElapsed(n);
+}
+
+function resolveCycleDurationMs(cycle, live = null) {
+  if (live && live.elapsed_ms != null && Number.isFinite(Number(live.elapsed_ms))) {
+    return Math.max(0, Number(live.elapsed_ms));
+  }
+  const raw = cycle?.duration_ms;
+  if (raw != null && raw !== '' && Number.isFinite(Number(raw)) && Number(raw) > 0) {
+    return Number(raw);
+  }
+  if (String(cycle?.failure_reason || '') !== 'interrupted_restart') {
+    const startDate = parseIsoDate(cycle?.started_at || cycle?.created_at);
+    const endDate = parseIsoDate(cycle?.finished_at);
+    if (startDate && endDate && endDate.getTime() > startDate.getTime()) {
+      return endDate.getTime() - startDate.getTime();
+    }
+  }
+  return null;
+}
+
+function fmtCycleTimingTitle({ startedAt = '', finishedAt = '', durationMs = null } = {}) {
+  const parts = [];
+  const startFull = fmtFullDateTime(startedAt);
+  if (startFull) parts.push(`Bắt đầu: ${startFull}`);
+  const durText = durationMs != null ? fmtDuration(durationMs) : '';
+  if (durText) parts.push(`Thời lượng: ${durText}`);
+  const endFull = fmtFullDateTime(finishedAt);
+  if (endFull) parts.push(`Kết thúc: ${endFull}`);
+  return parts.join(' · ');
+}
+
 function axisBadge(axis) {
   const map = {
     space: { label: 'Space', tone: 'is-cyan' },
@@ -172,6 +239,16 @@ function openCycleDetailModal(cycle, live) {
   const cTok = live
     ? Math.max(Number(cycle.tokens_used || 0), Number(live.tokens_used || 0), Number(live.estimated_stream_tokens || 0))
     : Number(cycle.tokens_used || 0);
+  const modalNow = new Date();
+  const modalStartIso = cycle.started_at || live?.started_at || cycle.created_at || '';
+  const modalStartLabel = fmtCycleStart(modalStartIso, modalNow);
+  const modalDurMs = resolveCycleDurationMs(cycle, live);
+  const modalDurLabel = modalDurMs != null ? fmtDuration(modalDurMs) : '';
+  const modalTimingTitle = fmtCycleTimingTitle({
+    startedAt: modalStartIso,
+    finishedAt: cycle.finished_at,
+    durationMs: modalDurMs,
+  });
 
   const renderList = (title, arr, color = 'var(--text)') => {
     if (!Array.isArray(arr) || !arr.length) return '';
@@ -200,7 +277,8 @@ function openCycleDetailModal(cycle, live) {
           ${axisBadge(cycle.axis)}
           <span class="mono" style="font-size:12px;font-weight:700">${esc(cycle.id)}</span>
           <span class="mono" style="font-size:11px;color:var(--green)">${fmtTokens(cTok)} tok${Number(cycle.cached_input_tokens || 0) > 0 ? ` (bill ${fmtTokens(cycle.billable_tokens || cTok)} · cache ${fmtTokens(cycle.cached_input_tokens)})` : ''}</span>
-          ${cycle.duration_ms ? `<span class="mono" style="font-size:11px;color:var(--muted)">${Math.round(Number(cycle.duration_ms) / 1000)}s</span>` : ''}
+          ${modalStartLabel ? `<span class="mono" style="font-size:11px;color:var(--muted)"${modalTimingTitle ? ` title="${esc(modalTimingTitle)}"` : ''}>Bắt đầu <time datetime="${esc(modalStartIso)}">${esc(modalStartLabel)}</time></span>` : ''}
+          ${modalDurLabel ? `<span class="mono" style="font-size:11px;color:var(--muted)"${modalTimingTitle ? ` title="${esc(modalTimingTitle)}"` : ''}>${esc(modalDurLabel)}</span>` : ''}
           ${cv.rounds_completed ? pill(`💬 ${cv.rounds_completed} vòng phản biện`, 'var(--cyan)') : ''}
           ${cycle.checkpoint_path ? pill('💾 Checkpoint saved', 'var(--yellow)') : ''}
           ${cycle.resumed_from_cycle_id ? pill(`↩ Resumed ${String(cycle.resumed_from_cycle_id).slice(-7)}`, 'var(--cyan)') : ''}
@@ -428,7 +506,7 @@ async function refreshKaizen() {
   }
 }
 
-function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk }) {
+function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk, renderNow = new Date() }) {
   if (!liveCycles.length) {
     return `
       <div class="kz-heartbeat-line">
@@ -464,6 +542,9 @@ function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, avai
           const tokLabel = dispTok > 0 ? `${exactTok >= estTok ? '' : '~'}${fmtTokens(dispTok)} tok` : '...';
           const parsed = parseTaskTitle(lc.prompt_preview || lc.project_slug || lc.id);
           const isCancelling = String(lc.execution_status || '').toLowerCase() === 'cancelling';
+          const liveStartIso = lc.started_at || '';
+          const liveStartLabel = fmtCycleStart(liveStartIso, renderNow);
+          const liveStartTitle = fmtCycleTimingTitle({ startedAt: liveStartIso });
           return `
             <div class="kz-row is-running kz-row-clickable" data-row-cycle-id="${esc(lc.id)}">
               <div class="kz-row-main">
@@ -477,8 +558,10 @@ function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, avai
                 </div>
               </div>
               <div class="kz-row-end">
-                <span class="mono kz-metric-tok">${esc(tokLabel)}</span>
-                <span class="mono kz-metric-time" data-kz-elapsed="${esc(lc.id)}" data-base-ms="${Number(lc.elapsed_ms || 0)}">${esc(fmtElapsed(lc.elapsed_ms || 0))}</span>
+                <div class="kz-metric-stack">
+                  <span class="mono kz-metric-tok">${esc(tokLabel)}</span>
+                  <span class="mono kz-metric-timing"${liveStartTitle ? ` title="${esc(liveStartTitle)}"` : ''}>${liveStartLabel ? `<time datetime="${esc(liveStartIso)}">${esc(liveStartLabel)}</time> · ` : ''}<span class="kz-metric-time" data-kz-elapsed="${esc(lc.id)}" data-base-ms="${Number(lc.elapsed_ms || 0)}">${esc(fmtElapsed(lc.elapsed_ms || 0))}</span></span>
+                </div>
                 <button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(lc.id)}">Chi tiết</button>
                 ${lc.cancellable !== false ? `
                   <button type="button" class="btn btn-xs kz-stop-live-btn" data-live-id="${esc(lc.id)}" ${isCancelling || kzState.busy ? 'disabled' : ''} title="Dừng luồng tối ưu này">
@@ -631,7 +714,7 @@ function renderGitSyncBar({
   `;
 }
 
-function renderCyclesTab({ completedCycles, successfulCycles, liveById }) {
+function renderCyclesTab({ completedCycles, successfulCycles, liveById, renderNow = new Date() }) {
   const counts = {
     all: completedCycles.length,
     success: successfulCycles.length,
@@ -698,7 +781,19 @@ function renderCyclesTab({ completedCycles, successfulCycles, liveById }) {
         const awaitingMerge = c.status === 'exported' && c.exported_branch && !['approved_merged', 'rejected', 'merge_conflict', 'requeued_after_conflict'].includes(c.approval_status);
         const rowCls = isConflict ? 'is-err' : (awaitingMerge ? 'is-awaiting' : (c.status === 'merged' ? 'is-merged' : ''));
         const shaLabel = c.merged_sha ? String(c.merged_sha).slice(0, 7) : String(c.id || '').slice(-7);
-        const durLabel = c.duration_ms ? fmtElapsed(c.duration_ms) : '';
+        const startIso = c.started_at || c.created_at || '';
+        const startLabel = fmtCycleStart(startIso, renderNow);
+        const durMs = resolveCycleDurationMs(c, live);
+        const durLabel = durMs != null ? fmtDuration(durMs) : '';
+        const timingTitle = fmtCycleTimingTitle({
+          startedAt: startIso,
+          finishedAt: c.finished_at,
+          durationMs: durMs,
+        });
+        const timingParts = [
+          startLabel ? `<time datetime="${esc(startIso)}">${esc(startLabel)}</time>` : '',
+          durLabel ? esc(durLabel) : '',
+        ].filter(Boolean);
         return `
           <div class="kz-row ${rowCls} ${hasDetail ? 'kz-row-clickable' : ''}" ${hasDetail ? `data-row-cycle-id="${esc(c.id)}"` : ''}>
             <div class="kz-row-main">
@@ -716,7 +811,10 @@ function renderCyclesTab({ completedCycles, successfulCycles, liveById }) {
               <div class="kz-row-summary">${esc(parsed.title)}</div>
             </div>
             <div class="kz-row-end">
-              <span class="mono kz-metric-meta">${fmtTokens(cTok)} tok${durLabel ? ` · ${durLabel}` : ''} · ${esc(shaLabel)}</span>
+              <div class="kz-metric-stack">
+                <span class="mono kz-metric-meta">${fmtTokens(cTok)} tok · ${esc(shaLabel)}</span>
+                ${timingParts.length ? `<span class="mono kz-metric-timing"${timingTitle ? ` title="${esc(timingTitle)}"` : ''}>${timingParts.join(' · ')}</span>` : ''}
+              </div>
               ${hasDetail ? `<button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(c.id)}">Chi tiết</button>` : ''}
             </div>
           </div>
@@ -978,12 +1076,13 @@ function renderKaizenPanel() {
   );
   const backlogStatus = kzState.statusData.backlog_status || {};
 
+  const renderNow = new Date();
   const queueTotal = Number(kzState.statusData.factory_open_opportunities_count ?? queuedOpps.length);
   const tabBodyHtml = kzState.activeTab === 'queue'
     ? renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked: tickSummary.blocked_opportunities || {}, total: queueTotal })
     : (kzState.activeTab === 'system'
       ? renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems })
-      : renderCyclesTab({ completedCycles, successfulCycles, liveById }));
+      : renderCyclesTab({ completedCycles, successfulCycles, liveById, renderNow }));
 
   el.innerHTML = `
     <div class="card kz-card ${dir.enabled ? 'is-active-loop' : ''}">
@@ -1094,7 +1193,7 @@ function renderKaizenPanel() {
       })}
 
       <!-- Single Live Active Workers Strip (or 1-Line Heartbeat when idle) -->
-      ${renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk })}
+      ${renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk, renderNow })}
 
       <!-- Unified Full-Width Tabbed Workspace -->
       <div class="kz-workspace">
@@ -1196,6 +1295,7 @@ function renderKaizenPanel() {
           axis: live.planning_phase || 'energy',
           summary: `${live.prompt_preview || ''}${live.stage ? `\n\nTiến độ hiện tại: ${live.stage}` : ''}`,
           tokens_used: live.tokens_used || 0,
+          started_at: live.started_at || '',
           duration_ms: live.elapsed_ms || 0,
         }, live);
       } else {

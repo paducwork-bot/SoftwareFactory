@@ -3103,8 +3103,8 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             with self.db.transaction() as conn:
                 conn.execute(
                     """INSERT INTO kaizen_cycles
-                       (id,project_slug,axis,playbook_key,status,council_verdict_json,started_at,created_at)
-                       VALUES ('sample','factory','time','test','merged',?,'2026','2026')""",
+                       (id,project_slug,axis,playbook_key,status,duration_ms,council_verdict_json,started_at,finished_at,created_at)
+                       VALUES ('sample','factory','time','test','merged',84000,?,'2026-12-15T10:00:00.000000Z','2026-12-15T10:01:24.000000Z','2026-12-15T10:00:00.000000Z')""",
                     (json.dumps(review),),
                 )
             with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
@@ -3114,7 +3114,11 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                 self.assertNotIn(b"detail-only", body)
                 self.assertTrue(panel["scout"]["slot_matrix"])
                 self.assertEqual(panel["project"]["cycles"][0]["rounds_completed"], 3)
+                self.assertEqual(panel["project"]["cycles"][0]["duration_ms"], 84000)
+                self.assertEqual(panel["project"]["cycles"][0]["started_at"], "2026-12-15T10:00:00.000000Z")
+                self.assertEqual(panel["project"]["cycles"][0]["finished_at"], "2026-12-15T10:01:24.000000Z")
                 self.assertTrue(panel["project"]["successful_cycles"][0]["has_review"])
+                self.assertEqual(panel["project"]["successful_cycles"][0]["duration_ms"], 84000)
                 status, _, body = _dispatch_handler(Handler, "GET", "/api/kaizen/cycles/sample")
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body)["cycle"]["council_verdict"], review)

@@ -15,7 +15,7 @@ function loadKaizenPanel() {
     querySelectorAll: () => [],
   };
   const ctx = runInNewContext(
-    script + '\n({ kzState, parseTaskTitle, renderKaizenPanel, stopKaizenPolling })',
+    script + '\n({ kzState, parseTaskTitle, fmtCycleStart, resolveCycleDurationMs, renderKaizenPanel, stopKaizenPolling })',
     {
       kzApi: async () => ({ status: 200, data: { ok: true } }),
       AbortController,
@@ -269,4 +269,78 @@ test('queue reports file locks and counts work beyond the preview', () => {
   assert.match(panel.root.innerHTML, /Chờ commit/);
   assert.match(panel.root.innerHTML, /Hiển thị 1\/92/);
   assert.doesNotMatch(panel.root.innerHTML, /Next #1/);
+});
+
+test('renders cycle start timestamp and duration on live and history rows', () => {
+  const panel = loadKaizenPanel();
+  const sample = samplePanelData({ withConflict: false });
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 15, 7);
+  const todayEnd = new Date(todayStart.getTime() + 84_000);
+  const liveStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 8, 40, 12);
+
+  sample.statusData.live_cycles[0].started_at = liveStart.toISOString();
+  sample.projectData.cycles[1].started_at = todayStart.toISOString();
+  sample.projectData.cycles[1].finished_at = todayEnd.toISOString();
+  sample.projectData.cycles[1].duration_ms = 84_000;
+  sample.projectData.cycles[2].started_at = todayStart.toISOString();
+  sample.projectData.cycles[2].duration_ms = 450;
+  // Row without timing fields should omit kz-metric-timing cleanly.
+  sample.projectData.cycles.push({
+    id: 'cyc-notime-1',
+    status: 'discarded',
+    outcome_class: 'REJECTED',
+    axis: 'space',
+    tokens_used: 1200,
+    summary: 'Thiếu dữ liệu thời gian',
+  });
+
+  Object.assign(panel.kzState, sample, { activeTab: 'cycles' });
+  panel.renderKaizenPanel();
+  const html = panel.root.innerHTML;
+
+  // Live worker row shows start time beside ticking elapsed element
+  const liveHtml = html.slice(html.indexOf('kz-live-section'), html.indexOf('kz-workspace'));
+  assert.match(liveHtml, new RegExp(`<time datetime="${liveStart.toISOString().replaceAll('.', '\\.')}">08:40:12</time> · <span class="kz-metric-time" data-kz-elapsed="cyc-run-1"`));
+
+  // History rows show start time, formatted duration (including escaped <1s), and tooltip
+  const tabHtml = html.slice(html.indexOf('role="tabpanel"'));
+  assert.match(tabHtml, /<span class="mono kz-metric-meta">780\.2K tok · 5a7aaf8<\/span>/);
+  assert.match(tabHtml, new RegExp(`title="Bắt đầu: 09:15:07 ${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} · Thời lượng: 1m 24s · Kết thúc: 09:16:31`));
+  assert.match(tabHtml, /09:15:07<\/time> · 1m 24s/);
+  assert.match(tabHtml, /09:15:07<\/time> · &lt;1s/);
+  assert.equal((tabHtml.match(/class="mono kz-metric-timing"/g) || []).length, 2);
+  assert.doesNotMatch(tabHtml, /Invalid Date/);
+
+  // Same-day vs earlier-day vs invalid formatting and duration fallback rules
+  const ref = new Date(2026, 11, 15, 18, 0, 0);
+  const sameDay = new Date(2026, 11, 15, 0, 5, 9).toISOString();
+  const prevDay = new Date(2026, 11, 14, 23, 45, 30).toISOString();
+  const prevYear = new Date(2025, 11, 31, 22, 10, 0).toISOString();
+  assert.equal(panel.fmtCycleStart(sameDay, ref), '00:05:09');
+  assert.equal(panel.fmtCycleStart(prevDay, ref), '14/12 23:45');
+  assert.equal(panel.fmtCycleStart(prevYear, ref), '31/12/2025 22:10');
+  assert.equal(panel.fmtCycleStart('not-a-date', ref), '');
+  assert.equal(panel.fmtCycleStart('', ref), '');
+
+  assert.equal(
+    panel.resolveCycleDurationMs({
+      duration_ms: 0,
+      failure_reason: 'unexpected_exit',
+      started_at: '2026-12-15T10:00:00Z',
+      finished_at: '2026-12-15T10:02:05Z',
+    }),
+    125_000,
+  );
+  assert.equal(
+    panel.resolveCycleDurationMs({
+      duration_ms: 0,
+      failure_reason: 'interrupted_restart',
+      started_at: '2026-12-15T10:00:00Z',
+      finished_at: '2026-12-15T18:00:00Z',
+    }),
+    null,
+  );
+  assert.equal(panel.resolveCycleDurationMs({ duration_ms: 0 }), null);
 });

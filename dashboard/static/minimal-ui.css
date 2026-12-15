@@ -1174,6 +1174,21 @@ html[data-theme="light"] .kz-live-head {
   font-variant-numeric: tabular-nums;
 }
 
+.kz-metric-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  line-height: 1.25;
+  text-align: right;
+}
+
+.kz-metric-timing {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .kz-branch-tag {
   font-size: 10.5px;
   color: var(--cyan);
