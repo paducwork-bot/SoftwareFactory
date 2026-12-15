@@ -4236,6 +4236,134 @@ def _detect_default_verify_command(project_dir: Path) -> str:
             pass
     if (project_dir / "tests").is_dir() and any((project_dir / "tests").glob("test_*.py")):
         return "python3 -m unittest discover -s tests"
+    scripts_dir = project_dir / "scripts"
+    if scripts_dir.is_dir():
+        max_entries = 1024
+        max_files = 64
+        max_bytes = 512 * 1024
+        candidates: list[Path] = []
+        try:
+            with os.scandir(scripts_dir) as entries:
+                entry_count = 0
+                for entry in entries:
+                    entry_count += 1
+                    if entry_count > max_entries:
+                        return ""
+                    if entry.is_dir(follow_symlinks=True):
+                        # `unittest discover -s scripts` imports and recurses into any
+                        # direct subpackage containing `__init__.py`, even when its
+                        # name does not match `test_*.py`. Fail closed when any
+                        # subpackage is present so discovery stays flat and in-scope.
+                        if os.path.isfile(os.path.join(entry.path, "__init__.py")):
+                            return ""
+                        continue
+                    name = entry.name
+                    if (
+                        name.startswith("test_")
+                        and name.endswith(".py")
+                        and re.fullmatch(r"test_\w*\.py", name)
+                        and entry.is_file(follow_symlinks=True)
+                    ):
+                        candidates.append(Path(entry.path))
+        except OSError:
+            return ""
+        if not candidates:
+            return ""
+
+        import ast
+
+        try_types: tuple[type[ast.AST], ...] = (
+            (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        )
+
+        def _iter_scope_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+            out: list[ast.stmt] = []
+            for stmt in stmts:
+                out.append(stmt)
+                if isinstance(stmt, ast.If):
+                    out.extend(_iter_scope_stmts(stmt.body))
+                    out.extend(_iter_scope_stmts(stmt.orelse))
+                elif isinstance(stmt, try_types):
+                    out.extend(_iter_scope_stmts(stmt.body))
+                    for handler in stmt.handlers:
+                        out.extend(_iter_scope_stmts(handler.body))
+                    out.extend(_iter_scope_stmts(stmt.orelse))
+                    out.extend(_iter_scope_stmts(stmt.finalbody))
+            return out
+
+        def _is_unittest_base(
+            base: ast.expr,
+            mod_aliases: set[str],
+            case_names: set[str],
+        ) -> bool:
+            if isinstance(base, ast.Name):
+                return base.id in case_names
+            if isinstance(base, ast.Attribute) and base.attr in ("TestCase", "IsolatedAsyncioTestCase"):
+                if isinstance(base.value, ast.Name) and base.value.id in mod_aliases:
+                    return True
+                if (
+                    isinstance(base.value, ast.Attribute)
+                    and base.value.attr == "case"
+                    and isinstance(base.value.value, ast.Name)
+                    and base.value.value.id in mod_aliases
+                ):
+                    return True
+            return False
+
+        def _has_unittest_cases(file_path: Path) -> bool:
+            try:
+                if not file_path.is_file():
+                    return False
+                size = file_path.stat().st_size
+                if size <= 0 or size > max_bytes:
+                    return False
+                with file_path.open("rb") as fh:
+                    raw = fh.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    return False
+            except OSError:
+                return False
+            text = raw.decode("utf-8", errors="ignore")
+            if "unittest" not in text:
+                return False
+            try:
+                tree = ast.parse(text, filename=str(file_path))
+            except (SyntaxError, ValueError, TypeError):
+                return False
+
+            mod_aliases: set[str] = set()
+            case_names: set[str] = set()
+            for stmt in _iter_scope_stmts(tree.body):
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        if alias.name in ("unittest", "unittest.case"):
+                            mod_aliases.add(alias.asname or "unittest")
+                elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0:
+                    if stmt.module in ("unittest", "unittest.case"):
+                        for alias in stmt.names:
+                            if alias.name in ("TestCase", "IsolatedAsyncioTestCase"):
+                                case_names.add(alias.asname or alias.name)
+                            elif stmt.module == "unittest" and alias.name == "case":
+                                mod_aliases.add(alias.asname or "case")
+                elif isinstance(stmt, ast.ClassDef):
+                    if any(_is_unittest_base(b, mod_aliases, case_names) for b in stmt.bases):
+                        case_names.add(stmt.name)
+                        for member in _iter_scope_stmts(stmt.body):
+                            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test"):
+                                return True
+                elif (
+                    isinstance(stmt, ast.FunctionDef)
+                    and stmt.name == "load_tests"
+                    and len(stmt.args.args) >= 3
+                    and (mod_aliases or case_names)
+                ):
+                    return True
+            return False
+
+        candidates.sort()
+        for cand in candidates[:max_files]:
+            if _has_unittest_cases(cand):
+                return "python3 -m unittest discover -s scripts -p 'test_*.py'"
     return ""
 
 
