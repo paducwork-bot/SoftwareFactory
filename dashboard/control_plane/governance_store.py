@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -36,6 +37,26 @@ DEFAULT_RETENTION_POLICY: dict[str, Any] = {
     "resource_raw_days": 14,
     "auto_cleanup_worktree": True,
 }
+
+REVIEW_CONTENT_SIGNATURE_CATEGORIES: frozenset[str] = frozenset({
+    "review_blocked",
+    "review_needs_fix",
+})
+
+_CONTENT_SIGNATURE_RE = re.compile(r"^v[1-9][0-9]*:[0-9a-f]{16,128}$")
+
+
+def _extract_valid_content_signature(evidence: dict[str, Any]) -> str | None:
+    """Return a validated versioned content_signature from evidence, or None for legacy/absent callers."""
+    if not isinstance(evidence, dict):
+        return None
+    raw = evidence.get("content_signature")
+    if not isinstance(raw, str):
+        return None
+    sig = raw.strip()
+    if not _CONTENT_SIGNATURE_RE.fullmatch(sig):
+        return None
+    return sig
 
 
 def _parse_json_field(raw: str | None, fallback: Any, *, expected_type: type | None = None) -> Any:
@@ -221,6 +242,11 @@ class GovernanceStore:
 
         now = utc_now_iso()
         evidence_json = json.dumps(evidence, ensure_ascii=False)
+        incoming_review_sig = (
+            _extract_valid_content_signature(evidence)
+            if category in REVIEW_CONTENT_SIGNATURE_CATEGORIES
+            else None
+        )
         fid = new_id("fnd")
         idem = (trigger_idempotency_key or "").strip() or None
 
@@ -244,6 +270,10 @@ class GovernanceStore:
 
             # 2) Atomic UPSERT on partial unique index uq_findings_active_fp(project_id, fingerprint)
             #    WHERE status IN ('open', 'linked')
+            #    For observer review findings carrying a valid versioned content_signature:
+            #      - matching signature or one-time backfill of an unsigned legacy row keeps occurrence_count
+            #      - changed signature increments occurrence_count by 1
+            #    Legacy callers without content_signature and all non-review categories always increment.
             existing_active = conn.execute(
                 """
                 SELECT id FROM findings
@@ -261,7 +291,20 @@ class GovernanceStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', NULL, ?, ?)
                 ON CONFLICT(project_id, fingerprint) WHERE status IN ('open', 'linked')
                 DO UPDATE SET
-                    occurrence_count = findings.occurrence_count + 1,
+                    occurrence_count = CASE
+                        WHEN ? IS NOT NULL
+                         AND findings.category IN ('review_blocked', 'review_needs_fix')
+                         AND excluded.category IN ('review_blocked', 'review_needs_fix')
+                         AND (
+                             NOT json_valid(findings.evidence_json)
+                             OR json_type(findings.evidence_json, '$.content_signature') IS NULL
+                             OR json_type(findings.evidence_json, '$.content_signature') != 'text'
+                             OR trim(json_extract(findings.evidence_json, '$.content_signature')) = ''
+                             OR trim(json_extract(findings.evidence_json, '$.content_signature')) = ?
+                         )
+                        THEN findings.occurrence_count
+                        ELSE findings.occurrence_count + 1
+                    END,
                     last_seen_at = excluded.last_seen_at,
                     evidence_json = excluded.evidence_json,
                     severity = CASE
@@ -284,6 +327,8 @@ class GovernanceStore:
                     fingerprint,
                     now,
                     now,
+                    incoming_review_sig,
+                    incoming_review_sig,
                 ),
             )
             row = conn.execute(
