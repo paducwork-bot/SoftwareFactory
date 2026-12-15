@@ -7388,6 +7388,115 @@ class MissionEngine:
             lease_holder_id=lease_holder_id,
         )
 
+    @staticmethod
+    def _normalize_json_dict(raw: Any) -> dict[str, Any]:
+        parsed = _safe_json_loads(raw, {})
+        return dict(parsed) if isinstance(parsed, dict) else {}
+
+    def _invalidate_stale_consensus_checkpoint(
+        self,
+        *,
+        mission_id: str,
+        cancel_ev: threading.Event,
+        expected_status: str,
+        expected_phase: str,
+        expected_pending: dict[str, Any],
+        expected_delivery_fp: dict[str, Any] | None = None,
+        block_iteration_id: str = "",
+        clear_delivery_fingerprint: bool = False,
+        event_type: str,
+        event_message: str,
+        event_iteration_number: int = 0,
+        event_payload: dict[str, Any] | None = None,
+        lease_hb: ExecutionLeaseHeartbeat | None = None,
+        lease_keys: list[str] | None = None,
+        lease_holder_id: str | None = None,
+        lease_ok_at_snapshot: bool = True,
+        lease_guard_acq: dict[str, str] | None = None,
+    ) -> str:
+        """Atomically verify lease, live mission state, and checkpoint before invalidating consensus recovery.
+
+        Returns empty string when the invalidation committed, or a non-empty deferral reason when skipped
+        without modifying `missions`, `mission_iterations`, or `mission_events`.
+        """
+        if not lease_ok_at_snapshot:
+            return "lease_lost"
+
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            if not self._verify_finalize_lease(
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                conn=conn,
+                expected_acquired_at=lease_guard_acq,
+            ):
+                return "lease_lost"
+
+            live_row = conn.execute(
+                """
+                SELECT status, current_phase, pending_consensus_json, delivery_fingerprint_json
+                  FROM missions
+                 WHERE id = ?
+                """,
+                (mission_id,),
+            ).fetchone()
+            if live_row is None:
+                return "mission_state_changed"
+
+            live_status = str(live_row["status"] or "")
+            live_phase = str(live_row["current_phase"] or "")
+            if (
+                live_status not in ACTIVE_MISSION_STATUSES
+                or (live_phase != "consensus_gate" and live_status != "consensus_review")
+                or live_status != expected_status
+                or live_phase != expected_phase
+            ):
+                return "mission_state_changed"
+
+            if cancel_ev.is_set():
+                return "cancelled_during_consensus"
+
+            live_pending = self._normalize_json_dict(live_row["pending_consensus_json"])
+            if live_pending != expected_pending:
+                return "pending_consensus_changed"
+
+            if clear_delivery_fingerprint and expected_delivery_fp is not None:
+                live_delivery_fp = self._normalize_json_dict(live_row["delivery_fingerprint_json"])
+                if live_delivery_fp != expected_delivery_fp:
+                    return "pending_consensus_changed"
+
+            now_ts = utc_now_iso()
+            if block_iteration_id:
+                conn.execute(
+                    """
+                    UPDATE mission_iterations
+                       SET status = 'blocked', completed_at = COALESCE(completed_at, ?)
+                     WHERE id = ? AND mission_id = ? AND status = 'voting'
+                    """,
+                    (now_ts, block_iteration_id, mission_id),
+                )
+
+            mission_updates: dict[str, Any] = {
+                "status": "running",
+                "current_phase": "build_loop",
+                "pending_consensus_json": {},
+                "updated_at": now_ts,
+            }
+            if clear_delivery_fingerprint:
+                mission_updates["delivery_fingerprint_json"] = {}
+            self._update_mission_on_conn(conn, mission_id, **mission_updates)
+            self._insert_event_on_conn(
+                conn,
+                mission_id,
+                event_type,
+                event_message,
+                severity="warn",
+                iteration_number=event_iteration_number,
+                payload=event_payload,
+                now_iso=now_ts,
+            )
+        return ""
+
     def _resume_consensus_gate(
         self,
         mission_id: str,
@@ -7405,6 +7514,15 @@ class MissionEngine:
           returns to `build_loop` for clean re-verification without falsely completing.
         """
         t0 = time.monotonic()
+        expected_acquired_at: dict[str, str] = {}
+        lease_ok_at_snapshot = self._verify_finalize_lease(
+            lease_hb=lease_hb,
+            lease_keys=lease_keys,
+            lease_holder_id=lease_holder_id,
+            out_acquired_at=expected_acquired_at,
+        )
+        lease_guard_acq = expected_acquired_at if expected_acquired_at else None
+
         detail = self.get_mission_detail(mission_id)
         assert detail is not None
         m = detail["mission"]
@@ -7413,23 +7531,37 @@ class MissionEngine:
             return self._step_org_bootstrap(mission_id, cancel_ev)
 
         ws_path = Path(m["workspace_path"])
-        pending = dict(m.get("pending_consensus") or {})
+        expected_status = str(m.get("status") or "")
+        expected_phase = str(m.get("current_phase") or "")
+        pending = self._normalize_json_dict(m.get("pending_consensus"))
+        expected_delivery_fp = self._normalize_json_dict(m.get("delivery_fingerprint"))
         iter_id = str(pending.get("iteration_id") or "").strip()
         locked_fp = pending.get("delivery_fingerprint") if isinstance(pending.get("delivery_fingerprint"), dict) else {}
 
         if not iter_id or not locked_fp:
-            self._update_mission(
-                mission_id,
-                status="running",
-                current_phase="build_loop",
-                pending_consensus_json={},
+            defer_reason = self._invalidate_stale_consensus_checkpoint(
+                mission_id=mission_id,
+                cancel_ev=cancel_ev,
+                expected_status=expected_status,
+                expected_phase=expected_phase,
+                expected_pending=pending,
+                event_type="consensus_recovery",
+                event_message="Không tìm thấy checkpoint bằng chứng hợp lệ tại consensus_gate — quay lại vòng kiểm chứng/xây dựng.",
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                lease_ok_at_snapshot=lease_ok_at_snapshot,
+                lease_guard_acq=lease_guard_acq,
             )
-            self._log_event(
-                mission_id,
-                "consensus_recovery",
-                "Không tìm thấy checkpoint bằng chứng hợp lệ tại consensus_gate — quay lại vòng kiểm chứng/xây dựng.",
-                severity="warn",
-            )
+            if defer_reason:
+                return {
+                    "ok": True,
+                    "phase": "consensus_gate",
+                    "deferred": True,
+                    "recovered": False,
+                    "reason": defer_reason,
+                    "detail": self.get_mission_detail(mission_id),
+                }
             return {
                 "ok": True,
                 "phase": "consensus_gate",
@@ -7438,33 +7570,37 @@ class MissionEngine:
                 "detail": self.get_mission_detail(mission_id),
             }
 
-        # Check delivery version integrity before resuming voting
+        # Check delivery version integrity before resuming voting (always outside SQLite transaction)
         current_fp = compute_delivery_fingerprint(ws_path)
         if not fingerprints_match(locked_fp, current_fp):
-            with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-                conn.execute(
-                    """
-                    UPDATE mission_iterations
-                       SET status = 'blocked', completed_at = COALESCE(completed_at, ?)
-                     WHERE id = ? AND mission_id = ? AND status = 'voting'
-                    """,
-                    (utc_now_iso(), iter_id, mission_id),
-                )
-            self._update_mission(
-                mission_id,
-                status="running",
-                current_phase="build_loop",
-                pending_consensus_json={},
-                delivery_fingerprint_json={},
+            defer_reason = self._invalidate_stale_consensus_checkpoint(
+                mission_id=mission_id,
+                cancel_ev=cancel_ev,
+                expected_status=expected_status,
+                expected_phase=expected_phase,
+                expected_pending=pending,
+                expected_delivery_fp=expected_delivery_fp,
+                block_iteration_id=iter_id,
+                clear_delivery_fingerprint=True,
+                event_type="delivery_version_mismatch",
+                event_message="Phiên bản mã nguồn đã thay đổi trong lúc chờ khôi phục biểu quyết — hủy bằng chứng cũ để kiểm chứng lại.",
+                event_iteration_number=int(pending.get("iteration_number") or m.get("iteration_count") or 0),
+                event_payload={"locked": locked_fp, "current": current_fp},
+                lease_hb=lease_hb,
+                lease_keys=lease_keys,
+                lease_holder_id=lease_holder_id,
+                lease_ok_at_snapshot=lease_ok_at_snapshot,
+                lease_guard_acq=lease_guard_acq,
             )
-            self._log_event(
-                mission_id,
-                "delivery_version_mismatch",
-                "Phiên bản mã nguồn đã thay đổi trong lúc chờ khôi phục biểu quyết — hủy bằng chứng cũ để kiểm chứng lại.",
-                severity="warn",
-                iteration_number=int(pending.get("iteration_number") or m.get("iteration_count") or 0),
-                payload={"locked": locked_fp, "current": current_fp},
-            )
+            if defer_reason:
+                return {
+                    "ok": True,
+                    "phase": "consensus_gate",
+                    "deferred": True,
+                    "recovered": False,
+                    "reason": defer_reason,
+                    "detail": self.get_mission_detail(mission_id),
+                }
             return {
                 "ok": True,
                 "phase": "consensus_gate",
