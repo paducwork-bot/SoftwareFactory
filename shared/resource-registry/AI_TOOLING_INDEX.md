@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-15T07:33:49.222600Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-15T11:31:58.074486Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 ## 1. Active Capability Slot Champions (Ưu tiên dùng trước)
 
@@ -14,8 +14,9 @@
 | `testing-verification-harness` | **softwarefactory/stdlib-test-runners** | `scripts/test_autonomous_kaizen.py` |
 | `visual-parity-diff` | **Manish-Tamang/dittu** | `/Volumes/WD_BLACK/System/Tools/dittu-run.sh` |
 | `web-perf-benchmark` | **softwarefactory/kaizen-http-probe** | `dashboard/control_plane/kaizen_benchmark.py` |
+| `web-reverse-engineering` | **morluto/rea** | `/Volumes/WD_BLACK/System/Tools/rea-run.sh` |
 
-## 2. High-Leverage Resources (15 Gems · Auto-Select Pool)
+## 2. High-Leverage Resources (16 Gems · Auto-Select Pool)
 
 | ID / Name | Type | Verdict | Best For / TL;DR | Quick Use / Ref |
 |---|---|---|---|---|
@@ -25,6 +26,7 @@
 | `cloudflare-skills` · **Cloudflare Official Agent Skills** | `agent-skill` | `essential` | A collection of Agent Skills for building on Cloudflare, Workers, the Agents SDK, and the wider Cloudflar (`agent-skills, cloudflare, workers, antigravity`) | `https://github.com/cloudflare/skills` |
 | `cloakbrowser` · **CloakBrowser** | `tool` | `effective` | Stealth Chromium that passes every bot detection test. Not a patched config. Not a JS injection. A real C (`stealth, browser, chromium, anti-detect`) | `https://github.com/CloakHQ/CloakBrowser` |
 | `patchright` · **Patchright** | `tool` | `effective` | Undetected version of the Playwright testing and automation library. 🔍 IP Filtering: Proxies are guarante (`stealth, browser, playwright, automation`) | `https://github.com/Kaliiiiiiiiii-Vinyzu/patchright` |
+| `morluto-rea` · **morluto/rea** | `tool` | `effective` | Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binaries.   (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/morluto/rea` |
 | `decolua-9router` · **decolua/9router** | `tool` | `effective` | Unlimited FREE AI coding. Connect Claude Code, Codex, Cursor, Cline, Copilot, Antigravity to FREE Claude/ (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/decolua/9router` |
 | `ref-douyin-tiktok-download-api` · **Evil0ctal/Douyin_TikTok_Download_API** | `reference` | `effective` | 🚀 A self-hosted data API for Douyin and TikTok. One docker compose up, an identity pool that maintains it (`github-ref, auto-discovered`) | `https://github.com/Evil0ctal/Douyin_TikTok_Download_API` |
 | `ref-youtube-dl` · **ytdl-org/youtube-dl** | `reference` | `effective` | Command-line program to download videos from YouTube.com and other video sites. youtube-dl - download vid (`github-ref, auto-discovered`) | `https://github.com/ytdl-org/youtube-dl` |
@@ -73,7 +75,6 @@
 - `rspeer/wordfreq` (license_review)
 - `williamcachamwri/zalo-tg` (license_review)
 - `vovanphuc/harmochrono` (license_review)
-- `morluto/rea` (safety_failed)
 - `paperclipai/paperclip` (safety_failed)
 - `lemomo-ai/lemo-opuscar` (license_review)
 - `mjmirza/app-store-compliance` (license_review)

@@ -937,6 +937,22 @@ def classify_candidate_track(
     }
 
 
+_SHELL_SCRIPT_EXTS = frozenset({".sh", ".bash", ".zsh"})
+
+
+def _strip_shell_comment_lines(raw: str) -> str:
+    """Drop standalone `#` shell comment lines while preserving backslash-continued lines."""
+    kept: list[str] = []
+    prev_continued = False
+    for line in raw.split("\n"):
+        if not prev_continued and line.lstrip(" \t").startswith("#"):
+            continue
+        kept.append(line)
+        body = line[:-1] if line.endswith("\r") else line
+        prev_continued = (len(body) - len(body.rstrip("\\"))) % 2 == 1
+    return "\n".join(kept)
+
+
 def run_static_safety_audit(repo_dir: Path | str) -> dict[str, Any]:
     """Zero-Trust read-only static safety gate BEFORE executing any downloaded GitHub repo code.
 
@@ -974,7 +990,8 @@ def run_static_safety_audit(repo_dir: Path | str) -> dict[str, Any]:
             return
         files_scanned += 1
         try:
-            raw = fp.read_text(encoding="utf-8", errors="replace")[:131072]
+            with fp.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                raw = fh.read(131072)
         except OSError:
             return
 
@@ -1036,7 +1053,8 @@ def run_static_safety_audit(repo_dir: Path | str) -> dict[str, Any]:
                 })
             return
 
-        if _DANGEROUS_INSTALL_RE.search(raw):
+        install_scan_text = _strip_shell_comment_lines(raw) if fp.suffix.lower() in _SHELL_SCRIPT_EXTS else raw
+        if _DANGEROUS_INSTALL_RE.search(install_scan_text):
             findings.append({
                 "severity": "high",
                 "code": "remote_shell_pipe",
@@ -1064,7 +1082,7 @@ def run_static_safety_audit(repo_dir: Path | str) -> dict[str, Any]:
             rel = fp.relative_to(root).as_posix()
             fn_l = fn.lower()
             is_workflow = rel.lower().startswith(".github/workflows/") and fp.suffix.lower() in (".yml", ".yaml")
-            is_shell = fp.suffix.lower() in (".sh", ".bash", ".zsh")
+            is_shell = fp.suffix.lower() in _SHELL_SCRIPT_EXTS
             if fp.is_symlink() or fn_l in priority_names or is_workflow or is_shell:
                 priority_files.append((fp, rel))
             elif fp.suffix.lower() in scan_exts:
