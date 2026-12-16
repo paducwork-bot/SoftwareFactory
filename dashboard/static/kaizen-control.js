@@ -441,7 +441,9 @@ function fmtTickReason(reason) {
   if (r === 'running_active_cycles') return 'đang chạy các vòng hiện tại';
   if (r === 'target_paths_overlap_running') return 'chờ luồng khác nhả file trùng';
   if (r === 'target_paths_overlap_exported') return 'chờ gộp nhánh trùng file';
-  if (r === 'target_paths_dirty_in_live_repo') return 'chờ commit file đang sửa trên main';
+  if (r === 'target_paths_dirty_in_live_repo') return 'đợi tệp đang sửa, tự thử lại';
+  if (r === 'main_unavailable') return 'đợi Git rảnh và main được chọn';
+  if (r === 'baseline_head_changed') return 'đang chờ kiểm tra lại main';
   if (r === 'baseline_fix_in_progress') return 'đang xử lý tác vụ sửa lỗi nền duy nhất';
   if (r === 'baseline_failed_awaiting_manual_fix') return 'tạm dừng do lỗi kiểm thử nền';
   if (r === 'draining_for_auto_deploy' || r === 'draining_for_coordinated_deploy') return 'đang hẹn các bên chốt lượt để cùng Deploy';
@@ -657,7 +659,7 @@ function renderGitSyncBar({
                 ? 'Đang nghỉ đồng bộ main...'
                 : (pendingExportedCnt > 0
                   ? `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`
-                  : `Merge tổng &amp; Push → main (${mainAheadCnt})`)}
+                  : `Deploy &amp; Push origin/main (${mainAheadCnt})`)}
             </button>
           ` : ''}
         </div>
@@ -1090,6 +1092,9 @@ function renderKaizenPanel() {
         <div class="kz-head-left">
           <h3 class="kz-title">Autonomous Kaizen</h3>
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
+          ${kzState.selectedSlug === 'factory' && pdata.profile?.merge_policy === 'auto_merge_main'
+            ? kzPill('Tự gộp vào main cục bộ', 'is-cyan', 'Chỉ gộp sau kiểm thử. Tự thử lại khi trùng tệp đang sửa. Deploy và push được thực hiện riêng.')
+            : ''}
           ${kzPill(`${activeParallel}/${maxParallel} luồng`, activeParallel > 0 ? 'is-cyan' : '')}
           ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`P1 · Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
           ${backlogStatus.phase === 'factory' ? kzPill(`P2 · Factory (${backlogStatus.phase_remaining})`, 'is-accent') : ''}

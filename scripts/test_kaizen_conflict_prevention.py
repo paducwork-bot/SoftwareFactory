@@ -40,7 +40,7 @@ from control_plane.db import ControlPlaneDB  # noqa: E402
 from control_plane.resource_governor import ResourceGovernor  # noqa: E402
 from control_plane.routines import TelegramExceptionNotifier  # noqa: E402
 from control_plane.worktree_manager import WorktreeManager, run_git  # noqa: E402
-from test_control_plane_cp1 import _make_test_guard  # noqa: E402
+from test_control_plane_cp1 import _inside_benchmark_sandbox, _make_test_guard  # noqa: E402
 
 
 class TestKaizenConflictPrevention(unittest.TestCase):
@@ -118,6 +118,191 @@ class TestKaizenConflictPrevention(unittest.TestCase):
                 """,
                 (cycle_id, opp_id, branch, approval_status, guard_json, now, now, now),
             )
+
+    def _factory_auto(self, h1, *, during_review=None):
+        d = self.director
+        if _inside_benchmark_sandbox():
+            # macOS forbids nesting. Only run the fixture inside the outer offline sandbox.
+            def fixture_command(argv, *, execution_cwd, scratch_dir, **kwargs):
+                self.assertTrue(Path(execution_cwd).resolve().is_relative_to(self.root))
+                return argv, Path(scratch_dir)
+            self.enterContext(mock.patch("control_plane.sandbox.wrap_cmd_in_seatbelt", fixture_command))
+        (self.proj / "test_smoke.py").write_text(
+            "import unittest\nfrom src.wip import WIP\nclass Smoke(unittest.TestCase):\n"
+            "    def test_clean_base(self): self.assertEqual(WIP, 1)\n"
+        )
+        run_git(self.proj, ["add", "test_smoke.py"])
+        run_git(self.proj, ["commit", "-m", "smoke test", "--", "test_smoke.py"])
+        d.set_director_config(enabled=True, focus_mode="factory_only")
+        d.upsert_profile("factory", {"enabled": True, "merge_policy": "auto_merge_main",
+                                     "verify_command": "python3 -m unittest discover"})
+        self._seed_opp("auto", paths=["src/clean.py"])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory', category='factory_reliability_fix'")
+        for aid in ("agy_local", "codex_local"):
+            self.db.upsert_adapter_capability(
+                aid, cli_version="1", binary_path="/mock/" + aid, supports_streaming=True,
+                supports_cancellation=True, supports_native_resume=True, supports_readonly=True,
+                supports_structured_out=True, supports_usage_metrics=True, verification_status="verified",
+                production_enabled=True, verification_report={"ok": True},
+            )
+
+        checkouts = []
+
+        def build(wt, *args):
+            checkouts.append(wt)
+            self.assertNotEqual(wt, self.proj)
+            self.assertEqual((wt / "src/wip.py").read_text(), "WIP = 1\n")
+            self.assertFalse((wt / "draft.py").exists())
+            (wt / "src/clean.py").write_text("CLEAN = 2\n")
+            return {"ok": True, "tokens_used": 100}
+
+        def review(**kw):
+            if during_review:
+                during_review(checkouts[-1])
+            return {"passed": True, "approved": True, "score_pct": 100, "votes": []}
+
+        d._deploy_fn = mock.Mock()
+        d._push_fn = mock.Mock()
+        signals = {"candidate_count": 0, "signal_digest": {}, "opportunities": []}
+        with mock.patch.object(d, "refresh_factory_self_signals", return_value=signals), \
+                mock.patch("control_plane.autonomous_director._sync_live_overlay_to_worktree",
+                           side_effect=AssertionError("auto must not copy chat edits")):
+            result = d.run_cycle(
+                "factory", force_resource=True, opportunity_id="auto", executor_fn=build,
+                pre_critic_invoke_fn=lambda **kw: {
+                    "ok": True, "gateway": "codex_local", "model": "gpt-6.3-astra",
+                    "parsed": {"decision": "proceed", "risk_level": "low", "analysis": "OK", "guardrails": []},
+                },
+                council_fn=review, post_merge_verify_fn=h1,
+            )
+        d._deploy_fn.assert_not_called()
+        d._push_fn.assert_not_called()
+        self.assertFalse(d.deploy_coord.is_draining())
+        self.assertEqual(d.list_pending_merge_approvals("factory"), [])
+        self.assertEqual(run_git(self.proj, ["branch", "--list", "sf/*", "kaizen/*"]).stdout, "")
+        return result
+
+    def test_factory_auto_preserves_unrelated_staged_unstaged_and_untracked_work(self):
+        wip = self.proj / "src/wip.py"
+        wip.write_text("WIP = 2\n")
+        run_git(self.proj, ["add", "src/wip.py"])
+        wip.write_text("WIP = 3\n")
+        (self.proj / "draft.py").write_text("unfinished(\n")
+
+        def verify(wt, profile):
+            self.assertNotEqual(wt, self.proj)
+            self.assertEqual((wt / "src/clean.py").read_text(), "CLEAN = 2\n")
+            self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+            self.assertEqual((wt / "src/wip.py").read_text(), "WIP = 1\n")
+            self.assertFalse((wt / "draft.py").exists())
+            return {"ok": True}
+
+        result = self._factory_auto(verify)
+        self.assertTrue(result.get("merged"), result.get("cycle", {}).get("summary") or result.get("reason"))
+        self.assertFalse(result["auto_deploy_queued"])
+        self.assertEqual(run_git(self.proj, ["show", "HEAD:src/wip.py"]).stdout, "WIP = 1\n")
+        self.assertEqual(run_git(self.proj, ["show", ":src/wip.py"]).stdout, "WIP = 2\n")
+        self.assertEqual(wip.read_text(), "WIP = 3\n")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 2\n")
+        self.assertEqual((self.proj / "draft.py").read_text(), "unfinished(\n")
+        self.assertTrue(Path(result["cycle"]["distilled_note_path"]).is_relative_to(self.guard.config.runs_log_dir))
+
+    def test_factory_auto_h1_failure_preserves_concurrent_edits(self):
+        head = []
+        def fail(wt, profile):
+            head.append(run_git(self.proj, ["rev-parse", "HEAD"]).stdout)
+            self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+            (self.proj / "src/clean.py").write_text("CHAT = 1\n")
+            return {"ok": False, "returncode": 1}
+        result = self._factory_auto(fail)
+        self.assertTrue(result.get("rolled_back"), result.get("cycle", {}).get("summary"))
+        self.assertEqual(run_git(self.proj, ["rev-parse", "HEAD"]).stdout, head[0])
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CHAT = 1\n")
+
+    def test_factory_auto_requeues_if_chat_edits_target_during_h1(self):
+        def edit(wt, profile):
+            (self.proj / "src/clean.py").write_text("CHAT = 1\n")
+            return {"ok": True}
+        result = self._factory_auto(edit)
+        self.assertEqual(result["cycle"]["failure_reason"], "lane_collision_deferred")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CHAT = 1\n")
+        with self.db.connection() as conn:
+            self.assertEqual(tuple(conn.execute("SELECT status, attempt_count FROM kaizen_opportunities WHERE id='auto'").fetchone()), ("open", 0))
+
+    def test_factory_auto_refuses_branch_switch_at_same_sha(self):
+        def switch(wt, profile):
+            run_git(self.proj, ["switch", "-c", "chat"])
+            return {"ok": True}
+        result = self._factory_auto(switch)
+        self.assertTrue(result.get("deferred"))
+        self.assertEqual(run_git(self.proj, ["branch", "--show-current"]).stdout.strip(), "chat")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+
+    def test_factory_auto_rechecks_policy_after_h1(self):
+        def pause(wt, profile):
+            self.director.upsert_profile("factory", {"merge_policy": "auto_branch"})
+            return {"ok": True}
+        result = self._factory_auto(pause)
+        self.assertEqual(result["cycle"]["failure_reason"], "publication_paused")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+
+    def test_factory_auto_rejects_changes_after_review(self):
+        def tamper(wt):
+            (wt / "src/clean.py").write_text("CLEAN = 999\n")
+        verify = mock.Mock(return_value={"ok": True})
+        result = self._factory_auto(verify, during_review=tamper)
+        verify.assert_not_called()
+        self.assertEqual(result["cycle"]["failure_reason"], "review_tree_changed")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+
+    def test_factory_auto_integrates_disjoint_commit_before_h1(self):
+        def advance(wt):
+            (self.proj / "src/hot.py").write_text("VALUE = 77\n")
+            run_git(self.proj, ["commit", "-am", "chat improvement"])
+        def verify(wt, profile):
+            self.assertEqual((wt / "src/hot.py").read_text(), "VALUE = 77\n")
+            return {"ok": True}
+        result = self._factory_auto(verify, during_review=advance)
+        self.assertTrue(result.get("merged"), result["cycle"]["summary"])
+        self.assertEqual((self.proj / "src/hot.py").read_text(), "VALUE = 77\n")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 2\n")
+
+    def test_factory_auto_does_not_publish_if_head_moves_during_h1(self):
+        def advance(wt, profile):
+            (self.proj / "src/hot.py").write_text("VALUE = 77\n")
+            run_git(self.proj, ["commit", "-am", "chat improvement"])
+            return {"ok": True}
+        result = self._factory_auto(advance)
+        self.assertTrue(result.get("deferred"))
+        self.assertEqual((self.proj / "src/hot.py").read_text(), "VALUE = 77\n")
+        self.assertEqual((self.proj / "src/clean.py").read_text(), "CLEAN = 1\n")
+
+    def test_factory_auto_discovers_independent_work_when_queue_is_blocked(self):
+        d = self.director
+        d.sf_root = self.proj
+        d.upsert_profile("factory", {"enabled": True, "merge_policy": "auto_merge_main"})
+        for n in range(3):
+            self._seed_opp(str(n), paths=["src/wip.py"])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory'")
+        profile = d.get_or_create_profile("factory")
+        self.assertFalse(d._factory_audit_has_capacity(profile))
+        (self.proj / "src/wip.py").write_text("WIP = 2\n")
+        (self.proj / "draft.py").write_text("private draft")
+        self.assertTrue(d._factory_audit_has_capacity(profile))
+        self.assertFalse(d._factory_audit_has_capacity({"merge_policy": "auto_branch"}))
+        def inspect(root, digest, **kw):
+            self.assertNotEqual(root, self.proj)
+            self.assertEqual((root / "src/wip.py").read_text(), "WIP = 1\n")
+            self.assertFalse((root / "draft.py").exists())
+            self.assertIn("src/wip.py", kw["mission_goal"])
+            self.assertNotIn("draft.py", kw["mission_goal"])
+            return {"ok": True}
+        with mock.patch("control_plane.autonomous_director.run_factory_multi_agent_self_audit", side_effect=inspect) as audit:
+            d.run_factory_self_audit(factory_signals={"signal_digest": {}})
+            audit.assert_called_once()
+            self.assertFalse(audit.call_args.args[0].exists())
 
     def test_01_exported_branch_locks_overlapping_target_paths(self) -> None:
         self._seed_opp("opp_staged", paths=["src/hot.py"], roi=20.0, status="cooldown")

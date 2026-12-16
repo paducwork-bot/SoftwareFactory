@@ -8,7 +8,7 @@ Orchestrates continuous 3D optimization (Space · Time · Energy) across Softwar
   5. Immutable Verification Harness Guard (`validate_kaizen_immutable_harness` — Anti-Goodhart)
   6. 3D Pareto Frontier Ratchet (`evaluate_pareto_ratchet` — Anti-Oscillation & Anti-Churn)
   7. Strict >80% Independent Consensus Council (`evaluate_consensus_votes`)
-  8. Full Zero-Human Auto-Merge to `main` + Post-Merge H1 Verification + Automatic `git reset --hard` Rollback
+  8. Verify the integrated commit in isolation before fast-forwarding local main
   9. Auto-Distillation into `knowledge-base/lessons-learned/kaizen-auto-log.md` + Instant Worktree Janitor
 """
 
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -3917,7 +3918,17 @@ def _is_snapshot_stale(snapshot: dict[str, Any] | None, *, max_age_hours: float 
         return True
 
 
-def _live_repo_dirty_paths(git_root: Path) -> list[str]:
+def _factory_auto_merge(project_slug: str, profile: dict[str, Any]) -> bool:
+    return project_slug == "factory" and profile.get("merge_policy") == "auto_merge_main"
+
+
+def _main_available(git_root: Path) -> bool:
+    branch = run_git(git_root, ["symbolic-ref", "-q", "HEAD"])
+    return (branch.returncode == 0 and branch.stdout.strip() == "refs/heads/main"
+            and not _live_repo_in_progress_git_op(git_root))
+
+
+def _live_repo_dirty_paths(git_root: Path, *, include_generated: bool = False) -> list[str]:
     """Return non-benign dirty paths in the live repo so auto-merge never clobbers uncommitted work."""
     proc = subprocess.run(
         [get_git_bin(), "-C", str(git_root), "status", "--porcelain=v1", "-z", "-uall"],
@@ -3932,6 +3943,9 @@ def _live_repo_dirty_paths(git_root: Path) -> list[str]:
         rel = entry["path"]
         if "R" in xy and entry.get("orig_path"):
             dirty.append(entry["orig_path"])
+        if include_generated:
+            dirty.append(rel)
+            continue
         if xy == "??" and _is_benign_build_path(rel):
             continue
         # Ignore transient runtime sqlite/logs & auto-generated Kaizen/Radar ledgers so auto-updates never block auto-merge
@@ -3963,7 +3977,7 @@ def _live_repo_in_progress_git_op(git_root: Path) -> str:
             git_dir = raw if raw.is_absolute() else (git_root / raw)
     if git_dir is None or not git_dir.is_dir():
         return ""
-    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock"):
         if (git_dir / marker).exists():
             return marker
     return ""
@@ -5278,6 +5292,21 @@ class FactoryMetaDirector:
             "stopped_siblings": stopped_siblings,
         }
 
+    @contextmanager
+    def _clean_checkout(self, git_root: Path, project_slug: str, ref: str):
+        """Temporary committed snapshot. Never copy the live index or untracked files."""
+        info = self.wt.create_worktree(
+            project_dir=git_root, project_id=project_slug, feature_id="kaizen-check",
+            run_id=new_id("kcheck"), base_ref=ref, bootstrap_pnpm=False,
+        )
+        try:
+            yield Path(info["worktree_path"])
+        finally:
+            self.wt.remove_worktree(
+                project_dir=git_root, worktree_path=info["worktree_path"],
+                branch_name=info["worktree_branch"], delete_branch=True,
+            )
+
     def recheck_baseline_health(
         self,
         project_slug: str,
@@ -5300,20 +5329,16 @@ class FactoryMetaDirector:
             self._record_baseline_healthy(project_slug, tree_sha=cur_tree, base_sha=cur_head, verify_command="")
             return {"ok": True, "status": "healthy", "tree_sha": cur_tree, "base_sha": cur_head}
 
-        if baseline_preflight_fn is not None:
-            pf = baseline_preflight_fn(
+        isolated = _factory_auto_merge(project_slug, profile)
+        if isolated and (not cur_head or not _main_available(git_root)):
+            return {"ok": True, "deferred": True, "reason": "main_unavailable"}
+        checkout = self._clean_checkout(git_root, project_slug, cur_head) if isolated else nullcontext(git_root)
+        with checkout as check_path:
+            verify = baseline_preflight_fn or self._run_baseline_verify_preflight
+            pf = verify(
                 project_slug=project_slug,
                 git_root=git_root,
-                wt_path=git_root,
-                base_sha=cur_head or "HEAD",
-                tree_sha=cur_tree,
-                verify_command=verify_cmd,
-            )
-        else:
-            pf = self._run_baseline_verify_preflight(
-                project_slug=project_slug,
-                git_root=git_root,
-                wt_path=git_root,
+                wt_path=check_path,
                 base_sha=cur_head or "HEAD",
                 tree_sha=cur_tree,
                 verify_command=verify_cmd,
@@ -6005,20 +6030,26 @@ class FactoryMetaDirector:
             frontier = self.get_frontier_snapshot(project_slug)
 
             b_url = benchmark_url.strip() or str(profile.get("benchmark_url") or "").strip()
-            report = run_3d_benchmark(
-                pdir,
-                project_slug=project_slug,
-                run_checks=run_checks,
-                run_lint=run_lint,
-                run_build=run_build,
-                benchmark_url=b_url,
-                verify_command=str(profile.get("verify_command") or ""),
-                write_symbol_index=write_symbol_index,
-                db=self.db,
-                baseline_metrics=frontier,
-                axes_weights=profile.get("axes_weights"),
-            )
-            cur_sha = str((report.get("metrics") or {}).get("git_sha") or "").strip()
+            isolated = _factory_auto_merge(project_slug, profile)
+            if isolated and not _main_available(pdir):
+                return {"ok": True, "deferred": True, "reason": "main_unavailable"}
+            checkout = self._clean_checkout(pdir, project_slug, "refs/heads/main") if isolated else nullcontext(pdir)
+            with checkout as check_path:
+                report = run_3d_benchmark(
+                    check_path,
+                    project_slug=project_slug,
+                    run_checks=run_checks,
+                    run_lint=run_lint,
+                    run_build=run_build,
+                    benchmark_url=b_url,
+                    verify_command=str(profile.get("verify_command") or ""),
+                    write_symbol_index=write_symbol_index,
+                    db=self.db,
+                    baseline_metrics=frontier,
+                    axes_weights=profile.get("axes_weights"),
+                )
+                cur_sha = str((report.get("metrics") or {}).get("git_sha") or "").strip()
+                obs_tree = get_worktree_tree_sha(check_path, ref="HEAD") or cur_sha
             frontier_sha = str((frontier or {}).get("git_sha") or "").strip()
             head_moved = bool(cur_sha and frontier_sha and cur_sha != frontier_sha)
             promote_baseline = (frontier is None) or (
@@ -6033,7 +6064,6 @@ class FactoryMetaDirector:
                 promote_frontier=promote_baseline,
             )
             if run_checks and int((report.get("metrics") or {}).get("test_failed") or 0) == 0:
-                obs_tree = get_worktree_tree_sha(pdir, ref="HEAD") or cur_sha
                 self._record_baseline_healthy(
                     project_slug,
                     tree_sha=obs_tree,
@@ -6173,6 +6203,29 @@ class FactoryMetaDirector:
             "opportunities": upserted,
         }
 
+    def _factory_audit_has_capacity(self, profile: dict[str, Any]) -> bool:
+        """A queue blocked by chat edits must not prevent discovery of independent tasks."""
+        isolated = _factory_auto_merge("factory", profile)
+        busy = self._live_dirty_locked_paths("factory") if isolated else set()
+        if busy is None:
+            return False
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """SELECT status, target_paths_json FROM kaizen_opportunities
+                   WHERE project_slug = 'factory' AND status IN ('open', 'running') AND attempt_count < ?""",
+                (_MAX_OPPORTUNITY_ATTEMPTS,),
+            )
+            count = 0
+            for row in rows:
+                if busy and row["status"] == "open":
+                    paths = _norm_rel_paths(_safe_json_loads(row["target_paths_json"], []))
+                    if not paths or _paths_conflict(paths, busy):
+                        continue
+                count += 1
+                if count >= 3:
+                    return False
+        return True
+
     def should_run_factory_self_audit(self, *, min_interval_hours: float = 6.0) -> bool:
         """Return True when Factory is due for a multi-agent READ-ONLY self-audit (like 3-agent Planning)."""
         state = self._ensure_director_row()
@@ -6237,17 +6290,31 @@ class FactoryMetaDirector:
                 factory_signals = self.refresh_factory_self_signals(lookback_days=lookback_days)
             digest = factory_signals["signal_digest"]
 
-            audit_res = run_factory_multi_agent_self_audit(
-                self.sf_root,
-                digest,
-                verified_gateways=self._list_verified_gateways(),
-                governor=self.governor,
-                mission_goal=state["mission_goal"],
-                axes_weights=prof.get("axes_weights"),
-                cycle_id=new_id("ksaudit"),
-                invoke_fn=invoke_fn,
-                db=self.db,
-            )
+            isolated = _factory_auto_merge("factory", prof)
+            goal = state["mission_goal"]
+            if isolated:
+                busy = self._live_dirty_locked_paths("factory")
+                if busy is None or not _main_available(self.sf_root):
+                    return {"ok": True, "skipped": True, "reason": "main_unavailable", "proposals": []}
+                # Only name tracked source files. Never disclose new private filenames to reviewers.
+                tracked = run_git(self.sf_root, ["ls-tree", "-r", "--name-only", "-z", "refs/heads/main"])
+                excluded = sorted(busy.intersection(tracked.stdout.split("\0")))
+                if excluded:
+                    goal += "\nSkip files being edited in other sessions: " + json.dumps(excluded[:40])
+            checkout = self._clean_checkout(self.sf_root, "factory", "refs/heads/main") if isolated else nullcontext(self.sf_root)
+            with checkout as audit_root:
+                audit_res = run_factory_multi_agent_self_audit(
+                    audit_root,
+                    digest,
+                    verified_gateways=self._list_verified_gateways(),
+                    governor=self.governor,
+                    mission_goal=goal,
+                    axes_weights=prof.get("axes_weights"),
+                    cycle_id=new_id("ksaudit"),
+                    write_log=not isolated,
+                    invoke_fn=invoke_fn,
+                    db=self.db,
+                )
             proposals = audit_res.get("proposals") or []
             proposals = self._calibrate_opportunity_items("factory", proposals, axes_weights=prof.get("axes_weights"))
             # Apply cross-category semantic + root-cause dedup so self-audit never creates overlapping queue spam
@@ -9314,7 +9381,9 @@ class FactoryMetaDirector:
         tokens_used: int,
     ) -> str:
         """Auto-distill verified winning optimization into knowledge-base/lessons-learned/kaizen-auto-log.md."""
-        kb_dir = self.sf_root / "knowledge-base" / "lessons-learned"
+        isolated = project_slug == "factory" and _factory_auto_merge(project_slug, self.get_or_create_profile(project_slug))
+        kb_dir = (self.guard.config.runs_log_dir / "kaizen" if isolated
+                  else self.sf_root / "knowledge-base" / "lessons-learned")
         try:
             with self._distill_lock:
                 kb_dir.mkdir(parents=True, exist_ok=True)
@@ -9335,7 +9404,7 @@ class FactoryMetaDirector:
                 )
                 with log_path.open("a", encoding="utf-8") as fh:
                     fh.write(entry)
-                return log_path.relative_to(self.sf_root).as_posix()
+                return str(log_path) if isolated else log_path.relative_to(self.sf_root).as_posix()
         except OSError:
             return ""
 
@@ -9769,6 +9838,9 @@ class FactoryMetaDirector:
 
             pdir = self._resolve_project_dir(project_slug)
             git_root = _ensure_project_git_repo(pdir, project_slug)
+            isolated = _factory_auto_merge(project_slug, profile)
+            if isolated and not _main_available(git_root):
+                return {"ok": True, "deferred": True, "reason": "main_unavailable"}
 
             head_proc = run_git(git_root, ["rev-parse", "HEAD"])
             head_sha = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
@@ -9805,6 +9877,10 @@ class FactoryMetaDirector:
                             }
                         frontier = obs["snapshot"]
 
+            if isolated and (not head_sha or str(frontier.get("git_sha") or "") != head_sha
+                             or not _main_available(git_root)):
+                return {"ok": True, "deferred": True, "reason": "baseline_head_changed"}
+
             opp, claim_reason = self._claim_next_opportunity(
                 project_slug,
                 cycle_id=cycle_id,
@@ -9833,7 +9909,7 @@ class FactoryMetaDirector:
                     project_id=project_slug,
                     feature_id=f"kaizen-{opp['axis']}",
                     run_id=cycle_id,
-                    base_ref="HEAD",
+                    base_ref=head_sha if isolated else "HEAD",
                     bootstrap_pnpm=False,
                 )
             wt_path = Path(wt_info["worktree_path"])
@@ -9843,7 +9919,7 @@ class FactoryMetaDirector:
             # If live repo has uncommitted/untracked changes (e.g. active Factory dev), snapshot them as an
             # ephemeral base commit INSIDE the isolated worktree so agents & tests see real live files!
             overlay_applied = False
-            if _live_repo_dirty_paths(git_root):
+            if not isolated and _live_repo_dirty_paths(git_root):
                 overlay_sha, overlay_ok = _sync_live_overlay_to_worktree(
                     git_root,
                     wt_path,
@@ -11327,6 +11403,8 @@ class FactoryMetaDirector:
                     prev_round_tree_sha if round_num > 1 else "",
                     cycle_id=cycle_id,
                 )
+                if isolated:
+                    imm_guard["review_tree"] = cur_round_tree_sha
                 post_impact = classify_kaizen_decision_impact(opp, diff_manifest=diff_manifest)
                 post_routing = resolve_asymmetric_gateway_roles(verified_gws) if post_impact["is_major"] else {}
                 if (
@@ -11776,6 +11854,13 @@ class FactoryMetaDirector:
                 rounds_completed=round_num,
                 resumed_from_cycle_id=resumed_from_cycle_id,
                 t0=t0,
+                publication_allowed=lambda: (
+                    self._verify_director_lease_held(project_slug, active_holder, lease_keys=lease_keys)
+                    and not cancel_ev.is_set()
+                    and not self.deploy_coord.is_draining()
+                    and self._find_active_mission_for_project(project_slug) is None
+                    and (bypass_kill_switch or self._ensure_director_row()["enabled"])
+                ),
                 post_merge_verify_fn=post_merge_verify_fn,
                 push_fn=push_fn,
             )
@@ -11843,7 +11928,7 @@ class FactoryMetaDirector:
                     self.db.release_execution_leases(lease_keys, active_holder)
                 except Exception:
                     pass
-            # If a `factory` improvement auto-merged into main and all parallel Kaizen slots just drained, trigger safe auto-deploy!
+            # An independently requested deploy may now proceed if all participants are idle.
             try:
                 self._maybe_trigger_factory_auto_deploy()
             except Exception:
@@ -12243,6 +12328,7 @@ class FactoryMetaDirector:
         resumed_from_cycle_id: str = "",
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
         push_fn: Callable[..., dict[str, Any]] | None = None,
+        publication_allowed: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         ub = usage_breakdown or {}
         inp_t = max(0, int(ub.get("input_tokens") or 0))
@@ -12321,13 +12407,24 @@ class FactoryMetaDirector:
         if changed.returncode:
             return integration_failure("git_diff_failed", changed.stderr[:200])
         touched = _norm_rel_paths(changed.stdout.split("\0"))
+        isolated = _factory_auto_merge(project_slug, profile)
+        tip = run_git(wt_path, ["rev-parse", "--verify", "HEAD"]).stdout.strip()
+        if isolated:
+            # Bind publication to the exact tree reviewed by Council, including file modes.
+            parent = run_git(wt_path, ["show", "-s", "--format=%P", tip])
+            if (not tip or parent.returncode or parent.stdout.strip() != base_sha
+                    or not imm_guard.get("ok") or not imm_guard.get("review_tree")
+                    or get_worktree_tree_sha(wt_path, tip) != imm_guard["review_tree"]
+                    or not touched or set(touched) != set(imm_guard["touched_paths"])
+                    or any(path.startswith(_FACTORY_OVERLAY_SKIP_PREFIXES) for path in touched)):
+                return integration_failure("review_tree_changed", "Commit differs from the reviewed Factory change")
         imm_guard = {**imm_guard, "touched_paths": touched}
         merge_policy = profile["merge_policy"]
         lock = _get_repo_merge_lock(git_root)
         with lock:
             # The earlier ownership check predates benchmarks and review. Serialize this
             # check with publication so two workers cannot both export the same file.
-            dirty_paths = _live_repo_dirty_paths(git_root)
+            dirty_paths = _live_repo_dirty_paths(git_root, include_generated=isolated)
             if "<git-status-failed>" in dirty_paths:
                 return integration_failure("git_status_unavailable", "Cannot verify live repository status")
             with self.db.connection() as conn:
@@ -12337,7 +12434,7 @@ class FactoryMetaDirector:
                 return defer_integration(
                     "lane_collision_deferred", f"Pending branch or live edits on {', '.join(collisions[:5])}",
                 )
-            if merge_policy == "auto_branch" or dirty_paths:
+            if merge_policy == "auto_branch" or (dirty_paths and not isolated):
                 # Staged local branch workflow: NEVER push individual `kaizen/*` branches or open
                 # per-optimization GitHub PRs! Stage locally and wait for the synchronized rest-round
                 # batch merge + deploy + GitHub push (auto `origin/kaizen` or 1-click `Merge tổng → main`).
@@ -12442,24 +12539,39 @@ class FactoryMetaDirector:
                     "cycle": self._hydrate_cycle(row),
                 }
 
-            # Full Zero-Human Auto-Merge straight into current live branch (main)
-            pre_head_res = run_git(git_root, ["rev-parse", "HEAD"])
-            pre_head = pre_head_res.stdout.strip()
-            applied = self._apply_single_exported_branch(git_root, wt_branch, approved_by="auto_kaizen")
-            if not applied["ok"]:
-                if applied["conflict"]:
-                    return defer_integration("merge_conflict_deferred", applied["error"])
-                return integration_failure("git_apply_failed", applied["error"])
-
-            # Post-Merge H1 Verification (+ pre-deploy Python/JS syntax verification for `factory`) on LIVE repository!
-            if post_merge_verify_fn is not None:
-                h1_res = post_merge_verify_fn(git_root, profile)
-            else:
-                h1_res = self._run_post_merge_h1_checks(git_root, project_slug, profile, imm_guard.get("touched_paths") or [])
+            # Build and verify the exact integrated tree away from the live index.
+            # The checkout may advance while a worker is building or while H1 runs.
+            pre_head = run_git(git_root, ["rev-parse", "--verify", "HEAD"]).stdout.strip()
+            if not pre_head or not _main_available(git_root):
+                return defer_integration("main_unavailable", "Main is not checked out or Git is busy")
+            if pre_head != base_sha:
+                ancestry = run_git(git_root, ["merge-base", "--is-ancestor", base_sha, pre_head])
+                upstream = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", base_sha, pre_head])
+                if ancestry.returncode or upstream.returncode or _paths_conflict(touched, upstream.stdout.split("\0")):
+                    return defer_integration("merge_conflict_deferred", "Reviewed paths or base changed on main")
+            with self._clean_checkout(git_root, project_slug, pre_head) as check_path:
+                applied = self._apply_single_exported_branch(check_path, tip, approved_by="auto_kaizen")
+                if not applied["ok"]:
+                    if applied["conflict"]:
+                        return defer_integration("merge_conflict_deferred", applied["error"])
+                    return integration_failure("git_apply_failed", applied["error"])
+                merged_sha = run_git(check_path, ["rev-parse", "--verify", "HEAD"]).stdout.strip()
+                if not merged_sha or merged_sha == pre_head:
+                    return defer_integration("merge_conflict_deferred", "No new integrated commit")
+                if merged_sha != tip:
+                    # A rename or merge driver could silently redirect an otherwise clean change.
+                    args = ["diff", "--raw", "--no-abbrev", "--no-renames", "-z"]
+                    reviewed = run_git(check_path, [*args, base_sha, tip])
+                    integrated = run_git(check_path, [*args, pre_head, merged_sha])
+                    if reviewed.returncode or integrated.returncode or reviewed.stdout != integrated.stdout:
+                        return defer_integration("merge_conflict_deferred", "Integrated diff changed on main")
+                h1_res = self._run_h1_in_integration_worktree(
+                    git_root=git_root, wt_path=check_path, project_slug=project_slug,
+                    profile=profile, touched_paths=touched, post_merge_verify_fn=post_merge_verify_fn,
+                )
 
             if not h1_res.get("ok"):
-                # AUTOMATIC ROLLBACK (`git reset --hard <pre_head>`)
-                run_git(git_root, ["reset", "--hard", pre_head])
+                # Logical rollback only. No live files, index entries or refs were changed.
                 rb_reason = f"Post-merge H1 verification failed (rc={h1_res.get('returncode')}): {str(h1_res.get('output') or '')[-300:]}"
                 dur_ms = int((time.monotonic() - t0) * 1000.0)
                 with self.db.transaction() as conn:
@@ -12517,13 +12629,22 @@ class FactoryMetaDirector:
                 )
                 return {"ok": True, "merged": False, "rolled_back": True, "cycle": self._hydrate_cycle(row)}
 
-            merged_sha = run_git(git_root, ["rev-parse", "HEAD"]).stdout.strip()
-            # NEVER push to GitHub after a single optimization mid-flight!
-            # GitHub push (`origin/kaizen` auto, or `origin/main` on 1-click batch merge)
-            # is strictly synchronized with the coordinated Deploy rest round (`DeployCoordinator`).
-            main_pushed = False
+            if publication_allowed is not None and not publication_allowed():
+                return defer_integration("publication_paused", "Director, lease, mission or deploy state changed")
+            if isolated:
+                current = self.get_or_create_profile(project_slug)
+                if (not current["enabled"] or current["merge_policy"] != merge_policy
+                        or current["verify_command"] != profile["verify_command"]):
+                    return defer_integration("publication_paused", "Factory profile changed")
+                if _paths_conflict(touched, self._sibling_locked_paths(project_slug, exclude_cycle_id=cycle_id)):
+                    return defer_integration("lane_collision_deferred", "Another worker reserved reviewed paths")
+            ff = self._fast_forward_live_from_verified_sha(
+                git_root=git_root, expected_head=pre_head, verified_sha=merged_sha, require_main=True,
+            )
+            if not ff["ok"]:
+                return defer_integration("lane_collision_deferred", ff["error"])
 
-        # Post-Merge H1 PASSED! Promote frontier snapshot, auto-distill knowledge & queue coordinated Deploy + `origin/kaizen` push
+        # Local publication is independent of the operator's coordinated deploy/push.
         promoted_snap = self._save_snapshot(
             project_slug=project_slug,
             metrics={**cand_metrics, "git_sha": merged_sha},
@@ -12540,21 +12661,10 @@ class FactoryMetaDirector:
             pareto_verdict=pareto_verdict,
             tokens_used=tokens_used,
         )
-        deploy_queued = False
-        if project_slug == "factory" and ("unittest" not in sys.modules or self._deploy_fn is not None or self._push_fn is not None):
-            self._queue_factory_auto_deploy(
-                merged_sha=merged_sha,
-                cycle_id=cycle_id,
-                title=opp["title"],
-                sync_target="kaizen",
-                merge_pending=True,
-            )
-            deploy_queued = True
         dur_ms = int((time.monotonic() - t0) * 1000.0)
         summary = (
             f"Merged {merged_sha[:10]} cục bộ — {opp['axis']} {pareto_verdict.get('target_gain_pct', 0):+.2f}%, "
             f"Council {council_pct:.1f}%, H1 PASS"
-            + (f", chờ lượt nghỉ Deploy & Push origin/{KAIZEN_SYNC_BRANCH}" if deploy_queued else ", chờ lượt đồng bộ Push")
         )
         with self.db.transaction() as conn:
             conn.execute(
@@ -12611,9 +12721,9 @@ class FactoryMetaDirector:
             "ok": True,
             "merged": True,
             "rolled_back": False,
-            "main_pushed": main_pushed,
+            "main_pushed": False,
             "push_deferred_to_deploy": True,
-            "auto_deploy_queued": deploy_queued,
+            "auto_deploy_queued": False,
             "cycle": self._hydrate_cycle(row),
         }
 
@@ -12624,7 +12734,7 @@ class FactoryMetaDirector:
         profile: dict[str, Any],
         touched_paths: list[str],
     ) -> dict[str, Any]:
-        """Run pre-deploy Python/JS syntax checks (for `factory`) + configured `verify_command` on live `main`."""
+        """Run Factory syntax checks and the configured verification in the supplied checkout."""
         if project_slug == "factory":
             py_files = [
                 str(git_root / p)
@@ -13256,6 +13366,7 @@ class FactoryMetaDirector:
         expected_head: str,
         verified_sha: str,
         action_label: str = "merge tổng vào main",
+        require_main: bool = False,
     ) -> dict[str, Any]:
         """Atomically fast-forward live ``main`` to a clean-worktree-verified commit without touching unrelated WIP files."""
         if not verified_sha or verified_sha == expected_head:
@@ -13286,7 +13397,9 @@ class FactoryMetaDirector:
                 "error": f"Không đọc được danh sách file của commit đã kiểm thử: {(diff_res.stderr or diff_res.stdout)[:200]}",
             }
         final_touched = _norm_rel_paths(diff_res.stdout.split("\0"))
-        fresh_dirty, fresh_blocking, git_op = _live_repo_blocking_dirty_paths(git_root, final_touched)
+        fresh_dirty, fresh_blocking, git_op = _live_repo_blocking_dirty_paths(
+            git_root, final_touched, all_dirty=_live_repo_dirty_paths(git_root, include_generated=require_main),
+        )
         if fresh_blocking:
             return {
                 "ok": False,
@@ -13301,7 +13414,10 @@ class FactoryMetaDirector:
                     action_label=action_label,
                 ),
             }
-        ff_res = run_git(git_root, ["merge", "--ff-only", verified_sha], timeout=30.0)
+        if require_main and (not _main_available(git_root)
+                             or run_git(git_root, ["rev-parse", "--verify", "HEAD"]).stdout.strip() != expected_head):
+            return {"ok": False, "error": "Main changed before publication"}
+        ff_res = run_git(git_root, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", verified_sha], timeout=30.0)
         if ff_res.returncode != 0:
             return {
                 "ok": False,
@@ -14616,24 +14732,13 @@ class FactoryMetaDirector:
         # 1) Periodic Autonomous Multi-Agent Factory Self-Audit (ONLY when backlog is low so prior unfinished tasks finish first!)
         # Note: 24/7 Knowledge Radar (6h), Backend upstream checks, and Daily GitHub Scout (24h)
         # run independently in ControlPlaneMaintenance (Resources domain) so pausing Kaizen never stalls Radar.
-        factory_open_backlog = 0
-        if factory_enabled:
-            try:
-                with self.db.connection() as conn:
-                    factory_open_backlog = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM kaizen_opportunities WHERE project_slug = 'factory' AND status IN ('open', 'running') AND attempt_count < ?",
-                            (_MAX_OPPORTUNITY_ATTEMPTS,),
-                        ).fetchone()[0]
-                    )
-            except Exception:
-                factory_open_backlog = 0
+        factory_profile = next((p for p in profiles if p["project_slug"] == "factory"), None)
         if (
             factory_enabled
             and admitted_now
-            and factory_open_backlog < 3
             and self.should_run_factory_self_audit(min_interval_hours=6.0)
             and self._list_verified_gateways()
+            and self._factory_audit_has_capacity(factory_profile or {})
         ):
             try:
                 sa_res = self.run_factory_self_audit(force=False, factory_signals=sig_res)

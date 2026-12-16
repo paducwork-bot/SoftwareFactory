@@ -146,6 +146,10 @@ test('deduplicates running cycles and already-merged sync items', () => {
   panel.renderKaizenPanel();
   const html = panel.root.innerHTML;
 
+  assert.match(html, /Tự gộp vào main cục bộ/);
+  assert.match(html, /Deploy &amp; Push origin\/main/);
+  assert.doesNotMatch(html, /Merge tổng &amp; Push/);
+
   // Live section renders running worker with Chi tiết + Dừng buttons
   assert.match(html, /kz-live-section/);
   assert.match(html, /Đo peak allocation của digest/);

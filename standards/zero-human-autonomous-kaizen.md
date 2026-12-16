@@ -24,7 +24,7 @@ Every active project registered in `factory.yaml` is evaluated continuously alon
 
 ## 2. Full Zero-Human Merge Policy & Five Anti-Runaway Guardrails
 
-The default pilot policy (`merge_policy = "auto_merge_main"`) allows **Full Zero-Human Auto-Merge directly into `main`**, strictly protected by five non-negotiable guardrails:
+The opt-in policy `merge_policy = "auto_merge_main"` publishes verified changes to local `main`. The following safeguards apply.
 
 1. **Immutable Verification Harness Guard (`path_policy.py`):**
    - Optimizing agents are hard-blocked from modifying, deleting, renaming, or skipping files under `tests/`, `__tests__/`, `e2e/`, `*.test.*`, `*.spec.*`, `project-os/verification/`, or project-declared `immutable_test_globs`.
@@ -42,9 +42,9 @@ The default pilot policy (`merge_policy = "auto_merge_main"`) allows **Full Zero
    - **Plug-and-Play External Critics (`claude_local`, `deepseek_api`, `codex_local`, etc.)**: Any additional CLI/API provider verified in SoftwareFactory is automatically assigned strictly to **READ-ONLY review, critique, and adversarial voting** — invoked **ONLY AFTER** the candidate passes 0-token Immutable Harness + 3D Pareto Ratchet (compact diff pack, zero wasted tokens on failing candidates).
    - **Critique Feedback Loop**: Concrete `next_optimization_suggestions` returned by external critics are automatically ingested into `kaizen_opportunities` so `agy_local` implements them in subsequent cycles.
    - **Full Director Autonomy**: `FactoryMetaDirector.tick_once()` runs the entire cycle (active project discovery, 3D observation, daily GitHub scout + arena + anti-entropy pruning, optimization, review, auto-merge/rollback, distillation) automatically without human CLI commands.
-4. **Post-Merge H1 Verification + Automatic Rollback (`git reset --hard`):**
-   - Before merging onto `main`, the Director records `pre_head = git rev-parse HEAD` and refuses to overwrite a dirty live working tree (falling back to exporting `kaizen/<cycle_id>` branch).
-   - Immediately after merging onto `main`, the Director runs `verify_command` on the live repository. If it fails for any reason, `git reset --hard <pre_head>` restores `main` immediately, marks the cycle `rolled_back`, applies cooldown to the opportunity, and sends a redacted Telegram exception alert.
+4. **H1 verification before publication**
+   - The Director builds the integration commit in a temporary WD_BLACK checkout. It runs syntax checks and the configured verification there. A failed check records `rolled_back` and discards the integration checkout. Live files, staged changes and branch pointers stay intact.
+   - Only a successful check permits a local fast-forward. The Director rechecks the expected HEAD, branch, changed paths, project lease, cancellation and deployment state. A conflicting edit or branch change defers the opportunity for another heartbeat.
 5. **Resource, Storage & Daily Energy Budget Governance:**
    - Every cycle checks `ResourceGovernor` (24GB RAM headroom, heavy Chrome/Docker/FFmpeg workloads), `StorageGuard` (`WD_BLACK` only — zero leaks on internal SSD), Global Kill-Switch (`kaizen_director_state.enabled`), and `daily_token_cap` / `max_cycles_per_day`.
    - Temporary git worktrees are always destroyed immediately after merge, discard, or rollback (**Instant Janitor**).
@@ -78,7 +78,7 @@ scripts/
 
 - **Project**: `projects/products/bottradeforex-clone` (Next.js 15 + TypeScript + SQLite)
 - **Reference Oracle URL**: `https://trade.mexxai.com`
-- **Merge Policy**: `auto_merge_main` (Full Zero-Human with Post-Merge H1 auto-rollback)
+- **Merge Policy**: `auto_branch` by default, disabled until enrolled
 - **Verify Command**: `npm run typecheck && npm test`
 - **Immutable Globs**: `["tests/**", "project-os/verification/**"]`
 
@@ -126,13 +126,27 @@ SoftwareFactory enforces a strict **Zero-Bloat / Anti-Entropy Principle**:
   - The 24/7 Meta-Director prioritizes optimizing **SoftwareFactory (`factory`) itself first** before spending autonomous cycles on downstream projects.
   - Non-`factory` projects are NOT auto-enrolled for autonomous Kaizen loops under `factory_first` / `factory_only`; instead, their sessions, errors, findings, and website-rebuild missions act as telemetry inputs to harden Factory's own pipelines (web-app build & website-rebuild-by-link flow, error-checking & project-optimization flow, and core Control Plane reliability).
 - **Unlimited Director Token & Cycle Budget**:
-  - `daily_token_cap = 0` and `max_cycles_per_day = 0` represent **unlimited** Director execution (no artificial daily token ceiling; explicit positive caps remain supported if ever configured). Safety remains enforced via physical RAM admission (`> 4 GB` / `> 4096 MB` free = all tasks run uncapped, ignoring inactive macOS Swap & background Chrome automation; `<= 4 GB` blocks new runs as `critical`), WD_BLACK disk headroom, SQLite execution leases, Immutable Verification Harness Guard, GPT-6.3-Astra adversarial critique, and `auto_branch` human merge approval.
+  - `daily_token_cap = 0` and `max_cycles_per_day = 0` represent **unlimited** Director execution (no artificial daily token ceiling; explicit positive caps remain supported if ever configured). Safety remains enforced via physical RAM admission (`> 4 GB` / `> 4096 MB` free = all tasks run uncapped, ignoring inactive macOS Swap & background Chrome automation; `<= 4 GB` blocks new runs as `critical`), WD_BLACK disk headroom, SQLite execution leases, Immutable Verification Harness Guard, GPT-6.3-Astra adversarial critique, and the configured merge policy.
 - **Multi-Source Signal Mining & Multi-Agent Self-Audit (`factory_self_optimizer.py`)**:
   - Zero-token signal mining across `conversations` / `chat_messages` / `chat_jobs`, human feedback (rejected Kaizen branches, mission directives/reopens, review overrides), operational errors (`runs`, `findings`, `kaizen_cycles`), and website-rebuild missions (`missions`, `mission_events`, `mission_iterations`, `mission_obligations`).
-  - Periodic READ-ONLY Multi-Agent Self-Audit (Critic `gpt-6.3-astra` + Pragmatist/Architect synthesis) logged to `knowledge-base/lessons-learned/factory-self-audit-log.md` and queued into `kaizen_opportunities` (`GET /api/kaizen/signals`, `POST /api/kaizen/self-audit`).
-- **Clean Factory Scope & Live Overlay Worktrees**:
-  - `kaizen_benchmark.py` strictly skips `projects/`, `archive/`, `releases/`, `sandbox/`, `.tmp/`, `.plasmo/`, and `.gitignore`d files so `factory` benchmarks only measure real Factory core code.
-  - When a repository has uncommitted live development files, `run_cycle()` mirrors them as an ephemeral base commit inside the isolated worktree (leaving the live tree untouched) and `approve_merge_cycle()` cherry-picks only the verified optimization commit onto `main`.
+  - Periodic READ-ONLY Multi-Agent Self-Audit (Critic `gpt-6.3-astra` + Pragmatist/Architect synthesis) queues proposals in `kaizen_opportunities` (`GET /api/kaizen/signals`, `POST /api/kaizen/self-audit`).
+
+### Factory chat and automatic optimization
+
+The existing Factory installation uses `factory_only` and the persisted Factory profile. Fresh profiles default to `auto_branch`. Inspect or change only the Factory policy with the CLI.
+
+```bash
+source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+python3 scripts/sf_kaizen_cli.py status
+python3 scripts/sf_kaizen_cli.py budget factory --merge-policy auto_merge_main --allow-auto-merge-sensitive
+# Return to approval for future changes
+python3 scripts/sf_kaizen_cli.py budget factory --merge-policy auto_branch
+```
+
+- Codex and AGY can keep using the current checkout. With Factory auto-merge enabled, observation, baseline checks, audit, optimization and H1 use temporary checkouts of committed code. The scheduler skips paths with uncommitted work, including staged changes and new files. Scheduled audits can seek other work when the queue is blocked.
+- If the current branch changes or Git is busy, automatic publication waits. A disjoint commit made before integration is included in H1 only if the reviewed patch stays identical. Any change to HEAD during H1 requires another attempt. The scheduler retries without consuming an opportunity attempt.
+- Successful cycles update local `main` and append to `/Volumes/WD_BLACK/System/Logs/sf-runs/kaizen/kaizen-auto-log.md`. Automatic self-audit leaves the tracked log alone. Chat and Mission telemetry still informs proposals. Push, deploy and service reload remain separate operator actions. Existing exported branches keep their approval status.
+- With `auto_branch`, live development files can still form an ephemeral overlay in the worktree. Approval cherry-picks only the verified optimization. `shadow_report` publishes no changes.
 
 ## 9. Scheduling and dashboard reads
 
@@ -148,7 +162,7 @@ The scheduler and workers share the same selection rules. Each worker checks eli
 ### Diagnosing an active Director with a waiting queue
 
 - Check the latest heartbeat and its `blocked_opportunities` on the Factory panel. The queue total covers every open Factory task. The preview includes up to 30 running and open rows. Targets locked by live edits, pending exports, or active workers remain protected.
-- A failed Git snapshot stops execution before contacting a builder. Check the dashboard error log for `overlay_snapshot_failed` and inspect the pre-commit hook with redaction enabled. The scheduler restores the previous attempt count and cycle reference.
+- In overlay mode a failed Git snapshot stops execution before contacting a builder. Check the dashboard error log for `overlay_snapshot_failed` and inspect the pre-commit hook with redaction enabled. The scheduler restores the previous attempt count and cycle reference.
 - A successful observation on the same revision refreshes the six-hour schedule independently of Pareto promotion. Failed observations retry after five minutes. Each new worktree still requires a passing baseline before execution.
 - On macOS, benchmark tests inherit the private WD_BLACK scratch directory. Generated test projects run inside the existing offline sandbox because Seatbelt rejects nesting. Run the same suites directly on the host as well to exercise the individual sandbox profiles.
 - When Codex uses a loopback router on port 20128, the CLI sandbox blocks that connection. Live reviews use the verified fallback list, normally the 9Router API. Changing the Codex provider takes effect on the next review without writing a shared quota cooldown.
