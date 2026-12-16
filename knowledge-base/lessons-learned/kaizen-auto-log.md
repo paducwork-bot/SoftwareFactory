@@ -50,3 +50,39 @@
 - **Verified 3D Gains**: Space `-0.38%` | Time `+5.52%` | Energy `-0.57%`
 - **Targets**: `dashboard/control_plane/kaizen_benchmark.py, dashboard/control_plane/kaizen_pareto.py`
 
+## 2026-12-15T12:15:23.333629Z · `factory` · [ENERGY] `factory_reliability_fix`
+- **Cycle**: `kcyc_1797331579647_98705059` · **Commit**: `cb303d739d74` · **Tokens**: `509672`
+- **Action**: [Self-Audit P0] Xác thực SQLite lease nguyên tử ngay trong giao dịch chốt mission
+- **Verified 3D Gains**: Space `-0.32%` | Time `+17.19%` | Energy `-0.23%`
+- **Targets**: `dashboard/control_plane/mission_engine.py, dashboard/control_plane/db.py`
+
+## 2026-12-15T12:15:23.345075Z · `factory` · [ENERGY] `critic_suggestion`
+- **Cycle**: `kcyc_1797332480993_b7e1d737` · **Commit**: `cb303d739d74` · **Tokens**: `313256`
+- **Action**: [agy_local/gemini-4-carbon-high critique] Tự động phát hiện test Python ở `scripts/test_*.py` và `pytest` trong `_detect_default_verify_command` & fallback `run_3d_benchmark` thay vì chỉ giả định thư mụ
+- **Verified 3D Gains**: Space `-0.05%` | Time `+20.17%` | Energy `-0.10%`
+- **Targets**: `dashboard/control_plane/autonomous_director.py, dashboard/control_plane/kaizen_benchmark.py`
+
+## 2026-12-15T12:15:23.355767Z · `factory` · [ENERGY] `factory_error_and_qa_hardening`
+- **Cycle**: `kcyc_1797334388034_35d937bb` · **Commit**: `cb303d739d74` · **Tokens**: `583148`
+- **Action**: [Self-Audit P1] Chống đếm trùng occurrence_count khi quét lại cùng review và bảo vệ lỗi đọc tệp
+- **Verified 3D Gains**: Space `-0.10%` | Time `+7.79%` | Energy `+0.00%`
+- **Targets**: `dashboard/control_plane/proactive_observer.py, dashboard/control_plane/governance_store.py`
+
+## 2026-12-15T13:04:11.067295Z · `factory` · [TIME] `critic_suggestion`
+- **Cycle**: `kcyc_1797337003771_2df7d8f1` · **Commit**: `fb391f56293b` · **Tokens**: `342798`
+- **Action**: [codex_local/gpt-6.3-astra critique] Kiểm tra checkpoint hiện hành trong transaction trước khi xóa pending_consensus để tránh chạy lại build do race
+- **Verified 3D Gains**: Space `-0.31%` | Time `+17.58%` | Energy `-0.10%`
+- **Targets**: `dashboard/control_plane/mission_engine.py`
+
+## 2026-12-15T13:04:11.076274Z · `factory` · [TIME] `critic_suggestion`
+- **Cycle**: `kcyc_1797337066532_6209b844` · **Commit**: `fb391f56293b` · **Tokens**: `226367`
+- **Action**: [codex_local/gpt-6.3-astra critique] Phân tích summary theo dòng trong một lượt và tái sử dụng kết quả thay cho nhiều lần quét regex toàn bộ output
+- **Verified 3D Gains**: Space `+0.00%` | Time `-2.07%` | Energy `+0.00%`
+- **Targets**: `dashboard/control_plane/kaizen_benchmark.py`
+
+## 2026-12-16T03:44:32.590946Z · `factory` · [TIME] `critic_suggestion`
+- **Cycle**: `kcyc_1797340046483_df20a84a` · **Commit**: `9eebc0ca9b4c` · **Tokens**: `181306`
+- **Action**: [custom_api_9router/cx/gpt-6.3-astra critique] [Meta-Kaizen] Add isolated read-only parser invariant probes to the verification harness for quoted paths, synthetic-header collisions, mixed tracked/untracked 
+- **Verified 3D Gains**: Space `+0.00%` | Time `+14.03%` | Energy `+0.00%`
+- **Targets**: `dashboard/control_plane/kaizen_benchmark.py`
+

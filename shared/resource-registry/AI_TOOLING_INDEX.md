@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-15T11:31:58.074486Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-16T08:56:05.986054Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 ## 1. Active Capability Slot Champions (Ưu tiên dùng trước)
 
@@ -37,11 +37,14 @@
 | `ref-ecdict` · **skywind3000/ECDICT** | `reference` | `effective` | Free English to Chinese Dictionary Database. 这是一份英文->中文字典的双解词典数据库，根据各类考试大纲和语料库词频收录数十万条各类单词的英文和中文释义，并按照各类考 (`github-ref, auto-discovered`) | `https://github.com/skywind3000/ECDICT` |
 | `ref-easysubs` · **Nitrino/easysubs** | `reference` | `effective` | Browser extension for learning languages with watching movies and TV shows. Browser extension to learn la (`github-ref, auto-discovered`) | `https://github.com/Nitrino/easysubs` |
 
-## 3. Architectural Blueprints (1 · Clean-Room Pattern Cards)
+## 3. Architectural Blueprints (4 · Clean-Room Pattern Cards)
 
 | Repo | Mode | Key Borrowable Pattern | KB Card |
 |---|---|---|---|
+| `DietrichGebert/ponytail` | `hybrid_fork_or_learn` | Biên kiến trúc Plugin / MCP / Adapter tách rời giúp cắm-rút năng lực không đụng core | `knowledge-base/patterns/github-blueprints/dietrichgebert-ponytail.md` |
 | `garrytan/gstack` | `hybrid_fork_or_learn` | Cấu trúc Control Plane điều phối agent (approval gates, budget cap, heartbeat, trạng thái bền vững) | `knowledge-base/patterns/github-blueprints/garrytan-gstack.md` |
+| `google-research/harness2` | `hybrid_fork_or_learn` | Luồng sự kiện realtime (SSE/WebSocket) để cập nhật tiến độ & log tức thì | `knowledge-base/patterns/github-blueprints/google-research-harness2.md` |
+| `DeadInternetStudios/100x-engineer-skill` | `hybrid_fork_or_learn` | Cấu trúc Control Plane điều phối agent (approval gates, budget cap, heartbeat, trạng thái bền vững) | `knowledge-base/patterns/github-blueprints/deadinternetstudios-100x-engineer-skill.md` |
 
 ## 4. Anti-List (Tuyệt đối KHÔNG dùng / KHÔNG cài lại)
 
