@@ -275,9 +275,13 @@ class DeployCoordinator:
             cur = self._read_disk_unlocked()
             st = str(cur.get("status") or "idle")
             if st in ("draining", "deploying"):
+                req_by = str(cur.get("requested_by") or "")
+                raw_target = str(cur.get("sync_target") or "").strip().lower()
+                sync_target = raw_target or ("local" if req_by == "safe_reload_cli" else "kaizen")
                 rec = {
                     "sha": current_sha or str(cur.get("target_sha") or ""),
-                    "sync_target": str(cur.get("sync_target") or "kaizen"),
+                    "sync_target": sync_target,
+                    "requested_by": req_by,
                     "approved_by": str(cur.get("approved_by") or ""),
                     "cycle_ids": list(cur.get("cycle_ids") or []),
                     "titles": list(cur.get("titles") or []),

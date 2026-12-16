@@ -781,6 +781,11 @@ tr:hover td {
   background: rgba(224, 168, 53, 0.06);
 }
 
+.kz-sync-notice.is-err {
+  color: var(--red);
+  background: rgba(241, 91, 88, 0.07);
+}
+
 .kz-sync-list {
   border-top: 1px solid var(--border);
   max-height: 200px;
@@ -808,6 +813,13 @@ tr:hover td {
   gap: 7px;
   min-width: 0;
   flex: 1;
+}
+
+.kz-heartbeat-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .kz-dot {
@@ -1320,6 +1332,21 @@ html[data-theme="light"] .kz-live-head {
 
 .cp-active-quiet .cp-card-head {
   margin-bottom: 0;
+}
+
+.cp-live-row-clickable {
+  cursor: pointer;
+}
+
+.cp-live-row-clickable:hover {
+  border-color: rgba(77, 156, 255, 0.45);
+}
+
+.cp-live-metrics {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
 }
 
 /* ── Minimalist Mission Control Refinements ─────────────────────────────── */

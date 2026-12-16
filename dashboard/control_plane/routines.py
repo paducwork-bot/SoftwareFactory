@@ -16,6 +16,7 @@ Components:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -191,6 +192,9 @@ class RoutineRunner:
         notifier: TelegramExceptionNotifier | None = None,
         fix_runner: Any = None,
         active_runs_provider: Callable[[], int] | None = None,
+        approval: Any = None,
+        learning: Any = None,
+        director: Any = None,
     ) -> None:
         self.db = db
         self.gov = gov_store
@@ -201,6 +205,9 @@ class RoutineRunner:
         self.notifier = notifier or TelegramExceptionNotifier()
         self.fix_runner = fix_runner
         self._active_runs_provider = active_runs_provider
+        self.approval = approval
+        self.learning = learning
+        self.director = director
 
     def run_maintenance_cycle(
         self,
@@ -225,12 +232,15 @@ class RoutineRunner:
                 "projects": [],
             }
 
+        suppressed = self.gov.suppress_inactive_project_findings()
+
         with self.db.connection() as conn:
             if project_slug:
                 targets = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT * FROM projects_ref WHERE slug = ?", (project_slug,)
+                        "SELECT * FROM projects_ref WHERE slug = ? AND status = 'active' AND slug != 'factory'",
+                        (project_slug,),
                     ).fetchall()
                 ]
             else:
@@ -271,14 +281,17 @@ class RoutineRunner:
                 try:
                     self.sandbox_gate.assert_unattended_repair_allowed(policy)
                     repair_gate_status = "sandbox_gate_open"
-                    # Wire real bounded proactive repair for open feature-scoped findings when FixRunner is mounted
+                    # Wire real bounded proactive repair for open eligible findings (filtered BEFORE LIMIT)
                     if self.fix_runner is not None:
-                        open_findings = self.gov.list_findings(project_id=pid, status="open", limit=10)
+                        open_findings = self.gov.list_eligible_repair_findings(
+                            project_id=pid,
+                            categories=("review_needs_fix", "review_blocked"),
+                            include_project_scoped=False,
+                            limit=10,
+                        )
                         for fnd in open_findings:
                             fid = str(fnd.get("feature_id") or "").strip()
-                            if not fid or fnd.get("work_item_id"):
-                                continue
-                            if fnd.get("category") not in ("review_needs_fix", "review_blocked"):
+                            if not fid:
                                 continue
                             try:
                                 run = self.fix_runner.start_feature_fix(
@@ -310,6 +323,31 @@ class RoutineRunner:
                 "dispatched_repairs": dispatched_repairs,
             })
 
+        deferred_merge_report = None
+        if self.approval is not None and hasattr(self.approval, "retry_all_deferred_merges"):
+            try:
+                target_pid = None
+                if project_slug:
+                    p_row = self.db.get_project_by_slug(project_slug)
+                    target_pid = p_row["project_id"] if p_row else None
+                deferred_merge_report = self.approval.retry_all_deferred_merges(project_id=target_pid)
+            except Exception as exc:
+                deferred_merge_report = {"ok": False, "error": str(exc)[:200]}
+
+        learning_ticket_report = None
+        if (
+            self.learning is not None
+            and self.director is not None
+            and hasattr(self.learning, "dispatch_recurring_failure_tickets")
+        ):
+            try:
+                learning_ticket_report = self.learning.dispatch_recurring_failure_tickets(
+                    self.director,
+                    project_slug=project_slug,
+                )
+            except Exception as exc:
+                learning_ticket_report = {"ok": False, "error": str(exc)[:200]}
+
         retention_report = None
         if include_retention:
             retention_report = self.retention.run_retention(dry_run=False)
@@ -329,7 +367,10 @@ class RoutineRunner:
             "deferred": False,
             "executed_at": utc_now_iso(),
             "governor": gov_eval,
+            "suppressed_inactive_findings": suppressed.get("suppressed_count", 0),
             "projects": project_reports,
+            "deferred_merges": deferred_merge_report,
+            "learning_tickets": learning_ticket_report,
             "retention": retention_report,
         }
 
@@ -349,13 +390,14 @@ class LearningSignalExtractor:
                 projs = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT * FROM projects_ref WHERE slug = ?", (project_slug,)
+                        "SELECT * FROM projects_ref WHERE slug = ? AND status = 'active'",
+                        (project_slug,),
                     ).fetchall()
                 ]
             else:
                 projs = [
                     dict(r)
-                    for r in conn.execute("SELECT * FROM projects_ref WHERE status != 'archived'").fetchall()
+                    for r in conn.execute("SELECT * FROM projects_ref WHERE status = 'active'").fetchall()
                 ]
 
         for proj in projs:
@@ -378,14 +420,16 @@ class LearningSignalExtractor:
                             "summary": str(h.get("summary") or "")[:300],
                         })
 
-        # Recurring failure fingerprints from SQLite runs table
+        # Recurring failure fingerprints from SQLite runs table (strictly active projects only)
         with self.db.connection() as conn:
             q = """
                 SELECT p.slug AS project_slug, r.feature_id, r.error_family, r.error_fingerprint,
-                       COUNT(*) AS occurrences, MAX(r.created_at) AS last_seen
+                       COUNT(DISTINCT r.id) AS occurrences, MAX(r.created_at) AS last_seen
                   FROM runs r
                   JOIN projects_ref p ON p.project_id = r.project_id
-                 WHERE r.error_fingerprint IS NOT NULL AND r.error_fingerprint != ''
+                 WHERE p.status = 'active'
+                   AND r.error_fingerprint IS NOT NULL AND r.error_fingerprint != ''
+                   AND COALESCE(lower(r.error_family), '') NOT IN ('infra_error', 'gateway_unavailable', 'cancelled', 'interrupted')
             """
             params: list[Any] = []
             if project_slug:
@@ -433,6 +477,133 @@ class LearningSignalExtractor:
             "review_overrides": overrides[:30],
             "recurring_failures": recurring,
             "recommendations": recommendations,
+        }
+
+    def dispatch_recurring_failure_tickets(
+        self,
+        director: Any,
+        *,
+        project_slug: str | None = None,
+        min_occurrences: int = 2,
+        max_open_tickets: int = 10,
+    ) -> dict[str, Any]:
+        """Promote eligible active-project recurring failures (>= 2 independent runs) into Kaizen tickets (P2.2).
+
+        Guards against infinite self-improvement loops via dedup fingerprint, open-ticket cap,
+        active-project filter, infrastructure error exclusion, and director budget checks.
+        """
+        if director is None or not hasattr(director, "_upsert_opportunities"):
+            return {"ok": False, "created": 0, "skipped_reason": "director_unavailable", "tickets": []}
+
+        # Respect director daily budget cap
+        if hasattr(director, "_ensure_director_row") and hasattr(director, "_budget_deferral"):
+            try:
+                d_state = director._ensure_director_row()
+                budget_reason = director._budget_deferral(d_state)
+                if budget_reason:
+                    return {"ok": True, "created": 0, "skipped_reason": budget_reason, "tickets": []}
+            except Exception:
+                pass
+
+        digest = self.build_digest(project_slug=project_slug)
+        recurring = list(digest.get("recurring_failures") or [])
+        cap = max(1, int(max_open_tickets or 10))
+        min_occ = max(2, int(min_occurrences or 2))
+
+        created: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        with self.db.connection() as conn:
+            open_cnt_row = conn.execute(
+                """
+                SELECT COUNT(*) AS c
+                  FROM kaizen_opportunities
+                 WHERE category = 'recurring_failure'
+                   AND status IN ('open', 'running', 'cooldown')
+                """
+            ).fetchone()
+            open_cnt = int(open_cnt_row["c"] or 0) if open_cnt_row else 0
+
+        for rec in recurring:
+            occ = int(rec.get("occurrences") or 0)
+            slug = str(rec.get("project_slug") or "").strip()
+            efp = str(rec.get("error_fingerprint") or "").strip()
+            efam = str(rec.get("error_family") or "failure").strip()
+            fid = str(rec.get("feature_id") or "").strip()
+            if not slug or not efp or occ < min_occ:
+                continue
+            if open_cnt + len(created) >= cap:
+                skipped.append({"project_slug": slug, "error_fingerprint": efp, "reason": "open_ticket_cap_reached"})
+                break
+            proj = self.db.get_project_by_slug(slug)
+            if not proj or str(proj.get("status") or "").strip().lower() != "active":
+                skipped.append({"project_slug": slug, "error_fingerprint": efp, "reason": "project_inactive"})
+                continue
+            # Check project automation policy permits automated observation/ticket creation (factory always eligible)
+            if slug != "factory":
+                with self.db.connection() as conn:
+                    pol = conn.execute(
+                        "SELECT autonomy_observe FROM project_policies WHERE project_id = ?",
+                        (proj["project_id"],),
+                    ).fetchone()
+                if pol is not None and not int(pol["autonomy_observe"] or 0):
+                    skipped.append({"project_slug": slug, "error_fingerprint": efp, "reason": "policy_disabled"})
+                    continue
+
+            fp = hashlib.sha256(f"learning_rf|{slug}|{efp}".encode("utf-8")).hexdigest()[:24]
+            with self.db.connection() as conn:
+                existing = conn.execute(
+                    """
+                    SELECT id, status FROM kaizen_opportunities
+                     WHERE project_slug = ? AND fingerprint = ?
+                       AND status IN ('open', 'running', 'cooldown', 'merged', 'discarded')
+                    """,
+                    (slug, fp),
+                ).fetchone()
+            if existing is not None:
+                skipped.append({
+                    "project_slug": slug,
+                    "error_fingerprint": efp,
+                    "reason": f"duplicate_{existing['status']}",
+                    "opportunity_id": existing["id"],
+                })
+                continue
+
+            item = {
+                "axis": "energy",
+                "playbook_key": "energy-architecture-hardener",
+                "category": "recurring_failure",
+                "fingerprint": fp,
+                "root_cause_key": f"rf:{slug}:{efp}"[:160],
+                "title": f"[Learning] Fix recurring {efam} on {slug}" + (f"/{fid}" if fid else "") + f" (×{occ})",
+                "description": (
+                    f"Recurring independent execution failure ({efam}, fingerprint={efp}) observed across "
+                    f"{occ} distinct runs on active project `{slug}`" + (f" (feature `{fid}`)" if fid else "") + ". "
+                    "Investigate root cause, add regression test, and verify without bypassing gates."
+                ),
+                "target_paths": [],
+                "evidence": {
+                    "source": "learning_signal_extractor",
+                    "error_family": efam,
+                    "error_fingerprint": efp,
+                    "occurrences": occ,
+                    "feature_id": fid or None,
+                    "last_seen": rec.get("last_seen"),
+                },
+                "expected_gain_pct": 5.0,
+                "estimated_tokens": 20000,
+                "roi_score": min(10.0, float(occ) * 1.5),
+            }
+            saved = director._upsert_opportunities(slug, [item])
+            if saved:
+                created.append(saved[0])
+        return {
+            "ok": True,
+            "created": len(created),
+            "skipped": len(skipped),
+            "open_before": open_cnt,
+            "max_open_tickets": cap,
+            "tickets": created,
+            "skipped_details": skipped,
         }
 
 

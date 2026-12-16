@@ -3591,6 +3591,11 @@ class GitHubScoutEngine:
         pslug_low = pslug.lower()
         feedback_surface = {"mission_arch":"mission", "mission_build":"mission", "chat_resume":"chat"}.get(surface,surface)
         feedback = resource_feedback.weights(self.db, pslug, feedback_surface) if pslug else {}
+        unused_suggestions = (
+            resource_feedback.unused_suggestion_counts(self.db, pslug, feedback_surface)
+            if pslug
+            else {}
+        )
         q_text = str(query or "").strip()
         tags_text = " ".join(str(t) for t in (project_tags or []) if t)
         q_expanded, q_tokens = _expand_query_terms(q_text)
@@ -3671,15 +3676,28 @@ class GitHubScoutEngine:
             bp = r.get("blueprint") if isinstance(r.get("blueprint"), dict) else {}
             slot_key = str(r.get("capability_slot") or champion_by_url.get(rurl_norm) or champion_by_id.get(rid.lower()) or "")
 
-            primary_blob = _strip_vi_accents(" ".join([
-                rid,
-                rname,
-                str(r.get("type") or ""),
-                " ".join(str(t) for t in (r.get("tags") or [])),
-                " ".join(str(t) for t in (r.get("recommended_for") or [])),
-                slot_key,
-            ])).lower()
+            rtype = str(r.get("type") or "tool").strip().lower()
+            is_reference = rtype == "reference"
+            raw_tags = [str(t) for t in (r.get("tags") or [])]
+            if is_reference:
+                # For study-only references, keep bloated category labels in `recommended_for` out of
+                # `primary_blob` so generic tokens (e.g. "control", "agent", "api") cannot pull unrelated
+                # consumer repos (such as video downloaders or translator extensions) into Factory Core briefs.
+                non_generic_tags = [t for t in raw_tags if t.strip().lower() not in ("github-ref", "auto-discovered", "reference")]
+                primary_blob = _strip_vi_accents(" ".join([rid, rname, " ".join(non_generic_tags), slot_key])).lower()
+                rec_for_detail = " ".join(str(t) for t in (r.get("recommended_for") or []))
+            else:
+                primary_blob = _strip_vi_accents(" ".join([
+                    rid,
+                    rname,
+                    str(r.get("type") or ""),
+                    " ".join(raw_tags),
+                    " ".join(str(t) for t in (r.get("recommended_for") or [])),
+                    slot_key,
+                ])).lower()
+                rec_for_detail = ""
             detail_blob = _strip_vi_accents(" ".join([
+                rec_for_detail,
                 str(r.get("description") or ""),
                 str(r.get("lessons") or ""),
                 str(deep.get("tldr") or ""),
@@ -3690,6 +3708,14 @@ class GitHubScoutEngine:
             ])).lower()
 
             primary_terms = _terms(primary_blob)
+            if is_reference:
+                primary_terms = primary_terms - {
+                    "api", "app", "web", "tool", "tools", "ref", "bot", "cli", "sdk",
+                    "lib", "core", "kit", "server", "client", "code", "dev", "auto",
+                    "data", "open", "free", "fast", "pro", "github", "repo", "download",
+                }
+                if not primary_terms:
+                    primary_terms = _terms(rname.lower())
             detail_terms = _terms(detail_blob)
             score = 0.0
             reasons: list[str] = []
@@ -3739,8 +3765,18 @@ class GitHubScoutEngine:
                 reasons.insert(0, "match:" + ",".join(dict.fromkeys(task_hits))[:48])
 
             # Project familiarity cannot turn one incidental word in a description into a task match.
-            task_matched = bool(named or slot_matched or (q_tokens & primary_terms) or len(task_hits) >= 2)
-            if not task_matched and not (not q_tokens and project_fit and verdict in ("essential", "effective")):
+            # Study-only references on `factory` (or generic queries) require an explicit primary/name match.
+            if is_reference:
+                task_matched = bool(named or slot_matched or (q_tokens & primary_terms))
+            else:
+                task_matched = bool(named or slot_matched or (q_tokens & primary_terms) or len(task_hits) >= 2)
+            allow_empty_query_fallback = bool(
+                not q_tokens
+                and project_fit
+                and verdict in ("essential", "effective")
+                and (not is_reference or (pslug_low != "factory" and verdict == "essential"))
+            )
+            if not task_matched and not allow_empty_query_fallback:
                 continue
 
             if verdict == "essential":
@@ -3756,6 +3792,17 @@ class GitHubScoutEngine:
             if effect:
                 score += effect
                 reasons.insert(0, f"feedback:{effect:+g}")
+            # P2.4/P2.5: Gentle suggestion-frequency decay when repeatedly suggested without usage.
+            # Reduces surfacing frequency only; NEVER penalizes `weights()`, quality, license, or security.
+            if not named:
+                unused_cnt = max(
+                    unused_suggestions.get(rid.lower(), 0),
+                    unused_suggestions.get(_repo_key(rurl), 0),
+                )
+                if unused_cnt >= 3:
+                    decay = min(4.0, (unused_cnt - 2) * 1.2)
+                    score -= decay
+                    reasons.append(f"freq_decay:-{decay:.1f}")
             scored_resources.append({
                 "id": rid,
                 "name": rname,

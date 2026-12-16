@@ -618,7 +618,7 @@ class RunManager:
             ids = resource_feedback.from_refs({"injected_context_refs": injected_context_refs or []}, rendered_prompt)
             project = self.db.get_project_by_id(project_id) or {}
             resource_feedback.observe(self.db, work_item_id, project.get("slug", project_id),
-                                      execution_profile, ids, required=True)
+                                      execution_profile, ids, required=True, run_id=run_id)
 
         # Persist launch parameters into log_dir/launch_params.json (never includes secret values outside spec.json)
         launch_cfg = {

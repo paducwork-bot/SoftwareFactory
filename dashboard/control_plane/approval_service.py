@@ -17,6 +17,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import threading
@@ -256,6 +257,18 @@ class ApprovalService:
                     can_auto = False
 
         if can_auto:
+            git_root = resolve_git_root(Path(run["repo_root"]))
+            cur_branch_res = run_git(git_root, ["symbolic-ref", "--short", "HEAD"])
+            initial_target_branch = (
+                cur_branch_res.stdout.strip()
+                if cur_branch_res.returncode == 0 and cur_branch_res.stdout.strip()
+                else ""
+            )
+            if not initial_target_branch:
+                origin_head = run_git(git_root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                if origin_head.returncode == 0 and origin_head.stdout.strip():
+                    ref = origin_head.stdout.strip()
+                    initial_target_branch = ref.split("/", 1)[1] if "/" in ref else ref
             try:
                 res = self.decide_approval(
                     run_id=run_id,
@@ -264,14 +277,76 @@ class ApprovalService:
                     expected_diff_hash=verif_row["diff_hash"],
                     reason="Auto-approved by project low-risk policy",
                     post_merge_test_command=verif_row.get("test_command") or None,
+                    expected_target_branch=initial_target_branch or None,
                 )
                 return {"ok": True, "routed": "auto_approved_merged", **res}
-            except (DirtyRepoError, MergeConflictError) as exc:
-                # Live repo dirty or merge conflict -> gracefully fall back to awaiting_approval
+            except DirtyRepoError as exc:
+                # P1.1 / P1.2: Repo dirty or detached HEAD is NOT a merge conflict or agent failure.
+                # Transition to non-terminal `deferred_clean_merge`; preserve worktree & skip export_branch/Telegram.
+                msg_low = str(exc).lower()
+                defer_reason = "detached_head" if "detached" in msg_low else "dirty_repo"
+                now = utc_now_iso()
+                ttl_sec = max(600, int((policy.get("retention_policy") or {}).get("deferred_merge_ttl_seconds") or 86400))
+                base_commit = str(diff_manifest.get("base_commit") or run.get("base_git_commit") or "")
+                wt_path_str = str(run.get("worktree_path") or "")
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE runs SET approval_status = ?, updated_at = ? WHERE id = ?",
+                        (ApprovalStatus.PENDING.value, now, run_id),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE work_items
+                           SET status = ?,
+                               deferred_at = COALESCE(deferred_at, ?),
+                               deferred_reason = ?,
+                               deferred_target_branch = ?,
+                               deferred_base_commit = ?,
+                               deferred_diff_hash = ?,
+                               deferred_worktree_path = ?,
+                               deferred_ttl_seconds = ?,
+                               updated_at = ?
+                         WHERE id = ?
+                        """,
+                        (
+                            WorkItemStatus.DEFERRED_CLEAN_MERGE.value,
+                            now,
+                            defer_reason,
+                            initial_target_branch,
+                            base_commit,
+                            str(verif_row["diff_hash"] or ""),
+                            wt_path_str,
+                            ttl_sec,
+                            now,
+                            wi["id"],
+                        ),
+                    )
                 self.db.append_run_event(
                     run_id,
                     "warning",
-                    {"code": "auto_merge_deferred", "message": str(exc)},
+                    {
+                        "code": "auto_merge_deferred",
+                        "reason": defer_reason,
+                        "target_branch": initial_target_branch,
+                        "message": str(exc),
+                    },
+                )
+                return {
+                    "ok": True,
+                    "routed": WorkItemStatus.DEFERRED_CLEAN_MERGE.value,
+                    "reason": defer_reason,
+                    "risk": risk,
+                    "verification": verif_row,
+                    "diff_hash": diff_manifest["diff_hash"],
+                    "target_branch": initial_target_branch,
+                    "worktree_path": wt_path_str,
+                }
+            except MergeConflictError as exc:
+                # Real merge conflict -> keep existing conflict / approval flow (distinct from DirtyRepoError)
+                self.db.append_run_event(
+                    run_id,
+                    "warning",
+                    {"code": "auto_merge_conflict", "reason": "merge_conflict", "message": str(exc)},
                 )
 
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
@@ -301,6 +376,7 @@ class ApprovalService:
         expected_diff_hash: str | None = None,
         reason: str = "",
         post_merge_test_command: list[str] | str | None = None,
+        expected_target_branch: str | None = None,
     ) -> dict[str, Any]:
         """Execute an immutable approval decision (`approve_merge`, `auto_approve_merge`,
         `export_branch`, `request_changes`, `reject`, `discard`)."""
@@ -323,6 +399,8 @@ class ApprovalService:
                 expected_diff_hash=expected_diff_hash,
                 reason=reason,
                 post_merge_test_command=post_merge_test_command,
+                expected_target_branch=expected_target_branch,
+                holds_repo_lock=False,
             )
 
     def _decide_approval_locked(
@@ -334,6 +412,8 @@ class ApprovalService:
         expected_diff_hash: str | None,
         reason: str,
         post_merge_test_command: list[str] | str | None,
+        expected_target_branch: str | None = None,
+        holds_repo_lock: bool = False,
     ) -> dict[str, Any]:
         detail = self.db.get_run_detail(run_id)
         if not detail:
@@ -476,6 +556,12 @@ class ApprovalService:
             live_manifest, risk = _verify_live_diff_or_invalidate()
             commit_msg = f"sf({run.get('feature_id') or 'work'}): {wi['title']} [{run_id}]"
             head_commit = _ensure_worktree_committed(wt_path, commit_msg)
+            # P1.4: verify exported branch ref is retrievable before finalizing or removing worktree
+            verify_ref = run_git(resolve_git_root(project_dir), ["rev-parse", "--verify", f"refs/heads/{branch_name}"])
+            if verify_ref.returncode != 0 or verify_ref.stdout.strip() != head_commit:
+                raise RuntimeError(
+                    f"Exported branch verification failed for refs/heads/{branch_name}: {verify_ref.stderr.strip()[:200]}"
+                )
 
             rec = self.gov.record_approval(
                 run_id=run_id,
@@ -525,7 +611,8 @@ class ApprovalService:
         # ── Action 3: approve_merge / auto_approve_merge (Fail-Safe + Repo Mutex + Post-Merge H1) ─
         git_root = resolve_git_root(project_dir)
 
-        with _get_repo_merge_lock(git_root):
+        repo_lock_ctx = contextlib.nullcontext() if holds_repo_lock else _get_repo_merge_lock(git_root)
+        with repo_lock_ctx:
             # Re-check approval_status inside repo lock to eliminate TOCTOU races
             fresh_run = self.db.get_run(run_id)
             if not fresh_run or fresh_run.get("approval_status") in terminal_approvals:
@@ -552,6 +639,10 @@ class ApprovalService:
                     f"Live repository {git_root} is in detached HEAD state; refusing merge. Use 'export_branch' instead."
                 )
             target_branch = branch_res.stdout.strip()
+            if expected_target_branch and target_branch != expected_target_branch:
+                raise DirtyRepoError(
+                    f"Live repository {git_root} is checked out on {target_branch!r}, expected {expected_target_branch!r}; refusing merge."
+                )
 
             pre_merge_head_res = run_git(git_root, ["rev-parse", "HEAD"])
             pre_merge_head = pre_merge_head_res.stdout.strip()
@@ -719,4 +810,317 @@ class ApprovalService:
                 "post_merge_verified": True,
                 "post_merge_verification": pm_verif_row,
                 "delivery": delivery,
+            }
+
+    # ── P1.3 / P1.4: Safe Deferred Clean Merge Retry & Controlled Export ──────
+
+    def _get_work_item(self, work_item_id: str) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT * FROM work_items WHERE id = ?", (work_item_id,)).fetchone()
+            return dict(row) if row else None
+
+    def _get_latest_run_for_work_item(self, work_item_id: str) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT r.*
+                  FROM runs r
+                 WHERE r.work_item_id = ?
+                 ORDER BY r.created_at DESC, r.rowid DESC
+                 LIMIT 1
+                """,
+                (work_item_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def retry_deferred_merge(
+        self,
+        work_item_id: str,
+        *,
+        reverify_fn: Callable[[Path, str], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Safely retry a `deferred_clean_merge` work item following the 14-step locked protocol."""
+        wi = self._get_work_item(work_item_id)
+        if not wi:
+            return {"ok": False, "reason": "work_item_not_found", "work_item_id": work_item_id}
+        if wi.get("status") != WorkItemStatus.DEFERRED_CLEAN_MERGE.value:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "status_changed",
+                "status": wi.get("status"),
+                "work_item_id": work_item_id,
+            }
+
+        run_id = str(wi.get("active_run_id") or "")
+        run = self.db.get_run(run_id) if run_id else self._get_latest_run_for_work_item(work_item_id)
+        if not run:
+            return {"ok": False, "reason": "run_not_found", "work_item_id": work_item_id}
+        run_id = str(run["id"])
+        git_root = resolve_git_root(Path(run["repo_root"]))
+
+        # Always acquire run lock BEFORE repo merge lock (matches `decide_approval` order; zero deadlock).
+        with self._get_run_lock(run_id), _get_repo_merge_lock(git_root):
+            wi = self._get_work_item(work_item_id)
+            if not wi or wi.get("status") != WorkItemStatus.DEFERRED_CLEAN_MERGE.value:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "status_changed",
+                    "status": (wi or {}).get("status"),
+                    "work_item_id": work_item_id,
+                }
+
+            detail = self.db.get_run_detail(run_id)
+            if not detail or not (detail.get("verifications") or []):
+                return {"ok": False, "reason": "missing_verification", "work_item_id": work_item_id}
+            run = detail["run"]
+            verif = detail["verifications"][0]
+            saved_wt = str(wi.get("deferred_worktree_path") or run.get("worktree_path") or "")
+            saved_hash = str(wi.get("deferred_diff_hash") or verif.get("diff_hash") or "")
+            saved_base = str(wi.get("deferred_base_commit") or run.get("base_git_commit") or "")
+            saved_target = str(wi.get("deferred_target_branch") or "").strip()
+
+            def _bump_retry(reason: str) -> dict[str, Any]:
+                now = utc_now_iso()
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        """
+                        UPDATE work_items
+                           SET deferred_retry_count = deferred_retry_count + 1,
+                               deferred_reason = ?,
+                               updated_at = ?
+                         WHERE id = ? AND status = ?
+                        """,
+                        (reason, now, work_item_id, WorkItemStatus.DEFERRED_CLEAN_MERGE.value),
+                    )
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "status": WorkItemStatus.DEFERRED_CLEAN_MERGE.value,
+                    "reason": reason,
+                    "work_item_id": work_item_id,
+                }
+
+            # Step 5: verify worktree still exists
+            wt_path = Path(saved_wt) if saved_wt else None
+            if not wt_path or not wt_path.is_dir():
+                now = utc_now_iso()
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, integration_status = ?, updated_at = ? WHERE id = ?",
+                        (WorkItemStatus.BLOCKED.value, IntegrationStatus.FAILED.value, now, work_item_id),
+                    )
+                return {"ok": False, "merged": False, "status": "blocked", "reason": "worktree_missing", "work_item_id": work_item_id}
+
+            # Step 6: verify immutable diff_hash
+            manifest = compute_worktree_diff_manifest(wt_path, base_commit=run.get("base_git_commit") or "")
+            if saved_hash and manifest["diff_hash"] != saved_hash:
+                self.gov.invalidate_run_approvals(run_id, reason="Deferred worktree diff_hash drifted")
+                now = utc_now_iso()
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
+                        (WorkItemStatus.BLOCKED.value, now, work_item_id),
+                    )
+                return {"ok": False, "merged": False, "status": "blocked", "reason": "diff_hash_drifted", "work_item_id": work_item_id}
+
+            # Step 7 & 8: verify not detached HEAD and on expected target branch
+            branch_res = run_git(git_root, ["symbolic-ref", "--short", "HEAD"])
+            if branch_res.returncode != 0 or not branch_res.stdout.strip():
+                return _bump_retry("detached_head")
+            current_branch = branch_res.stdout.strip()
+            if saved_target and current_branch != saved_target:
+                return {
+                    **_bump_retry("branch_mismatch"),
+                    "current_branch": current_branch,
+                    "expected_branch": saved_target,
+                }
+
+            # Verify live repo is clean (never stash/reset user edits!)
+            live_st = run_git(git_root, ["status", "--porcelain"])
+            if live_st.returncode != 0:
+                return _bump_retry("git_status_failed")
+            if live_st.stdout.strip():
+                return _bump_retry("dirty_repo")
+
+            # Step 9 & 10: compare HEAD vs base_commit; re-run H1 if HEAD advanced
+            head_res = run_git(git_root, ["rev-parse", "HEAD"])
+            live_head = head_res.stdout.strip() if head_res.returncode == 0 else ""
+            reverified = False
+            test_cmd = str(verif.get("test_command") or "").strip()
+            if saved_base and live_head and live_head != saved_base:
+                if reverify_fn is not None:
+                    raw_rv = reverify_fn(wt_path, test_cmd)
+                    rv_passed = bool(raw_rv.get("passed")) if isinstance(raw_rv, dict) else bool(raw_rv)
+                    rv_tail = str(raw_rv.get("output_tail") or "") if isinstance(raw_rv, dict) else ""
+                    rv_rc = raw_rv.get("exit_code") if isinstance(raw_rv, dict) else (0 if rv_passed else 1)
+                elif test_cmd:
+                    rv = run_h1_test_command(
+                        cwd=wt_path,
+                        test_command=test_cmd,
+                        volume_root=self.guard.config.volume_root,
+                    )
+                    rv_passed = bool(rv.get("passed"))
+                    rv_tail = str(rv.get("output_tail") or "")
+                    rv_rc = rv.get("exit_code")
+                else:
+                    return _bump_retry("missing_reverify_command")
+                reverified = True
+                if not rv_passed:
+                    self.db.record_verification_result(
+                        run_id=run_id,
+                        h1_deterministic=False,
+                        h2_security=True,
+                        h3_source_integrity=True,
+                        score=0.0,
+                        pillars={},
+                        violations=[{"code": "deferred_reverify_h1_failed", "message": rv_tail[:300]}],
+                        summary=f"Deferred merge pre-retry H1 FAILED after base HEAD changed to {live_head[:10]}",
+                        findings=[],
+                        verification_status=VerificationStatus.FAILED.value,
+                        work_item_status=None,
+                        diff_hash=manifest["diff_hash"],
+                        test_command=test_cmd,
+                        test_exit_code=rv_rc,
+                    )
+                    now = utc_now_iso()
+                    with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                        conn.execute(
+                            "UPDATE work_items SET status = ?, integration_status = ?, updated_at = ? WHERE id = ?",
+                            (WorkItemStatus.BLOCKED.value, IntegrationStatus.FAILED.value, now, work_item_id),
+                        )
+                    return {
+                        "ok": False,
+                        "merged": False,
+                        "reverified": True,
+                        "status": "blocked",
+                        "reason": "reverify_failed",
+                        "work_item_id": work_item_id,
+                    }
+
+            # Step 11: re-apply approval policy & sandbox gate
+            policy = self.gov.get_or_create_project_policy(run["project_id"])
+            risk = evaluate_diff_risk(diff_manifest=manifest, policy=policy)
+            can_auto = bool(risk["auto_merge_eligible"])
+            if can_auto and wi.get("origin_surface") in ("event", "schedule"):
+                if self._sandbox_gate_check is None:
+                    can_auto = False
+                else:
+                    try:
+                        self._sandbox_gate_check(policy)
+                    except Exception:
+                        can_auto = False
+            if not can_auto:
+                now = utc_now_iso()
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
+                        (WorkItemStatus.AWAITING_APPROVAL.value, now, work_item_id),
+                    )
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "status": WorkItemStatus.AWAITING_APPROVAL.value,
+                    "reason": "policy_requires_approval",
+                    "work_item_id": work_item_id,
+                }
+
+            # Step 12–14: merge exactly once, record outcome, and remove worktree
+            try:
+                res = self._decide_approval_locked(
+                    run_id=run_id,
+                    action="auto_approve_merge",
+                    actor="policy_engine",
+                    expected_diff_hash=saved_hash or None,
+                    reason="Deferred clean merge retried automatically",
+                    post_merge_test_command=test_cmd or None,
+                    expected_target_branch=saved_target or current_branch,
+                    holds_repo_lock=True,
+                )
+            except DirtyRepoError as exc:
+                reason = "detached_head" if "detached" in str(exc).lower() else "dirty_repo"
+                return _bump_retry(reason)
+            except MergeConflictError as exc:
+                self.db.append_run_event(
+                    run_id,
+                    "warning",
+                    {"code": "auto_merge_conflict", "reason": "merge_conflict", "message": str(exc)},
+                )
+                return {
+                    "ok": False,
+                    "merged": False,
+                    "status": "blocked",
+                    "reason": "merge_conflict",
+                    "work_item_id": work_item_id,
+                }
+
+            return {
+                **res,
+                "merged": bool(res.get("ok") and res.get("integration_status") == IntegrationStatus.MERGED.value),
+                "reverified": reverified,
+                "work_item_id": work_item_id,
+            }
+
+    def retry_all_deferred_merges(
+        self,
+        *,
+        project_id: str | None = None,
+        reverify_fn: Callable[[Path, str], Any] | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Retry all pending `deferred_clean_merge` work items (oldest first)."""
+        clauses = ["status = ?"]
+        params: list[Any] = [WorkItemStatus.DEFERRED_CLEAN_MERGE.value]
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        params.append(max(1, min(100, int(limit))))
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM work_items WHERE {' AND '.join(clauses)} ORDER BY COALESCE(deferred_at, updated_at) ASC LIMIT ?",
+                params,
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        merged_count = 0
+        for r in rows:
+            res = self.retry_deferred_merge(str(r["id"]), reverify_fn=reverify_fn)
+            results.append(res)
+            if res.get("merged"):
+                merged_count += 1
+        return {"checked": len(rows), "merged": merged_count, "results": results}
+
+    def expire_or_export_deferred(
+        self,
+        work_item_id: str,
+        *,
+        reason: str = "ttl_exceeded",
+    ) -> dict[str, Any]:
+        """Export a TTL/quota-expired deferred work item to a verified local branch before removing its worktree.
+
+        Never removes the worktree or marks terminal if export or branch verification fails.
+        """
+        wi = self._get_work_item(work_item_id)
+        if not wi or wi.get("status") != WorkItemStatus.DEFERRED_CLEAN_MERGE.value:
+            return {"ok": False, "exported": False, "reason": "not_deferred", "work_item_id": work_item_id}
+        run_id = str(wi.get("active_run_id") or "")
+        run = self.db.get_run(run_id) if run_id else self._get_latest_run_for_work_item(work_item_id)
+        if not run:
+            return {"ok": False, "exported": False, "reason": "run_not_found", "work_item_id": work_item_id}
+        run_id = str(run["id"])
+        try:
+            res = self.decide_approval(
+                run_id=run_id,
+                action="export_branch",
+                actor="policy_engine",
+                expected_diff_hash=str(wi.get("deferred_diff_hash") or "") or None,
+                reason=f"Controlled deferred merge export ({reason})",
+            )
+            return {"ok": True, "exported": True, "work_item_id": work_item_id, **res}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "exported": False,
+                "reason": f"export_failed: {str(exc)[:200]}",
+                "work_item_id": work_item_id,
             }

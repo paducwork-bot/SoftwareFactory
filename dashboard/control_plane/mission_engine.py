@@ -43,7 +43,16 @@ SF_ROOT_DEFAULT = Path(os.environ.get("SF_ROOT") or _MODULE_REPO_ROOT)
 if str(_MODULE_REPO_ROOT / "dashboard") not in sys.path:
     sys.path.insert(0, str(_MODULE_REPO_ROOT / "dashboard"))
 
-from .contracts import MISSION_ITERATION_BATCH, DiskHeadroomMode, DiskSpaceError, VolumeIdentityError, new_id, utc_now_iso
+from .contracts import (
+    MISSION_ITERATION_BATCH,
+    DiskHeadroomMode,
+    DiskSpaceError,
+    MissionInput,
+    MissionInputAdapter,
+    VolumeIdentityError,
+    new_id,
+    utc_now_iso,
+)
 from .db import ControlPlaneDB, ExecutionLeaseHeartbeat, _add_seconds_iso
 from .gateway_cooldowns import (
     CooldownKey, GatewayCooldown, clear_observed, is_quota_error,
@@ -84,7 +93,22 @@ from .mission_playbooks import (
 )
 from .resource_governor import ConcurrencyLimitError, ResourceGovernor
 from .routines import TelegramExceptionNotifier
+from .sandbox import MISSION_VERIFY_PORTS
 from .storage_guard import StorageGuard, wd_temp_root
+from preview_router_store import (
+    DEFAULT_PREVIEW_ROUTES_FILE,
+    build_preview_subdomain,
+    get_preview_domain,
+    get_preview_port_bounds,
+    get_preview_router_port,
+    get_preview_routes_file,
+    is_preview_subdomain,
+    load_preview_routes,
+    probe_preview_router,
+    strip_preview_domain,
+    upsert_preview_route,
+    validate_preview_port,
+)
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S | re.I)
 
@@ -1001,7 +1025,7 @@ def _prune_mission_artifacts(
     }
 
 
-def _pick_ephemeral_verify_port(start_port: int = 3310, end_port: int = 3370) -> int:
+def _pick_ephemeral_verify_port(start_port: int = MISSION_VERIFY_PORTS.start, end_port: int = MISSION_VERIFY_PORTS.stop) -> int:
     for p in range(start_port, end_port):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -2548,6 +2572,186 @@ class MissionEngine:
 
     # ── Mission Creation & Automated Preflight ────────────────────────────────
 
+    def _preview_routes_path(self) -> Path:
+        default_path = (
+            DEFAULT_PREVIEW_ROUTES_FILE
+            if self.sf_root == SF_ROOT_DEFAULT.resolve()
+            else (self.sf_root / ".sf-preview-routes.json")
+        )
+        return get_preview_routes_file(default_path)
+
+    @staticmethod
+    def _probe_preview_router(port: int | None = None, *, timeout_seconds: float = 1.5) -> tuple[bool, str]:
+        return probe_preview_router(port=port, timeout_seconds=timeout_seconds)
+
+    @staticmethod
+    def _parse_cloudflared_exact_hosts(raw_yml: str) -> set[str]:
+        hosts: set[str] = set()
+        for m in re.finditer(r"^\s*(?:-\s+)?hostname:\s*['\"]?([^\s'\"#]+)['\"]?\s*(?:#.*)?$", raw_yml or "", re.M):
+            h = m.group(1).strip().lower()
+            if h and not h.startswith("*."):
+                hosts.add(h)
+        return hosts
+
+    def _collect_used_preview_subdomains(
+        self,
+        *,
+        exclude_mission_id: str = "",
+        exact_hosts: set[str] | None = None,
+        preview_routes: dict[str, dict[str, Any]] | None = None,
+        domain: str = "",
+    ) -> set[str]:
+        dom = (domain or get_preview_domain()).strip().lower().strip(".")
+        used: set[str] = set()
+        routes = preview_routes if preview_routes is not None else load_preview_routes(self._preview_routes_path(), domain=dom)
+        for host, entry in routes.items():
+            owner = str(entry.get("mission_id") or "").strip()
+            if exclude_mission_id and owner == exclude_mission_id:
+                continue
+            used.add(strip_preview_domain(host, domain=dom))
+        if exact_hosts is None:
+            cf_cfg = Path.home() / ".cloudflared" / "config.yml"
+            try:
+                if cf_cfg.is_file():
+                    exact_hosts = self._parse_cloudflared_exact_hosts(cf_cfg.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                exact_hosts = set()
+        for h in exact_hosts or ():
+            used.add(strip_preview_domain(h, domain=dom))
+        try:
+            with self.db.connection() as conn:
+                rows = conn.execute("SELECT id, config_json, summary_json FROM missions").fetchall()
+            for row in rows:
+                if exclude_mission_id and str(row["id"]) == exclude_mission_id:
+                    continue
+                for col, key_path in (("config_json", ("preview_subdomain",)), ("summary_json", ("deployment", "subdomain"))):
+                    raw_col = row[col]
+                    if not raw_col:
+                        continue
+                    try:
+                        cur: Any = json.loads(raw_col)
+                        for k in key_path:
+                            cur = cur.get(k) if isinstance(cur, dict) else None
+                        if isinstance(cur, str) and cur.strip():
+                            used.add(strip_preview_domain(cur, domain=dom))
+                    except (ValueError, AttributeError):
+                        continue
+        except Exception:
+            pass
+        used.discard("")
+        return used
+
+    def create_mission_from_input(
+        self,
+        payload: MissionInput | dict[str, Any],
+        *,
+        playbook_key: str = "website-reverse-engineer",
+        horizon_hours: int = 168,
+        max_iterations: int = MISSION_ITERATION_BATCH,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create (or deduplicate) a URL-optional Mission from a unified `MissionInput` (P2.1).
+
+        Maps directly onto the existing `missions` table (no new table). Internal sources
+        (`finding`, `kaizen`) and URL-less inputs never trigger external URL crawling.
+        """
+        mi = MissionInputAdapter.adapt(payload)
+        proj = self.db.get_project_by_id(mi.project_id)
+        if not proj and mi.project_slug:
+            proj = self.db.get_project_by_slug(mi.project_slug)
+        if not proj:
+            raise ValueError(f"Unknown project for MissionInput: {mi.project_id!r}")
+        if str(proj.get("status") or "").strip().lower() != "active":
+            raise ValueError(
+                f"Refusing to create Mission for inactive project {proj.get('slug')!r} "
+                f"(status={proj.get('status')!r})"
+            )
+
+        dedup_key = mi.dedup_key()
+        term_placeholders = ",".join("?" for _ in TERMINAL_MISSION_STATUSES)
+        with self.db.connection() as conn:
+            existing = conn.execute(
+                f"""
+                SELECT id FROM missions
+                 WHERE status NOT IN ({term_placeholders})
+                   AND json_valid(config_json)
+                   AND json_extract(config_json, '$.mission_input.dedup_key') = ?
+                 ORDER BY created_at DESC
+                 LIMIT 1
+                """,
+                (*sorted(TERMINAL_MISSION_STATUSES), dedup_key),
+            ).fetchone()
+        if existing is not None:
+            detail = self.get_mission_detail(str(existing["id"])) or {}
+            return {
+                "ok": True,
+                "deduplicated": True,
+                "mission_id": str(existing["id"]),
+                "mission": detail.get("mission") or {"id": str(existing["id"])},
+            }
+
+        normalized_url = validate_target_url(mi.source_url) if mi.source_url else ""
+        skip_crawl = not mi.requires_url_crawl
+        slug = str(proj.get("slug") or mi.project_slug or mi.project_id).strip()
+        workspace_path = str(proj.get("canonical_path") or (self.sf_root / "projects" / "products" / slug))
+        cfg: dict[str, Any] = dict(config or {})
+        cfg["mission_input"] = mi.to_dict()
+        cfg["skip_url_crawl"] = skip_crawl
+        cfg["source_type"] = mi.source_type
+        cfg["source_id"] = mi.source_id
+        if skip_crawl:
+            cfg["auto_blackbox_login"] = False
+
+        mid = new_id("mis")
+        now = utc_now_iso()
+        horizon = max(1, min(720, int(horizon_hours or 168)))
+        max_iter = max(1, int(max_iterations or MISSION_ITERATION_BATCH))
+        initial_phase = "architecture_spec" if skip_crawl else "preflight"
+        self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
+        with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
+            conn.execute(
+                """
+                INSERT INTO missions(
+                    id, playbook_key, title, target_url, resolved_url,
+                    project_slug, workspace_path, chrome_profile,
+                    status, current_phase, iteration_count, max_iterations,
+                    horizon_hours, target_parity_pct, consensus_threshold_pct,
+                    config_json, started_at, deadline_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared', 'draft', ?, 0, ?, ?, 99.0, 80.0, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    playbook_key,
+                    mi.title,
+                    normalized_url,
+                    normalized_url,
+                    slug,
+                    workspace_path,
+                    initial_phase,
+                    max_iter,
+                    horizon,
+                    json.dumps(cfg, ensure_ascii=False),
+                    _compute_deadline_iso(horizon),
+                    now,
+                    now,
+                ),
+            )
+        self._log_event(
+            mid,
+            "mission_created",
+            f"Created {mi.source_type} mission '{mi.title}' (source={mi.source_id}, skip_url_crawl={skip_crawl}).",
+            severity="success",
+            payload={"mission_input": mi.to_dict(), "skip_url_crawl": skip_crawl, "workspace_path": workspace_path},
+        )
+        detail = self.get_mission_detail(mid) or {}
+        return {
+            "ok": True,
+            "deduplicated": False,
+            "mission_id": mid,
+            "skip_url_crawl": skip_crawl,
+            "mission": detail.get("mission") or {"id": mid},
+        }
+
     def create_mission(
         self,
         *,
@@ -2560,6 +2764,7 @@ class MissionEngine:
         target_parity_pct: float = 99.0,
         consensus_threshold_pct: float = 80.0,
         auto_start: bool = True,
+        preview_subdomain: str = "",
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a new Long-Horizon Mission, scaffold its WD_BLACK workspace, and run Preflight."""
@@ -2584,6 +2789,17 @@ class MissionEngine:
         cfg.setdefault("viewports", [1440, 390])
         cfg.setdefault("clean_room_only", True)
         cfg.setdefault("commercial_multi_user", True)
+        preview_domain = get_preview_domain()
+        requested_preview_sub = str(preview_subdomain or cfg.get("preview_subdomain") or "").strip()
+        used_preview_subs = self._collect_used_preview_subdomains(domain=preview_domain)
+        reserved_preview_sub = build_preview_subdomain(
+            requested=requested_preview_sub,
+            fallback_slug=slug,
+            existing=used_preview_subs,
+            domain=preview_domain,
+        )
+        cfg["preview_subdomain"] = reserved_preview_sub
+        cfg["preview_url"] = f"https://{reserved_preview_sub}.{preview_domain}"
         mission_backend.configure(cfg)
 
         # Strictly verify destination resides on WD_BLACK before creating workspace on disk
@@ -2642,9 +2858,14 @@ class MissionEngine:
             self._log_event(
                 mid,
                 "mission_created",
-                f"Khởi tạo mission dài hạn '{mission_title}' ({horizon}h, mục tiêu {parity_target:.0f}% parity, đồng thuận >{consensus_thresh:.0f}%).",
+                f"Khởi tạo mission dài hạn '{mission_title}' ({horizon}h, mục tiêu {parity_target:.0f}% parity, đồng thuận >{consensus_thresh:.0f}%, preview dự kiến {cfg['preview_url']} — chưa publish).",
                 severity="success",
-                payload={"target_url": normalized_url, "workspace_path": str(workspace_path)},
+                payload={
+                    "target_url": normalized_url,
+                    "workspace_path": str(workspace_path),
+                    "preview_subdomain": reserved_preview_sub,
+                    "preview_url": cfg["preview_url"],
+                },
             )
 
             # Run Preflight Recon immediately; when auto_start=True & Blackbox Login is enabled,
@@ -2792,6 +3013,17 @@ class MissionEngine:
             if worker is not None and worker.is_alive() and worker is not threading.current_thread():
                 raise ValueError("Mission worker already active")
         cfg = dict(m.get("config") or {})
+        raw_target_url = str(m.get("resolved_url") or m.get("target_url") or "").strip()
+        if not raw_target_url or cfg.get("skip_url_crawl"):
+            # P2.1: Internal / URL-less missions never crawl external URLs or launch Blackbox auth.
+            pf = {"ok": True, "skipped_url_crawl": True, "reason": "no_target_url_or_internal_source"}
+            self._update_mission(
+                mission_id,
+                preflight_json=pf,
+                current_phase="architecture_spec",
+                status="draft" if m.get("status") == "preflight" else m.get("status"),
+            )
+            return pf
         auto_bb_cfg = bool(cfg.get("auto_blackbox_login", True))
         runner = self._effective_blackbox_runner()
 
@@ -3744,12 +3976,22 @@ class MissionEngine:
                 lines.insert(ins_pos, f"{ins_indent}service: {target_service}\n")
                 return "".join(lines), "updated"
 
-        # 2. Hostname not found -> insert right before the catch-all `- service: ...` rule
+        # 2. Hostname not found -> insert before the first matching wildcard rule (so exact
+        # hostnames are never shadowed by `*.mexxai.com`), else before the catch-all `- service: ...`.
         indent = " " * (item_indent if item_indent is not None else 2)
+        wildcard_anchor = None
+        if not target_host.startswith("*."):
+            for it in items:
+                ih = it["host"]
+                if ih and ih.startswith("*.") and target_host.endswith(ih[1:]):
+                    wildcard_anchor = it
+                    break
         catch_all = next((it for it in reversed(items) if it["host"] is None and it["service_idx"] is not None), None)
-        entry = f"{indent}- hostname: {target_host}\n{indent}  service: {target_service}\n"
-        if catch_all is not None:
-            insert_idx = catch_all["start"]
+        anchor = wildcard_anchor if wildcard_anchor is not None else catch_all
+        rendered_host = f'"{target_host}"' if target_host.startswith("*") else target_host
+        entry = f"{indent}- hostname: {rendered_host}\n{indent}  service: {target_service}\n"
+        if anchor is not None:
+            insert_idx = anchor["start"]
             if insert_idx > 0 and not lines[insert_idx - 1].endswith("\n"):
                 lines[insert_idx - 1] += "\n"
             lines.insert(insert_idx, entry + "\n")
@@ -3800,8 +4042,9 @@ class MissionEngine:
         cloudflared_cfg_path: Path | None = None,
         *,
         hostname: str = "",
+        extra_used_ports: set[int] | None = None,
     ) -> int:
-        used_ports: set[int] = set()
+        used_ports: set[int] = set(extra_used_ports or ())
         hostname_port: int | None = None
         cfg_p = cloudflared_cfg_path or (Path.home() / ".cloudflared" / "config.yml")
         if cfg_p.is_file():
@@ -3821,7 +4064,8 @@ class MissionEngine:
             except OSError:
                 pass
         first_choice = preferred_port if preferred_port >= 1024 else (hostname_port or 0)
-        candidates = ([first_choice] if first_choice >= 1024 else []) + list(range(3240, 3300))
+        lo_p, hi_p = get_preview_port_bounds()
+        candidates = ([first_choice] if first_choice >= 1024 else []) + list(range(lo_p, hi_p + 1))
         seen: set[int] = set()
         for p in candidates:
             if p in seen:
@@ -3862,50 +4106,150 @@ class MissionEngine:
         if not (ws_path / "package.json").is_file():
             raise ValueError(f"Workspace does not contain package.json: {ws_path}")
 
-        allow_tunnel_mutation = self._allow_public_tunnel_mutation()
-        if attach_mexxai_tunnel and not allow_tunnel_mutation:
-            raise ValueError(
-                "Public Cloudflare Tunnel mutation is locked by security policy "
-                "(SF_ALLOW_PUBLIC_TUNNEL_MUTATION=0). Existing tunnel routes and deployments were preserved."
-            )
-
-        sub_clean = re.sub(r"[^a-z0-9-]+", "-", str(subdomain or "").strip().lower()).strip("-")
-        if attach_mexxai_tunnel and not sub_clean:
-            base_slug = re.sub(r"-clone$", "", str(m.get("project_slug") or "app").lower())
-            sub_clean = re.sub(r"[^a-z0-9-]+", "-", base_slug).strip("-")[:24] or "preview"
-        if sub_clean and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", sub_clean):
-            raise ValueError(f"Invalid subdomain: '{sub_clean}' (use lowercase letters, digits, hyphens)")
-
+        preview_domain = get_preview_domain()
+        router_port = get_preview_router_port()
+        routes_path = self._preview_routes_path()
         cf_cfg = Path.home() / ".cloudflared" / "config.yml"
-        hostname = f"{sub_clean}.mexxai.com" if (attach_mexxai_tunnel and sub_clean) else ""
+        raw_cf_yml = ""
         tunnel_ingress_ports: dict[str, int] = {}
+        exact_tunnel_hosts: set[str] = set()
         if cf_cfg.is_file():
             try:
-                tunnel_ingress_ports = self._parse_cloudflared_ingress_ports(
-                    cf_cfg.read_text(encoding="utf-8", errors="replace")
-                )
+                raw_cf_yml = cf_cfg.read_text(encoding="utf-8", errors="replace")
+                tunnel_ingress_ports = self._parse_cloudflared_ingress_ports(raw_cf_yml)
+                exact_tunnel_hosts = self._parse_cloudflared_exact_hosts(raw_cf_yml)
             except OSError:
+                raw_cf_yml = ""
                 tunnel_ingress_ports = {}
+                exact_tunnel_hosts = set()
         tunnel_owned_ports = {int(p) for p in tunnel_ingress_ports.values() if int(p) > 0}
-        cf_hostname_port = int(tunnel_ingress_ports.get(hostname.lower(), 0) or 0) if hostname else 0
+        exact_tunnel_ports = {
+            int(p) for h, p in tunnel_ingress_ports.items() if not h.startswith("*.") and int(p) > 0
+        }
+        preview_routes = load_preview_routes(routes_path, domain=preview_domain)
 
         existing_dep = dict((m.get("summary") or {}).get("deployment") or {})
-        existing_sub = str(existing_dep.get("subdomain") or "").strip().lower()
+        existing_sub = strip_preview_domain(existing_dep.get("subdomain") or "", domain=preview_domain)
         existing_port = int(existing_dep.get("port") or 0)
+        m_cfg = dict(m.get("config") or {})
+        reserved_sub = strip_preview_domain(m_cfg.get("preview_subdomain") or "", domain=preview_domain)
+
+        raw_sub = strip_preview_domain(subdomain or "", domain=preview_domain)
+        sub_clean = re.sub(r"[^a-z0-9-]+", "-", raw_sub).strip("-")
+        sub_clean = re.sub(r"-{2,}", "-", sub_clean)
+        if attach_mexxai_tunnel and not sub_clean:
+            if existing_sub:
+                sub_clean = existing_sub
+            elif reserved_sub and is_preview_subdomain(reserved_sub, domain=preview_domain):
+                sub_clean = reserved_sub
+            else:
+                used_subs = self._collect_used_preview_subdomains(
+                    exclude_mission_id=mission_id,
+                    exact_hosts=exact_tunnel_hosts,
+                    preview_routes=preview_routes,
+                    domain=preview_domain,
+                )
+                sub_clean = build_preview_subdomain(
+                    fallback_slug=str(m.get("project_slug") or "app"),
+                    existing=used_subs,
+                    domain=preview_domain,
+                )
+        if sub_clean and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,61}", sub_clean):
+            raise ValueError(f"Invalid subdomain: '{sub_clean}' (use lowercase letters, digits, hyphens)")
+
+        hostname = f"{sub_clean}.{preview_domain}" if (attach_mexxai_tunnel and sub_clean) else ""
+        is_exact_cf_host = bool(hostname and hostname.lower() in exact_tunnel_hosts)
+        use_preview_router = bool(
+            attach_mexxai_tunnel
+            and sub_clean
+            and is_preview_subdomain(sub_clean, domain=preview_domain)
+            and not is_exact_cf_host
+        )
+
+        allow_tunnel_mutation = self._allow_public_tunnel_mutation()
+        if attach_mexxai_tunnel and not use_preview_router and not allow_tunnel_mutation:
+            hint_sub = (
+                reserved_sub
+                if is_preview_subdomain(reserved_sub, domain=preview_domain)
+                else build_preview_subdomain(
+                    requested=sub_clean,
+                    fallback_slug=str(m.get("project_slug") or "app"),
+                    domain=preview_domain,
+                )
+            )
+            raise ValueError(
+                "Public Cloudflare Tunnel mutation is locked by security policy "
+                "(SF_ALLOW_PUBLIC_TUNNEL_MUTATION=0). Existing tunnel routes and deployments were preserved. "
+                f"Use a wildcard preview subdomain like '{hint_sub}' for automatic routing without mutating cloudflared."
+            )
+
+        if use_preview_router:
+            existing_route = preview_routes.get(hostname.lower())
+            if existing_route and existing_route.get("mission_id") and existing_route["mission_id"] != mission_id:
+                raise ValueError(
+                    f"Preview hostname '{hostname}' is already owned by mission '{existing_route['mission_id']}'."
+                )
+            other_used_subs = self._collect_used_preview_subdomains(
+                exclude_mission_id=mission_id,
+                exact_hosts=exact_tunnel_hosts,
+                preview_routes=preview_routes,
+                domain=preview_domain,
+            )
+            if sub_clean in other_used_subs:
+                raise ValueError(f"Preview subdomain '{hostname}' is already reserved or used by another mission.")
+
+        cf_hostname_port = int(tunnel_ingress_ports.get(hostname.lower(), 0) or 0) if hostname else 0
+        other_preview_ports = {
+            int(v["port"])
+            for h, v in preview_routes.items()
+            if h != hostname.lower() and v.get("mission_id") != mission_id and int(v.get("port") or 0) > 0
+        }
+        blocked_preview_ports = exact_tunnel_ports | other_preview_ports | {router_port}
         same_service = existing_port > 0 and (not existing_sub or not sub_clean or existing_sub == sub_clean)
 
-        if int(port or 0) > 0:
+        if use_preview_router:
+            lo_p, hi_p = get_preview_port_bounds()
+            own_route = preview_routes.get(hostname.lower())
+            prev_routed_port = (
+                int(own_route["port"])
+                if (own_route and own_route.get("mission_id") in ("", mission_id))
+                else 0
+            )
+            if int(port or 0) > 0:
+                chosen_port = validate_preview_port(int(port), blocked_ports=blocked_preview_ports)
+            elif prev_routed_port and lo_p <= prev_routed_port <= hi_p and prev_routed_port not in blocked_preview_ports:
+                chosen_port = prev_routed_port
+            elif (
+                same_service
+                and existing_dep.get("routing_mode") == "preview_router"
+                and lo_p <= existing_port <= hi_p
+                and existing_port not in blocked_preview_ports
+            ):
+                chosen_port = existing_port
+            else:
+                chosen_port = self._pick_free_preview_port(
+                    cloudflared_cfg_path=cf_cfg,
+                    hostname=hostname,
+                    extra_used_ports=blocked_preview_ports,
+                )
+                validate_preview_port(chosen_port, blocked_ports=blocked_preview_ports)
+        elif int(port or 0) > 0:
             req_port = int(port)
             if not attach_mexxai_tunnel and req_port in tunnel_owned_ports:
                 raise ValueError(
                     f"Refusing local deploy on port {req_port}: port is currently routed by Cloudflare Tunnel "
                     f"in {cf_cfg}."
                 )
+            if not attach_mexxai_tunnel and req_port in other_preview_ports:
+                raise ValueError(
+                    f"Refusing local deploy on port {req_port}: port is currently routed by Preview Router."
+                )
             if not dry_run and req_port != existing_port and req_port != cf_hostname_port:
                 chosen_port = self._pick_free_preview_port(
                     preferred_port=req_port,
                     cloudflared_cfg_path=cf_cfg,
                     hostname=hostname,
+                    extra_used_ports=other_preview_ports,
                 )
             else:
                 chosen_port = req_port
@@ -3921,16 +4265,29 @@ class MissionEngine:
             # (step 2 boots out com.mexxai.<sub_clean>.web before rebinding it).
             chosen_port = cf_hostname_port
         else:
-            chosen_port = self._pick_free_preview_port(cloudflared_cfg_path=cf_cfg, hostname=hostname)
+            chosen_port = self._pick_free_preview_port(
+                cloudflared_cfg_path=cf_cfg,
+                hostname=hostname,
+                extra_used_ports=other_preview_ports,
+            )
 
         if not attach_mexxai_tunnel and chosen_port in tunnel_owned_ports:
             raise ValueError(
                 f"Refusing local deploy on port {chosen_port}: port is routed by Cloudflare Tunnel in {cf_cfg}."
             )
+        if not attach_mexxai_tunnel and chosen_port in other_preview_ports:
+            raise ValueError(
+                f"Refusing local deploy on port {chosen_port}: port is routed by Preview Router."
+            )
 
+        routing_mode = (
+            "preview_router"
+            if use_preview_router
+            else ("cloudflared_tunnel" if (attach_mexxai_tunnel and sub_clean) else "local")
+        )
         service_label = f"com.mexxai.{sub_clean or m['project_slug']}.web"
         local_url = f"http://127.0.0.1:{chosen_port}"
-        public_url = f"https://{sub_clean}.mexxai.com" if (attach_mexxai_tunnel and sub_clean) else local_url
+        public_url = f"https://{hostname}" if (attach_mexxai_tunnel and hostname) else local_url
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{service_label}.plist"
         log_dir = Path.home() / "Library" / "Logs" / f"mexxai-{sub_clean or m['project_slug']}"
 
@@ -3947,6 +4304,8 @@ class MissionEngine:
                 "public_healthy": True if (attach_mexxai_tunnel and sub_clean) else None,
                 "tunnel_attached": bool(attach_mexxai_tunnel and sub_clean),
                 "tunnel_port_synced": True if (attach_mexxai_tunnel and sub_clean) else False,
+                "routing_mode": routing_mode,
+                "router_port": router_port if use_preview_router else None,
                 "health_error": "",
                 "dry_run": True,
                 "simulated_only": True,
@@ -4040,12 +4399,36 @@ class MissionEngine:
                 timeout_seconds=2.0,
             )
 
-            # 4. Optional Cloudflare Tunnel ingress + DNS attachment/sync for <subdomain>.mexxai.com
+            # 4. Route attachment: Wildcard Preview Router (for `p-<name>-<code>`) OR
+            # static Cloudflare Tunnel ingress + DNS sync (requires SF_ALLOW_PUBLIC_TUNNEL_MUTATION=1).
             tunnel_attached = False
             tunnel_action = "skipped"
             tunnel_port_synced = False
             tunnel_error = ""
-            if attach_mexxai_tunnel and sub_clean and allow_tunnel_mutation:
+            if use_preview_router:
+                _, tunnel_action, _ = upsert_preview_route(
+                    routes_path,
+                    subdomain=sub_clean,
+                    port=chosen_port,
+                    mission_id=mission_id,
+                    blocked_ports=exact_tunnel_ports,
+                    domain=preview_domain,
+                )
+                tunnel_attached = True
+                tunnel_port_synced = True
+                router_ok, router_msg = self._probe_preview_router(router_port)
+                wildcard_key = f"*.{preview_domain}"
+                if not router_ok:
+                    tunnel_error = (
+                        f"Local Preview Router is not running on 127.0.0.1:{router_port} ({router_msg}). "
+                        "Run `python3 scripts/setup_preview_router.py` to start it."
+                    )
+                elif cf_cfg.is_file() and tunnel_ingress_ports.get(wildcard_key) != router_port:
+                    tunnel_error = (
+                        f"cloudflared config.yml is missing wildcard rule '{wildcard_key} -> "
+                        f"http://127.0.0.1:{router_port}'. Run `python3 scripts/setup_preview_router.py --apply-cloudflared`."
+                    )
+            elif attach_mexxai_tunnel and sub_clean and allow_tunnel_mutation:
                 cf_bin = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
                 if cf_cfg.is_file() and Path(cf_bin).is_file():
                     raw_yml = cf_cfg.read_text(encoding="utf-8")
@@ -4114,7 +4497,7 @@ class MissionEngine:
                         delay_seconds=1.5,
                         timeout_seconds=5.0,
                     )
-                    if not public_healthy and tunnel_action == "unchanged":
+                    if not public_healthy and tunnel_action == "unchanged" and not use_preview_router and allow_tunnel_mutation:
                         # Config matched on disk, but cloudflared may have an outdated in-memory config: reload once & retry
                         subprocess.run(
                             ["launchctl", "kickstart", "-k", f"gui/{uid}/com.cloudflare.cloudflared.mexxai"],
@@ -4134,6 +4517,8 @@ class MissionEngine:
                             f"Public {public_url} returned {pub_err or f'HTTP {public_status_code}'} "
                             f"(local {local_url} OK)"
                         )
+                        if tunnel_error:
+                            health_error = f"{health_error}; {tunnel_error}"
             if tunnel_error and not health_error:
                 health_error = tunnel_error
 
@@ -4157,6 +4542,8 @@ class MissionEngine:
                 "tunnel_attached": tunnel_attached,
                 "tunnel_action": tunnel_action,
                 "tunnel_port_synced": tunnel_port_synced,
+                "routing_mode": routing_mode,
+                "router_port": router_port if use_preview_router else None,
                 "health_error": health_error,
                 "deployed_at": utc_now_iso(),
             }
@@ -4177,12 +4564,18 @@ class MissionEngine:
                     (utc_now_iso(), mission_id),
                 )
         ob_stats = self._compute_obligation_stats(mission_id)
-        self._update_mission(
-            mission_id,
-            summary_json=summary,
-            obligations_verified=ob_stats["verified"],
-            obligations_total=ob_stats["total"],
-        )
+        update_kwargs: dict[str, Any] = {
+            "summary_json": summary,
+            "obligations_verified": ob_stats["verified"],
+            "obligations_total": ob_stats["total"],
+        }
+        if not dry_run and use_preview_router:
+            latest_cfg = dict(m_latest.get("config") or {})
+            if latest_cfg.get("preview_subdomain") != sub_clean or latest_cfg.get("preview_url") != public_url:
+                latest_cfg["preview_subdomain"] = sub_clean
+                latest_cfg["preview_url"] = public_url
+                update_kwargs["config_json"] = latest_cfg
+        self._update_mission(mission_id, **update_kwargs)
         ev_detail = f" · {dep_info['health_error']}" if dep_info.get("health_error") else ""
         self._log_event(
             mission_id,
@@ -4308,6 +4701,7 @@ class MissionEngine:
         stage: str,
         readonly: bool = False,
         requires_local_tools: bool = False,
+        verify_port: int | None = None,
         timeout_seconds: int = 240,
         max_wall_seconds: int | None = None,
         max_total_wall_seconds: int | None = None,
@@ -4515,6 +4909,7 @@ class MissionEngine:
                         exec_payload["max_wall_seconds"] = attempt_max_wall
                     res = cli_adapters.execute_prompt(
                         exec_payload,
+                        verify_port=verify_port if readonly and requires_local_tools else None,
                         cancel_event=cancel_event,
                         on_progress=_on_prog,
                         concurrency_governor=self.governor,
@@ -4604,7 +4999,8 @@ class MissionEngine:
                         "turn_id": tid,
                     }
                     break
-                fkind = _classify_gateway_failure(err_text, stderr_text)
+                route_blocked = res.get("error_kind") == "blocked_local_router"
+                fkind = "permission_denied" if route_blocked else _classify_gateway_failure(err_text, stderr_text)
                 if fkind == "resource_busy":
                     last_result = {
                         "ok": False,
@@ -4628,7 +5024,7 @@ class MissionEngine:
                     saw_quota = True
                 if fkind == "wall_cap":
                     wall_cap_hits += 1
-                if not ok or not reply:
+                if not route_blocked and (not ok or not reply):
                     self._record_gateway_outcome(
                         gw,
                         model_id,
@@ -6787,12 +7183,20 @@ class MissionEngine:
                 except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                     return pause_checks(f"Không thể chạy kiểm thử vòng #{next_iter}: {str(exc)[:180]}")
 
+            verify_port = urllib.parse.urlsplit(live_verify_url).port if live_verify_url else None
             verify_url_guidance = (
                 f"SERVER KIỂM THỬ SỐNG ĐÃ SẴN SÀNG TẠI: `{live_verify_url}` (Engine tự khởi động & tự tắt sau lượt này).\n"
+                "- Chỉ dùng cổng này. Dùng `/Volumes/WD_BLACK/System/Environments/factory_env/bin/python -IB` cho Playwright, "
+                "tệp tạm trong `$TMPDIR`. Workspace chỉ đọc.\n"
                 "- TUYỆT ĐỐI KHÔNG copy workspace sang `.mission-artifacts/verification-*/workspace`, KHÔNG tạo bản sao `node_modules`/`.next`, KHÔNG chạy `npm run build` lại! Hãy chạy thẳng Playwright E2E + visual diff + kiểm tra console 0-error trên URL trên.\n"
                 if live_verify_url
                 else "- TUYỆT ĐỐI KHÔNG copy cả workspace hay `node_modules`/`.next` sang `.mission-artifacts/`. Nếu cần mở dev server kiểm thử, dùng cổng tạm độc lập (vd `PORT=3315`) rồi tắt gọn.\n"
             )
+            if live_verify_url and smoke:
+                verify_url_guidance += (
+                    f"Engine đã chạy `project-os/verification/{smoke[0].name}` trên server này trong vòng hiện tại, kết quả PASS. "
+                    "Đọc script để xác định phạm vi đã kiểm tra. Kiểm chứng độc lập phần còn thiếu, không suy ra điểm giao diện từ smoke test.\n"
+                )
             verify_prompt = (
                 f"Kiểm chứng ĐỘC LẬP Vòng #{next_iter} ({critic_tier}) cho `{m['title']}` so với web thật `{m['resolved_url']}`.\n"
                 f"Tóm tắt kỹ thuật vừa làm: {work_summary[:550]}\n"
@@ -6834,6 +7238,7 @@ class MissionEngine:
                 stage=f"Vòng #{next_iter} · {critic['display_name']} ({critic_tier}) đang đối chiếu 99% & kiểm thử E2E",
                 readonly=True,
                 requires_local_tools=critic_needs_local_tools,
+                verify_port=verify_port,
                 timeout_seconds=180,
                 max_wall_seconds=540,
                 iteration_number=next_iter,
@@ -6935,6 +7340,7 @@ class MissionEngine:
                         stage=f"Vòng #{next_iter} · {critic['display_name']} (cổng dự phòng {alt_gw}) đang đối chiếu 99%",
                         readonly=True,
                         requires_local_tools=critic_needs_local_tools,
+                        verify_port=verify_port,
                         timeout_seconds=min(180, retry_budget),
                         max_wall_seconds=retry_budget,
                         max_total_wall_seconds=retry_budget,
@@ -8322,21 +8728,30 @@ class MissionEngine:
                     pass
                 existing_dep = committed_summary.get("deployment") or {}
                 if self._run_external_tools and existing_dep.get("port"):
-                    try:
-                        self.deploy_mission_preview(
-                            mission_id,
-                            subdomain=str(existing_dep.get("subdomain") or ""),
-                            port=int(existing_dep.get("port") or 0),
-                            attach_mexxai_tunnel=bool(existing_dep.get("tunnel_attached", False)),
-                        )
-                    except Exception as dep_exc:
+                    if existing_dep.get("routing_mode") == "preview_router":
                         self._log_event(
                             mission_id,
                             "note",
-                            f"Auto-redeploy live preview gặp lỗi (có thể bấm Rebuild thủ công): {str(dep_exc)[:200]}",
-                            severity="warn",
+                            f"Mission đã hoàn tất — bấm Rebuild & Deploy để publish cập nhật lên `{existing_dep.get('url') or ''}`.",
+                            severity="info",
                             agent_role="system",
                         )
+                    else:
+                        try:
+                            self.deploy_mission_preview(
+                                mission_id,
+                                subdomain=str(existing_dep.get("subdomain") or ""),
+                                port=int(existing_dep.get("port") or 0),
+                                attach_mexxai_tunnel=bool(existing_dep.get("tunnel_attached", False)),
+                            )
+                        except Exception as dep_exc:
+                            self._log_event(
+                                mission_id,
+                                "note",
+                                f"Auto-redeploy live preview gặp lỗi (có thể bấm Rebuild thủ công): {str(dep_exc)[:200]}",
+                                severity="warn",
+                                agent_role="system",
+                            )
         elif paused_for_no_progress:
             self.notifier.notify_exception(
                 category="work_item_blocked",

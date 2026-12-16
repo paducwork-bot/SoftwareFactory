@@ -68,7 +68,7 @@ function fmtFullDateTime(iso) {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())} ${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()}`;
 }
 
-function fmtCycleStart(iso, now = new Date()) {
+export function fmtCycleStart(iso, now = new Date()) {
   const d = parseIsoDate(iso);
   if (!d) return '';
   const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
@@ -106,7 +106,7 @@ function resolveCycleDurationMs(cycle, live = null) {
   return null;
 }
 
-function fmtCycleTimingTitle({ startedAt = '', finishedAt = '', durationMs = null } = {}) {
+export function fmtCycleTimingTitle({ startedAt = '', finishedAt = '', durationMs = null } = {}) {
   const parts = [];
   const startFull = fmtFullDateTime(startedAt);
   if (startFull) parts.push(`Bắt đầu: ${startFull}`);
@@ -117,7 +117,7 @@ function fmtCycleTimingTitle({ startedAt = '', finishedAt = '', durationMs = nul
   return parts.join(' · ');
 }
 
-function axisBadge(axis) {
+export function axisBadge(axis) {
   const map = {
     space: { label: 'Space', tone: 'is-cyan' },
     time: { label: 'Time', tone: 'is-warn' },
@@ -129,7 +129,7 @@ function axisBadge(axis) {
 
 // Extracts leading [bracket] prefixes (model critique, Meta-Kaizen, Self-Audit)
 // into subtle micro-tags so human-readable task copy leads every row.
-function parseTaskTitle(raw) {
+export function parseTaskTitle(raw) {
   let text = String(raw || '').trim();
   const tags = [];
   const seen = new Set();
@@ -165,7 +165,7 @@ function parseTaskTitle(raw) {
   return { title: text || String(raw || '').trim(), tags };
 }
 
-function renderTaskTags(tags) {
+export function renderTaskTags(tags) {
   if (!Array.isArray(tags) || !tags.length) return '';
   return tags.map((t) => `<span class="kz-tag ${t.tone || ''}" title="${esc(t.title)}">${esc(t.label)}</span>`).join('');
 }
@@ -220,8 +220,6 @@ const kzState = {
   busy: false,
   onMutated: null,
   pollTimer: null,
-  elapsedTimer: null,
-  liveFetchedAt: 0,
   refresh: null,
   detail: null,
 };
@@ -447,32 +445,58 @@ function fmtTickReason(reason) {
   if (r === 'baseline_fix_in_progress') return 'đang xử lý tác vụ sửa lỗi nền duy nhất';
   if (r === 'baseline_failed_awaiting_manual_fix') return 'tạm dừng do lỗi kiểm thử nền';
   if (r === 'draining_for_auto_deploy' || r === 'draining_for_coordinated_deploy') return 'đang hẹn các bên chốt lượt để cùng Deploy';
+  if (r === 'auto_synced_and_deployed') return 'đã tự động đồng bộ & reload';
   if (r.startsWith('parallel_dispatched')) return r.replace('parallel_dispatched', 'đã kích hoạt song song');
   return r;
 }
 
-function syncKzElapsedTick() {
-  if (kzState.elapsedTimer) {
-    clearInterval(kzState.elapsedTimer);
-    kzState.elapsedTimer = null;
+export function refreshKaizenNow() {
+  if (!kzState.rootEl?.isConnected || kzState.busy) return;
+  refreshKaizen();
+}
+
+export async function openKaizenCycleDetail(cycleId, liveFallback = null, triggerBtn = null) {
+  const cid = String(cycleId || '');
+  if (!cid) return;
+  const pdata = kzState.projectData || {};
+  const cycles = Array.isArray(pdata.cycles) ? pdata.cycles : [];
+  const successfulCycles = Array.isArray(pdata.successful_cycles) ? pdata.successful_cycles : [];
+  const liveCycles = Array.isArray(kzState.statusData?.live_cycles) ? kzState.statusData.live_cycles : [];
+  const cyc = [...cycles, ...successfulCycles].find((c) => String(c.id || '') === cid) || null;
+  const live = liveCycles.find((lc) => String(lc.id || '') === cid) || liveFallback || null;
+  if (cyc && cyc.council_verdict) {
+    openCycleDetailModal(cyc, live);
+    return;
   }
-  const el = kzState.rootEl;
-  if (!el?.isConnected) return;
-  const liveNodes = el.querySelectorAll('[data-kz-elapsed]');
-  if (!liveNodes.length) return;
-  kzState.elapsedTimer = setInterval(() => {
-    if (!kzState.rootEl?.isConnected) {
-      clearInterval(kzState.elapsedTimer);
-      kzState.elapsedTimer = null;
-      return;
+  kzState.detail?.abort();
+  const controller = new AbortController();
+  kzState.detail = controller;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}`, { signal: controller.signal });
+    if (controller.signal.aborted) return;
+    if (data?.cycle) {
+      openCycleDetailModal(data.cycle, live);
+    } else if (live) {
+      openCycleDetailModal({
+        id: live.id,
+        status: 'running',
+        outcome_class: 'RUNNING',
+        axis: live.planning_phase || 'energy',
+        summary: `${live.prompt_preview || ''}${live.stage ? `\n\nTiến độ hiện tại: ${live.stage}` : ''}`,
+        tokens_used: live.tokens_used || 0,
+        started_at: live.started_at || '',
+        duration_ms: live.elapsed_ms || 0,
+      }, live);
+    } else {
+      throw new Error(data?.error || 'Không tải được chi tiết chu kỳ');
     }
-    if (document.hidden) return;
-    const delta = Math.max(0, Date.now() - kzState.liveFetchedAt);
-    kzState.rootEl.querySelectorAll('[data-kz-elapsed]').forEach((node) => {
-      const base = Number(node.dataset.baseMs || 0);
-      node.textContent = fmtElapsed(base + delta);
-    });
-  }, 1000);
+  } catch (err) {
+    if (!controller.signal.aborted) window.toast?.(err.message);
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+    if (kzState.detail === controller) kzState.detail = null;
+  }
 }
 
 async function refreshKaizen() {
@@ -497,7 +521,6 @@ async function refreshKaizen() {
     kzState.statusData = data;
     kzState.scoutData = data.scout;
     kzState.projectData = data.project;
-    kzState.liveFetchedAt = Date.now();
     renderKaizenPanel();
   } catch (err) {
     if (!signal.aborted && root.isConnected) {
@@ -508,100 +531,80 @@ async function refreshKaizen() {
   }
 }
 
-function renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk, renderNow = new Date() }) {
-  if (!liveCycles.length) {
-    return `
-      <div class="kz-heartbeat-line">
-        <div class="kz-heartbeat-left">
-          <span class="kz-dot ${dir.enabled ? 'is-idle' : 'is-paused'}"></span>
-          <span class="mono">Nhịp ${esc(fmtShortTime(dir.last_tick_at))}</span>
-          <span class="kz-sep">·</span>
-          <span class="kz-ellipsis" title="${esc(tickNote)}">${esc(tickNote)}</span>
-        </div>
-        ${!ramOk && availRamMb != null ? kzPill(`RAM ${fmtRamGb(availRamMb)}`, 'is-err') : ''}
-      </div>
-    `;
-  }
-
+function renderKaizenHeartbeatLine({ liveCount, maxParallel, dir, tickNote, availRamMb, ramOk }) {
+  const isRunning = liveCount > 0;
   return `
-    <div class="kz-live-section" aria-label="Các luồng đang chạy">
-      <div class="kz-live-head">
-        <div class="kz-live-head-left">
-          <span class="cp-live-dot is-live"></span>
-          <span class="kz-section-k">Đang chạy (${liveCycles.length}/${maxParallel})</span>
-        </div>
-        <div class="kz-live-head-right mono">
-          ${!ramOk && availRamMb != null ? kzPill(`RAM ${fmtRamGb(availRamMb)}`, 'is-err') : ''}
-          <span>Tick ${esc(fmtShortTime(dir.last_tick_at))}</span>
-          ${tickNote ? `<span class="kz-sep">·</span><span class="kz-ellipsis" title="${esc(tickNote)}">${esc(tickNote)}</span>` : ''}
-        </div>
+    <div class="kz-heartbeat-line">
+      <div class="kz-heartbeat-left">
+        ${isRunning
+          ? '<span class="cp-live-dot is-live"></span>'
+          : `<span class="kz-dot ${dir.enabled ? 'is-idle' : 'is-paused'}"></span>`}
+        ${isRunning ? `<strong style="color:var(--accent);white-space:nowrap">Đang chạy ${liveCount}/${maxParallel} luồng</strong><span class="kz-sep">·</span>` : ''}
+        <span class="mono" style="white-space:nowrap">Nhịp ${esc(fmtShortTime(dir.last_tick_at))}</span>
+        ${tickNote ? `<span class="kz-sep">·</span><span class="kz-ellipsis" title="${esc(tickNote)}">${esc(tickNote)}</span>` : ''}
       </div>
-      <div class="kz-list kz-live-list">
-        ${liveCycles.map((lc, idx) => {
-          const exactTok = Number(lc.tokens_used || 0);
-          const estTok = Number(lc.estimated_stream_tokens || 0);
-          const dispTok = Math.max(exactTok, estTok);
-          const tokLabel = dispTok > 0 ? `${exactTok >= estTok ? '' : '~'}${fmtTokens(dispTok)} tok` : '...';
-          const parsed = parseTaskTitle(lc.prompt_preview || lc.project_slug || lc.id);
-          const isCancelling = String(lc.execution_status || '').toLowerCase() === 'cancelling';
-          const liveStartIso = lc.started_at || '';
-          const liveStartLabel = fmtCycleStart(liveStartIso, renderNow);
-          const liveStartTitle = fmtCycleTimingTitle({ startedAt: liveStartIso });
-          return `
-            <div class="kz-row is-running kz-row-clickable" data-row-cycle-id="${esc(lc.id)}">
-              <div class="kz-row-main">
-                <div class="kz-row-line">
-                  <span class="kz-badges">${kzPill(`#${idx + 1}`, 'is-accent')}${axisBadge(lc.planning_phase || 'energy')}</span>
-                  <span class="kz-row-title" title="${esc(lc.prompt_preview || '')}">${esc(parsed.title)}</span>
-                </div>
-                <div class="kz-row-meta-line">
-                  ${renderTaskTags(parsed.tags)}
-                  ${lc.stage ? `<span class="kz-row-sub kz-ellipsis" title="${esc(lc.stage)}">${esc(lc.stage)}</span>` : ''}
-                </div>
-              </div>
-              <div class="kz-row-end">
-                <div class="kz-metric-stack">
-                  <span class="mono kz-metric-tok">${esc(tokLabel)}</span>
-                  <span class="mono kz-metric-timing"${liveStartTitle ? ` title="${esc(liveStartTitle)}"` : ''}>${liveStartLabel ? `<time datetime="${esc(liveStartIso)}">${esc(liveStartLabel)}</time> · ` : ''}<span class="kz-metric-time" data-kz-elapsed="${esc(lc.id)}" data-base-ms="${Number(lc.elapsed_ms || 0)}">${esc(fmtElapsed(lc.elapsed_ms || 0))}</span></span>
-                </div>
-                <button type="button" class="btn btn-xs kz-view-cycle-btn" data-cycle-id="${esc(lc.id)}">Chi tiết</button>
-                ${lc.cancellable !== false ? `
-                  <button type="button" class="btn btn-xs kz-stop-live-btn" data-live-id="${esc(lc.id)}" ${isCancelling || kzState.busy ? 'disabled' : ''} title="Dừng luồng tối ưu này">
-                    ${isCancelling ? 'Đang dừng...' : 'Dừng'}
-                  </button>
-                ` : ''}
-              </div>
-            </div>
-          `;
-        }).join('')}
+      <div class="kz-heartbeat-right">
+        ${!ramOk && availRamMb != null ? kzPill(`RAM ${fmtRamGb(availRamMb)}`, 'is-err') : ''}
+        ${isRunning ? '<button type="button" class="kz-link-btn" id="kz-jump-live-btn" style="color:var(--accent)">Xem ở Đang chạy ↑</button>' : ''}
       </div>
     </div>
   `;
+}
+
+function formatLastSyncMeta(lastDep, lastAutoPush) {
+  const depAt = String(lastDep?.deployed_at || '');
+  const pushAt = String(lastAutoPush?.at || '');
+  const useAutoPush = Boolean(lastAutoPush?.pushed && pushAt && (!depAt || pushAt >= depAt));
+  if (useAutoPush) {
+    return `Gần nhất ${String(lastAutoPush.sha || '').slice(0, 7) || '—'} · ${lastAutoPush.pushed_remote || 'origin/main'} · ${fmtShortTime(pushAt)}`;
+  }
+  if (!lastDep) return '';
+  const lp = lastDep.git_push || null;
+  let targetLabel = 'local reload';
+  if (lp?.pushed && lp.pushed_remote) {
+    targetLabel = lp.pushed_remote;
+  } else if (lastDep.sync_target === 'main' && lp?.main_pushed) {
+    targetLabel = 'origin/main';
+  } else if (lastDep.sync_target === 'local' || lastDep.requested_by === 'safe_reload_cli') {
+    targetLabel = 'local reload';
+  } else if (lastDep.sync_target === 'kaizen' && lp?.kaizen_pushed) {
+    targetLabel = lp.kaizen_remote || 'origin/kaizen/live';
+  }
+  return `Gần nhất ${String(lastDep.sha || '').slice(0, 7) || '—'} · ${targetLabel} · ${fmtShortTime(depAt)}`;
 }
 
 function renderGitSyncBar({
   showSyncBox,
   hasOrigin,
   kaizenBranchLabel,
-  kaizenAheadCnt,
   mainAheadCnt,
   gitSync,
+  isAutoSyncMode,
   pendingExportedCnt,
   conflictExportedCnt,
-  canBatchMergeMain,
   isDrainingMain,
   deployCoord,
   deploySyncTarget,
   deployWaiting,
   dirtyCnt,
   lastDep,
-  lastPush,
+  lastAutoPush,
   successfulCycles,
   actionableSyncCycles,
 }) {
   if (!showSyncBox) return '';
+  const lastPush = lastDep?.git_push || null;
+  const depAt = String(lastDep?.deployed_at || '');
+  const pushAt = String(lastAutoPush?.at || '');
+  const activePushError = (lastAutoPush?.error && (!depAt || pushAt >= depAt))
+    ? String(lastAutoPush.error)
+    : String(lastPush?.error || '');
+  const needsReload = Boolean(gitSync.needs_reload);
+  const dirtyRuntimePaths = Array.isArray(gitSync.dirty_runtime_paths) ? gitSync.dirty_runtime_paths : [];
+  const dirtyRuntimeCnt = Number(gitSync.dirty_runtime_count ?? dirtyRuntimePaths.length ?? 0);
+  const needsAction = Boolean(pendingExportedCnt > 0 || (hasOrigin && mainAheadCnt > 0) || needsReload || isDrainingMain || activePushError);
   const hasAttention = Boolean(
-    conflictExportedCnt > 0 || pendingExportedCnt > 0 || deployCoord.active || actionableSyncCycles.length > 0 || (lastPush && lastPush.error)
+    conflictExportedCnt > 0 || pendingExportedCnt > 0 || deployCoord.active || actionableSyncCycles.length > 0 || activePushError || (needsReload && dirtyRuntimeCnt > 0)
   );
   const mergedCount = successfulCycles.filter((c) => c.status === 'merged').length;
   const hasBlockingField = gitSync.blocking_dirty_count !== undefined || Array.isArray(gitSync.blocking_dirty_paths);
@@ -611,35 +614,63 @@ function renderGitSyncBar({
   const blockingDirtyCnt = gitSync.blocking_dirty_count !== undefined
     ? Number(gitSync.blocking_dirty_count || 0)
     : blockingDirtyPaths.length;
+  const lastMeta = formatLastSyncMeta(lastDep, lastAutoPush);
+
+  let mainPillHtml = '';
+  if (hasOrigin || pendingExportedCnt > 0) {
+    if (pendingExportedCnt === 0 && mainAheadCnt === 0 && gitSync.main_remote_exists) {
+      mainPillHtml = kzPill('main ✓', 'is-ok');
+    } else if (pendingExportedCnt > 0) {
+      mainPillHtml = kzPill(
+        `main: ${pendingExportedCnt} chờ gộp${mainAheadCnt > 0 ? ` · +${mainAheadCnt} commit` : ''}`,
+        'is-warn'
+      );
+    } else if (activePushError) {
+      mainPillHtml = kzPill(`main: +${mainAheadCnt} · push lỗi`, 'is-err');
+    } else if (isAutoSyncMode) {
+      mainPillHtml = kzPill(`main: +${mainAheadCnt} · tự đẩy`, 'is-cyan');
+    } else {
+      mainPillHtml = kzPill(`main: ${mainAheadCnt > 0 ? `+${mainAheadCnt} commit` : 'chờ sync'}`, 'is-warn');
+    }
+  }
+
+  let reloadPillHtml = '';
+  if (needsReload) {
+    if (dirtyRuntimeCnt > 0) {
+      reloadPillHtml = kzPill(`Chờ reload (${dirtyRuntimeCnt} file đang sửa)`, 'is-warn');
+    } else if (isAutoSyncMode) {
+      reloadPillHtml = kzPill('Chờ reload tự động', 'is-cyan');
+    } else {
+      reloadPillHtml = kzPill('Cần reload', 'is-warn');
+    }
+  }
+
+  const isQuietAutoBtn = Boolean(isAutoSyncMode && pendingExportedCnt === 0 && !activePushError && !conflictExportedCnt);
+  let actionLabel = '';
+  if (isDrainingMain) {
+    actionLabel = 'Đang đồng bộ main...';
+  } else if (pendingExportedCnt > 0) {
+    actionLabel = `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`;
+  } else if (activePushError) {
+    actionLabel = 'Thử sync lại';
+  } else if (mainAheadCnt > 0 && needsReload) {
+    actionLabel = isQuietAutoBtn ? 'Sync & Reload' : `Deploy & Push origin/main (${mainAheadCnt})`;
+  } else if (mainAheadCnt > 0) {
+    actionLabel = isQuietAutoBtn ? 'Push ngay' : `Deploy & Push origin/main (${mainAheadCnt})`;
+  } else if (needsReload) {
+    actionLabel = 'Reload ngay';
+  }
 
   return `
-    <div class="kz-sync-bar ${conflictExportedCnt > 0 ? 'is-err' : (hasAttention ? 'is-attention' : '')}">
+    <div class="kz-sync-bar ${conflictExportedCnt > 0 || activePushError ? 'is-err' : (hasAttention ? 'is-attention' : '')}">
       <div class="kz-sync-head">
         <div class="kz-sync-left">
           <span class="kz-sync-label">Git Sync</span>
-          ${hasOrigin ? (
-            kaizenAheadCnt === 0 && gitSync.kaizen_remote_exists
-              ? kzPill(`${kaizenBranchLabel} ✓`, 'is-ok')
-              : kzPill(`${kaizenBranchLabel} +${Math.max(1, kaizenAheadCnt)}`, 'is-cyan')
-          ) : ''}
-          ${hasOrigin || pendingExportedCnt > 0 ? (
-            !canBatchMergeMain && gitSync.main_remote_exists
-              ? kzPill('main ✓', 'is-ok')
-              : kzPill(
-                  `main: ${[
-                    pendingExportedCnt > 0 ? `${pendingExportedCnt} chờ gộp` : '',
-                    mainAheadCnt > 0 ? `+${mainAheadCnt} commit` : '',
-                  ].filter(Boolean).join(' · ') || 'chờ sync'}`,
-                  'is-warn'
-                )
-          ) : ''}
+          ${deployCoord.active && deploySyncTarget === 'kaizen' ? kzPill(kaizenBranchLabel, 'is-cyan') : ''}
+          ${mainPillHtml}
+          ${reloadPillHtml}
           ${conflictExportedCnt > 0 ? kzPill(`⚠ ${conflictExportedCnt} xung đột`, 'is-err') : ''}
-          ${lastDep ? `
-            <span class="mono kz-sync-meta">
-              Gần nhất ${esc(String(lastDep.sha || '').slice(0, 7) || '—')} · ${esc(lastPush?.pushed_remote || (lastDep.sync_target === 'main' ? 'main' : 'kaizen'))} · ${esc(fmtShortTime(lastDep.deployed_at))}
-              ${lastPush && lastPush.error ? ` · <span style="color:var(--red)">Push lỗi: ${esc(lastPush.error)}</span>` : ''}
-            </span>
-          ` : ''}
+          ${lastMeta ? `<span class="mono kz-sync-meta">${esc(lastMeta)}</span>` : ''}
         </div>
         <div class="kz-sync-right">
           ${mergedCount > 0 ? `
@@ -647,27 +678,33 @@ function renderGitSyncBar({
               ${mergedCount} đã gộp →
             </button>
           ` : ''}
-          ${(canBatchMergeMain || isDrainingMain) ? `
+          ${needsAction && actionLabel ? `
             <button
               type="button"
-              class="btn btn-xs btn-primary"
+              class="btn btn-xs ${isQuietAutoBtn ? '' : 'btn-primary'}"
               id="kz-sync-merge-main-btn"
               ${(kzState.busy || isDrainingMain) ? 'disabled' : ''}
-              title="Mở lượt nghỉ đồng bộ: đợi các luồng đang chạy chốt xong → gộp tổng vào main → Deploy &amp; Push origin/main 1 lượt"
-            >
-              ${isDrainingMain
-                ? 'Đang nghỉ đồng bộ main...'
-                : (pendingExportedCnt > 0
-                  ? `Merge tổng → main (${pendingExportedCnt}${mainAheadCnt > 0 ? ` · +${mainAheadCnt}` : ''})`
-                  : `Deploy &amp; Push origin/main (${mainAheadCnt})`)}
-            </button>
+              title="Mở lượt nghỉ đồng bộ: đợi các luồng đang chạy chốt xong → gộp (nếu có) → push origin/main &amp; reload server"
+            >${esc(actionLabel)}</button>
           ` : ''}
         </div>
       </div>
 
       ${deployCoord.active ? `
         <div class="kz-sync-notice is-cyan mono">
-          🚦 Lượt nghỉ đồng bộ (${deploySyncTarget === 'main' ? 'Merge tổng → main · Deploy · Push GitHub' : 'Deploy · Push origin/kaizen'}) — ${deployWaiting.length ? `chờ ${esc(deployWaiting.join(', '))} chốt lượt` : 'tất cả đã nghỉ, đang đồng bộ...'}
+          🚦 Lượt nghỉ đồng bộ (${deploySyncTarget === 'main' ? 'Sync origin/main · Reload' : 'Deploy · Push origin/kaizen'}) — ${deployWaiting.length ? `chờ ${esc(deployWaiting.join(', '))} chốt lượt` : 'tất cả đã nghỉ, đang đồng bộ...'}
+        </div>
+      ` : ''}
+
+      ${activePushError ? `
+        <div class="kz-sync-notice is-err mono">
+          ⚠ Push lỗi: ${esc(activePushError)}
+        </div>
+      ` : ''}
+
+      ${needsReload && dirtyRuntimeCnt > 0 && pendingExportedCnt === 0 ? `
+        <div class="kz-sync-notice is-warn mono">
+          ⏸ Tạm hoãn tự động reload vì đang có ${dirtyRuntimeCnt} file runtime chưa commit (${esc(dirtyRuntimePaths.slice(0, 3).join(', '))}) — commit khi xong hoặc bấm Reload ngay.
         </div>
       ` : ''}
 
@@ -837,7 +874,7 @@ function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total 
     <div class="kz-subbar">
       <span class="kz-subbar-hint">
         ${liveCycles.length > 0
-          ? `Đang thực thi ${liveCycles.length} tác vụ ở mục Đang chạy phía trên · Xếp hạng kế tiếp theo ưu tiên &amp; ROI`
+          ? `Đang thực thi ${liveCycles.length} tác vụ ở mục Đang chạy · Xếp hạng kế tiếp theo ưu tiên &amp; ROI`
           : 'Sắp xếp tự động theo pha ưu tiên, retry tier và ROI dự kiến'}
       </span>
       <span class="mono kz-subbar-hint">${queuedOpps.length < total ? `Hiển thị ${queuedOpps.length}/${total}` : total} tác vụ chờ</span>
@@ -972,9 +1009,8 @@ function renderKaizenPanel() {
   const liveCycles = Array.isArray(kzState.statusData.live_cycles) ? kzState.statusData.live_cycles : [];
   const liveById = new Map(liveCycles.map((lc) => [String(lc.id || ''), lc]));
 
-  // Deduplicate: exclude currently-live cycles from the history list since they are pinned right above.
+  // Deduplicate: exclude currently-live cycles from the history list since they live in the unified Đang chạy card.
   const completedCycles = cycles.filter((c) => !liveById.has(String(c.id || '')) && resolveOutcomeClass(c) !== 'RUNNING');
-  const cycleById = new Map([...cycles, ...successfulCycles].map((c) => [String(c.id || ''), c]));
 
   const scout = kzState.scoutData || {};
   const slotMatrix = Array.isArray(scout.slot_matrix) ? scout.slot_matrix : [];
@@ -1058,13 +1094,13 @@ function renderKaizenPanel() {
     Number(gitSync.conflict_exported_count || 0),
   );
   const mainAheadCnt = Number(gitSync.main_ahead_count || 0);
-  const kaizenAheadCnt = Number(gitSync.kaizen_ahead_count || 0);
   const hasOrigin = Boolean(gitSync.has_origin);
   const dirtyCnt = Number(gitSync.dirty_count || 0);
   const kaizenBranchLabel = String(gitSync.kaizen_branch || 'kaizen/live');
-  const canBatchMergeMain = Boolean(pendingExportedCnt > 0 || (hasOrigin && mainAheadCnt > 0));
+  const isFactoryAutoMerge = kzState.selectedSlug === 'factory' && pdata.profile?.merge_policy === 'auto_merge_main';
+  const isAutoSyncMode = Boolean(gitSync.auto_sync_enabled ?? isFactoryAutoMerge);
   const lastDep = deployCoord.last_deployed || autoDeploy.last_deploy || null;
-  const lastPush = lastDep?.git_push || null;
+  const lastAutoPush = gitSync.last_auto_push || autoDeploy.last_auto_push || null;
 
   // Only show branches that genuinely require user attention (conflict or awaiting merge).
   // Already-merged cycles are accessible directly in the Chu kỳ → Thành công view without duplication.
@@ -1074,7 +1110,7 @@ function renderKaizenPanel() {
     return Boolean(c.exported_branch && !['approved_merged', 'rejected', 'requeued_after_conflict'].includes(c.approval_status));
   });
   const showSyncBox = Boolean(
-    successfulCycles.length || pendingExportedCnt > 0 || conflictExportedCnt > 0 || mainAheadCnt > 0 || kaizenAheadCnt > 0 || deployCoord.active
+    successfulCycles.length || pendingExportedCnt > 0 || conflictExportedCnt > 0 || mainAheadCnt > 0 || gitSync.needs_reload || deployCoord.active || lastAutoPush?.error
   );
   const backlogStatus = kzState.statusData.backlog_status || {};
 
@@ -1092,8 +1128,8 @@ function renderKaizenPanel() {
         <div class="kz-head-left">
           <h3 class="kz-title">Autonomous Kaizen</h3>
           ${dir.enabled ? kzPill('● Active 24/7', 'is-ok') : kzPill('Paused', 'is-warn')}
-          ${kzState.selectedSlug === 'factory' && pdata.profile?.merge_policy === 'auto_merge_main'
-            ? kzPill('Tự gộp vào main cục bộ', 'is-cyan', 'Chỉ gộp sau kiểm thử. Tự thử lại khi trùng tệp đang sửa. Deploy và push được thực hiện riêng.')
+          ${isFactoryAutoMerge
+            ? kzPill('Tự động · Auto-sync main', 'is-cyan', 'Tự gộp vào main sau kiểm thử, tự push origin/main và tự reload server khi rảnh & không có file runtime đang sửa.')
             : ''}
           ${kzPill(`${activeParallel}/${maxParallel} luồng`, activeParallel > 0 ? 'is-cyan' : '')}
           ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`P1 · Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
@@ -1180,25 +1216,24 @@ function renderKaizenPanel() {
         showSyncBox,
         hasOrigin,
         kaizenBranchLabel,
-        kaizenAheadCnt,
         mainAheadCnt,
         gitSync,
+        isAutoSyncMode,
         pendingExportedCnt,
         conflictExportedCnt,
-        canBatchMergeMain,
         isDrainingMain,
         deployCoord,
         deploySyncTarget,
         deployWaiting,
         dirtyCnt,
         lastDep,
-        lastPush,
+        lastAutoPush,
         successfulCycles,
         actionableSyncCycles,
       })}
 
-      <!-- Single Live Active Workers Strip (or 1-Line Heartbeat when idle) -->
-      ${renderLiveWorkersSection({ liveCycles, maxParallel, dir, tickNote, availRamMb, ramOk, renderNow })}
+      <!-- Compact 1-Line Heartbeat (live worker rows live in the unified Đang chạy card) -->
+      ${renderKaizenHeartbeatLine({ liveCount: liveCycles.length, maxParallel, dir, tickNote, availRamMb, ramOk })}
 
       <!-- Unified Full-Width Tabbed Workspace -->
       <div class="kz-workspace">
@@ -1266,6 +1301,11 @@ function renderKaizenPanel() {
     renderKaizenPanel();
   });
 
+  // Jump from heartbeat line to unified Đang chạy card
+  el.querySelector('#kz-jump-live-btn')?.addEventListener('click', () => {
+    document.getElementById('cp-active-runs-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
   // Cycle status filter chips
   el.querySelectorAll('.kz-filter-chip').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1274,50 +1314,11 @@ function renderKaizenPanel() {
     });
   });
 
-  // Open detail modal helper (shared by explicit Chi tiết button & row click)
-  const openCycleById = async (cid, triggerBtn = null) => {
-    if (!cid) return;
-    const cyc = cycleById.get(cid);
-    const live = liveById.get(cid);
-    if (cyc && cyc.council_verdict) {
-      openCycleDetailModal(cyc, live);
-      return;
-    }
-    kzState.detail?.abort();
-    const controller = new AbortController();
-    kzState.detail = controller;
-    if (triggerBtn) triggerBtn.disabled = true;
-    try {
-      const { data } = await kzApi(`/api/kaizen/cycles/${encodeURIComponent(cid)}`, { signal: controller.signal });
-      if (controller.signal.aborted || !el.isConnected) return;
-      if (data?.cycle) {
-        openCycleDetailModal(data.cycle, live);
-      } else if (live) {
-        openCycleDetailModal({
-          id: live.id,
-          status: 'running',
-          outcome_class: 'RUNNING',
-          axis: live.planning_phase || 'energy',
-          summary: `${live.prompt_preview || ''}${live.stage ? `\n\nTiến độ hiện tại: ${live.stage}` : ''}`,
-          tokens_used: live.tokens_used || 0,
-          started_at: live.started_at || '',
-          duration_ms: live.elapsed_ms || 0,
-        }, live);
-      } else {
-        throw new Error(data?.error || 'Không tải được chi tiết chu kỳ');
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) window.toast?.(err.message);
-    } finally {
-      if (triggerBtn) triggerBtn.disabled = false;
-      if (kzState.detail === controller) kzState.detail = null;
-    }
-  };
-
   el.querySelectorAll('.kz-view-cycle-btn').forEach((btn) => {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      openCycleById(btn.getAttribute('data-cycle-id') || '', btn);
+      const cid = btn.getAttribute('data-cycle-id') || '';
+      openKaizenCycleDetail(cid, liveById.get(cid) || null, btn);
     });
   });
 
@@ -1326,30 +1327,7 @@ function renderKaizenPanel() {
       if (ev.target.closest('button, a, input, select')) return;
       const cid = row.getAttribute('data-row-cycle-id') || '';
       const btn = row.querySelector('.kz-view-cycle-btn');
-      openCycleById(cid, btn);
-    });
-  });
-
-  // Stop live worker directly from Live Active Workers strip
-  el.querySelectorAll('.kz-stop-live-btn').forEach((btn) => {
-    btn.addEventListener('click', async (ev) => {
-      ev.stopPropagation();
-      const lid = btn.getAttribute('data-live-id') || '';
-      if (!lid) return;
-      btn.disabled = true;
-      btn.textContent = 'Đang dừng...';
-      try {
-        const { data } = await kzApi(`/api/runs/active/${encodeURIComponent(lid)}/cancel`, {
-          method: 'POST',
-          body: '{}',
-        });
-        if (typeof window.toast === 'function') {
-          window.toast(data?.ok ? '⏹ Đã gửi lệnh dừng luồng Kaizen' : `⚠️ ${data?.error || 'Không thể dừng'}`);
-        }
-        if (typeof kzState.onMutated === 'function') kzState.onMutated();
-      } finally {
-        await refreshKaizen();
-      }
+      openKaizenCycleDetail(cid, liveById.get(cid) || null, btn);
     });
   });
 
@@ -1429,10 +1407,11 @@ function renderKaizenPanel() {
           const bm = data.batch_merge || {};
           const gp = data.git_push || {};
           const mergedCnt = Number(bm.merged_count || 0);
-          const pushedLbl = gp.main_pushed
-            ? ' & push origin/main'
-            : (gp.kaizen_pushed ? ` & push ${gp.kaizen_remote || 'origin/kaizen/live'}` : '');
-          window.toast(`✅ Đã đồng bộ tổng → main (${mergedCnt} nhánh gộp${pushedLbl}) — đang Deploy!`);
+          const parts = [
+            mergedCnt > 0 ? `${mergedCnt} nhánh gộp` : '',
+            gp.main_pushed ? 'đã push origin/main' : (gp.kaizen_pushed ? `đã push ${gp.kaizen_remote || 'origin/kaizen/live'}` : ''),
+          ].filter(Boolean);
+          window.toast(`✅ Đã đồng bộ main${parts.length ? ` (${parts.join(', ')})` : ''} — đang reload!`);
         } else {
           window.toast(`⚠️ ${data?.error || 'Không thể đồng bộ Merge tổng'}`);
         }
@@ -1509,14 +1488,11 @@ function renderKaizenPanel() {
     });
   });
 
-  syncKzElapsedTick();
 }
 
 export function stopKaizenPolling() {
   clearInterval(kzState.pollTimer);
   kzState.pollTimer = null;
-  clearInterval(kzState.elapsedTimer);
-  kzState.elapsedTimer = null;
   kzState.refresh?.abort();
   kzState.detail?.abort();
   kzState.rootEl = null;

@@ -1,4 +1,13 @@
-"""Correlate task IDs with explicit tool evidence. Never infer use from a model's reply."""
+"""Correlate task/run/backend IDs with explicit tool evidence. Never infer use from a model's reply.
+
+P2.5 / P2.6 attribution invariants (in-place on the existing pipeline — no `ToolOutcomeReceipt`):
+  1. Never overwrite observed `used` evidence with a narrower `command_id(test_command)` inference.
+  2. Key work-item attribution by `(task_id, run_id, resource_id)` so retry Run 2 never rewards Run 1's failed resource.
+  3. Mark a Kaizen cycle `verified` ONLY when `status='merged' AND verification_passed AND NOT rolled_back`.
+  4. Key Mission attribution per backend via `mission_backend_outcomes` so a `fallback` on Backend B never penalizes `integrated` Backend A.
+  5. Separate `suggested`, `used`, and `verified`: never penalize quality when a resource was suggested but unused.
+  6. Keep `reconcile()` strictly idempotent and `weights()` bounded in `[-3, 2]`.
+"""
 from __future__ import annotations
 
 import json
@@ -6,14 +15,106 @@ import logging
 import re
 import shlex
 from pathlib import Path
+from typing import Any
 
 from .contracts import utc_now_iso
+
+_KAIZEN_NEUTRAL_OUTCOME_CLASSES: frozenset[str] = frozenset({
+    "DEFERRED",
+    "CANCELLED",
+    "INFRA_ERROR",
+    "GATEWAY_UNAVAILABLE",
+    "BASELINE_FAILED",
+    "DRY_RUN_PASSED",
+})
+
+
+def _safe_json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(val, list):
+        return []
+    return [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        val = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return {}
+    return val if isinstance(val, dict) else {}
+
+
+def _table_exists(conn: Any, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _upsert_outcome(
+    conn: Any,
+    *,
+    attribution_key: str,
+    kind: str,
+    task_id: str,
+    run_id: str,
+    backend_id: str,
+    resource_id: str,
+    project: str,
+    surface: str,
+    outcome: str,
+    rollback: int,
+    manual: int,
+    recorded_at: str,
+) -> None:
+    rid = str(resource_id or "").strip()
+    if not rid:
+        return
+    conn.execute(
+        """
+        INSERT INTO resource_outcome_records (
+            attribution_key, kind, task_id, run_id, backend_id, resource_id,
+            project, surface, outcome, rollback, manual, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(attribution_key) DO UPDATE SET
+            outcome = excluded.outcome,
+            rollback = excluded.rollback,
+            manual = excluded.manual,
+            project = excluded.project,
+            surface = excluded.surface,
+            recorded_at = excluded.recorded_at
+        """,
+        (
+            attribution_key,
+            kind,
+            task_id,
+            run_id,
+            backend_id,
+            rid,
+            project,
+            surface,
+            outcome,
+            1 if rollback else 0,
+            1 if manual else 0,
+            recorded_at,
+        ),
+    )
 
 
 def brief_ids(brief):
     # Only apply to the factory-generated section, never to user messages.
     ids = re.findall(r"^- `([\w./-]+)` \(|^- `[\w-]+`: \*\*([\w./-]+)\*\*|\x60([\w.-]+/[\w.-]+)\x60 \([^)]*doc:", brief, re.M)
-    return list(dict.fromkeys(a or b or c for a,b,c in ids))[:5]
+    return list(dict.fromkeys(a or b or c for a, b, c in ids))[:5]
 
 
 def from_refs(compiled, prompt):
@@ -21,21 +122,58 @@ def from_refs(compiled, prompt):
             for rid in ref.get("resource_ids", []) if f"`{rid}`" in prompt or f"**{rid}**" in prompt]
 
 
-def observe(db, task, project, surface, ids, *, required=False, events=None):
-    used = {e["resource_id"] for e in events or [] if isinstance(e, dict)
-            and e.get("name")=="run_command" and e.get("resource_id") and e.get("state")=="done"}
-    if not task or not (ids or required or used):
+def observe(db, task, project, surface, ids, *, required=False, events=None, run_id=""):
+    used_entries: dict[str, str] = {}
+    for e in events or []:
+        if not isinstance(e, dict) or e.get("state") != "done":
+            continue
+        rid = str(e.get("resource_id") or "").strip()
+        if not rid:
+            continue
+        ename = str(e.get("name") or "")
+        if ename == "run_command":
+            used_entries[rid] = "run_command"
+        elif ename == "read_file" or e.get("kind") == "blueprint_read":
+            used_entries.setdefault(rid, "read_file")
+    used = set(used_entries.keys())
+    clean_ids = [str(x).strip() for x in (ids or []) if x is not None and str(x).strip()]
+    if not task or not (clean_ids or required or used):
         return
+    eff_run_id = str(run_id or "").strip()
+    now = utc_now_iso()
     try:
         with db.transaction() as conn:
             old = conn.execute("SELECT suggested_json,used_json FROM resource_tasks WHERE task_id=?", (task,)).fetchone()
-            shown = list(dict.fromkeys((json.loads(old[0]) if old else []) + list(ids)))[:20]
-            conn.execute("""INSERT INTO resource_tasks(task_id,project,surface,suggested_json,created_at)
-                VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET suggested_json=excluded.suggested_json""",
-                (task, project, surface, json.dumps(shown), utc_now_iso()))
+            shown = list(dict.fromkeys(_safe_json_list(old[0] if old else None) + clean_ids))[:20]
+            conn.execute(
+                """INSERT INTO resource_tasks(task_id,project,surface,suggested_json,created_at)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(task_id) DO UPDATE SET suggested_json=excluded.suggested_json""",
+                (task, project, surface, json.dumps(shown), now),
+            )
             if used:
-                used.update(json.loads(old[1]) if old else [])
-                conn.execute("UPDATE resource_tasks SET used_json=? WHERE task_id=?", (json.dumps(sorted(used)),task))
+                merged_used = sorted(used | set(_safe_json_list(old[1] if old else None)))
+                conn.execute("UPDATE resource_tasks SET used_json=? WHERE task_id=?", (json.dumps(merged_used), task))
+
+            if _table_exists(conn, "resource_run_evidence"):
+                for sid in clean_ids[:20]:
+                    conn.execute(
+                        """INSERT INTO resource_run_evidence(
+                               task_id, run_id, resource_id, project, surface, signal, evidence_src, recorded_at
+                           ) VALUES (?, ?, ?, ?, ?, 'suggested', 'brief', ?)
+                           ON CONFLICT(task_id, run_id, resource_id, signal) DO NOTHING""",
+                        (task, eff_run_id, sid, project or "", surface or "", now),
+                    )
+                for uid, src in sorted(used_entries.items()):
+                    conn.execute(
+                        """INSERT INTO resource_run_evidence(
+                               task_id, run_id, resource_id, project, surface, signal, evidence_src, recorded_at
+                           ) VALUES (?, ?, ?, ?, ?, 'used', ?, ?)
+                           ON CONFLICT(task_id, run_id, resource_id, signal) DO UPDATE SET
+                               evidence_src = excluded.evidence_src,
+                               recorded_at = excluded.recorded_at""",
+                        (task, eff_run_id, uid, project or "", surface or "", src, now),
+                    )
     except Exception:
         logging.exception("Resource telemetry unavailable")
 
@@ -52,63 +190,379 @@ def command_id(command):
     exe = Path(args[0]).name
     if exe == "node" and "--test" in args[1:]:
         return "softwarefactory/stdlib-test-runners"
-    if exe in ("npx","pnpm","bunx") and len(args)>1:
+    if exe in ("npx", "pnpm", "bunx") and len(args) > 1:
         exe = args[1]
-    elif exe in ("python","python3") and args[1:2] == ["-m"] and len(args)>2:
+    elif exe in ("python", "python3") and args[1:2] == ["-m"] and len(args) > 2:
         exe = args[2]
-    return {"vitest":"vitest", "playwright":"playwright", "biome":"biomejs","dittu-run.sh":"manish-tamang-dittu",
-            "unittest":"softwarefactory/stdlib-test-runners"}.get(exe)
+    return {"vitest": "vitest", "playwright": "playwright", "biome": "biomejs", "dittu-run.sh": "manish-tamang-dittu",
+            "unittest": "softwarefactory/stdlib-test-runners"}.get(exe)
+
+
+def _kaizen_verification_passed(row: Any) -> bool:
+    pm = _safe_json_dict(row["post_merge_h1_json"])
+    if pm.get("ok") is True or pm.get("passed") is True:
+        return True
+    if pm.get("ok") is False or pm.get("passed") is False:
+        return False
+    pv = _safe_json_dict(row["pareto_verdict_json"])
+    return bool(pv.get("passed") is True or pv.get("ok") is True)
 
 
 def reconcile(db):
+    now = utc_now_iso()
     with db.transaction() as conn:
         conn.execute("DELETE FROM resource_tasks WHERE julianday(created_at)<julianday('now','-90 days')")
-        # One logical work item across retries. Only its latest verification is authoritative.
-        tasks = conn.execute("""SELECT t.task_id,r.execution_status,r.verification_status,r.finished_at,
-              r.total_tokens,r.duration_ms,w.human_interventions_count,w.integration_status,
-              v.test_command,v.test_exit_code FROM resource_tasks t JOIN work_items w ON w.id=t.task_id
-              JOIN runs r ON r.id=(SELECT id FROM runs WHERE work_item_id=w.id ORDER BY created_at DESC LIMIT 1)
-              LEFT JOIN verification_results v ON v.id=(SELECT id FROM verification_results WHERE run_id=r.id
-              ORDER BY created_at DESC LIMIT 1) WHERE r.finished_at IS NOT NULL AND
-              julianday(t.created_at)>=julianday('now','-30 days')""").fetchall()
-        for row in tasks:
-            used = command_id(row["test_command"]) if row["test_exit_code"] not in (None, 124, 126, 127) else None
+        has_rre = _table_exists(conn, "resource_run_evidence")
+        has_ror = _table_exists(conn, "resource_outcome_records")
+        if has_rre:
+            conn.execute("DELETE FROM resource_run_evidence WHERE julianday(recorded_at)<julianday('now','-90 days')")
+        if has_ror:
+            conn.execute("DELETE FROM resource_outcome_records WHERE julianday(recorded_at)<julianday('now','-90 days')")
+
+        # ── 1) Work items: per-run attribution (task_id, run_id, resource_id) ──
+        run_rows = conn.execute(
+            """
+            SELECT t.task_id, t.project, t.surface, t.used_json AS task_used_json,
+                   r.id AS run_id, r.execution_status, r.verification_status, r.finished_at,
+                   r.created_at AS run_created_at, r.total_tokens, r.duration_ms,
+                   w.status AS wi_status, w.human_interventions_count, w.integration_status,
+                   v.test_command, v.test_exit_code
+              FROM resource_tasks t
+              JOIN work_items w ON w.id = t.task_id
+              JOIN runs r ON r.work_item_id = w.id
+              LEFT JOIN verification_results v ON v.id = (
+                  SELECT id FROM verification_results WHERE run_id = r.id
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1
+              )
+             WHERE r.finished_at IS NOT NULL
+               AND julianday(t.created_at) >= julianday('now', '-30 days')
+             ORDER BY t.task_id ASC, r.created_at ASC, r.rowid ASC
+            """
+        ).fetchall()
+
+        latest_by_task: dict[str, tuple[Any, set[str], str]] = {}
+        seen_task_ids: set[str] = set()
+        for row in run_rows:
+            tid = str(row["task_id"])
+            rid = str(row["run_id"])
+            seen_task_ids.add(tid)
+
+            # Collect explicit `used` evidence for THIS run_id only (never union across retries!)
+            used_for_run: set[str] = set()
+            if has_rre:
+                for er in conn.execute(
+                    """
+                    SELECT resource_id FROM resource_run_evidence
+                     WHERE task_id = ? AND run_id = ? AND signal = 'used'
+                    """,
+                    (tid, rid),
+                ).fetchall():
+                    if er["resource_id"]:
+                        used_for_run.add(str(er["resource_id"]))
+
+            # Augment (never overwrite!) with `command_id(test_command)` from this run's own verification
+            cmd_res = command_id(row["test_command"]) if row["test_exit_code"] not in (None, 124, 126, 127) else None
+            if cmd_res:
+                used_for_run.add(cmd_res)
+
             passed = row["verification_status"] == "passed" and row["execution_status"] == "succeeded"
             outcome = "unknown"
-            if row["test_exit_code"] not in (None, 0) or row["verification_status"] == "failed":
+            if row["wi_status"] == "deferred_clean_merge":
+                # Dirty repo deferral is NOT a resource failure
+                outcome = "verified" if (passed and row["test_exit_code"] == 0) else "unknown"
+            elif row["test_exit_code"] not in (None, 0) or row["verification_status"] == "failed":
                 outcome = "failed"
             elif passed and row["test_exit_code"] == 0:
                 outcome = "verified"
-            conn.execute("""UPDATE resource_tasks SET used_json=?,outcome=?,manual=?,rollback=?,tokens=?,
-                duration_ms=?,finished_at=? WHERE task_id=?""",
-                (json.dumps([used] if used else []),outcome,int(row["human_interventions_count"]>0),
-                 int(row["integration_status"]=="rolled_back"),row["total_tokens"],row["duration_ms"],
-                 row["finished_at"],row["task_id"]))
-        conn.execute("""UPDATE resource_tasks AS t SET tokens=r.total_tokens,duration_ms=r.duration_ms,
-            finished_at=r.finished_at FROM runs r WHERE t.task_id=r.id AND t.surface='chat' AND t.finished_at IS NULL""")
-        conn.execute("""UPDATE resource_tasks AS t SET tokens=k.tokens_used,duration_ms=k.duration_ms,
-            finished_at=k.finished_at,rollback=(COALESCE(k.rollback_reason,'')!=''),
-            manual=CASE WHEN k.approved_by!='' THEN 1 END,
-            outcome=CASE WHEN k.status IN ('failed','discarded') THEN 'failed' ELSE 'unknown' END,
-            saved_loc=CASE WHEN k.status='merged' AND COALESCE(k.rollback_reason,'')=''
-                THEN (SELECT b.effective_loc-c.effective_loc FROM kaizen_snapshots b, kaizen_snapshots c
-                WHERE b.id=k.baseline_snapshot_id AND c.id=k.candidate_snapshot_id) END
-            FROM kaizen_cycles k WHERE t.task_id=k.id AND k.finished_at IS NOT NULL AND julianday(t.created_at)>=julianday('now','-30 days')""")
-        conn.execute("""UPDATE resource_tasks AS t SET tokens=m.total_tokens,finished_at=m.completed_at,
-            used_json=(SELECT json_group_array(DISTINCT repo) FROM mission_backend_outcomes
-                WHERE mission_id=m.id AND outcome IN ('integrated','fallback')),
-            outcome=CASE WHEN EXISTS(SELECT 1 FROM mission_backend_outcomes WHERE mission_id=m.id AND outcome='fallback')
-                THEN 'fallback' WHEN m.clean_room_verified=1 AND m.obligations_total>0
-                AND m.obligations_verified=m.obligations_total AND EXISTS(SELECT 1 FROM mission_backend_outcomes
-                WHERE mission_id=m.id AND outcome='integrated') THEN 'verified' ELSE 'unknown' END
-            FROM missions m WHERE t.task_id=m.id AND m.status='completed'""")
-    return {"work_items": len(tasks)}
+
+            manual = 1 if int(row["human_interventions_count"] or 0) > 0 else 0
+            rollback = 1 if str(row["integration_status"] or "") == "rolled_back" else 0
+
+            if has_ror:
+                for res_id in sorted(used_for_run):
+                    _upsert_outcome(
+                        conn,
+                        attribution_key=f"wi:{tid}:{rid}:{res_id.lower()}",
+                        kind="work_item_run",
+                        task_id=tid,
+                        run_id=rid,
+                        backend_id="",
+                        resource_id=res_id,
+                        project=str(row["project"] or ""),
+                        surface=str(row["surface"] or ""),
+                        outcome=outcome,
+                        rollback=rollback if outcome == "verified" else 0,
+                        manual=manual,
+                        recorded_at=str(row["finished_at"] or now),
+                    )
+                # Preserve legacy un-keyed (run_id='') evidence as `unknown` instead of misattributing to retry runs
+                if has_rre:
+                    for legacy in conn.execute(
+                        """
+                        SELECT resource_id FROM resource_run_evidence
+                         WHERE task_id = ? AND run_id = '' AND signal = 'used'
+                        """,
+                        (tid,),
+                    ).fetchall():
+                        l_res = str(legacy["resource_id"] or "").strip()
+                        if l_res and l_res not in used_for_run:
+                            _upsert_outcome(
+                                conn,
+                                attribution_key=f"wi:{tid}:unknown:{l_res.lower()}",
+                                kind="work_item_run",
+                                task_id=tid,
+                                run_id="",
+                                backend_id="",
+                                resource_id=l_res,
+                                project=str(row["project"] or ""),
+                                surface=str(row["surface"] or ""),
+                                outcome="unknown",
+                                rollback=0,
+                                manual=manual,
+                                recorded_at=now,
+                            )
+
+            latest_by_task[tid] = (row, used_for_run, outcome)
+
+        for tid, (row, latest_used, latest_outcome) in latest_by_task.items():
+            # Preserve existing observed `used_json` if the latest run has no per-run rows recorded
+            prev_used = set(_safe_json_list(row["task_used_json"]))
+            final_used = sorted(latest_used) if latest_used else sorted(prev_used)
+            conn.execute(
+                """
+                UPDATE resource_tasks
+                   SET used_json = ?, outcome = ?, manual = ?, rollback = ?,
+                       tokens = ?, duration_ms = ?, finished_at = ?
+                 WHERE task_id = ?
+                """,
+                (
+                    json.dumps(final_used),
+                    latest_outcome,
+                    1 if int(row["human_interventions_count"] or 0) > 0 else 0,
+                    1 if str(row["integration_status"] or "") == "rolled_back" else 0,
+                    row["total_tokens"],
+                    row["duration_ms"],
+                    row["finished_at"],
+                    tid,
+                ),
+            )
+
+        # ── 2) Chat runs ──
+        conn.execute(
+            """UPDATE resource_tasks AS t SET tokens=r.total_tokens,duration_ms=r.duration_ms,
+               finished_at=r.finished_at FROM runs r WHERE t.task_id=r.id AND t.surface='chat' AND t.finished_at IS NULL"""
+        )
+
+        # ── 3) Kaizen cycles: verified ONLY when merged AND verification_passed AND NOT rolled_back ──
+        kc_rows = conn.execute(
+            """
+            SELECT t.task_id, t.project, t.surface, t.used_json,
+                   k.status, k.outcome_class, k.tokens_used, k.duration_ms, k.finished_at,
+                   k.rollback_reason, k.approved_by, k.baseline_snapshot_id, k.candidate_snapshot_id,
+                   k.post_merge_h1_json, k.pareto_verdict_json
+              FROM resource_tasks t
+              JOIN kaizen_cycles k ON k.id = t.task_id
+             WHERE k.finished_at IS NOT NULL
+               AND julianday(t.created_at) >= julianday('now', '-30 days')
+            """
+        ).fetchall()
+        for krow in kc_rows:
+            cid = str(krow["task_id"])
+            kst = str(krow["status"] or "")
+            oc = str(krow["outcome_class"] or "").upper()
+            rolled_back = 1 if (kst == "rolled_back" or bool(str(krow["rollback_reason"] or "").strip())) else 0
+            manual = 1 if str(krow["approved_by"] or "").strip() else None
+            if rolled_back:
+                k_outcome = "failed"
+            elif kst == "merged":
+                k_outcome = "verified" if _kaizen_verification_passed(krow) else "unknown"
+            elif kst == "deferred" or oc in _KAIZEN_NEUTRAL_OUTCOME_CLASSES:
+                k_outcome = "unknown"
+            elif kst in ("failed", "discarded"):
+                k_outcome = "failed"
+            else:
+                k_outcome = "unknown"
+
+            saved_loc = None
+            if kst == "merged" and not rolled_back:
+                loc_row = conn.execute(
+                    """SELECT b.effective_loc - c.effective_loc
+                         FROM kaizen_snapshots b, kaizen_snapshots c
+                        WHERE b.id = ? AND c.id = ?""",
+                    (krow["baseline_snapshot_id"], krow["candidate_snapshot_id"]),
+                ).fetchone()
+                saved_loc = loc_row[0] if loc_row else None
+
+            conn.execute(
+                """
+                UPDATE resource_tasks
+                   SET tokens = ?, duration_ms = ?, finished_at = ?,
+                       rollback = ?, manual = ?, outcome = ?, saved_loc = ?
+                 WHERE task_id = ?
+                """,
+                (
+                    krow["tokens_used"],
+                    krow["duration_ms"],
+                    krow["finished_at"],
+                    rolled_back,
+                    manual,
+                    k_outcome,
+                    saved_loc,
+                    cid,
+                ),
+            )
+            if has_ror:
+                used_k = set(_safe_json_list(krow["used_json"]))
+                if has_rre:
+                    for er in conn.execute(
+                        "SELECT resource_id FROM resource_run_evidence WHERE task_id = ? AND signal = 'used'",
+                        (cid,),
+                    ).fetchall():
+                        if er["resource_id"]:
+                            used_k.add(str(er["resource_id"]))
+                for res_id in sorted(used_k):
+                    _upsert_outcome(
+                        conn,
+                        attribution_key=f"kc:{cid}:{res_id.lower()}",
+                        kind="kaizen_cycle",
+                        task_id=cid,
+                        run_id=cid,
+                        backend_id="",
+                        resource_id=res_id,
+                        project=str(krow["project"] or ""),
+                        surface=str(krow["surface"] or ""),
+                        outcome=k_outcome,
+                        rollback=rolled_back,
+                        manual=1 if manual else 0,
+                        recorded_at=str(krow["finished_at"] or now),
+                    )
+
+        # ── 4) Missions: per-backend attribution via mission_backend_outcomes ──
+        m_rows = conn.execute(
+            """
+            SELECT t.task_id, t.project, t.surface,
+                   m.total_tokens, m.completed_at, m.clean_room_verified,
+                   m.obligations_total, m.obligations_verified
+              FROM resource_tasks t
+              JOIN missions m ON m.id = t.task_id
+             WHERE m.status = 'completed'
+               AND julianday(t.created_at) >= julianday('now', '-30 days')
+            """
+        ).fetchall()
+        for mrow in m_rows:
+            mid = str(mrow["task_id"])
+            m_verified = bool(
+                int(mrow["clean_room_verified"] or 0) == 1
+                and int(mrow["obligations_total"] or 0) > 0
+                and int(mrow["obligations_verified"] or 0) == int(mrow["obligations_total"] or 0)
+            )
+            backends = conn.execute(
+                """
+                SELECT repo, sha, outcome
+                  FROM mission_backend_outcomes
+                 WHERE mission_id = ? AND outcome IN ('integrated', 'fallback')
+                """,
+                (mid,),
+            ).fetchall()
+            repos = sorted({str(b["repo"]) for b in backends if b["repo"]})
+            has_fb = any(b["outcome"] == "fallback" for b in backends)
+            has_int = any(b["outcome"] == "integrated" for b in backends)
+            # Overall Mission outcome remains distinct from individual backend outcomes
+            mission_outcome = "fallback" if has_fb else ("verified" if (m_verified and has_int) else "unknown")
+            conn.execute(
+                """
+                UPDATE resource_tasks
+                   SET tokens = ?, finished_at = ?, used_json = ?, outcome = ?
+                 WHERE task_id = ?
+                """,
+                (mrow["total_tokens"], mrow["completed_at"], json.dumps(repos), mission_outcome, mid),
+            )
+            if has_ror:
+                for b in backends:
+                    repo = str(b["repo"] or "").strip()
+                    if not repo:
+                        continue
+                    sha = str(b["sha"] or "head").strip() or "head"
+                    bid = f"{repo}@{sha}"
+                    b_out = "fallback" if b["outcome"] == "fallback" else ("verified" if m_verified else "unknown")
+                    _upsert_outcome(
+                        conn,
+                        attribution_key=f"mb:{mid}:{bid.lower()}:{repo.lower()}",
+                        kind="mission_backend",
+                        task_id=mid,
+                        run_id="",
+                        backend_id=bid,
+                        resource_id=repo,
+                        project=str(mrow["project"] or ""),
+                        surface=str(mrow["surface"] or ""),
+                        outcome=b_out,
+                        rollback=0,
+                        manual=0,
+                        recorded_at=str(mrow["completed_at"] or now),
+                    )
+
+    return {
+        "work_items": len(seen_task_ids),
+        "runs": len(run_rows),
+        "kaizen_cycles": len(kc_rows),
+        "missions": len(m_rows),
+    }
 
 
 def weights(db, project, surface):
+    """Return bounded `[-3, 2]` quality weights strictly from attributed `used` outcome records.
+
+    Never penalizes resources that were merely suggested without usage evidence.
+    """
     with db.connection() as conn:
-        rows = conn.execute("""SELECT lower(j.value),sum(CASE WHEN rollback=1 OR outcome IN ('failed','fallback')
-            THEN -2 WHEN outcome='verified' THEN 1 ELSE 0 END) FROM resource_tasks t, json_each(t.used_json) j
-            WHERE project=? AND (surface=? OR ?='') AND julianday(created_at)>=julianday('now','-30 days')
-            GROUP BY lower(j.value)""", (project, surface, surface))
-        return {key: max(-3, min(2, value * .5)) for key, value in rows if key}
+        if _table_exists(conn, "resource_outcome_records"):
+            rows = conn.execute(
+                """
+                SELECT lower(ror.resource_id) AS key,
+                       SUM(CASE
+                           WHEN ror.rollback = 1 OR COALESCE(rt.rollback, 0) = 1 OR ror.outcome IN ('failed', 'fallback') THEN -2
+                           WHEN ror.outcome = 'verified' THEN 1
+                           ELSE 0
+                       END) AS score
+                  FROM resource_outcome_records ror
+                  LEFT JOIN resource_tasks rt ON rt.task_id = ror.task_id
+                 WHERE ror.project = ?
+                   AND (ror.surface = ? OR ? = '')
+                   AND julianday(ror.recorded_at) >= julianday('now', '-30 days')
+                 GROUP BY lower(ror.resource_id)
+                """,
+                (project, surface, surface),
+            ).fetchall()
+            return {key: max(-3, min(2, value * 0.5)) for key, value in rows if key}
+        rows = conn.execute(
+            """SELECT lower(j.value),sum(CASE WHEN rollback=1 OR outcome IN ('failed','fallback')
+               THEN -2 WHEN outcome='verified' THEN 1 ELSE 0 END) FROM resource_tasks t, json_each(t.used_json) j
+               WHERE project=? AND (surface=? OR ?='') AND julianday(created_at)>=julianday('now','-30 days')
+               GROUP BY lower(j.value)""",
+            (project, surface, surface),
+        ).fetchall()
+        return {key: max(-3, min(2, value * 0.5)) for key, value in rows if key}
+
+
+def unused_suggestion_counts(db, project, surface=""):
+    """Count recent tasks where a resource was suggested without any `used` evidence.
+
+    Used purely for repeated-suggestion frequency decay in `select_relevant_resources`;
+    NEVER alters quality weights, license status, or security gates.
+    """
+    with db.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT lower(s.value) AS key, COUNT(DISTINCT t.task_id) AS cnt
+              FROM resource_tasks t, json_each(t.suggested_json) s
+             WHERE t.project = ?
+               AND (t.surface = ? OR ? = '')
+               AND julianday(t.created_at) >= julianday('now', '-30 days')
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(t.used_json) u WHERE lower(u.value) = lower(s.value)
+               )
+             GROUP BY lower(s.value)
+            """,
+            (project, surface, surface),
+        ).fetchall()
+        return {str(key): int(cnt) for key, cnt in rows if key}

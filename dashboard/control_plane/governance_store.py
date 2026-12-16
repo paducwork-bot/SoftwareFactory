@@ -43,6 +43,17 @@ REVIEW_CONTENT_SIGNATURE_CATEGORIES: frozenset[str] = frozenset({
     "review_needs_fix",
 })
 
+RESOURCE_DRIFT_CONTENT_SIGNATURE_CATEGORIES: frozenset[str] = frozenset({
+    "resource_security_advisory",
+    "resource_version_drift",
+    "resource_archived",
+    "resource_license_changed",
+})
+
+CONTENT_SIGNATURE_DEDUP_CATEGORIES: frozenset[str] = (
+    REVIEW_CONTENT_SIGNATURE_CATEGORIES | RESOURCE_DRIFT_CONTENT_SIGNATURE_CATEGORIES
+)
+
 _CONTENT_SIGNATURE_RE = re.compile(r"^v[1-9][0-9]*:[0-9a-f]{16,128}$")
 
 
@@ -244,7 +255,7 @@ class GovernanceStore:
         evidence_json = json.dumps(evidence, ensure_ascii=False)
         incoming_review_sig = (
             _extract_valid_content_signature(evidence)
-            if category in REVIEW_CONTENT_SIGNATURE_CATEGORIES
+            if category in CONTENT_SIGNATURE_DEDUP_CATEGORIES
             else None
         )
         fid = new_id("fnd")
@@ -293,8 +304,12 @@ class GovernanceStore:
                 DO UPDATE SET
                     occurrence_count = CASE
                         WHEN ? IS NOT NULL
-                         AND findings.category IN ('review_blocked', 'review_needs_fix')
-                         AND excluded.category IN ('review_blocked', 'review_needs_fix')
+                         AND findings.category IN (
+                             'review_blocked', 'review_needs_fix',
+                             'resource_security_advisory', 'resource_version_drift',
+                             'resource_archived', 'resource_license_changed'
+                         )
+                         AND excluded.category = findings.category
                          AND (
                              NOT json_valid(findings.evidence_json)
                              OR json_type(findings.evidence_json, '$.content_signature') IS NULL
@@ -346,10 +361,133 @@ class GovernanceStore:
                 "dedup_reason": "" if created else "active_fingerprint",
             }
 
-    def count_open_findings(self) -> int:
+    def count_open_findings(self, *, active_only: bool = False) -> int:
         """Use the status index, independent of pagination and evidence size."""
         with self.db.connection() as conn:
+            if active_only:
+                return conn.execute(
+                    """
+                    SELECT COUNT(*)
+                      FROM findings f
+                      JOIN projects_ref p ON p.project_id = f.project_id
+                     WHERE f.status = 'open' AND p.status = 'active'
+                    """
+                ).fetchone()[0]
             return conn.execute("SELECT COUNT(*) FROM findings WHERE status = 'open'").fetchone()[0]
+
+    def suppress_inactive_project_findings(self) -> dict[str, Any]:
+        """Suppress lingering open unlinked findings for paused/archived projects while preserving history."""
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            rows = conn.execute(
+                """
+                SELECT f.id, p.slug AS project_slug, p.status AS project_status, f.category
+                  FROM findings f
+                  JOIN projects_ref p ON p.project_id = f.project_id
+                 WHERE f.status = 'open'
+                   AND f.work_item_id IS NULL
+                   AND p.status != 'active'
+                """
+            ).fetchall()
+            suppressed_ids = [str(r["id"]) for r in rows]
+            if suppressed_ids:
+                for i in range(0, len(suppressed_ids), 400):
+                    chunk = suppressed_ids[i : i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    conn.execute(
+                        f"UPDATE findings SET status = 'dismissed', resolved_at = ? WHERE id IN ({ph}) AND status = 'open'",
+                        [now, *chunk],
+                    )
+        return {
+            "suppressed_count": len(suppressed_ids),
+            "suppressed_ids": suppressed_ids,
+        }
+
+    def list_eligible_repair_findings(
+        self,
+        *,
+        project_id: str | None = None,
+        categories: tuple[str, ...] = ("review_needs_fix", "review_blocked"),
+        include_project_scoped: bool = False,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Select actionable open findings strictly on active projects, applying eligibility & dedup BEFORE LIMIT."""
+        cats = tuple(str(c).strip() for c in categories if str(c).strip())
+        if not cats:
+            return []
+        clauses: list[str] = [
+            "p.status = 'active'",
+            "p.slug != 'factory'",
+            "f.status = 'open'",
+            "f.work_item_id IS NULL",
+            f"f.category IN ({','.join('?' for _ in cats)})",
+        ]
+        params: list[Any] = list(cats)
+        if project_id:
+            clauses.append("f.project_id = ?")
+            params.append(project_id)
+        if include_project_scoped:
+            clauses.append(
+                "((f.feature_id IS NOT NULL AND trim(f.feature_id) != '') "
+                "OR f.category IN ('resource_security_advisory', 'resource_version_drift'))"
+            )
+        else:
+            clauses.append("(f.feature_id IS NOT NULL AND trim(f.feature_id) != '')")
+
+        # Prevent duplicate work items for the same finding, same (project_id, fingerprint), or active feature fix
+        clauses.append(
+            """
+            NOT EXISTS (
+                SELECT 1
+                  FROM work_items w
+                  LEFT JOIN findings wf ON wf.id = w.finding_id
+                 WHERE w.project_id = f.project_id
+                   AND w.status IN ('todo', 'in_progress', 'awaiting_approval', 'deferred_clean_merge')
+                   AND (
+                       w.finding_id = f.id
+                       OR (wf.fingerprint IS NOT NULL AND wf.fingerprint = f.fingerprint)
+                       OR (
+                           f.feature_id IS NOT NULL
+                           AND trim(f.feature_id) != ''
+                           AND w.feature_id = f.feature_id
+                           AND w.execution_profile IN ('fix', 'build')
+                       )
+                   )
+            )
+            """
+        )
+        where = " AND ".join(clauses)
+        params.append(max(1, min(200, int(limit))))
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT f.*, p.slug AS project_slug, p.status AS project_status
+                  FROM findings f
+                  JOIN projects_ref p ON p.project_id = f.project_id
+                 WHERE {where}
+                 ORDER BY
+                    CASE f.severity
+                        WHEN 'critical' THEN 4
+                        WHEN 'high' THEN 3
+                        WHEN 'medium' THEN 2
+                        ELSE 1
+                    END DESC,
+                    f.last_seen_at DESC
+                 LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            seen_fp: set[tuple[str, str]] = set()
+            for r in rows:
+                d = dict(r)
+                fp_key = (str(d.get("project_id") or ""), str(d.get("fingerprint") or ""))
+                if fp_key in seen_fp:
+                    continue
+                seen_fp.add(fp_key)
+                d["evidence"] = _parse_json_field(d.get("evidence_json"), {})
+                out.append(d)
+            return out
 
     def list_findings(
         self,
@@ -357,10 +495,13 @@ class GovernanceStore:
         project_id: str | None = None,
         feature_id: str | None = None,
         status: str | None = None,
+        active_only: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if active_only:
+            clauses.append("p.status = 'active'")
         if project_id:
             clauses.append("f.project_id = ?")
             params.append(project_id)

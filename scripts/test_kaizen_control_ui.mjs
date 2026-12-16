@@ -15,7 +15,7 @@ function loadKaizenPanel() {
     querySelectorAll: () => [],
   };
   const ctx = runInNewContext(
-    script + '\n({ kzState, parseTaskTitle, fmtCycleStart, resolveCycleDurationMs, renderKaizenPanel, stopKaizenPolling })',
+    script + '\n({ kzState, parseTaskTitle, renderTaskTags, axisBadge, fmtCycleStart, fmtCycleTimingTitle, resolveCycleDurationMs, renderKaizenPanel, stopKaizenPolling })',
     {
       kzApi: async () => ({ status: 200, data: { ok: true } }),
       AbortController,
@@ -146,14 +146,18 @@ test('deduplicates running cycles and already-merged sync items', () => {
   panel.renderKaizenPanel();
   const html = panel.root.innerHTML;
 
-  assert.match(html, /Tự gộp vào main cục bộ/);
-  assert.match(html, /Deploy &amp; Push origin\/main/);
+  assert.match(html, /Tự động · Auto-sync main/);
+  assert.doesNotMatch(html, /kaizen\/live/);
+  assert.match(html, /main: \+1 · tự đẩy/);
+  assert.match(html, />Push ngay<\/button>/);
+  assert.doesNotMatch(html, /btn-primary"[\s\S]*?id="kz-sync-merge-main-btn"/);
   assert.doesNotMatch(html, /Merge tổng &amp; Push/);
 
-  // Live section renders running worker with Chi tiết + Dừng buttons
-  assert.match(html, /kz-live-section/);
-  assert.match(html, /Đo peak allocation của digest/);
-  assert.match(html, /kz-stop-live-btn/);
+  // Duplicate live section is removed; compact 1-line heartbeat links to unified Đang chạy card
+  assert.doesNotMatch(html, /kz-live-section/);
+  assert.match(html, /kz-heartbeat-line/);
+  assert.match(html, /Đang chạy 1\/4 luồng/);
+  assert.match(html, /kz-jump-live-btn/);
 
   // Git Sync bar is compact 1-line: no expanded kz-sync-list when 0 pending/conflict
   assert.match(html, /kz-sync-bar/);
@@ -194,7 +198,7 @@ test('expands actionable conflict items inside Git Sync bar', () => {
   assert.match(html, /kaizen\/time-conflict1/);
   // Already-merged cycle must NOT appear inside kz-sync-list
   const syncListStart = html.indexOf('kz-sync-list');
-  const syncListEnd = html.indexOf('<!-- Single Live Active Workers');
+  const syncListEnd = html.indexOf('<!-- Compact 1-Line Heartbeat');
   const syncListHtml = html.slice(syncListStart, syncListEnd);
   assert.match(syncListHtml, /kaizen\/time-conflict1/);
   assert.doesNotMatch(syncListHtml, /kaizen\/energy-9359fbfc/);
@@ -304,9 +308,9 @@ test('renders cycle start timestamp and duration on live and history rows', () =
   panel.renderKaizenPanel();
   const html = panel.root.innerHTML;
 
-  // Live worker row shows start time beside ticking elapsed element
-  const liveHtml = html.slice(html.indexOf('kz-live-section'), html.indexOf('kz-workspace'));
-  assert.match(liveHtml, new RegExp(`<time datetime="${liveStart.toISOString().replaceAll('.', '\\.')}">08:40:12</time> · <span class="kz-metric-time" data-kz-elapsed="cyc-run-1"`));
+  // Live worker rows live in the unified Đang chạy card (not inside kz-live-section)
+  assert.doesNotMatch(html, /kz-live-section/);
+  assert.match(html, /kz-heartbeat-line/);
 
   // History rows show start time, formatted duration (including escaped <1s), and tooltip
   const tabHtml = html.slice(html.indexOf('role="tabpanel"'));
@@ -347,4 +351,134 @@ test('renders cycle start timestamp and duration on live and history rows', () =
     null,
   );
   assert.equal(panel.resolveCycleDurationMs({ duration_ms: 0 }), null);
+});
+
+test('Git Sync hides manual button when synced, shows local reload label, and surfaces WIP reload defer / push errors', () => {
+  const panel = loadKaizenPanel();
+  const sample = samplePanelData({ withConflict: false });
+  sample.statusData.git_sync = {
+    has_origin: true,
+    kaizen_branch: 'kaizen/live',
+    main_remote_exists: true,
+    main_ahead_count: 0,
+    pending_exported_count: 0,
+    conflict_exported_count: 0,
+    auto_sync_enabled: true,
+    needs_reload: false,
+    dirty_runtime_count: 0,
+    dirty_runtime_paths: [],
+  };
+  sample.statusData.deploy_coordination = {
+    active: false,
+    last_deployed: {
+      sha: '52b9987000',
+      sync_target: 'local',
+      requested_by: 'safe_reload_cli',
+      deployed_at: '2026-12-16T08:50:28Z',
+    },
+  };
+  Object.assign(panel.kzState, sample);
+  panel.renderKaizenPanel();
+  const cleanHtml = panel.root.innerHTML;
+  assert.match(cleanHtml, /main ✓/);
+  assert.match(cleanHtml, /52b9987 · local reload/);
+  assert.doesNotMatch(cleanHtml, /52b9987 · kaizen/);
+  assert.doesNotMatch(cleanHtml, /kz-sync-merge-main-btn/);
+
+  // Pending reload deferred by dirty runtime WIP -> shows Reload ngay secondary button + notice
+  sample.statusData.git_sync.needs_reload = true;
+  sample.statusData.git_sync.dirty_runtime_count = 1;
+  sample.statusData.git_sync.dirty_runtime_paths = ['dashboard/cli_adapters.py'];
+  panel.renderKaizenPanel();
+  const wipHtml = panel.root.innerHTML;
+  assert.match(wipHtml, /Chờ reload \(1 file đang sửa\)/);
+  assert.match(wipHtml, /dashboard\/cli_adapters\.py/);
+  assert.match(wipHtml, />Reload ngay<\/button>/);
+
+  // Auto-push failure -> promotes button to btn-primary and renders error notice
+  sample.statusData.git_sync.main_ahead_count = 2;
+  sample.statusData.git_sync.last_auto_push = {
+    ok: false,
+    pushed: false,
+    error: 'non-fast-forward rejected',
+    at: '2026-12-16T09:00:00Z',
+  };
+  panel.renderKaizenPanel();
+  const errHtml = panel.root.innerHTML;
+  assert.match(errHtml, /kz-sync-bar is-err/);
+  assert.match(errHtml, /non-fast-forward rejected/);
+  assert.match(errHtml, /btn-primary[\s\S]*?id="kz-sync-merge-main-btn"[\s\S]*?>Thử sync lại<\/button>/);
+});
+
+test('Control Plane page unifies Kaizen into top Đang chạy card with detail button and live tokens', () => {
+  const cpSource = readFileSync(new URL('../dashboard/static/control-plane-pages.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(cpSource, /partitionActiveRuns/);
+  assert.doesNotMatch(cpSource, /cp-live-kaizen-note/);
+  assert.match(cpSource, /kaizen-control\.js\?v=30/);
+  const activeIdx = cpSource.indexOf('id="cp-active-runs-card"');
+  const missionIdx = cpSource.indexOf('id="cp-mission-control-root"');
+  const kaizenIdx = cpSource.indexOf('id="cp-kaizen-control-root"');
+  assert.ok(activeIdx > 0 && missionIdx > activeIdx && kaizenIdx > missionIdx);
+
+  const kz = loadKaizenPanel();
+  const stripped = cpSource
+    .replace(/^import[\s\S]*?;\s*$/gm, '')
+    .replaceAll('export ', '')
+    .replace(/\n\/\/ Auto-hydrate initial view[\s\S]*$/, '\n');
+  const ctx = runInNewContext(stripped + '\n({ renderActiveRunsListHtml })', {
+    parseTaskTitle: kz.parseTaskTitle,
+    renderTaskTags: kz.renderTaskTags,
+    axisBadge: kz.axisBadge,
+    fmtCycleStart: kz.fmtCycleStart,
+    fmtCycleTimingTitle: kz.fmtCycleTimingTitle,
+    openDiffApprovalModal: () => {},
+    renderAntigravityChat: () => {},
+    mountMissionControl: () => {},
+    stopMissionControlPolling: () => {},
+    mountKaizenControl: () => {},
+    stopKaizenPolling: () => {},
+    openKaizenCycleDetail: () => {},
+    refreshKaizenNow: () => {},
+    cpApi: async () => ({ status: 200, data: { ok: true } }),
+    Date, Map, Set, Number, String, Array, Object, Math,
+    window: {},
+    document: { getElementById: () => null, querySelectorAll: () => [], hidden: false },
+  });
+  const html = ctx.renderActiveRunsListHtml([
+    {
+      id: 'kcyc-1',
+      source: 'kaizen_director',
+      kind: 'kaizen',
+      project_slug: 'factory',
+      planning_phase: 'energy',
+      execution_status: 'running',
+      prompt_preview: '[Self-Audit P0] Tối ưu token budget',
+      stage: 'Đang chạy kiểm thử',
+      tokens_used: 10100,
+      estimated_stream_tokens: 0,
+      elapsed_ms: 65000,
+      started_at: '2026-12-16T08:55:00Z',
+      cancellable: true,
+    },
+    {
+      id: 'chat-1',
+      source: 'chat_job',
+      kind: 'chat_qa',
+      project_slug: 'onlydict',
+      conversation_id: 'conv-1',
+      execution_status: 'running',
+      prompt_preview: 'Kiểm tra API login',
+      stage: 'Đang đọc file',
+      elapsed_ms: 5000,
+      cancellable: true,
+    },
+  ]);
+  assert.match(html, /Tối ưu token budget/);
+  assert.match(html, /Self-Audit P0/);
+  assert.match(html, /Energy/);
+  assert.match(html, /10\.1K tok/);
+  assert.match(html, /data-live-kaizen-detail="kcyc-1"/);
+  assert.match(html, /data-live-cancel-kaizen="1"/);
+  assert.match(html, /Kiểm tra API login/);
+  assert.match(html, /data-live-open-conv="conv-1"/);
 });

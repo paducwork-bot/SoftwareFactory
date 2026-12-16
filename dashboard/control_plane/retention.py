@@ -21,7 +21,7 @@ import os
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import DiskHeadroomMode, TERMINAL_EXECUTION_STATUSES, utc_now_iso
 from .db import ControlPlaneDB
@@ -55,11 +55,16 @@ class RetentionManager:
         storage_guard: StorageGuard,
         gov_store: GovernanceStore,
         worktree_mgr: WorktreeManager,
+        *,
+        deferred_exporter: Callable[..., dict[str, Any]] | None = None,
+        deferred_quota_per_project: int = 20,
     ) -> None:
         self.db = db
         self.guard = storage_guard
         self.gov = gov_store
         self.wt = worktree_mgr
+        self.deferred_exporter = deferred_exporter
+        self.deferred_quota_per_project = max(1, int(deferred_quota_per_project or 20))
 
     def run_retention(
         self,
@@ -221,7 +226,58 @@ class RetentionManager:
 
         # ── Layer 4: Sweep orphaned worktrees (honoring project_id & auto_cleanup_worktree policy) ──
         cleaned_worktrees: list[str] = []
+        exported_deferred: list[dict[str, Any]] = []
         if not dry_run:
+            # P1.4: Controlled export of TTL/quota-expired `deferred_clean_merge` items BEFORE orphan sweep.
+            # If export fails (or no exporter is wired), keep the worktree intact as protected.
+            if self.deferred_exporter is not None:
+                try:
+                    with self.db.connection() as conn:
+                        d_clauses = ["status = 'deferred_clean_merge'"]
+                        d_params: list[Any] = []
+                        if project_id:
+                            d_clauses.append("project_id = ?")
+                            d_params.append(project_id)
+                        deferred_rows = [
+                            dict(r)
+                            for r in conn.execute(
+                                f"""
+                                SELECT id, project_id, deferred_at, updated_at, deferred_ttl_seconds
+                                  FROM work_items
+                                 WHERE {' AND '.join(d_clauses)}
+                                 ORDER BY COALESCE(deferred_at, updated_at) ASC
+                                """,
+                                d_params,
+                            ).fetchall()
+                        ]
+                except Exception:
+                    deferred_rows = []
+                by_proj: dict[str, list[dict[str, Any]]] = {}
+                for dr in deferred_rows:
+                    by_proj.setdefault(str(dr["project_id"]), []).append(dr)
+                for pid, items in by_proj.items():
+                    pol = policies_by_proj.get(pid) or {}
+                    quota = max(1, int(pol.get("deferred_merge_quota") or self.deferred_quota_per_project))
+                    remaining = list(items)
+                    for idx, dr in enumerate(items):
+                        d_dt = _parse_iso(dr.get("deferred_at") or dr.get("updated_at"))
+                        ttl = max(600, int(dr.get("deferred_ttl_seconds") or 86400))
+                        age_sec = (now_dt - d_dt).total_seconds() if d_dt else 0.0
+                        reason = ""
+                        if age_sec > ttl:
+                            reason = "ttl_exceeded"
+                        elif len(remaining) > quota:
+                            reason = "quota_exceeded"
+                        if not reason:
+                            continue
+                        try:
+                            exp_res = self.deferred_exporter(str(dr["id"]), reason=reason)
+                        except Exception as exc:
+                            exp_res = {"ok": False, "exported": False, "reason": str(exc)[:200], "work_item_id": str(dr["id"])}
+                        if exp_res.get("exported"):
+                            exported_deferred.append(exp_res)
+                            remaining = [x for x in remaining if x["id"] != dr["id"]]
+
             skip_project_ids = {
                 pid
                 for pid, pol in policies_by_proj.items()
@@ -240,11 +296,26 @@ class RetentionManager:
                               JOIN work_items w ON w.id = r.work_item_id
                              WHERE r.worktree_path IS NOT NULL
                                AND (r.execution_status NOT IN ('succeeded','failed','cancelled','timed_out','interrupted')
-                                    OR w.status IN ('in_progress', 'awaiting_approval'))
+                                    OR w.status IN ('in_progress', 'awaiting_approval', 'deferred_clean_merge'))
                             """
                         ).fetchall()
                         if r["worktree_path"]
                     }
+                    # Also protect any explicitly stored `deferred_worktree_path` directly on work_items
+                    try:
+                        for dw in conn.execute(
+                            """
+                            SELECT deferred_worktree_path
+                              FROM work_items
+                             WHERE status = 'deferred_clean_merge'
+                               AND deferred_worktree_path IS NOT NULL
+                               AND deferred_worktree_path != ''
+                            """
+                        ).fetchall():
+                            if dw["deferred_worktree_path"]:
+                                active_wts.add(dw["deferred_worktree_path"])
+                    except Exception:
+                        pass
                     # CRITICAL: Protect all active Autonomous Kaizen Director worktrees so long multi-round
                     # Builder ↔ Critic cycles (>10 min) are NEVER deleted out from under running workers!
                     try:
@@ -334,5 +405,6 @@ class RetentionManager:
             "expired_prompts_nulled": expired_prompts_nulled,
             "pruned_resource_snapshots": pruned_resource_snapshots,
             "cleaned_worktrees": cleaned_worktrees,
+            "exported_deferred": exported_deferred,
             "preserved_audit_counts": preserved,
         }

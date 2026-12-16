@@ -2,9 +2,19 @@
 // Zero build tooling; consumes verified Control Plane APIs with Auth + CSRF headers.
 
 import { openDiffApprovalModal } from './diff-approval.js?v=4';
-import { renderAntigravityChat } from './agent-chat.js?v=33';
-import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=17';
-import { mountKaizenControl, stopKaizenPolling } from './kaizen-control.js?v=29';
+import { renderAntigravityChat } from './agent-chat.js?v=34';
+import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=18';
+import {
+  mountKaizenControl,
+  stopKaizenPolling,
+  openKaizenCycleDetail,
+  refreshKaizenNow,
+  parseTaskTitle,
+  renderTaskTags,
+  axisBadge,
+  fmtCycleStart,
+  fmtCycleTimingTitle,
+} from './kaizen-control.js?v=30';
 import { apiJson as cpApi } from './api-json.js?v=1';
 
 function esc(s) {
@@ -119,6 +129,7 @@ let cpBadgeTimer = null;
 let cpLiveRunsSnapshot = [];
 let cpLiveFetchedAt = 0;
 let cpLastActiveIds = new Set();
+let cpLastKaizenIds = new Set();
 let cpHistoryOpen = false;
 let cpOpsOpen = false;
 let cpHistoryFilter = 'all';
@@ -190,21 +201,18 @@ export async function renderDashboardControlPlaneStrip() {
   return _cpStripInFlight;
 }
 
-function partitionActiveRuns(activeRuns) {
-  const list = Array.isArray(activeRuns) ? activeRuns : [];
-  const other = [];
-  let kaizenCount = 0;
-  for (const r of list) {
-    if (r?.source === 'kaizen_director' || String(r?.kind || '').toLowerCase() === 'kaizen') {
-      kaizenCount += 1;
-    } else {
-      other.push(r);
-    }
-  }
-  return { other, kaizenCount };
+function isKaizenRun(r) {
+  return r?.source === 'kaizen_director' || String(r?.kind || '').toLowerCase() === 'kaizen';
 }
 
-function renderActiveRunsListHtml(activeRuns) {
+function fmtLiveTokens(r) {
+  const exactTok = Number(r?.tokens_used || 0);
+  const estTok = Number(r?.estimated_stream_tokens || 0);
+  const dispTok = Math.max(exactTok, estTok);
+  return dispTok > 0 ? `${exactTok >= estTok ? '' : '~'}${fmtTokens(dispTok)} tok` : '';
+}
+
+function renderActiveRunsListHtml(activeRuns, renderNow = new Date()) {
   if (!activeRuns.length) {
     return '';
   }
@@ -213,15 +221,24 @@ function renderActiveRunsListHtml(activeRuns) {
       ${activeRuns.map((r) => {
         const stInfo = friendlyExecStatus(r.execution_status);
         const kindLabel = friendlyRunKind(r);
+        const isKaizen = isKaizenRun(r);
         const isPlan = r.kind === 'planning' || r.execution_profile === 'planning';
         const roundTag = isPlan && r.planning_round > 0
           ? `Vòng ${r.planning_round}${r.planning_total_rounds > 0 ? '/' + r.planning_total_rounds : ''}`
           : '';
         const titleTarget = [
           r.project_slug || 'factory',
-          r.feature_id || r.conversation_title || '',
+          isKaizen ? '' : (r.feature_id || r.conversation_title || ''),
         ].filter(Boolean).join(' · ');
-        const modelStr = [r.adapter_id, r.model].filter(Boolean).join(' · ');
+        const modelStr = isKaizen
+          ? (r.model || '')
+          : [r.adapter_id, r.model].filter(Boolean).join(' · ');
+        const parsedKz = isKaizen ? parseTaskTitle(r.prompt_preview || r.project_slug || r.id) : null;
+        const promptText = isKaizen ? (parsedKz?.title || '') : (r.prompt_preview || '');
+        const tokLabel = isKaizen ? fmtLiveTokens(r) : '';
+        const startIso = r.started_at || '';
+        const startLabel = isKaizen ? fmtCycleStart(startIso, renderNow) : '';
+        const startTitle = isKaizen ? fmtCycleTimingTitle({ startedAt: startIso }) : '';
         const participantsHtml = isPlan && Array.isArray(r.participants_status) && r.participants_status.length
           ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:2px">${r.participants_status.map((p) => {
               const pCol = p.status === 'running' ? 'var(--accent)' : p.status === 'done' ? 'var(--green)' : 'var(--muted)';
@@ -230,17 +247,20 @@ function renderActiveRunsListHtml(activeRuns) {
             }).join('')}</div>`
           : '';
         const cancellingCls = r.execution_status === 'cancelling' ? 'is-cancelling' : '';
+        const clickableCls = isKaizen ? 'cp-live-row-clickable' : '';
         return `
-          <div class="cp-live-row ${cancellingCls}" data-live-row="${esc(r.id)}">
+          <div class="cp-live-row ${cancellingCls} ${clickableCls}" data-live-row="${esc(r.id)}"${isKaizen ? ' data-live-kind="kaizen"' : ''}>
             <div class="cp-live-main">
               <div class="cp-live-top">
                 ${pill(stInfo.label, stInfo.color)}
                 <span class="tag">${esc(kindLabel)}${roundTag ? ' · ' + esc(roundTag) : ''}</span>
+                ${isKaizen ? axisBadge(r.planning_phase || 'energy') : ''}
                 <strong class="mono" style="font-size:12px">${esc(titleTarget)}</strong>
                 ${r.queued_followups > 0 ? `<span class="mono" style="font-size:10.5px;color:var(--yellow)">+${esc(r.queued_followups)} chờ tiếp</span>` : ''}
               </div>
-              ${r.prompt_preview ? `<div class="cp-live-prompt" title="${esc(r.prompt_preview)}">${esc(r.prompt_preview)}</div>` : ''}
+              ${promptText ? `<div class="cp-live-prompt" title="${esc(r.prompt_preview || promptText)}">${esc(promptText)}</div>` : ''}
               <div class="cp-live-stage">
+                ${isKaizen && parsedKz?.tags?.length ? renderTaskTags(parsedKz.tags) : ''}
                 <span>${esc(r.stage || 'Đang xử lý...')}</span>
                 ${r.steps > 0 ? `<span class="mono">· ${esc(r.steps)} bước</span>` : ''}
                 ${modelStr ? `<span class="mono">· ${esc(modelStr)}</span>` : ''}
@@ -248,11 +268,15 @@ function renderActiveRunsListHtml(activeRuns) {
               ${participantsHtml}
             </div>
             <div class="cp-live-right">
-              <span class="cp-live-elapsed mono" data-live-elapsed="${esc(r.id)}" data-base-ms="${Number(r.elapsed_ms || 0)}">${esc(fmtElapsed(r.elapsed_ms || 0))}</span>
+              <div class="cp-live-metrics">
+                ${isKaizen ? `<span class="mono kz-metric-tok" data-live-tokens="${esc(r.id)}">${esc(tokLabel)}</span>` : ''}
+                <span class="cp-live-elapsed mono"${startTitle ? ` title="${esc(startTitle)}"` : ''}>${startLabel ? `<time datetime="${esc(startIso)}">${esc(startLabel)}</time> · ` : ''}<span data-live-elapsed="${esc(r.id)}" data-base-ms="${Number(r.elapsed_ms || 0)}">${esc(fmtElapsed(r.elapsed_ms || 0))}</span></span>
+              </div>
               <div class="cp-actions-wrap">
+                ${isKaizen ? `<button type="button" class="btn btn-xs" data-live-kaizen-detail="${esc(r.id)}" title="Xem chi tiết chu kỳ Kaizen">Chi tiết</button>` : ''}
                 ${r.conversation_id ? `<button class="btn btn-xs" data-live-open-conv="${esc(r.conversation_id)}" title="Mở cuộc hội thoại đang chạy">💬 Mở chat</button>` : ''}
                 ${r.source === 'cp_run' ? `<button class="btn btn-xs" data-live-replay="${esc(r.id)}" title="Xem chi tiết run">🔎 Xem</button>` : ''}
-                ${r.cancellable ? `<button class="btn btn-xs" style="color:var(--red);border-color:rgba(248,81,73,.4)" data-live-cancel="${esc(r.id)}" ${r.execution_status === 'cancelling' ? 'disabled' : ''}>⏹ Dừng</button>` : ''}
+                ${r.cancellable ? `<button class="btn btn-xs" style="color:var(--red);border-color:rgba(248,81,73,.4)" data-live-cancel="${esc(r.id)}"${isKaizen ? ' data-live-cancel-kaizen="1"' : ''} ${r.execution_status === 'cancelling' ? 'disabled' : ''}>⏹ Dừng</button>` : ''}
               </div>
             </div>
           </div>
@@ -340,6 +364,23 @@ function renderHistoryBodyHtml(historyRuns, filter = 'all') {
 
 function bindActiveRunsActions(container) {
   if (!container) return;
+  const openKz = (runId, btn = null) => {
+    const live = cpLiveRunsSnapshot.find((r) => String(r.id) === String(runId)) || null;
+    openKaizenCycleDetail(runId, live, btn);
+  };
+  container.querySelectorAll('[data-live-kaizen-detail]').forEach((b) => {
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openKz(b.dataset.liveKaizenDetail, b);
+    });
+  });
+  container.querySelectorAll('.cp-live-row-clickable[data-live-row]').forEach((row) => {
+    row.addEventListener('click', (ev) => {
+      if (ev.target.closest('button, a, input, select')) return;
+      const runId = row.dataset.liveRow;
+      if (runId) openKz(runId, row.querySelector('[data-live-kaizen-detail]'));
+    });
+  });
   container.querySelectorAll('[data-live-open-conv]').forEach((b) => {
     b.addEventListener('click', () => {
       const convId = b.dataset.liveOpenConv;
@@ -352,15 +393,18 @@ function bindActiveRunsActions(container) {
     b.addEventListener('click', () => window.sfControlPlane?.openReplayModal(b.dataset.liveReplay));
   });
   container.querySelectorAll('[data-live-cancel]').forEach((b) => {
-    b.addEventListener('click', async () => {
+    b.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
       const runId = b.dataset.liveCancel;
       if (!runId) return;
+      const isKz = b.dataset.liveCancelKaizen === '1';
       b.disabled = true;
       const { data } = await cpApi(`/api/runs/active/${encodeURIComponent(runId)}/cancel`, { method: 'POST', body: '{}' });
       if (typeof window.toast === 'function') {
         window.toast(data?.ok ? '⏹ Đã gửi lệnh dừng tiến trình' : `⚠️ ${data?.error || 'Không thể dừng'}`);
       }
       pollActiveRunsNow();
+      if (isKz) refreshKaizenNow();
     });
   });
 }
@@ -408,31 +452,32 @@ function syncLiveElapsedTick() {
 let _cpLastActiveRunsSig = null;
 
 function patchActiveRunsDom(activeRuns) {
-  const { other: otherRuns, kaizenCount } = partitionActiveRuns(activeRuns);
-  cpLiveRunsSnapshot = otherRuns;
+  const list = Array.isArray(activeRuns) ? activeRuns : [];
+  cpLiveRunsSnapshot = list;
   cpLiveFetchedAt = Date.now();
-  updateNavCpBadge(activeRuns.length, cpCachedOpenFindings);
+  updateNavCpBadge(list.length, cpCachedOpenFindings);
 
   const cardEl = document.getElementById('cp-active-runs-card');
   const countEl = document.getElementById('cp-live-count');
   const dotEl = document.getElementById('cp-live-dot');
-  const kzNoteEl = document.getElementById('cp-live-kaizen-note');
   const bodyEl = document.getElementById('cp-active-runs-body');
-  if (cardEl) cardEl.classList.toggle('cp-active-quiet', otherRuns.length === 0);
-  if (countEl) countEl.textContent = String(otherRuns.length);
-  if (dotEl) dotEl.classList.toggle('is-live', otherRuns.length > 0);
-  if (kzNoteEl) {
-    kzNoteEl.textContent = kaizenCount > 0 ? `Kaizen: ${kaizenCount} đang chạy ở trên` : '';
-    kzNoteEl.style.display = kaizenCount > 0 ? '' : 'none';
-  }
-  const nextSig = JSON.stringify(otherRuns.map((r) => [
+  if (cardEl) cardEl.classList.toggle('cp-active-quiet', list.length === 0);
+  if (countEl) countEl.textContent = String(list.length);
+  if (dotEl) dotEl.classList.toggle('is-live', list.length > 0);
+  const nextSig = JSON.stringify(list.map((r) => [
     r.id, r.execution_status, r.stage, r.steps, r.queued_followups, r.planning_phase, r.planning_round,
     (r.participants_status || []).map((p) => `${p.name}:${p.status}`).join(','),
   ]));
-  if (bodyEl && (nextSig !== _cpLastActiveRunsSig || (otherRuns.length > 0 && !bodyEl.childElementCount))) {
+  if (bodyEl && (nextSig !== _cpLastActiveRunsSig || (list.length > 0 && !bodyEl.childElementCount))) {
     _cpLastActiveRunsSig = nextSig;
-    bodyEl.innerHTML = renderActiveRunsListHtml(otherRuns);
+    bodyEl.innerHTML = renderActiveRunsListHtml(list);
     bindActiveRunsActions(bodyEl);
+  } else if (bodyEl) {
+    const byId = new Map(list.map((r) => [String(r.id), r]));
+    bodyEl.querySelectorAll('[data-live-tokens]').forEach((node) => {
+      const r = byId.get(String(node.dataset.liveTokens || ''));
+      if (r) node.textContent = fmtLiveTokens(r);
+    });
   }
   syncLiveElapsedTick();
 }
@@ -469,12 +514,19 @@ async function pollActiveRunsNow() {
       if (data && data.ok && isControlPlanePageActive()) {
         const nextActive = Array.isArray(data.active_runs) ? data.active_runs : [];
         const nextIds = new Set(nextActive.map((r) => r.id));
+        const nextKaizenIds = new Set(nextActive.filter(isKaizenRun).map((r) => String(r.id)));
         const anyFinished = Array.from(cpLastActiveIds).some((id) => !nextIds.has(id));
+        const anyKaizenChanged = cpLastKaizenIds.size !== nextKaizenIds.size
+          || Array.from(cpLastKaizenIds).some((id) => !nextKaizenIds.has(id));
         cpLastActiveIds = nextIds;
+        cpLastKaizenIds = nextKaizenIds;
         cpCachedOpenFindings = data.open_findings_count ?? cpCachedOpenFindings;
         patchActiveRunsDom(nextActive);
         if (anyFinished) {
           refreshHistoryInPlace();
+        }
+        if (anyKaizenChanged) {
+          refreshKaizenNow();
         }
       }
     } catch (_) {}
@@ -522,12 +574,12 @@ export async function loadControlPlanePage() {
           : rawRuns.filter((r) => ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase())));
     const historyRuns = rawRuns.filter((r) => !ACTIVE_EXEC_STATUSES.has(String(r.execution_status || '').toLowerCase()));
     const findings = (fndR.data && fndR.data.findings) || [];
-    const { other: otherActiveRuns, kaizenCount: kaizenActiveCount } = partitionActiveRuns(activeRuns);
     cpCachedOpenFindings = st.open_findings_count ?? findings.filter((f) => f.status === 'open').length;
     cpCachedHistoryRuns = historyRuns;
-    cpLiveRunsSnapshot = otherActiveRuns;
+    cpLiveRunsSnapshot = activeRuns;
     cpLiveFetchedAt = Date.now();
     cpLastActiveIds = new Set(activeRuns.map((r) => r.id));
+    cpLastKaizenIds = new Set(activeRuns.filter(isKaizenRun).map((r) => String(r.id)));
     _cpLastActiveRunsSig = null;
     updateNavCpBadge(activeRuns.length, cpCachedOpenFindings);
     ensureSidebarLiveBadgePolling();
@@ -625,9 +677,20 @@ export async function loadControlPlanePage() {
         </div>
       </div>
 
-      <!-- Phase 10: Zero-Human Autonomous Kaizen Factory -->
-      <div id="cp-kaizen-control-root">
-        <div class="card" style="margin-bottom:12px"><div class="loading"><span class="spinner"></span> Đang tải Autonomous Kaizen Factory...</div></div>
+      <!-- Unified Live Active Runs (Kaizen, Missions, Chat, Planning, AI CLI, CP Runs) -->
+      <div class="card ${activeRuns.length === 0 ? 'cp-active-quiet' : ''}" style="margin-bottom:12px" id="cp-active-runs-card">
+        <div class="cp-card-head">
+          <h3>
+            <span class="cp-live-dot ${activeRuns.length ? 'is-live' : ''}" id="cp-live-dot"></span>
+            Đang chạy (<span id="cp-live-count">${activeRuns.length}</span>)
+          </h3>
+          <div class="cp-inline-controls">
+            <span class="mono" style="font-size:11px;color:var(--muted)">Kaizen · Missions · Chat · Planning · CLI</span>
+          </div>
+        </div>
+        <div id="cp-active-runs-body">
+          ${renderActiveRunsListHtml(activeRuns)}
+        </div>
       </div>
 
       <!-- Phase 8: Long-Horizon Autonomous Mission Control -->
@@ -635,21 +698,9 @@ export async function loadControlPlanePage() {
         <div class="card" style="margin-bottom:12px"><div class="loading"><span class="spinner"></span> Đang tải Mission Control...</div></div>
       </div>
 
-      <!-- Live Active Runs (Non-Kaizen: Chat, Planning, AI CLI, Mission Agents, CP Runs) -->
-      <div class="card ${otherActiveRuns.length === 0 ? 'cp-active-quiet' : ''}" style="margin-bottom:12px" id="cp-active-runs-card">
-        <div class="cp-card-head">
-          <h3>
-            <span class="cp-live-dot ${otherActiveRuns.length ? 'is-live' : ''}" id="cp-live-dot"></span>
-            Tiến trình khác đang chạy (<span id="cp-live-count">${otherActiveRuns.length}</span>)
-          </h3>
-          <div class="cp-inline-controls">
-            <span id="cp-live-kaizen-note" class="kz-pill is-accent" style="${kaizenActiveCount > 0 ? '' : 'display:none'}">${kaizenActiveCount > 0 ? `Kaizen: ${kaizenActiveCount} đang chạy ở trên` : ''}</span>
-            <span class="mono" style="font-size:11px;color:var(--muted)">Chat · Planning · CLI · Missions</span>
-          </div>
-        </div>
-        <div id="cp-active-runs-body">
-          ${renderActiveRunsListHtml(otherActiveRuns)}
-        </div>
+      <!-- Phase 10: Zero-Human Autonomous Kaizen Factory (background 24/7) -->
+      <div id="cp-kaizen-control-root">
+        <div class="card" style="margin-bottom:12px"><div class="loading"><span class="spinner"></span> Đang tải Autonomous Kaizen Factory...</div></div>
       </div>
 
       <!-- Archived / Completed Run History (Collapsed by default) -->

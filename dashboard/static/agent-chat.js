@@ -5673,12 +5673,19 @@ export async function renderAntigravityChat(
       });
     });
 
+    const MAX_PLAN_EXEC_CHARS = 180000;
+    const formatPlanForExecution = (rawContent) => {
+      const trimmed = String(rawContent || '').trim();
+      if (trimmed.length <= MAX_PLAN_EXEC_CHARS) return trimmed;
+      return `${trimmed.slice(0, MAX_PLAN_EXEC_CHARS)}\n\n... [Plan truncated at ${MAX_PLAN_EXEC_CHARS} of ${trimmed.length} chars; read full message from conversation history before executing the tail.]`;
+    };
+
     container.querySelectorAll('[data-plan-execute-turbo]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (state.isSending) return;
         const msg = msgs[Number(btn.dataset.planExecuteTurbo)];
         if (!msg) return;
-        const fullPlan = String(msg.content || '').trim().slice(0, 16000);
+        const fullPlan = formatPlanForExecution(msg.content);
         const execCfg = state.planningConfig?.executor;
         if (execCfg?.adapter_id && verifiedAdapterIds.has(execCfg.adapter_id)) {
           state.selectedAdapter = execCfg.adapter_id;
@@ -5698,7 +5705,7 @@ export async function renderAntigravityChat(
       btn.addEventListener('click', () => {
         const msg = msgs[Number(btn.dataset.planExecute)];
         if (!msg) return;
-        const fullPlan = String(msg.content || '').trim().slice(0, 16000);
+        const fullPlan = formatPlanForExecution(msg.content);
         const execCfg = state.planningConfig?.executor;
         if (execCfg?.adapter_id && verifiedAdapterIds.has(execCfg.adapter_id)) {
           state.selectedAdapter = execCfg.adapter_id;

@@ -845,6 +845,119 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 88\n")
         self.assertEqual((self.proj / "src/wip.py").read_text(encoding="utf-8"), "WIP = 'do_not_clobber'\n")
 
+    def test_16_no_human_auto_sync_push_reload_conflict_retry_and_boot_label(self) -> None:
+        import time
+        from control_plane.autonomous_director import AUTO_DEPLOY_MAX_DEFER_SECONDS, AUTO_REQUEUE_MAX_CONFLICTS
+        from control_plane.deploy_coordinator import DeployCoordinator
+
+        # 1) Manual safe_reload_cli barrier records sync_target='local' on boot, not 'kaizen'
+        barrier = self.root / "barrier.json"
+        barrier.write_text(json.dumps({
+            "status": "deploying",
+            "target_sha": "abc1234",
+            "requested_by": "safe_reload_cli",
+        }), encoding="utf-8")
+        dc = DeployCoordinator(barrier_path=barrier)
+        dc.clear_on_boot(current_sha="abc1234")
+        self.assertEqual(dc.get_status()["last_deployed"]["sync_target"], "local")
+
+        # Set up factory repo with bare origin
+        d = self.director
+        d.sf_root = self.proj
+        (self.proj / "dashboard").mkdir(exist_ok=True)
+        (self.proj / "dashboard" / "app.py").write_text("V = 1\n", encoding="utf-8")
+        run_git(self.proj, ["add", "dashboard/app.py"])
+        run_git(self.proj, ["commit", "-m", "init dashboard"])
+        bare = self.root / "origin.git"
+        run_git(self.proj, ["init", "--bare", str(bare)])
+        run_git(self.proj, ["remote", "add", "origin", str(bare)])
+        run_git(self.proj, ["push", "-u", "origin", "main"])
+        boot_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+        d._boot_head_sha = boot_sha
+        d.upsert_profile("factory", {"enabled": True, "merge_policy": "auto_merge_main"})
+        prof = d.get_or_create_profile("factory")
+
+        deployed: list[dict] = []
+        d._deploy_fn = lambda payload: (deployed.append(dict(payload)) or {"ok": True})
+
+        # 2) Non-runtime commit while worker is busy -> auto-pushes origin/main without triggering reload
+        (self.proj / "README.md").write_text("docs\n", encoding="utf-8")
+        run_git(self.proj, ["add", "README.md"])
+        run_git(self.proj, ["commit", "-m", "docs update"])
+        docs_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+        with d._lock:
+            d._active_cycle_slots["live_1"] = "kaizen_director:slot:1"
+        r_docs = d._maybe_auto_sync_factory(prof)
+        self.assertTrue((r_docs.get("git_push") or {}).get("main_pushed"))
+        self.assertEqual(run_git(bare, ["rev-parse", "main"]).stdout.strip(), docs_sha)
+        self.assertEqual(deployed, [])
+        self.assertFalse(d.deploy_coord.is_draining())
+
+        # 3) Runtime Python commit with dirty runtime WIP -> still auto-pushes origin/main, defers reload
+        (self.proj / "dashboard" / "app.py").write_text("V = 2\n", encoding="utf-8")
+        run_git(self.proj, ["add", "dashboard/app.py"])
+        run_git(self.proj, ["commit", "-m", "runtime update"])
+        rt_sha = run_git(self.proj, ["rev-parse", "HEAD"]).stdout.strip()
+        (self.proj / "dashboard" / "wip_edit.py").write_text("WIP = 1\n", encoding="utf-8")
+        with d._lock:
+            d._active_cycle_slots.pop("live_1", None)
+        r_wip = d._maybe_auto_sync_factory(prof)
+        self.assertTrue((r_wip.get("git_push") or {}).get("main_pushed"))
+        self.assertEqual(run_git(bare, ["rev-parse", "main"]).stdout.strip(), rt_sha)
+        self.assertEqual(r_wip.get("reload_deferred"), "dirty_runtime_wip")
+        self.assertEqual(deployed, [])
+
+        # 4) Remove dirty WIP while worker is busy: does NOT drain before max defer, drains after max defer
+        (self.proj / "dashboard" / "wip_edit.py").unlink()
+        with d._lock:
+            d._active_cycle_slots["live_2"] = "kaizen_director:slot:1"
+            d._reload_first_needed_at = time.monotonic()
+        r_busy = d._maybe_auto_sync_factory(prof)
+        self.assertFalse(r_busy.get("draining"))
+        self.assertEqual(deployed, [])
+
+        with d._lock:
+            d._reload_first_needed_at = time.monotonic() - AUTO_DEPLOY_MAX_DEFER_SECONDS - 5
+        r_drain = d._maybe_auto_sync_factory(prof)
+        self.assertTrue(r_drain.get("draining"))
+        self.assertTrue(d.deploy_coord.is_draining())
+        with d._lock:
+            d._active_cycle_slots.pop("live_2", None)
+        d.deploy_coord.notify_party_idle("kaizen_director")
+        self.assertEqual(len(deployed), 1)
+        self.assertEqual(d._boot_head_sha, rt_sha)
+        self.assertFalse(d.get_git_sync_status("factory")["needs_reload"])
+
+        # 5) Auto-requeue merge_conflict cycles up to AUTO_REQUEUE_MAX_CONFLICTS, then stop
+        self._seed_opp("opp_conf", paths=["src/clean.py"], status="cooldown")
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE kaizen_opportunities SET project_slug='factory' WHERE id='opp_conf'")
+        for i in range(AUTO_REQUEUE_MAX_CONFLICTS + 1):
+            br = f"kaizen/energy-conf{i}"
+            cid = f"cyc_conf_{i}"
+            run_git(self.proj, ["branch", br, "HEAD"])
+            self._seed_exported_cycle(cid, "opp_conf", br, ["src/clean.py"], approval_status="merge_conflict")
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE kaizen_cycles SET project_slug='factory' WHERE id=?", (cid,))
+            requeued = d._auto_requeue_conflicted_cycles("factory")
+            if i < AUTO_REQUEUE_MAX_CONFLICTS:
+                self.assertEqual(requeued, [cid])
+            else:
+                self.assertEqual(requeued, [])
+
+        # 6) Auto-push failure sets retry cooldown and records error
+        (self.proj / "README.md").write_text("docs 2\n", encoding="utf-8")
+        run_git(self.proj, ["add", "README.md"])
+        run_git(self.proj, ["commit", "-m", "docs update 2"])
+        d._push_fn = lambda **_kw: {"ok": False, "pushed": False, "error": "network down", "reason": ""}
+        r_fail = d._maybe_auto_sync_factory(prof)
+        self.assertEqual((r_fail.get("git_push") or {}).get("error"), "network down")
+        self.assertGreater(d._auto_push_next_retry_at, time.monotonic())
+        self.assertEqual((d.get_git_sync_status("factory").get("last_auto_push") or {}).get("error"), "network down")
+        # Immediate retry is suppressed by cooldown
+        r_cool = d._maybe_auto_sync_factory(prof)
+        self.assertNotIn("git_push", r_cool)
+
 
 if __name__ == "__main__":
     unittest.main()

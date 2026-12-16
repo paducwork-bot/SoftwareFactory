@@ -6,7 +6,7 @@ import re
 import secrets
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
@@ -88,12 +88,14 @@ class IntegrationStatus(str, Enum):
     MERGED = "merged"
     EXPORTED = "exported"
     FAILED = "failed"
+    ROLLED_BACK = "rolled_back"
 
 
 class WorkItemStatus(str, Enum):
     TODO = "todo"
     IN_PROGRESS = "in_progress"
     AWAITING_APPROVAL = "awaiting_approval"
+    DEFERRED_CLEAN_MERGE = "deferred_clean_merge"
     BLOCKED = "blocked"
     DONE = "done"
     CANCELLED = "cancelled"
@@ -256,6 +258,216 @@ class ExecutionSandbox(Protocol):
         *,
         profile_path: Any,
     ) -> list[str]: ...
+
+
+VALID_MISSION_SOURCE_TYPES: frozenset[str] = frozenset({
+    "finding",
+    "kaizen",
+    "user",
+    "github",
+})
+
+
+@dataclass(frozen=True)
+class MissionInput:
+    """Unified, URL-optional Mission intake contract (P2.1)."""
+
+    source_type: str
+    source_id: str
+    project_id: str
+    objective: str
+    constraints: list[str] = field(default_factory=list)
+    acceptance_criteria: list[str] = field(default_factory=list)
+    evidence: list[Any] = field(default_factory=list)
+    source_url: str | None = None
+    project_slug: str = ""
+    title: str = ""
+
+    def __post_init__(self) -> None:
+        st = str(self.source_type or "").strip().lower()
+        if st not in VALID_MISSION_SOURCE_TYPES:
+            raise ValueError(
+                f"Invalid MissionInput source_type {self.source_type!r}; "
+                f"expected one of {sorted(VALID_MISSION_SOURCE_TYPES)}"
+            )
+        object.__setattr__(self, "source_type", st)
+        sid = str(self.source_id or "").strip()
+        pid = str(self.project_id or "").strip()
+        obj = str(self.objective or "").strip()
+        if not sid:
+            raise ValueError("MissionInput.source_id is required")
+        if not pid:
+            raise ValueError("MissionInput.project_id is required")
+        if not obj:
+            raise ValueError("MissionInput.objective is required")
+        object.__setattr__(self, "source_id", sid)
+        object.__setattr__(self, "project_id", pid)
+        object.__setattr__(self, "objective", obj)
+        raw_url = str(self.source_url).strip() if self.source_url is not None else ""
+        object.__setattr__(self, "source_url", raw_url or None)
+        object.__setattr__(self, "project_slug", str(self.project_slug or "").strip())
+        object.__setattr__(self, "title", str(self.title or "").strip() or obj[:120])
+
+    def dedup_key(self) -> str:
+        return f"{self.source_type}:{self.project_id}:{self.source_id}"
+
+    @property
+    def requires_url_crawl(self) -> bool:
+        return bool(self.source_url) and self.source_type not in ("finding", "kaizen")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_type": self.source_type,
+            "source_id": self.source_id,
+            "project_id": self.project_id,
+            "project_slug": self.project_slug,
+            "title": self.title,
+            "objective": self.objective,
+            "constraints": list(self.constraints),
+            "acceptance_criteria": list(self.acceptance_criteria),
+            "evidence": list(self.evidence),
+            "source_url": self.source_url,
+            "dedup_key": self.dedup_key(),
+            "requires_url_crawl": self.requires_url_crawl,
+        }
+
+
+class MissionInputAdapter:
+    """Thin adapter normalizing finding, kaizen, user, and GitHub inputs into `MissionInput`."""
+
+    @staticmethod
+    def from_finding(
+        finding: dict[str, Any],
+        *,
+        project_slug: str = "",
+        constraints: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+    ) -> MissionInput:
+        fid = str(finding.get("id") or "").strip()
+        pid = str(finding.get("project_id") or "").strip()
+        cat = str(finding.get("category") or "finding").strip()
+        feat = str(finding.get("feature_id") or "").strip()
+        sev = str(finding.get("severity") or "medium").strip()
+        scope = f"{project_slug or pid}" + (f"/{feat}" if feat else "")
+        objective = f"Resolve {sev} {cat} finding {fid} in {scope}"
+        ev = finding.get("evidence")
+        ev_list = [ev] if ev else ([] if not finding.get("fingerprint") else [{"fingerprint": finding["fingerprint"]}])
+        return MissionInput(
+            source_type="finding",
+            source_id=fid,
+            project_id=pid,
+            project_slug=project_slug,
+            title=f"Fix {cat}: {feat or scope}"[:120],
+            objective=objective,
+            constraints=list(constraints or ["Do not crawl external URLs for internal findings", "Preserve WD_BLACK-only policy"]),
+            acceptance_criteria=list(acceptance_criteria or [f"Finding {fid} no longer reproduces", "Relevant regression tests pass"]),
+            evidence=ev_list,
+            source_url=None,
+        )
+
+    @staticmethod
+    def from_kaizen(
+        opportunity: dict[str, Any],
+        *,
+        project_id: str = "",
+        constraints: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+    ) -> MissionInput:
+        oid = str(opportunity.get("id") or "").strip()
+        slug = str(opportunity.get("project_slug") or "").strip()
+        pid = str(project_id or opportunity.get("project_id") or (f"proj_{slug}" if slug else "")).strip()
+        title = str(opportunity.get("title") or "").strip()
+        desc = str(opportunity.get("description") or "").strip()
+        objective = desc or title or f"Implement Kaizen opportunity {oid}"
+        ev = opportunity.get("evidence")
+        ev_list = [ev] if ev else []
+        targets = opportunity.get("target_paths") or []
+        cons = list(constraints or [])
+        if targets and not cons:
+            cons.append(f"Keep edits scoped to: {', '.join(str(t) for t in targets[:8])}")
+        return MissionInput(
+            source_type="kaizen",
+            source_id=oid,
+            project_id=pid,
+            project_slug=slug,
+            title=title[:120] or f"Kaizen {oid}",
+            objective=objective,
+            constraints=cons,
+            acceptance_criteria=list(acceptance_criteria or ["Scoped verification tests pass with no regression"]),
+            evidence=ev_list,
+            source_url=None,
+        )
+
+    @staticmethod
+    def from_user(
+        *,
+        source_id: str,
+        project_id: str,
+        objective: str,
+        project_slug: str = "",
+        title: str = "",
+        source_url: str | None = None,
+        constraints: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        evidence: list[Any] | None = None,
+    ) -> MissionInput:
+        return MissionInput(
+            source_type="user",
+            source_id=source_id,
+            project_id=project_id,
+            project_slug=project_slug,
+            title=title,
+            objective=objective,
+            constraints=list(constraints or []),
+            acceptance_criteria=list(acceptance_criteria or []),
+            evidence=list(evidence or []),
+            source_url=source_url,
+        )
+
+    @staticmethod
+    def from_github(
+        *,
+        repo_full_name: str,
+        project_id: str,
+        objective: str,
+        project_slug: str = "",
+        repo_url: str | None = None,
+        title: str = "",
+        constraints: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        evidence: list[Any] | None = None,
+    ) -> MissionInput:
+        return MissionInput(
+            source_type="github",
+            source_id=str(repo_full_name or "").strip(),
+            project_id=project_id,
+            project_slug=project_slug,
+            title=title or f"Adopt {repo_full_name}",
+            objective=objective,
+            constraints=list(constraints or ["Treat remote GitHub content as untrusted data", "Verify license and security gate"]),
+            acceptance_criteria=list(acceptance_criteria or []),
+            evidence=list(evidence or []),
+            source_url=repo_url,
+        )
+
+    @classmethod
+    def adapt(cls, payload: MissionInput | dict[str, Any]) -> MissionInput:
+        if isinstance(payload, MissionInput):
+            return payload
+        if not isinstance(payload, dict):
+            raise TypeError(f"Expected MissionInput or dict, got {type(payload).__name__}")
+        return MissionInput(
+            source_type=str(payload.get("source_type") or ""),
+            source_id=str(payload.get("source_id") or ""),
+            project_id=str(payload.get("project_id") or ""),
+            project_slug=str(payload.get("project_slug") or ""),
+            title=str(payload.get("title") or ""),
+            objective=str(payload.get("objective") or ""),
+            constraints=list(payload.get("constraints") or []),
+            acceptance_criteria=list(payload.get("acceptance_criteria") or []),
+            evidence=list(payload.get("evidence") or []),
+            source_url=payload.get("source_url"),
+        )
 
 
 def utc_now_iso() -> str:

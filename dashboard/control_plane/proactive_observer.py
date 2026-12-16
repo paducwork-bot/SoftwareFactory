@@ -200,6 +200,21 @@ class ProactiveObserver:
         if not proj:
             raise ValueError(f"Unknown project: {project_slug}")
 
+        proj_status = str(proj.get("status") or "").strip().lower()
+        if proj_status != "active":
+            self.gov.suppress_inactive_project_findings()
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": f"project_{proj_status or 'inactive'}",
+                "project_slug": project_slug,
+                "project_id": proj["project_id"],
+                "findings": [],
+                "findings_created": 0,
+                "findings_deduplicated": 0,
+                "findings_resolved": 0,
+            }
+
         policy = self.gov.get_or_create_project_policy(proj["project_id"])
         if not int(policy.get("autonomy_observe") or 0):
             return {

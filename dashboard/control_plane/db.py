@@ -488,39 +488,58 @@ class ControlPlaneDB:
         files.sort(key=lambda t: t[0])
 
         newly_applied: list[int] = []
-        with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version    INTEGER PRIMARY KEY,
-                    name       TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                );
-                """
-            )
-            existing = {
-                row["version"]
-                for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
-            }
-            for ver, name, sql_path in files:
-                if ver in existing:
-                    continue
-                sql_text = sql_path.read_text(encoding="utf-8")
-                # Execute statements individually so we stay inside the BEGIN IMMEDIATE txn
-                # (sqlite3.executescript implicitly commits before running).
-                for stmt in _split_sql_statements(sql_text):
-                    try:
-                        conn.execute(stmt)
-                    except sqlite3.OperationalError as exc:
-                        # Idempotent guard if a column already exists in a migrated DB
-                        if "duplicate column name" in str(exc).lower() and stmt.lstrip().upper().startswith("ALTER TABLE"):
-                            continue
-                        raise
+        with self.connection(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as raw_conn:
+            with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 conn.execute(
-                    "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                    (ver, name, utc_now_iso()),
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version    INTEGER PRIMARY KEY,
+                        name       TEXT NOT NULL,
+                        applied_at TEXT NOT NULL
+                    );
+                    """
                 )
-                newly_applied.append(ver)
+                existing = {
+                    row["version"]
+                    for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                }
+            pending = [(ver, name, sql_path) for ver, name, sql_path in files if ver not in existing]
+            for ver, name, sql_path in pending:
+                sql_text = sql_path.read_text(encoding="utf-8")
+                fk_off = "-- sf:foreign_keys_off" in sql_text[:512]
+                if fk_off:
+                    raw_conn.execute("PRAGMA foreign_keys = OFF;")
+                try:
+                    with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                        already = conn.execute(
+                            "SELECT 1 FROM schema_migrations WHERE version = ?", (ver,)
+                        ).fetchone()
+                        if already:
+                            continue
+                        # Execute statements individually so we stay inside the BEGIN IMMEDIATE txn
+                        # (sqlite3.executescript implicitly commits before running).
+                        for stmt in _split_sql_statements(sql_text):
+                            try:
+                                conn.execute(stmt)
+                            except sqlite3.OperationalError as exc:
+                                # Idempotent guard if a column already exists in a migrated DB
+                                if "duplicate column name" in str(exc).lower() and stmt.lstrip().upper().startswith("ALTER TABLE"):
+                                    continue
+                                raise
+                        if fk_off:
+                            fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+                            if fk_violations:
+                                raise sqlite3.IntegrityError(
+                                    f"Foreign key check failed during migration {ver}_{name}: {fk_violations[:5]}"
+                                )
+                        conn.execute(
+                            "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                            (ver, name, utc_now_iso()),
+                        )
+                        newly_applied.append(ver)
+                finally:
+                    if fk_off:
+                        raw_conn.execute("PRAGMA foreign_keys = ON;")
         self._work_items_cols_cache = None
         self._chat_jobs_cols_cache = None
         return newly_applied
@@ -621,6 +640,23 @@ class ControlPlaneDB:
                                   archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE slug = ?""",
                         (now, now, slug),
                     )
+            # Suppress lingering open unlinked findings for inactive projects while preserving history
+            has_findings = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+            ).fetchone()
+            if has_findings:
+                conn.execute(
+                    """
+                    UPDATE findings
+                       SET status = 'dismissed', resolved_at = COALESCE(resolved_at, ?)
+                     WHERE status = 'open'
+                       AND work_item_id IS NULL
+                       AND project_id IN (
+                           SELECT project_id FROM projects_ref WHERE status != 'active'
+                       )
+                    """,
+                    (now,),
+                )
             return [dict(r) for r in conn.execute("SELECT * FROM projects_ref ORDER BY slug")]
 
     def get_project_by_slug(self, slug: str) -> dict[str, Any] | None:

@@ -101,6 +101,7 @@ class ControlPlaneRuntime:
             self.wt,
             sandbox_gate_check=self.sandbox_gate.assert_unattended_repair_allowed,
         )
+        self.retention.deferred_exporter = self.approval.expire_or_export_deferred
         self.run_manager = RunManager(
             self.db,
             self.guard,
@@ -144,6 +145,8 @@ class ControlPlaneRuntime:
             notifier=self.notifier,
             fix_runner=self.fix_runner,
             active_runs_provider=lambda: len(self.run_manager._list_non_terminal_active_runs()),
+            approval=self.approval,
+            learning=self.learning,
         )
         self.deploy_coord = DeployCoordinator(
             barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
@@ -170,6 +173,7 @@ class ControlPlaneRuntime:
             notifier=self.notifier,
             deploy_coordinator=self.deploy_coord,
         )
+        self.routines.director = self.kaizen
 
     def _on_run_finished(self, run_id: str) -> None:
         try:
@@ -280,11 +284,17 @@ class ControlPlaneRuntime:
                 skip_ids.add(jid)
 
         interrupted_chat = self.db.reconcile_interrupted_chat_jobs(skip_job_ids=skip_ids)
+        released_budgets: dict[str, Any] = {}
+        try:
+            released_budgets = self.kaizen.budget.reconcile_orphaned()
+        except Exception:
+            released_budgets = {}
         return {
             **rec,
             "finalized_chat_jobs": finalized_chat,
             "reattached_chat_jobs": reattached_chat,
             "interrupted_chat_jobs": [j["job_id"] for j in interrupted_chat],
+            "reconciled_budget_reservations": released_budgets,
         }
 
     def ensure_initialized(self, *, reconcile: bool = True) -> dict[str, Any]:
@@ -306,6 +316,7 @@ class ControlPlaneRuntime:
             except Exception:
                 boot_sha = ""
             self.deploy_coord.clear_on_boot(current_sha=boot_sha)
+            self.kaizen.record_boot_sha(boot_sha)
             rec = self.reconcile_on_startup() if reconcile else {}
             self._initialized = True
             return {"ok": True, "reconciliation": rec}
@@ -373,10 +384,14 @@ class ControlPlaneRuntime:
         if do_starred and hasattr(self.scout, "sync_user_starred_repos"):
             try:
                 starred_res = self.scout.sync_user_starred_repos(limit=30)
-                if starred_res.get("ok") and hasattr(self.scout, "auto_distill_top_blueprints"):
-                    auto_bp_res = self.scout.auto_distill_top_blueprints(max_per_run=1)
             except Exception as exc:
                 starred_res = {"ok": False, "error": str(exc)[:200]}
+        # Decouple blueprint distillation from starred_res.ok so transient star-sync failures never stall blueprints
+        if do_starred and hasattr(self.scout, "auto_distill_top_blueprints"):
+            try:
+                auto_bp_res = self.scout.auto_distill_top_blueprints(max_per_run=1)
+            except Exception as exc:
+                auto_bp_res = {"ok": False, "error": str(exc)[:200]}
         return {
             **kr_res,
             "backend_upstream": upstream_res,

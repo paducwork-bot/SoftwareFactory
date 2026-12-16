@@ -6117,7 +6117,7 @@ def sync_resource_drift_findings(
             if not slug or slug in seen_slugs:
                 continue
             proj = cp.db.get_project_by_slug(slug)
-            if proj:
+            if proj and str(proj.get("status") or "").strip() == "active":
                 seen_slugs.add(slug)
                 targets.append((proj, ap))
 
@@ -6128,6 +6128,41 @@ def sync_resource_drift_findings(
             slug = str(proj["slug"])
             fp = hashlib.sha256(f"res_drift|{category}|{rid}|{slug}".encode("utf-8")).hexdigest()[:24]
             active_keys.add((proj["project_id"], fp))
+            all_advisories = [a for a in (alert.get("advisories") or []) if isinstance(a, dict)]
+            advisories_payload = [
+                {
+                    "ghsa_id": a.get("ghsa_id"),
+                    "cve_id": a.get("cve_id"),
+                    "severity": a.get("severity"),
+                    "vulnerable_version_range": a.get("vulnerable_version_range"),
+                    "first_patched_version": a.get("first_patched_version"),
+                    "html_url": a.get("html_url"),
+                }
+                for a in all_advisories[:5]
+            ]
+            all_advisory_ids = sorted(
+                {
+                    str(a.get("ghsa_id") or a.get("cve_id") or "").strip()
+                    for a in all_advisories
+                    if str(a.get("ghsa_id") or a.get("cve_id") or "").strip()
+                }
+            )
+            sig_canonical = json.dumps(
+                {
+                    "v": 1,
+                    "category": category,
+                    "resource_id": rid,
+                    "project": slug,
+                    "current_version": str(ap.get("version") or ""),
+                    "latest_version": str(alert.get("latest_version") or ""),
+                    "patched_version": str(ap.get("patched") or ""),
+                    "advisory_ids": all_advisory_ids,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            content_sig = f"v1:{hashlib.sha256(sig_canonical.encode('utf-8')).hexdigest()}"
             evidence = {
                 "source": "resource_drift_tracker",
                 "resource_id": rid,
@@ -6138,17 +6173,9 @@ def sync_resource_drift_findings(
                 "latest_version": str(alert.get("latest_version") or ""),
                 "patched_version": str(ap.get("patched") or ""),
                 "message": str(alert.get("message") or ""),
-                "advisories": [
-                    {
-                        "ghsa_id": a.get("ghsa_id"),
-                        "cve_id": a.get("cve_id"),
-                        "severity": a.get("severity"),
-                        "vulnerable_version_range": a.get("vulnerable_version_range"),
-                        "first_patched_version": a.get("first_patched_version"),
-                        "html_url": a.get("html_url"),
-                    }
-                    for a in (alert.get("advisories") or [])[:5]
-                ],
+                "unique_advisory_count": len(all_advisory_ids) if all_advisory_ids else len(all_advisories),
+                "advisories": advisories_payload,
+                "content_signature": content_sig,
             }
             res = cp.gov.upsert_finding(
                 project_id=proj["project_id"],
@@ -6165,6 +6192,8 @@ def sync_resource_drift_findings(
                 deduplicated += 1
 
     # Auto-resolve previously open resource drift findings that are no longer active
+    # (and suppress any lingering inactive-project findings while preserving historical records)
+    cp.gov.suppress_inactive_project_findings()
     resolved = 0
     for fnd in cp.gov.list_findings(status="open", limit=500):
         if fnd.get("category") not in RESOURCE_DRIFT_FINDING_CATEGORIES:
@@ -9375,7 +9404,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         max_bytes = (
             2 * 1024 * 1024
             if parsed.path.startswith("/api/workspace/") and parsed.path.endswith("/file/save")
-            else (9 * 1024 * 1024 if parsed.path.endswith("/attachments") else MAX_POST_BYTES)
+            else (
+                9 * 1024 * 1024
+                if parsed.path.endswith("/attachments")
+                else (
+                    1024 * 1024
+                    if parsed.path.startswith("/api/conversations/") and (parsed.path.endswith("/messages") or parsed.path.endswith("/messages/stream") or parsed.path.endswith("/send"))
+                    else MAX_POST_BYTES
+                )
+            )
         )
         if length > max_bytes:
             self._json_response({"ok": False, "error": "Request body too large"}, status=413)

@@ -33,6 +33,7 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/auth_store.py" \
   "$SF_ROOT/dashboard/ssrf_policy.py" \
   "$SF_ROOT/dashboard/preview_browser.py" \
+  "$SF_ROOT/dashboard/preview_router_store.py" \
   "$SF_ROOT/dashboard/workspace_api.py" \
   "$SF_ROOT/dashboard/tool_connectors.py" \
   "$SF_ROOT/dashboard/cli_adapters.py" \
@@ -66,6 +67,7 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/control_plane/telegram_agent.py" \
   "$SF_ROOT/dashboard/routes/control_plane.py"
 if command -v node >/dev/null 2>&1; then
+  node --check "$SF_ROOT/dashboard/preview_router.mjs"
   node --check "$SF_ROOT/dashboard/static/mission-control.js"
   node --check "$SF_ROOT/dashboard/static/resource-intelligence.js"
   node --check "$SF_ROOT/dashboard/static/kaizen-control.js"
@@ -117,6 +119,7 @@ payload = {
     # claim the barrier and trigger a second deploy or a Git push.
     "status": "deploying",
     "target_sha": sha,
+    "sync_target": "local",
     "requested_by": "safe_reload_cli",
     "reason": "Coordinated graceful deploy via safe-reload-dashboard.sh",
     "parties_notified": ["kaizen_director", "mission_engine", "github_scout", "chat_jobs"],

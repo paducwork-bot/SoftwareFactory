@@ -87,8 +87,10 @@ from .path_policy import (
     match_glob_or_prefix,
     validate_kaizen_immutable_harness,
 )
+from .budget_reservation import BudgetReservationStore, select_scoped_verify_tests
 from .resource_governor import ResourceGovernor
 from .routines import TelegramExceptionNotifier
+from .sandbox import codex_uses_blocked_local_router
 from .storage_guard import StorageGuard
 from .worktree_manager import (
     WorktreeManager,
@@ -200,7 +202,7 @@ _EVIDENCE_PRIORITY_SQL = """CASE
 MAX_ARCHITECTURE_DIFF_LINES = 2500
 DEFAULT_MAX_REVISION_ROUNDS = max(0, min(3, int(os.environ.get("SF_KAIZEN_MAX_REVISION_ROUNDS", "2"))))
 DEFAULT_MIN_FREE_RAM_MB = max(1024, int(os.environ.get("SF_KAIZEN_MIN_FREE_RAM_MB", "4096")))
-DEFAULT_MAX_PARALLEL_CYCLES = max(1, min(6, int(os.environ.get("SF_KAIZEN_MAX_PARALLEL_CYCLES", "4"))))
+DEFAULT_MAX_PARALLEL_CYCLES = max(1, min(6, int(os.environ.get("SF_KAIZEN_MAX_PARALLEL_CYCLES", "1"))))
 MAX_PARALLEL_CYCLES_LIMIT = 6
 CRITIC_QUOTA_COOLDOWN_SECONDS = max(60, int(os.environ.get("SF_KAIZEN_CRITIC_QUOTA_COOLDOWN_SECONDS", "1800")))
 DEFAULT_CRITIC_CLI_DIFF_CHARS = max(4000, min(60000, int(os.environ.get("SF_KAIZEN_CRITIC_CLI_DIFF_CHARS", "16000"))))
@@ -244,6 +246,9 @@ _AGY_CRITIC_FALLBACK_MODELS: tuple[str, ...] = (
 )
 FACTORY_AUDIT_LEASE_KEY = "singleton:factory_self_audit"
 KAIZEN_SYNC_BRANCH = (os.environ.get("SF_KAIZEN_SYNC_BRANCH") or "kaizen/live").strip() or "kaizen/live"
+AUTO_DEPLOY_MAX_DEFER_SECONDS = max(60, int(os.environ.get("SF_KAIZEN_AUTO_DEPLOY_MAX_DEFER_SECONDS", "900")))
+AUTO_PUSH_RETRY_COOLDOWN_SECONDS = max(30, int(os.environ.get("SF_KAIZEN_AUTO_PUSH_RETRY_COOLDOWN_SECONDS", "300")))
+AUTO_REQUEUE_MAX_CONFLICTS = max(0, min(5, int(os.environ.get("SF_KAIZEN_AUTO_REQUEUE_MAX_CONFLICTS", "2"))))
 _NOISY_STATIC_CATEGORIES_FOR_FACTORY: frozenset[str] = frozenset({
     "modularize_oversized_files",
     "duplicate_code_consolidation",
@@ -2800,25 +2805,6 @@ def _is_critic_quota_or_credit_error(error_text: str, raw_text: str = "") -> boo
     return False
 
 
-def _codex_uses_blocked_local_router() -> bool:
-    """The CLI Seatbelt profile denies localhost, including the local 9Router port."""
-    if os.environ.get("SF_DISABLE_CLI_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
-        return False
-    try:
-        import tomllib
-        from urllib.parse import urlsplit
-
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        with (home / "config.toml").open("rb") as stream:
-            config = tomllib.load(stream)
-        provider = config.get("model_provider", "openai")
-        endpoint = config.get("model_providers", {}).get(provider, {}).get("base_url", "")
-        url = urlsplit(endpoint)
-        return url.hostname in ("localhost", "127.0.0.1", "::1") and url.port == 20128
-    except (ImportError, OSError, ValueError, AttributeError, TypeError):
-        return False
-
-
 def _is_critic_gateway_failover_error(error_text: str, raw_text: str = "") -> tuple[bool, str]:
     """Return `(should_failover, failure_kind)` for quota, auth, permission, unsupported-model, or missing-binary gateway failures.
 
@@ -3964,6 +3950,22 @@ def _live_repo_dirty_paths(git_root: Path, *, include_generated: bool = False) -
     return dirty
 
 
+def _is_factory_python_runtime_path(rel_path: str) -> bool:
+    """Return True if a repo-relative Python file is loaded into the live dashboard process."""
+    p = str(rel_path or "").replace("\\", "/").lstrip("./")
+    if not p or p.startswith(("dashboard/data/", "dashboard/scripts/", "dashboard/mcp_servers/")):
+        return False
+    return p.startswith("dashboard/") and p.endswith(".py")
+
+
+def _is_factory_reload_guard_path(rel_path: str) -> bool:
+    """Return True if an uncommitted edit could be loaded or syntax-checked during auto-reload."""
+    p = str(rel_path or "").replace("\\", "/").lstrip("./")
+    if _is_factory_python_runtime_path(p):
+        return True
+    return p.startswith("dashboard/static/") and p.endswith((".js", ".mjs"))
+
+
 def _live_repo_in_progress_git_op(git_root: Path) -> str:
     """Return active Git operation marker name if live repo is mid-merge/rebase/cherry-pick/revert."""
     git_entry = git_root / ".git"
@@ -4413,6 +4415,7 @@ class FactoryMetaDirector:
                 else None
             ),
         )
+        self.budget = BudgetReservationStore(self.db)
         self.deploy_coord = deploy_coordinator or DeployCoordinator(
             barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
         )
@@ -4437,6 +4440,11 @@ class FactoryMetaDirector:
         self._codex_quota_cache: tuple[float, dict[str, Any]] | None = None
         self._pending_factory_deploy: dict[str, Any] | None = None
         self._last_factory_deploy: dict[str, Any] | None = None
+        self._boot_head_sha: str = ""
+        self._reload_first_needed_at: float | None = None
+        self._last_auto_push: dict[str, Any] | None = None
+        self._auto_push_next_retry_at: float = 0.0
+        self._auto_push_lock = threading.Lock()
         self._deploy_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         self._push_fn: Callable[..., dict[str, Any]] | None = None
         self._sched_stop = threading.Event()
@@ -4655,6 +4663,10 @@ class FactoryMetaDirector:
                         run_git(git_root, ["branch", "-D", f"sf/kaizen-{axis_name}-{short_id}"])
             except Exception:
                 pass
+        try:
+            self.budget.reconcile_orphaned(active_cycle_ids=live_ids)
+        except Exception:
+            pass
         return requeued
 
     # ── Global Director State & Unlimited / Optional Budget Governor ──────────
@@ -4672,11 +4684,11 @@ class FactoryMetaDirector:
                     """
                     INSERT OR IGNORE INTO kaizen_director_state (
                         id, enabled, paused_reason, daily_token_cap, tokens_used_today,
-                        budget_date_utc, cycles_today, max_cycles_per_day, focus_mode,
-                        mission_goal, updated_at
-                    ) VALUES ('global', 0, 'Awaiting explicit activation', 0, 0, ?, 0, 0, 'factory_first', ?, ?)
+                        budget_date_utc, cycles_today, max_cycles_per_day, max_parallel_cycles,
+                        focus_mode, mission_goal, updated_at
+                    ) VALUES ('global', 0, 'Awaiting explicit activation', 0, 0, ?, 0, 0, ?, 'factory_first', ?, ?)
                     """,
-                    (today, DEFAULT_FACTORY_MISSION_GOAL, now),
+                    (today, DEFAULT_MAX_PARALLEL_CYCLES, DEFAULT_FACTORY_MISSION_GOAL, now),
                 )
                 conn.execute(
                     """
@@ -4710,10 +4722,17 @@ class FactoryMetaDirector:
         row["last_self_audit_at"] = str(row.get("last_self_audit_at") or "")
         row["last_tick_summary"] = _safe_json_loads(row.get("last_tick_summary_json"), {})
         row["last_signal_digest"] = _safe_json_loads(row.get("last_signal_digest_json"), {})
+        reserved_today = 0
+        if hasattr(self, "budget"):
+            try:
+                reserved_today = self.budget.active_reserved_total(budget_date_utc=today)
+            except Exception:
+                reserved_today = 0
+        row["reserved_tokens_today"] = reserved_today
         row["remaining_tokens_today"] = (
             None
             if row["token_limit_unlimited"]
-            else max(0, int(row["daily_token_cap"]) - int(row["tokens_used_today"]))
+            else max(0, int(row["daily_token_cap"]) - int(row["tokens_used_today"]) - reserved_today)
         )
         row["remaining_cycles_today"] = (
             None
@@ -6529,6 +6548,7 @@ class FactoryMetaDirector:
             active_parallel_cnt = len(self._active_cycle_slots) + len(self._pending_workers)
             pending_deploy = dict(self._pending_factory_deploy) if self._pending_factory_deploy else None
             last_deploy = dict(self._last_factory_deploy) if self._last_factory_deploy else None
+            last_auto_push = dict(self._last_auto_push) if self._last_auto_push else None
         pending_approvals = [] if compact else self.list_pending_merge_approvals()
         signal_digest = state.get("last_signal_digest") or {}
         codex_quota = self._get_codex_quota_snapshot()
@@ -6563,6 +6583,7 @@ class FactoryMetaDirector:
                 "enabled": True,
                 "pending": pending_deploy or (deploy_coord_status if deploy_coord_status.get("active") else None),
                 "last_deploy": last_deploy or deploy_coord_status.get("last_deployed"),
+                "last_auto_push": last_auto_push,
             },
             "profiles": profiles,
             "open_opportunities_count": open_opps,
@@ -7386,7 +7407,7 @@ class FactoryMetaDirector:
         if use_live_quota_probe and gw == "codex_local":
             # This is a CLI routing constraint, not a quota event. Re-evaluate
             # on every live call without writing a shared gateway cooldown.
-            if _codex_uses_blocked_local_router():
+            if codex_uses_blocked_local_router():
                 return {"gateway": gw, "reason": "Sandbox CLI chặn kết nối tới 9Router nội bộ"}
             cq = self._get_codex_quota_snapshot()
             if cq.get("exhausted") and cq.get("primary_resets_at"):
@@ -9829,6 +9850,7 @@ class FactoryMetaDirector:
         opp: dict[str, Any] | None = None
         live_registered = False
         temp_node_modules_link: Path | None = None
+        budget_reserved = False
 
         try:
             # Admission can take time. Recheck after publishing our active slot.
@@ -9895,6 +9917,19 @@ class FactoryMetaDirector:
             )
             if opp is None:
                 return {"ok": True, "deferred": True, "reason": claim_reason or "no_eligible_opportunity"}
+
+            # P0.4 — Atomic SQLite Budget Reservation before launching worktree/agents
+            est_cost = max(0, int(opp.get("estimated_tokens") or 15000))
+            if hasattr(self, "budget"):
+                bres = self.budget.reserve(
+                    cycle_id,
+                    est_cost,
+                    scope="global",
+                    project_slug=project_slug,
+                )
+                if not bres.get("ok"):
+                    return {"ok": True, "deferred": True, "reason": str(bres.get("reason") or "daily_token_budget_insufficient")}
+                budget_reserved = True
 
             verified_gws = self._list_verified_gateways()
             decision_impact = classify_kaizen_decision_impact(opp)
@@ -11165,12 +11200,23 @@ class FactoryMetaDirector:
                             baseline_metrics=baseline_snap,
                             axes_weights=profile.get("axes_weights"),
                         )
+                        touched_list = list(imm_guard.get("touched_paths") or [])
+                        vcmd_str = str(profile.get("verify_command") or "")
                         new_py_tests = _discover_new_standalone_python_tests(
                             wt_path,
                             base_sha=base_sha,
-                            touched_paths=list(imm_guard.get("touched_paths") or []),
-                            verify_command=str(profile.get("verify_command") or ""),
+                            touched_paths=touched_list,
+                            verify_command=vcmd_str,
                         )
+                        if project_slug == "factory":
+                            scoped_tests = select_scoped_verify_tests(
+                                wt_path,
+                                touched_list,
+                                base_verify_command=vcmd_str,
+                            )
+                            for st_path in scoped_tests:
+                                if st_path not in new_py_tests:
+                                    new_py_tests.append(st_path)
                         if new_py_tests:
                             added_tests_result = _run_added_standalone_python_tests(
                                 wt_path,
@@ -11921,6 +11967,22 @@ class FactoryMetaDirector:
                             """,
                             (OUTCOME_INFRA_ERROR, now_clean, cycle_id),
                         )
+                except Exception:
+                    pass
+            if budget_reserved and hasattr(self, "budget"):
+                try:
+                    actual_tok = None
+                    with self.db.connection() as conn:
+                        crow = conn.execute(
+                            "SELECT status, tokens_used FROM kaizen_cycles WHERE id = ?",
+                            (cycle_id,),
+                        ).fetchone()
+                        if crow is not None and str(crow["status"] or "") != "running" and int(crow["tokens_used"] or 0) > 0:
+                            actual_tok = int(crow["tokens_used"])
+                    if actual_tok is not None:
+                        self.budget.commit(cycle_id, actual_tok)
+                    else:
+                        self.budget.release(cycle_id, reason="cycle_exited_without_usage")
                 except Exception:
                     pass
             if live_registered:
@@ -12786,7 +12848,25 @@ class FactoryMetaDirector:
                         }
         vcmd = str(profile.get("verify_command") or "").strip() or _detect_default_verify_command(git_root)
         if vcmd:
-            return _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
+            base_res = _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
+            if not base_res.get("ok") or project_slug != "factory" or not touched_paths:
+                return base_res
+            scoped_tests = select_scoped_verify_tests(git_root, list(touched_paths), base_verify_command=vcmd)
+            if not scoped_tests:
+                return base_res
+            scoped_res = _run_added_standalone_python_tests(git_root, scoped_tests, timeout_seconds=180)
+            if not scoped_res.get("ok"):
+                return {
+                    "ok": False,
+                    "returncode": int(scoped_res.get("returncode") or 1),
+                    "elapsed_ms": float(base_res.get("elapsed_ms") or 0.0) + float(scoped_res.get("elapsed_ms") or 0.0),
+                    "output": f"scoped factory verify failed ({', '.join(scoped_tests)}): {str(scoped_res.get('output_tail') or '')[:800]}",
+                }
+            return {
+                **base_res,
+                "scoped_tests": scoped_tests,
+                "elapsed_ms": float(base_res.get("elapsed_ms") or 0.0) + float(scoped_res.get("elapsed_ms") or 0.0),
+            }
         return {"ok": True, "returncode": 0, "elapsed_ms": 0.0, "output": "No verify_command configured"}
 
     def _collect_active_deploy_parties(self) -> dict[str, int]:
@@ -12840,6 +12920,62 @@ class FactoryMetaDirector:
             "github_scout": scout_cnt,
         }
 
+    def record_boot_sha(self, sha: str) -> None:
+        """Record the Git HEAD commit running in the current dashboard process."""
+        clean = str(sha or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            if not self._boot_head_sha:
+                self._boot_head_sha = clean
+
+    def _resolve_boot_head_sha(self, current_head: str) -> str:
+        with self._lock:
+            if self._boot_head_sha:
+                return self._boot_head_sha
+            if current_head:
+                self._boot_head_sha = current_head
+                return current_head
+            return ""
+
+    def _inspect_factory_reload_state(
+        self,
+        git_root: Path,
+        head_sha: str,
+        *,
+        dirty: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Check whether committed Python runtime files changed since boot and if live WIP should defer auto-reload."""
+        boot_sha = self._resolve_boot_head_sha(head_sha)
+        changed_runtime: list[str] = []
+        if boot_sha and head_sha and boot_sha != head_sha:
+            diff_r = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", boot_sha, head_sha], timeout=5.0)
+            if diff_r.returncode == 0:
+                changed_runtime = [
+                    p for p in _norm_rel_paths(diff_r.stdout.split("\0"))
+                    if _is_factory_python_runtime_path(p)
+                ]
+        needs_reload = bool(changed_runtime)
+        dirty_all = dirty if dirty is not None else _live_repo_dirty_paths(git_root)
+        dirty_runtime = [
+            p for p in dirty_all
+            if p == "<git-status-failed>" or _is_factory_reload_guard_path(p)
+        ]
+        with self._lock:
+            if needs_reload:
+                if self._reload_first_needed_at is None:
+                    self._reload_first_needed_at = time.monotonic()
+            else:
+                self._reload_first_needed_at = None
+        return {
+            "boot_sha": boot_sha,
+            "needs_reload": needs_reload,
+            "runtime_changed_count": len(changed_runtime),
+            "dirty_runtime_paths": dirty_runtime[:8],
+            "dirty_runtime_count": len(dirty_runtime),
+            "reload_deferred_reason": "dirty_runtime_wip" if (needs_reload and dirty_runtime) else "",
+        }
+
     def get_git_sync_status(self, project_slug: str = "factory") -> dict[str, Any]:
         """Return lightweight 0-token local Git sync telemetry for `kaizen` & `main` branches."""
         with self.db.connection() as conn:
@@ -12855,11 +12991,20 @@ class FactoryMetaDirector:
                       AND approval_status = 'merge_conflict'""",
                 (project_slug,),
             ).fetchone()[0]
+            prof_row = conn.execute(
+                "SELECT merge_policy FROM kaizen_profiles WHERE project_slug = ?",
+                (project_slug,),
+            ).fetchone()
+        merge_policy = str(prof_row["merge_policy"] if prof_row else "auto_branch")
+        auto_push_env_on = os.environ.get("SF_KAIZEN_AUTO_PUSH", "1").strip().lower() not in ("0", "false", "no")
+        with self._lock:
+            last_auto_push = dict(self._last_auto_push) if (project_slug == "factory" and self._last_auto_push) else None
         base: dict[str, Any] = {
             "project_slug": project_slug,
             "has_git": False,
             "current_branch": "main",
             "head_sha": "",
+            "boot_sha": "",
             "has_origin": False,
             "kaizen_branch": KAIZEN_SYNC_BRANCH,
             "kaizen_remote_ref": f"origin/{KAIZEN_SYNC_BRANCH}",
@@ -12871,6 +13016,13 @@ class FactoryMetaDirector:
             "dirty_count": 0,
             "blocking_dirty_paths": [],
             "blocking_dirty_count": 0,
+            "dirty_runtime_paths": [],
+            "dirty_runtime_count": 0,
+            "needs_reload": False,
+            "runtime_changed_count": 0,
+            "reload_deferred_reason": "",
+            "auto_sync_enabled": bool(project_slug == "factory" and merge_policy == "auto_merge_main" and auto_push_env_on),
+            "last_auto_push": last_auto_push,
             "pending_exported_count": pending_count,
             "conflict_exported_count": conflict_count,
             "needs_kaizen_sync": False,
@@ -12925,6 +13077,9 @@ class FactoryMetaDirector:
                 pending_rows = self.list_pending_merge_approvals(project_slug)
                 if pending_rows:
                     _, blocking_dirty, _, _ = self._inspect_pending_merge_dirty_conflicts(git_root, pending_rows)
+            reload_info: dict[str, Any] = {}
+            if project_slug == "factory":
+                reload_info = self._inspect_factory_reload_state(git_root, head_sha, dirty=dirty)
             base.update({
                 "has_git": True,
                 "current_branch": cur_br,
@@ -12940,6 +13095,7 @@ class FactoryMetaDirector:
                 "blocking_dirty_count": len(blocking_dirty),
                 "needs_kaizen_sync": bool(has_origin and (not kaizen_remote_exists or kaizen_ahead > 0 or pending_count > 0)),
                 "needs_main_merge": bool(pending_count > 0 or (has_origin and main_ahead > 0)),
+                **reload_info,
             })
         except Exception:
             pass
@@ -13908,12 +14064,41 @@ class FactoryMetaDirector:
             "error": "",
         }
         if has_factory_git or push_fn is not None or self._push_fn is not None:
-            git_push_res = self._push_synced_branches(
-                git_root=self.sf_root,
-                project_slug="factory",
-                sync_target=sync_target,
-                push_fn=push_fn,
-            )
+            skip_redundant_push = False
+            if (
+                has_factory_git
+                and push_fn is None
+                and self._push_fn is None
+                and str(locked_payload.get("requested_by") or "") == "auto_kaizen_sync"
+                and int(batch_merge_res.get("merged_count") or 0) == 0
+                and sync_target == "main"
+            ):
+                gs_now = self.get_git_sync_status("factory")
+                if gs_now.get("main_remote_exists") and int(gs_now.get("main_ahead_count") or 0) == 0 and int(gs_now.get("kaizen_ahead_count") or 0) == 0:
+                    skip_redundant_push = True
+                    git_push_res = {
+                        "ok": True,
+                        "pushed": False,
+                        "sync_target": sync_target,
+                        "sha": target_sha,
+                        "kaizen_pushed": False,
+                        "main_pushed": False,
+                        "pushed_remote": "",
+                        "reason": "already_up_to_date",
+                        "error": "",
+                    }
+            if not skip_redundant_push:
+                git_push_res = self._push_synced_branches(
+                    git_root=self.sf_root,
+                    project_slug="factory",
+                    sync_target=sync_target,
+                    push_fn=push_fn,
+                )
+            with self._lock:
+                if git_push_res.get("pushed") or git_push_res.get("error"):
+                    self._last_auto_push = {**git_push_res, "at": utc_now_iso()}
+                if git_push_res.get("ok"):
+                    self._auto_push_next_retry_at = 0.0
 
         # Persist pre-restart batch_merge + git_push results onto the barrier file so they survive server reload
         self.deploy_coord.record_sync_progress(
@@ -13974,6 +14159,9 @@ class FactoryMetaDirector:
                 with self._lock:
                     self._last_factory_deploy = rec
                     self._pending_factory_deploy = None
+                    if payload.get("sha"):
+                        self._boot_head_sha = str(payload["sha"])
+                    self._reload_first_needed_at = None
             else:
                 self.deploy_coord.revert_to_draining(error=str(res.get("error") or "deploy failed"))
                 with self._lock:
@@ -13999,6 +14187,9 @@ class FactoryMetaDirector:
             with self._lock:
                 self._last_factory_deploy = rec
                 self._pending_factory_deploy = None
+                if payload.get("sha"):
+                    self._boot_head_sha = str(payload["sha"])
+                self._reload_first_needed_at = None
             return {
                 "triggered": True,
                 "reload_skipped": True,
@@ -14051,6 +14242,9 @@ class FactoryMetaDirector:
                     with self._lock:
                         self._last_factory_deploy = rec
                         self._pending_factory_deploy = None
+                        if payload.get("sha"):
+                            self._boot_head_sha = str(payload["sha"])
+                        self._reload_first_needed_at = None
                 else:
                     self.deploy_coord.revert_to_draining(error=f"safe-reload exited rc={rc_code}")
                     with self._lock:
@@ -14069,6 +14263,153 @@ class FactoryMetaDirector:
             "batch_merge": batch_merge_res,
             "git_push": git_push_res,
         }
+
+    def _auto_requeue_conflicted_cycles(self, project_slug: str = "factory") -> list[str]:
+        """Automatically requeue quarantined merge-conflict cycles up to AUTO_REQUEUE_MAX_CONFLICTS per opportunity."""
+        if AUTO_REQUEUE_MAX_CONFLICTS <= 0:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, opportunity_id FROM kaizen_cycles
+                 WHERE project_slug = ?
+                   AND status = 'exported'
+                   AND exported_branch != ''
+                   AND approval_status = 'merge_conflict'
+                 ORDER BY created_at ASC
+                 LIMIT 10
+                """,
+                (project_slug,),
+            ).fetchall()
+        requeued: list[str] = []
+        for r in rows:
+            opp_id = str(r["opportunity_id"] or "").strip()
+            if not opp_id:
+                continue
+            with self.db.connection() as conn:
+                prior = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM kaizen_cycles WHERE opportunity_id = ? AND failure_reason = 'merge_conflict_requeued'",
+                        (opp_id,),
+                    ).fetchone()[0]
+                    or 0
+                )
+            if prior >= AUTO_REQUEUE_MAX_CONFLICTS:
+                continue
+            try:
+                res = self.requeue_conflict_cycle(str(r["id"]), requested_by="auto_kaizen")
+                if res.get("requeued"):
+                    requeued.append(str(r["id"]))
+            except Exception:
+                continue
+        return requeued
+
+    def _maybe_auto_sync_factory(self, profile: dict[str, Any]) -> dict[str, Any]:
+        """Zero-human Factory sync on heartbeat: requeue conflicts, push `origin/main` non-disruptively,
+        and trigger coordinated reload only when runtime Python changed (idle immediately, or after max defer),
+        while never interrupting active turns or loading dirty runtime WIP."""
+        if profile.get("merge_policy") != "auto_merge_main":
+            return {}
+        if not (self.sf_root / ".git").exists():
+            return {}
+        if not _main_available(self.sf_root):
+            return {"skipped": True, "reason": "main_unavailable"}
+
+        summary: dict[str, Any] = {}
+        requeued = self._auto_requeue_conflicted_cycles("factory")
+        if requeued:
+            summary["requeued_conflicts"] = requeued
+
+        git_sync = self.get_git_sync_status("factory")
+        counts = self._collect_active_deploy_parties()
+        all_idle = all(int(v or 0) == 0 for v in counts.values())
+        chat_busy = int(counts.get("chat_jobs") or 0) > 0
+        pending_cnt = int(git_sync.get("pending_exported_count") or 0)
+        blocking_dirty_cnt = int(git_sync.get("blocking_dirty_count") or 0)
+        dirty_runtime_cnt = int(git_sync.get("dirty_runtime_count") or 0)
+        needs_reload = bool(git_sync.get("needs_reload"))
+        can_merge_pending = pending_cnt > 0 and blocking_dirty_cnt == 0
+        wants_deploy = needs_reload or can_merge_pending
+
+        auto_deploy_env_on = os.environ.get("SF_KAIZEN_AUTO_DEPLOY", "1").strip().lower() not in ("0", "false", "no")
+        allow_auto_deploy = auto_deploy_env_on and (
+            "unittest" not in sys.modules or self._deploy_fn is not None or self._push_fn is not None
+        )
+        with self._lock:
+            first_needed = self._reload_first_needed_at
+            next_retry = self._auto_push_next_retry_at
+        waited_sec = (time.monotonic() - first_needed) if first_needed is not None else 0.0
+        ready_to_deploy_now = (
+            allow_auto_deploy
+            and wants_deploy
+            and dirty_runtime_cnt == 0
+            and (all_idle or (not chat_busy and waited_sec >= AUTO_DEPLOY_MAX_DEFER_SECONDS))
+        )
+
+        # 1) Non-disruptive fast-forward push of committed `main` (never touches WIP files or pauses running workers)
+        auto_push_env_on = os.environ.get("SF_KAIZEN_AUTO_PUSH", "1").strip().lower() not in ("0", "false", "no")
+        if (
+            auto_push_env_on
+            and git_sync.get("has_origin")
+            and int(git_sync.get("main_ahead_count") or 0) > 0
+            and pending_cnt == 0
+            and not ready_to_deploy_now
+            and time.monotonic() >= next_retry
+            and self._auto_push_lock.acquire(blocking=False)
+        ):
+            try:
+                gp = self._push_synced_branches(
+                    git_root=self.sf_root,
+                    project_slug="factory",
+                    sync_target="main",
+                )
+                with self._lock:
+                    if gp.get("pushed") or gp.get("error"):
+                        self._last_auto_push = {**gp, "at": utc_now_iso()}
+                    if gp.get("ok"):
+                        self._auto_push_next_retry_at = 0.0
+                    elif not gp.get("reason"):
+                        self._auto_push_next_retry_at = time.monotonic() + AUTO_PUSH_RETRY_COOLDOWN_SECONDS
+                summary["git_push"] = gp
+                if gp.get("error") and not gp.get("reason"):
+                    self.notifier.notify_exception(
+                        category="work_item_blocked",
+                        project_slug="factory",
+                        feature_id="kaizen.sync",
+                        run_id=str(git_sync.get("head_sha") or "")[:12],
+                        title="Kaizen auto-push origin/main thất bại",
+                        details=str(gp.get("error") or ""),
+                    )
+            finally:
+                self._auto_push_lock.release()
+
+        # 2) Coordinated live reload (when Python runtime changed since boot or legacy exported branches await merge)
+        if wants_deploy and allow_auto_deploy:
+            if dirty_runtime_cnt > 0:
+                summary["reload_deferred"] = "dirty_runtime_wip"
+                summary["dirty_runtime_paths"] = list(git_sync.get("dirty_runtime_paths") or [])
+            elif ready_to_deploy_now:
+                live_dirty = _live_repo_dirty_paths(self.sf_root)
+                syn_chk = _check_live_dirty_syntax_for_factory(self.sf_root, live_dirty) if live_dirty else {"ok": True}
+                if not syn_chk["ok"]:
+                    summary["reload_deferred"] = "dirty_syntax_error"
+                    summary["error"] = str(syn_chk.get("error") or "")
+                else:
+                    head_sha = str(git_sync.get("head_sha") or "")
+                    self._queue_factory_auto_deploy(
+                        merged_sha=head_sha,
+                        sync_target="main",
+                        merge_pending=True,
+                        approved_by="auto_kaizen",
+                        requested_by="auto_kaizen_sync",
+                        reason=f"Tự động đồng bộ & reload main ({head_sha[:10]})",
+                    )
+                    dep_res = self._maybe_trigger_factory_auto_deploy()
+                    summary["deploy"] = dep_res
+                    summary["triggered"] = bool(dep_res and dep_res.get("triggered"))
+                    summary["draining"] = bool(self.deploy_coord.is_draining() or (dep_res and not dep_res.get("triggered") and dep_res.get("ok") is not False))
+
+        return summary
 
     def request_sync_merge_deploy(
         self,
@@ -14712,6 +15053,26 @@ class FactoryMetaDirector:
             })
             return self._finish_tick(tick_summary)
 
+        factory_profile = next((p for p in profiles if p["project_slug"] == "factory"), None)
+        if factory_has_git and factory_profile and factory_profile.get("merge_policy") == "auto_merge_main":
+            try:
+                auto_sync_res = self._maybe_auto_sync_factory(factory_profile)
+                if auto_sync_res:
+                    tick_summary["auto_sync"] = auto_sync_res
+                    if auto_sync_res.get("draining") or self.deploy_coord.is_draining() or auto_sync_res.get("triggered"):
+                        tick_summary["auto_deploy"] = auto_sync_res.get("deploy")
+                        tick_summary["results"].append({
+                            "project_slug": "factory",
+                            "deferred": False,
+                            "merged": False,
+                            "spawned": 0,
+                            "reason": "draining_for_coordinated_deploy" if (auto_sync_res.get("draining") or self.deploy_coord.is_draining()) else "auto_synced_and_deployed",
+                            "waiting_on": (auto_sync_res.get("deploy") or {}).get("waiting_on") or [],
+                        })
+                        return self._finish_tick(tick_summary)
+            except Exception as exc:
+                tick_summary["auto_sync"] = {"ok": False, "error": str(exc)[:200]}
+
         # A deferred worker used to wake this same tick immediately, causing
         # continuous scans and thread creation until the next UTC day.
         budget_reason = self._budget_deferral(state)
@@ -14738,7 +15099,6 @@ class FactoryMetaDirector:
         # 1) Periodic Autonomous Multi-Agent Factory Self-Audit (ONLY when backlog is low so prior unfinished tasks finish first!)
         # Note: 24/7 Knowledge Radar (6h), Backend upstream checks, and Daily GitHub Scout (24h)
         # run independently in ControlPlaneMaintenance (Resources domain) so pausing Kaizen never stalls Radar.
-        factory_profile = next((p for p in profiles if p["project_slug"] == "factory"), None)
         if (
             factory_enabled
             and admitted_now
