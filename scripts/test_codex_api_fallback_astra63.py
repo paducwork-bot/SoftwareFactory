@@ -167,6 +167,7 @@ class TestCodexApiFallbackAndAstra63(unittest.TestCase):
 
         # Fallback triggers on quota / auth / unsupported / permission / binary_unavailable
         for err_msg in (
+            "Error: Operation not permitted (os error 1)",
             "Your workspace is out of credits.",
             "HTTP 401 unauthorized: expired token",
             "The 'cx/gpt-6.1-sol' model is not supported when using Codex",
@@ -193,6 +194,10 @@ class TestCodexApiFallbackAndAstra63(unittest.TestCase):
             self.assertEqual(res["model"], "cx/gpt-6.3-astra")
             self.assertEqual(res["failover_from"], "codex_local/gpt-6.3-astra")
 
+        # A tool's failure after CLI output must not replay a partially executed turn.
+        self.assertEqual(cli_adapters.classify_codex_fallback_error({
+            "error": "Error: Operation not permitted (os error 1)", "raw_stdout": "started",
+        }), (False, "other"))
         # Probe mode & allow_api_fallback=False NEVER fall back
         probe_calls: list[str] = []
         with mock.patch.object(cli_adapters, "_load_config", return_value=stale_cfg), \
@@ -214,6 +219,24 @@ class TestCodexApiFallbackAndAstra63(unittest.TestCase):
         self.assertFalse(r_probe["ok"])
         self.assertFalse(r_write["ok"])
         self.assertEqual(probe_calls, ["codex_local", "codex_local"])
+
+    def test_local_router_does_not_spawn_blocked_codex(self) -> None:
+        (self.vol / "config.toml").write_text(
+            'model_provider="9router"\n[model_providers.9router]\nbase_url="http://localhost:20128/v1"\n'
+        )
+        with (mock.patch.dict(os.environ, {"CODEX_HOME": str(self.vol), "SF_DISABLE_CLI_SANDBOX": "0"}),
+              mock.patch.object(cli_adapters, "_load_config", return_value=_fake_9router_cfg()),
+              mock.patch.object(cli_adapters, "_resolve_binary", return_value="/bin/echo"),
+              mock.patch.object(cli_adapters, "_append_run"),
+              mock.patch.object(cli_adapters, "execute_http_prompt", return_value={"ok": True, "reply": "ok"}) as http):
+            for req in ({}, {"readonly": True, "execution_mode": "review"}):
+                run = cli_adapters.execute_prompt_with_codex_api_fallback(
+                    dict(adapter_id="codex_local", prompt="hello", **req),
+                    verified_adapter_ids=["codex_local", "custom_api_9router"],
+                )
+                self.assertEqual(run["adapter_id"], "custom_api_9router")
+                self.assertEqual(run["failover_kind"], "permission_denied")
+            self.assertEqual(http.call_count, 2)
 
     def test_02_server_chat_planning_and_playground_codex_to_api_fallback(self) -> None:
         cp = ControlPlaneRuntime(sf_root=SF_ROOT, storage_guard=self.guard, db=self.db, use_sandbox=False)

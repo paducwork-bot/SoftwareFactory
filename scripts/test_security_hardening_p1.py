@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,52 @@ def _dispatch_dashboard(
 
 
 class TestP13ExecutionAndSandbox(unittest.TestCase):
+    @unittest.skipUnless(sandbox.MacOSSeatbeltSandbox.is_available(), "macOS Seatbelt required")
+    def test_live_cli_grant_is_internal_and_port_scoped(self):
+        with socket.socket() as listener:
+            for port in sandbox.MISSION_VERIFY_PORTS:
+                try:
+                    listener.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    continue
+            else:
+                self.skipTest("No free verification port")
+            listener.listen()
+            probe = (
+                "import socket, errno\n"
+                "def connect(port):\n"
+                "    with socket.socket() as s:\n"
+                "        return s.connect_ex(('127.0.0.1',port))\n"
+                f"assert connect({port+1}) == errno.EPERM\n"
+                f"print(connect({port}))\n"
+            )
+            request = dict(adapter_id="agy_local", prompt="probe", execution_mode="turbo", verify_port=port)
+            with (mock.patch.dict(os.environ, {"SF_DISABLE_CLI_SANDBOX": "0"}),
+                  mock.patch.object(cli_adapters, "_resolve_binary", return_value=sys.executable),
+                  mock.patch.object(cli_adapters, "build_command", return_value=[sys.executable, "-IB", "-c", probe]),
+                  mock.patch.object(cli_adapters, "_append_run")):
+                for grant, expected in ((None, "1"), (port, "0")):
+                    result = cli_adapters.execute_prompt(request, verify_port=grant)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["raw_stdout"].strip(), expected)
+
+    def test_only_readonly_mission_review_gets_one_loopback_port(self):
+        args = dict(adapter_id="agy_local", execution_cwd=SF_ROOT,
+                    run_scratch_dir="/Volumes/WD_BLACK/System/Temp")
+        rule = '(allow network-outbound (remote tcp "localhost:3327"))'
+        self.assertNotIn(rule, sandbox.build_sbpl_profile(**args))
+        profile = sandbox.build_sbpl_profile(**args, verify_port=3327)
+        self.assertIn(rule, profile)
+        self.assertIn('(deny network-outbound (remote ip "localhost:*"))', profile)
+        self.assertNotIn('localhost:3328', profile)
+        for bad in (3309, 3370, 3456, 9222, 20128, "3327", 3327.0, True):
+            with self.subTest(port=bad), self.assertRaises(sandbox.SandboxGateError):
+                sandbox.build_sbpl_profile(**args, verify_port=bad)
+        for opts in (dict(readonly_workspace=False), dict(network_policy="deny_all")):
+            with self.assertRaises(sandbox.SandboxGateError):
+                sandbox.build_sbpl_profile(**args, verify_port=3327, **opts)
+
     def test_seatbelt_blocks_secrets_and_allows_wd_black_runtime(self) -> None:
         if not Path("/usr/bin/sandbox-exec").is_file():
             self.skipTest("sandbox-exec unavailable")

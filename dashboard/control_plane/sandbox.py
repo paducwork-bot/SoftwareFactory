@@ -27,6 +27,7 @@ from typing import Any
 from .contracts import SandboxGateError, get_host_boot_id, utc_now_iso
 
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+MISSION_VERIFY_PORTS = range(3310, 3370)
 SANDBOX_POLICY_VERSION = "v4.1-seatbelt-8checks"
 HOME_DIR = Path.home().resolve()
 
@@ -93,6 +94,26 @@ ADAPTER_SANDBOX_SCOPES: dict[str, dict[str, list[str]]] = {
 }
 
 
+def codex_uses_blocked_local_router(env: dict[str, str] | None = None) -> bool:
+    """The CLI Seatbelt profile denies localhost, including the local 9Router port."""
+    env = os.environ if env is None else env
+    if env.get("SF_DISABLE_CLI_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        import tomllib
+        from urllib.parse import urlsplit
+
+        home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+        with (home / "config.toml").open("rb") as stream:
+            config = tomllib.load(stream)
+        provider = config.get("model_provider", "openai")
+        endpoint = config.get("model_providers", {}).get(provider, {}).get("base_url", "")
+        url = urlsplit(endpoint)
+        return url.hostname in ("localhost", "127.0.0.1", "::1") and url.port == 20128
+    except (ImportError, OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def _sbpl_quote(path_str: str) -> str:
     escaped = path_str.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
@@ -119,8 +140,14 @@ def build_sbpl_profile(
     extra_write_paths: list[str] | None = None,
     extra_deny_paths: list[str] | None = None,
     allow_docker_socket: bool = False,
+    verify_port: int | None = None,
 ) -> str:
     """Build an enforceable macOS Seatbelt SBPL profile for read-only or writable worktree runs."""
+    if verify_port is not None and (
+        type(verify_port) is not int or verify_port not in MISSION_VERIFY_PORTS
+        or not readonly_workspace or network_policy != "adapter_only"
+    ):
+        raise SandboxGateError("Invalid mission verification port or sandbox policy")
     home = Path.home().resolve()
     vol = Path(volume_root).resolve()
     cwd_path = Path(execution_cwd).resolve()
@@ -320,9 +347,12 @@ def build_sbpl_profile(
         lines.append(";; 6. Enforce adapter_only network policy (deny outbound localhost & internal LAN/Tailscale service ports)")
         lines.append('(deny network-outbound (remote ip "localhost:*"))')
         lines.append("(deny network-outbound")
-        for blocked_port in (22, 88, 445, 3283, 3456, 3457, 4200, 5432, 5900, 9220, 9222, 9224, 9226, 20128, 59672):
+        for blocked_port in (22, 88, 445, 3283, 3456, 3457, 3458, 4200, 5432, 5900, 9220, 9222, 9224, 9226, 20128, 59672):
             lines.append(f'    (remote tcp "*:{blocked_port}")')
         lines.append(")")
+        # Seatbelt requires specific localhost grants after the wildcard TCP denies.
+        if verify_port is not None:
+            lines.append(f'(allow network-outbound (remote tcp "localhost:{verify_port}"))')
         if adapter_id == "ollama_local":
             lines.append('(allow network-outbound (remote tcp "localhost:11434"))')
     if docker_socket_literals:
@@ -364,6 +394,7 @@ class MacOSSeatbeltSandbox:
         extra_write_paths: list[str] | None = None,
         extra_deny_paths: list[str] | None = None,
         allow_docker_socket: bool = False,
+        verify_port: int | None = None,
     ) -> Path:
         sbpl = build_sbpl_profile(
             adapter_id=adapter_id,
@@ -377,6 +408,7 @@ class MacOSSeatbeltSandbox:
             extra_write_paths=extra_write_paths,
             extra_deny_paths=extra_deny_paths,
             allow_docker_socket=allow_docker_socket,
+            verify_port=verify_port,
         )
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = profile_path.with_suffix(".sb.tmp")
@@ -475,6 +507,7 @@ def wrap_cmd_in_seatbelt(
     extra_read_paths: list[str] | None = None,
     extra_write_paths: list[str] | None = None,
     extra_deny_paths: list[str] | None = None,
+    verify_port: int | None = None,
 ) -> tuple[list[str], Path]:
     """Build a per-invocation Seatbelt profile and wrap `cmd`. Fails closed if sandbox-exec is unavailable."""
     if not MacOSSeatbeltSandbox.is_available():
@@ -497,6 +530,7 @@ def wrap_cmd_in_seatbelt(
         extra_write_paths=extra_write_paths,
         extra_deny_paths=extra_deny_paths,
         allow_docker_socket=False,
+        verify_port=verify_port,
     )
     return sb.wrap_command(cmd, profile_path=prof_path), prof_path
 

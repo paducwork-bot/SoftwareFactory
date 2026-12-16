@@ -14,6 +14,7 @@ SF_ROOT="${SF_ROOT:-/Volumes/WD_BLACK/Documents/SoftwareFactory}"
 AUTH_DIR="${SF_AUTH_DIR:-/Volumes/WD_BLACK/System/SoftwareFactory/auth}"
 PORT="${SF_DASHBOARD_PORT:-3456}"
 PREVIEW_PORT="${SF_PREVIEW_PORT:-3457}"
+PREVIEW_ROUTER_PORT="${SF_PREVIEW_ROUTER_PORT:-3458}"
 
 JSON_MODE=0
 CHECK_REMOTE=0
@@ -121,6 +122,17 @@ elif echo "$r9_listen" | grep -q "127.0.0.1:20128"; then
   _record "network" "PASS" "9router (:20128) loopback-only" "127.0.0.1:20128"
 else
   _record "network" "FAIL" "9router (:20128) loopback-only" "exposed on non-loopback interface"
+fi
+
+pr_listen="$(lsof -nP -iTCP:"$PREVIEW_ROUTER_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+if [[ -z "$pr_listen" ]]; then
+  _record "network" "UNVERIFIED" "Preview Router (:${PREVIEW_ROUTER_PORT}) listener" "not listening"
+elif echo "$pr_listen" | tail -n +2 | grep -qvE "(127\.0\.0\.1|\[::1\]):${PREVIEW_ROUTER_PORT}"; then
+  _record "network" "FAIL" "Preview Router (:${PREVIEW_ROUTER_PORT}) loopback-only" "exposed on non-loopback interface"
+elif echo "$pr_listen" | grep -qE "(127\.0\.0\.1|\[::1\]):${PREVIEW_ROUTER_PORT}"; then
+  _record "network" "PASS" "Preview Router (:${PREVIEW_ROUTER_PORT}) loopback-only" "127.0.0.1:${PREVIEW_ROUTER_PORT}"
+else
+  _record "network" "FAIL" "Preview Router (:${PREVIEW_ROUTER_PORT}) loopback-only" "exposed on non-loopback interface"
 fi
 
 smb_out="$(sharing -l 2>/dev/null || true)"

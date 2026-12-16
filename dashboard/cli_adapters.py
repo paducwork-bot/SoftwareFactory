@@ -3708,6 +3708,7 @@ def _terminate_proc_group(proc: subprocess.Popen[Any], grace_seconds: float = 3.
 def execute_prompt(
     body: dict[str, Any],
     *,
+    verify_port: int | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     concurrency_governor: Any = None,
@@ -3730,11 +3731,13 @@ def execute_prompt(
         ):
             return _execute_prompt_core(
                 body,
+                verify_port=verify_port,
                 cancel_event=cancel_event,
                 on_progress=on_progress,
             )
     return _execute_prompt_core(
         body,
+        verify_port=verify_port,
         cancel_event=cancel_event,
         on_progress=on_progress,
     )
@@ -3743,6 +3746,7 @@ def execute_prompt(
 def _execute_prompt_core(
     body: dict[str, Any],
     *,
+    verify_port: int | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -3891,6 +3895,7 @@ def _execute_prompt_core(
     extra_raw = (acfg.get("extra_args") or "").strip()
     allow_persistent = (
         aid == "agy_local"
+        and verify_port is None
         and bool(conv_key)
         and not probe_mode
         and os.environ.get("SF_AGY_PERSISTENT_SESSIONS", "1") != "0"
@@ -3955,8 +3960,12 @@ def _execute_prompt_core(
 
     sb_scratch_td: _tempfile.TemporaryDirectory | None = None
     spawn_cmd = cmd
-    is_effective_readonly = bool(readonly_mode or eff_exec_mode == "review")
+    # The mission Critic needs shell tools but must not write to the workspace.
+    # This grant is internal only. Never take it from a request body or prompt.
+    is_effective_readonly = bool(readonly_mode or eff_exec_mode == "review" or verify_port is not None)
     sandbox_disabled = str(os.environ.get("SF_DISABLE_CLI_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+    if verify_port is not None and (probe_mode or sandbox_disabled):
+        return {"ok": False, "adapter_id": aid, "error": "Live mission review requires Seatbelt"}
     _NATIVE_READONLY_ADAPTERS = frozenset({"agy_local", "claude_local", "codex_local"})
     if not probe_mode and is_effective_readonly and sandbox_disabled and aid not in _NATIVE_READONLY_ADAPTERS:
         return {
@@ -3971,10 +3980,20 @@ def _execute_prompt_core(
         }
     if not probe_mode and not sandbox_disabled:
         try:
-            from control_plane.sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+            from control_plane.sandbox import SandboxGateError, codex_uses_blocked_local_router, wrap_cmd_in_seatbelt
+
+            if aid == "codex_local" and codex_uses_blocked_local_router(env):
+                return {
+                    "ok": False, "adapter_id": aid, "error_kind": "blocked_local_router",
+                    "error": "Seatbelt chặn Codex CLI kết nối tới 9Router nội bộ (localhost:20128).",
+                    "duration_ms": 0,
+                }
 
             sb_base = (WD_BLACK_SYSTEM / "Temp") if (WD_BLACK_SYSTEM / "Temp").is_dir() else cwd_path.parent
             sb_scratch_td = _tempfile.TemporaryDirectory(dir=sb_base, prefix=f"sf_cli_sb_{aid}_")
+            if verify_port is not None:
+                env["TMPDIR"] = sb_scratch_td.name
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(WD_BLACK_SYSTEM / "Caches/playwright")
             extra_read_dirs: list[str] = []
             try:
                 extra_read_dirs.append(str(Path(binary_path).resolve().parent))
@@ -3986,6 +4005,7 @@ def _execute_prompt_core(
                 scratch_dir=sb_scratch_td.name,
                 adapter_id=aid,
                 readonly_workspace=is_effective_readonly,
+                verify_port=verify_port,
                 network_policy="adapter_only",
                 extra_read_paths=extra_read_dirs,
             )
@@ -4470,6 +4490,8 @@ def classify_codex_fallback_error(
     if isinstance(run_or_error, dict):
         if run_or_error.get("cancelled"):
             return False, "cancelled"
+        if run_or_error.get("error_kind") == "blocked_local_router":
+            return True, "permission_denied"
         err_text = str(run_or_error.get("error") or "")
         stderr_combined = str(stderr_text or run_or_error.get("raw_stderr") or "")
         timed_out = bool(run_or_error.get("timed_out"))
@@ -4493,6 +4515,12 @@ def classify_codex_fallback_error(
     clean_comb = f"{clean_err}\n{clean_stderr}"
     if any(tok in clean_comb for tok in _CODEX_FB_AUTH_TOKENS) or _CODEX_FB_AUTH_STATUS_RE.search(clean_comb):
         return True, "auth_error"
+    # Codex sometimes exits before emitting its first JSON event under Seatbelt.
+    # Never replay an already-started turn for a tool-level EPERM.
+    if err_low.strip() == "error: operation not permitted (os error 1)" and (
+        not isinstance(run_or_error, dict) or not (run_or_error.get("raw_stdout") or run_or_error.get("reply"))
+    ):
+        return True, "permission_denied"
     if any(tok in combined for tok in _CODEX_FB_PERM_TOKENS):
         return True, "permission_denied"
     return False, "other"

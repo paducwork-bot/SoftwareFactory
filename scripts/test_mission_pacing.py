@@ -248,6 +248,17 @@ class MissionPacingTests(unittest.TestCase):
         self.assertIn("Tạo ca tái hiện tối thiểu", self.calls[0]["prompt"])
         self.assertNotIn("P2 change color", self.calls[0]["prompt"])
 
+    def test_only_live_review_receives_engine_port_and_current_smoke(self):
+        self.eng._run_external_tools = True
+        with (patch.object(engine.mission_checks, "registered_smoke", return_value=(self.f.ws/"smoke.py", "DEMO_DB_PATH")),
+              patch.object(engine, "_start_ephemeral_verify_server", return_value=(None, "http://127.0.0.1:3327")),
+              patch.object(engine.mission_checks, "smoke_test", return_value="")):
+            self.step(BUILD, CANCEL)
+        self.assertIsNone(self.calls[0].get("verify_port"))
+        self.assertEqual(self.calls[1]["verify_port"], 3327)
+        self.assertIn("smoke.py", self.calls[1]["prompt"])
+        self.assertIn("PASS", self.calls[1]["prompt"])
+
     def test_smoke_error_pauses_then_assertion_rejects_without_voting(self):
         self.eng._run_external_tools = True
         with (patch.object(engine.mission_checks, "registered_smoke", return_value=(self.f.ws/"smoke.py", "DEMO_DB_PATH")),

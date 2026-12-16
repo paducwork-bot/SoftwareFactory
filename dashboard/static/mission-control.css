@@ -78,7 +78,7 @@
 }
 .mc-launch-form {
   display: grid;
-  grid-template-columns: minmax(220px, 2.3fr) minmax(150px, 1fr) auto;
+  grid-template-columns: minmax(200px, 2.2fr) minmax(130px, 1fr) minmax(175px, 1.05fr) auto;
   gap: 8px;
   align-items: center;
 }

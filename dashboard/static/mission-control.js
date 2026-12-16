@@ -223,6 +223,7 @@ function renderLauncherHtml() {
           <div class="mc-launch-form">
             <input id="mc-target-url" type="url" class="input-dark" required aria-label="URL website đích" placeholder="Dán URL website đích (vd: https://app.example.com)..." autocomplete="off" />
             <input id="mc-title" type="text" class="input-dark" aria-label="Tên mission" placeholder="Tên mission (tùy chọn)" autocomplete="off" />
+            <input id="mc-preview-subdomain" type="text" class="input-dark mono" aria-label="Tên miền preview (tùy chọn)" placeholder="Subdomain (tự sinh p-…-mã)" title="Tùy chọn: để trống sẽ tự sinh p-&lt;slug&gt;-&lt;mã&gt;.mexxai.com; nhập tên (vd: shop) sẽ gắn p-shop-&lt;mã&gt;.mexxai.com. Chỉ publish khi bạn bấm Build &amp; Deploy." autocomplete="off" />
             <button type="submit" class="btn btn-primary mc-launch-btn" id="mc-launch-submit">Quét &amp; Chạy</button>
           </div>
 
@@ -452,14 +453,29 @@ function renderPhaseStepperHtml(detail) {
   `;
 }
 
+function buildFallbackPreviewSub(m) {
+  const base = String(m.project_slug || 'app')
+    .replace(/-clone$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 24)
+    .replace(/-+$/g, '') || 'app';
+  const code = String(m.id || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(-5) || '00001';
+  return `p-${base}-${code.padStart(5, '0')}`;
+}
+
 function renderDeploymentBarHtml(detail) {
   const m = detail.mission;
   const dep = (m.summary && m.summary.deployment) || null;
-  const defaultSub = (dep && dep.subdomain)
-    || String(m.project_slug || 'preview').replace(/-clone$/i, '').replace(/[^a-z0-9-]+/gi, '-').toLowerCase().slice(0, 24)
-    || 'preview';
+  const reservedSub = String(m.config?.preview_subdomain || '').trim();
+  const defaultSub = (dep && dep.subdomain) || reservedSub || buildFallbackPreviewSub(m);
   const showBar = m.status === 'completed' || Number(m.iteration_count || 0) >= 1 || Boolean(dep);
   if (!showBar) return '';
+  const modeLabel = dep?.routing_mode === 'preview_router'
+    ? `Wildcard Router (:${dep.router_port || 3458})`
+    : (dep?.routing_mode === 'cloudflared_tunnel' ? 'Cloudflare Tunnel' : (dep?.tunnel_attached ? 'Cloudflare Tunnel' : 'Local'));
 
   return `
     <div class="mc-deploy-bar" style="border-color:${dep?.url ? (dep.healthy ? 'rgba(56,193,114,.38)' : 'rgba(224,168,53,.5)') : 'var(--border)'}">
@@ -467,17 +483,17 @@ function renderDeploymentBarHtml(detail) {
         <strong style="font-size:12px">
           ${dep?.url
             ? `${dep.healthy ? 'Live Preview' : '⚠️ Live Preview cần kiểm tra'} · <a href="${esc(dep.url)}" target="_blank" rel="noopener noreferrer" style="color:${dep.healthy ? 'var(--green)' : 'var(--yellow,#d29922)'};text-decoration:underline">${esc(dep.url)}</a>`
-            : 'Live Preview (*.mexxai.com)'}
+            : `Live Preview · ${esc(defaultSub)}.mexxai.com <span style="font-weight:400;color:var(--muted)">(${reservedSub ? 'đã đặt chỗ · ' : ''}chưa publish)</span>`}
         </strong>
         <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px">
           ${dep?.url
-            ? `Local: ${esc(dep.local_url || '')} · Port ${esc(dep.port || '')} · ${dep.healthy ? '✓ Healthy' : (dep.health_error ? `⚠️ ${esc(dep.health_error)}` : '⚠️ Check logs')}`
-            : 'Build production & gắn Cloudflare Tunnel trong 1 bấm.'}
+            ? `Local: ${esc(dep.local_url || '')} · Port ${esc(dep.port || '')} · ${esc(modeLabel)} · ${dep.healthy ? '✓ Healthy' : (dep.health_error ? `⚠️ ${esc(dep.health_error)}` : '⚠️ Check logs')}`
+            : 'Chỉ publish khi bấm Build & Deploy. Tên miền p-&lt;tên&gt;-&lt;mã&gt; định tuyến qua Wildcard Router (không sửa Cloudflare Tunnel).'}
         </div>
       </div>
       <form id="mc-deploy-form" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
         <div style="display:flex;align-items:center;gap:3px">
-          <input id="mc-deploy-subdomain" type="text" class="input-dark mono" value="${esc(defaultSub)}" placeholder="vd: trade" style="width:112px;font-size:11.5px;padding:4px 7px" />
+          <input id="mc-deploy-subdomain" type="text" class="input-dark mono" value="${esc(defaultSub)}" placeholder="vd: p-shop-7x2km" style="width:190px;font-size:11.5px;padding:4px 7px" />
           <span class="mono" style="font-size:11px;color:var(--muted)">.mexxai.com</span>
         </div>
         <button type="submit" class="btn btn-xs btn-primary" id="mc-deploy-btn">
@@ -841,6 +857,7 @@ function renderSelectedMissionHtml() {
           <div class="mc-detail-meta mono">
             <span>${esc(m.resolved_url || m.target_url)}</span>
             <span>· ${esc(m.project_slug)}</span>
+            ${m.config?.preview_subdomain && !m.summary?.deployment?.url ? `<span>· Preview: ${esc(m.config.preview_subdomain)}.mexxai.com (chưa publish)</span>` : ''}
             ${(() => {
               const bb = m.summary?.blackbox_auth || m.preflight?.blackbox_login || null;
               if (m.preflight?.blackbox_login_queued && m.status === 'preflight') {
@@ -922,6 +939,7 @@ function bindEvents() {
     const btn = root.querySelector('#mc-launch-submit');
     const target_url = root.querySelector('#mc-target-url')?.value.trim() || '';
     const title = root.querySelector('#mc-title')?.value.trim() || '';
+    const preview_subdomain = root.querySelector('#mc-preview-subdomain')?.value.trim() || '';
     const authMode = root.querySelector('#mc-auth-mode')?.value || 'auto';
     const gmailAccount = root.querySelector('#mc-gmail-account')?.value.trim() || '';
     const horizon_hours = Number(root.querySelector('#mc-horizon')?.value || 168);
@@ -951,6 +969,7 @@ function bindEvents() {
           playbook_key: 'website-reverse-engineer',
           target_url,
           title,
+          ...(preview_subdomain ? { preview_subdomain } : {}),
           horizon_hours,
           chrome_profile,
           target_parity_pct,
@@ -964,7 +983,11 @@ function bindEvents() {
         state.selectedDetail = data;
         state.launcherCollapsed = true;
         state.activeTab = 'overview';
-        window.toast?.(`🚀 Đã khởi tạo Mission: ${data.mission.title}`, 'var(--green)');
+        const reservedUrl = data.mission.config?.preview_url || '';
+        window.toast?.(
+          `🚀 Đã khởi tạo Mission: ${data.mission.title}${reservedUrl ? ` · đặt chỗ ${reservedUrl} (chưa publish)` : ''}`,
+          'var(--green)',
+        );
         await refreshMissionData();
         state.onMutated?.();
       } else {
@@ -1231,7 +1254,11 @@ function bindEvents() {
       });
       if (data?.ok) {
         const liveUrl = data.deployment?.url || '';
-        window.toast?.(`🚀 Đã khởi chạy live: ${liveUrl}`, 'var(--green)');
+        if (data.deployment?.healthy) {
+          window.toast?.(`🚀 Đã khởi chạy live: ${liveUrl}`, 'var(--green)');
+        } else {
+          window.toast?.(`⚠️ Đã build ${liveUrl} nhưng cần kiểm tra: ${data.deployment?.health_error || 'Check logs'}`, 'var(--yellow,#d29922)');
+        }
         await refreshMissionData();
         state.onMutated?.();
       } else {

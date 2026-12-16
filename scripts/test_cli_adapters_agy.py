@@ -437,6 +437,7 @@ class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
             fake_cli.chmod(0o755)
 
             with (
+                mock.patch.dict("os.environ", {"CODEX_HOME": td}),
                 mock.patch.object(cli_adapters, "CONFIG_PATH", cfg_file),
                 mock.patch.object(cli_adapters, "RUNS_PATH", runs_file),
                 mock.patch.object(cli_adapters, "MIN_TIMEOUT_SECONDS", 0.2),

@@ -44,11 +44,12 @@ def get_reserved_control_ports(*, include_ai_gateways: bool = False) -> set[int]
     ports: set[int] = {
         3456,   # Dashboard
         3457,   # Isolated Preview listener
+        3458,   # Wildcard Preview Router
         4200,   # Prefect control plane
         5432,   # PostgreSQL
         59672,  # Auxiliary local Postgres
     }
-    for env_key in ("SF_DASHBOARD_PORT", "SF_PREVIEW_PORT"):
+    for env_key in ("SF_DASHBOARD_PORT", "SF_PREVIEW_PORT", "SF_PREVIEW_ROUTER_PORT"):
         try:
             p = int(os.environ.get(env_key) or 0)
             if 1024 <= p <= 65535:

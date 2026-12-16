@@ -571,6 +571,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 target_parity_pct=float(body.get("target_parity_pct") or 99.0),
                 consensus_threshold_pct=float(body.get("consensus_threshold_pct") or 80.0),
                 auto_start=bool(body.get("auto_start", True)),
+                preview_subdomain=str(body.get("preview_subdomain") or "").strip(),
                 config=body.get("config") if isinstance(body.get("config"), dict) else None,
             )
             handler._json_response({"ok": True, **detail}, status=201)
