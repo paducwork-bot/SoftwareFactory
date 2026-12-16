@@ -103,6 +103,237 @@ PLANNING_ROLE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_ROLE_ORDER = ("architect", "critic", "pragmatist")
+_DEFAULT_MODEL_PLACEHOLDER = "(default)"
+_READONLY_RECOVERABLE_PHASES = frozenset({"debate", "clarification", "synthesis"})
+
+_SESSION_RESUME_NOT_FOUND_RE = re.compile(
+    r"(?:session_resume_not_found"
+    r"|conversation\s+[\"']?[^\s\"']+[\"']?\s+not\s+found"
+    r"|no\s+conversation\s+found"
+    r"|session\s+(?:id\s+)?[\"']?[^\s\"']*[\"']?\s*not\s+found)",
+    re.IGNORECASE,
+)
+_NON_RECOVERABLE_SESSION_ERR_RE = re.compile(
+    r"(?:timed?\s*out|timeout|deadline"
+    r"|rate[\s_-]*limit|too\s+many\s+requests|\b429\b|quota\s+exceeded|credit"
+    r"|unauthori[sz]ed|unauthenticated|\b401\b|\b403\b|forbidden|invalid[\s_-]+api[\s_-]+key"
+    r"|auth(?:entication|orization)?\s+(?:error|failed|required)"
+    r"|cancell?ed)",
+    re.IGNORECASE,
+)
+
+
+def responder_has_builtin_session_retry(responder: Any) -> bool:
+    """Return True when a responder already performs its own single stale-session retry."""
+    if responder is None:
+        return False
+    if bool(getattr(responder, "_handles_stale_session_retry", False)):
+        return True
+    qualname = str(getattr(responder, "__qualname__", "") or "")
+    return qualname in (
+        "_make_planning_agent_responder.<locals>._respond",
+        "_make_chat_qa_responder.<locals>._respond",
+    )
+
+
+def _has_partial_output(resp: dict[str, Any], *, streamed_partial: bool = False) -> bool:
+    if streamed_partial:
+        return True
+    if (
+        resp.get("partial")
+        or resp.get("has_partial_output")
+        or resp.get("emitted_partial")
+        or resp.get("streamed_chunks")
+        or str(resp.get("partial_reply") or "").strip()
+    ):
+        return True
+    meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+    if meta.get("partial") or meta.get("has_partial_output") or str(meta.get("partial_reply") or "").strip():
+        return True
+    reply = str(resp.get("reply") or "").strip()
+    if not reply:
+        return False
+    if "Nội dung" in reply and "đã sinh" in reply:
+        return True
+    err_clean = str(resp.get("error") or "").strip()
+    reply_low = reply.lower()
+    is_error_only = (
+        reply.startswith("**⚠️")
+        or (bool(err_clean) and reply == err_clean)
+        or (reply_low.startswith("error:") and bool(_SESSION_RESUME_NOT_FOUND_RE.search(reply)))
+    )
+    return not is_error_only
+
+
+_ALLOWED_STRUCTURED_SESSION_ERROR_VALUES = frozenset({
+    "session_resume_not_found",
+    "session_not_found",
+    "conversation_not_found",
+    "cli_error",
+})
+_NON_RECOVERABLE_HTTP_STATUSES = frozenset({401, 403, 408, 429, 499})
+_ABORT_OR_TIMEOUT_FLAGS = ("cancelled", "canceled", "interrupted", "timed_out", "timeout")
+_PRIOR_RETRY_FLAGS = (
+    "reset_session",
+    "session_recovered",
+    "recovery_attempted",
+    "retried",
+    "retry_attempted",
+    "already_retried",
+    "session_retried",
+    "failover_from",
+    "failover_attempted",
+)
+_ATTEMPT_COUNT_KEYS = ("attempts", "attempt")
+_RETRY_COUNT_KEYS = ("retry_count", "retries", "recovery_attempts", "session_recovery_attempt")
+_STRUCTURED_ERROR_KEYS = ("error_kind", "error_type", "error_family", "error_code")
+_HTTP_STATUS_KEYS = ("status_code", "http_status")
+
+
+def _exceeds_count_limit(container: dict[str, Any], keys: tuple[str, ...], limit: int) -> bool:
+    for key in keys:
+        if key not in container:
+            continue
+        raw = container.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            if raw:
+                return True
+            continue
+        try:
+            if int(raw) > limit:
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def _has_disallowed_structured_error(container: dict[str, Any]) -> bool:
+    for key in _HTTP_STATUS_KEYS:
+        raw = container.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            return True
+        try:
+            code = int(raw)
+        except (TypeError, ValueError):
+            return True
+        if code in _NON_RECOVERABLE_HTTP_STATUSES or code >= 500:
+            return True
+    for key in _STRUCTURED_ERROR_KEYS:
+        val = str(container.get(key) or "").strip().lower()
+        if val and val not in _ALLOWED_STRUCTURED_SESSION_ERROR_VALUES:
+            return True
+    return False
+
+
+def is_session_resume_not_found_failure(resp: Any, *, streamed_partial: bool = False) -> bool:
+    """Strictly classify confirmed, clean, single-attempt adapter failures caused by session_resume_not_found."""
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("ok") is not False:
+        return False
+    meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+    for container in (resp, meta):
+        if any(container.get(k) for k in _ABORT_OR_TIMEOUT_FLAGS):
+            return False
+        if any(container.get(k) for k in _PRIOR_RETRY_FLAGS):
+            return False
+        if _exceeds_count_limit(container, _ATTEMPT_COUNT_KEYS, 1):
+            return False
+        if _exceeds_count_limit(container, _RETRY_COUNT_KEYS, 0):
+            return False
+        if _has_disallowed_structured_error(container):
+            return False
+    if _has_partial_output(resp, streamed_partial=streamed_partial):
+        return False
+
+    parts = [str(resp.get(k) or "") for k in ("error", "raw_stderr", "error_code", "error_family", "error_kind", "error_type")]
+    for mk in ("error_code", "error_family", "error_kind", "error_type"):
+        mv = str(meta.get(mk) or "").strip()
+        if mv:
+            parts.append(mv)
+    haystack = "\n".join(p for p in parts if p)
+    if not haystack or _NON_RECOVERABLE_SESSION_ERR_RE.search(haystack):
+        return False
+    return bool(_SESSION_RESUME_NOT_FOUND_RE.search(haystack))
+
+
+def has_time_budget_for_retry(
+    resp: dict[str, Any],
+    *,
+    deadline_mono: float | None = None,
+) -> tuple[bool, float | None]:
+    """Verify remaining time budget before a single recovery call without resetting deadlines."""
+    reported_raw = resp.get("remaining_budget_seconds") if isinstance(resp, dict) else None
+    reported_rem: float | None = None
+    if reported_raw is not None:
+        try:
+            reported_rem = float(reported_raw)
+        except (TypeError, ValueError):
+            return False, 0.0
+        if reported_rem <= 0.0:
+            return False, 0.0
+
+    if deadline_mono is not None:
+        rem = float(deadline_mono) - time.monotonic()
+        if reported_rem is not None:
+            rem = min(rem, reported_rem)
+        if rem <= 0.0:
+            return False, 0.0
+        return True, rem
+
+    return True, reported_rem
+
+
+def normalize_model_name(model: Any, *, max_len: int | None = None) -> str:
+    """Normalize a model identifier, stripping only the exact '(default)' placeholder (case-insensitive).
+
+    Preserves casing, length bounds (when `max_len` is given), and semantics of all valid models.
+    """
+    cleaned = str(model or "").strip()
+    if not cleaned or cleaned.lower() == _DEFAULT_MODEL_PLACEHOLDER:
+        return ""
+    return cleaned[:max_len] if max_len is not None else cleaned
+
+
+def resolve_effective_model(*candidates: Any, max_len: int | None = None) -> str:
+    """Normalize each candidate before fallback; return the first valid model or ''."""
+    for candidate in candidates:
+        cleaned = normalize_model_name(candidate, max_len=max_len)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def sanitize_planning_config_models(raw_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a copy of planning_config with '(default)' placeholders stripped from participant/executor models."""
+    if not isinstance(raw_config, dict):
+        return {}
+    out = dict(raw_config)
+    raw_participants = out.get("participants")
+    if isinstance(raw_participants, list):
+        sanitized_participants: list[Any] = []
+        for item in raw_participants:
+            if isinstance(item, dict) and "model" in item:
+                sanitized_participants.append(
+                    {
+                        **item,
+                        "model": normalize_model_name(item.get("model"), max_len=120),
+                    }
+                )
+            else:
+                sanitized_participants.append(item)
+        out["participants"] = sanitized_participants
+    raw_exec = out.get("executor")
+    if isinstance(raw_exec, dict) and "model" in raw_exec:
+        out["executor"] = {
+            **raw_exec,
+            "model": normalize_model_name(raw_exec.get("model"), max_len=120),
+        }
+    return out
 
 _GOVERNING_PRINCIPLES_BLOCK = "\n".join(
     [
@@ -116,7 +347,8 @@ _GOVERNING_PRINCIPLES_BLOCK = "\n".join(
 
 
 def _participant_tag(p: dict[str, Any]) -> str:
-    model_str = f"{p['adapter_id']}/{p['model']}" if p.get("model") else p["adapter_id"]
+    norm_model = normalize_model_name(p.get("model"))
+    model_str = f"{p['adapter_id']}/{norm_model}" if norm_model else p["adapter_id"]
     role_str = p.get("role") or "member"
     return f"{p['name']} ({role_str} · {model_str})"
 
@@ -219,7 +451,7 @@ def normalize_planning_config(
         preset = PLANNING_ROLE_PRESETS.get(role, {})
         name = str(item.get("name") or preset.get("name") or f"Agent {idx + 1}").strip()[:40]
         persona = str(item.get("persona") or preset.get("persona") or "").strip()[:300]
-        model = str(item.get("model") or "").strip()[:120]
+        model = normalize_model_name(item.get("model"), max_len=120)
 
         pid = str(item.get("id") or f"agent_{idx + 1}").strip()[:32] or f"agent_{idx + 1}"
         if pid in seen_ids:
@@ -282,7 +514,7 @@ def normalize_planning_config(
         norm_executor = {
             "participant_id": "",
             "adapter_id": exec_aid,
-            "model": str(raw_exec.get("model") or "").strip()[:120],
+            "model": normalize_model_name(raw_exec.get("model"), max_len=120),
             "name": str(raw_exec.get("name") or "Executor").strip()[:40] or "Executor",
         }
     else:
@@ -534,14 +766,14 @@ def _select_reviewers(
 ) -> list[dict[str, Any]]:
     """Select independent post-execution reviewers, prioritizing Critic first."""
     exec_pid = str(executor.get("participant_id") or "").strip()
-    exec_pair = (str(executor.get("adapter_id") or ""), str(executor.get("model") or ""))
+    exec_pair = (str(executor.get("adapter_id") or ""), normalize_model_name(executor.get("model")))
 
     if exec_pid:
         peers = [p for p in participants if p.get("id") != exec_pid]
     else:
         peers = [
             p for p in participants
-            if (str(p.get("adapter_id") or ""), str(p.get("model") or "")) != exec_pair
+            if (str(p.get("adapter_id") or ""), normalize_model_name(p.get("model"))) != exec_pair
         ]
     chosen = peers if peers else list(participants)
     return [
@@ -939,7 +1171,7 @@ def _build_exec_report_markdown(
         lines.append("### 🔍 Tóm tắt từ Phản biện")
         for r in last_review_results:
             rname = r["participant"]["name"]
-            rmodel = r["participant"].get("model") or r["participant"]["adapter_id"]
+            rmodel = normalize_model_name(r["participant"].get("model")) or r["participant"]["adapter_id"]
             rv = r.get("verdict") or ("ERROR" if not r.get("ok") else "")
             excerpt = str(r.get("content") or "").strip()
             if len(excerpt) > 1200:
@@ -961,7 +1193,8 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
     rnd = turn_ctx["round"]
     turn_idx = turn_ctx.get("turn_index", 0)
     slug = (turn_ctx.get("project") or {}).get("slug") or "project"
-    model_lbl = p.get("model") or "cli-default"
+    norm_model = normalize_model_name(p.get("model"))
+    model_lbl = norm_model or "cli-default"
     if phase == "opening":
         return {
             "ok": True,
@@ -971,7 +1204,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                 f"- **Logic kỹ thuật**: Tách rõ contract dữ liệu, triển khai theo vertical slice và giữ tương thích ngược.\n\n"
                 f"[VERDICT: REVISE]"
             ),
-            "model": p.get("model") or "",
+            "model": norm_model,
         }
     if phase == "debate":
         # Stub converges cleanly: turn 1 critiques, subsequent turns agree
@@ -983,7 +1216,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                     f"- Đã đọc đề xuất của đồng đội. Cần bổ sung kiểm soát lỗi khi 1 agent fail và lưu metadata rõ ràng.\n\n"
                     f"[VERDICT: REVISE]"
                 ),
-                "model": p.get("model") or "",
+                "model": norm_model,
             }
         return {
             "ok": True,
@@ -992,7 +1225,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                 f"- Phương án sau chỉnh sửa đã đáp ứng đủ cả nhu cầu người dùng lẫn logic kỹ thuật. Tôi đồng thuận chốt plan.\n\n"
                 f"[VERDICT: AGREE]"
             ),
-            "model": p.get("model") or "",
+            "model": norm_model,
         }
     if phase == "clarification":
         return {
@@ -1003,7 +1236,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                 f"2. **Phương án cân bằng về logic**: Phương án A (tối giản) vs Phương án B (mở rộng).\n"
                 f"3. **Câu hỏi**: Bạn ưu tiên triển khai nhanh gọn hay tối ưu mở rộng dài hạn?"
             ),
-            "model": p.get("model") or "",
+            "model": norm_model,
         }
     if phase == "execution":
         return {
@@ -1013,7 +1246,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                 f"- **Các thay đổi đã thực hiện**: Triển khai đầy đủ các bước trong Final Consensus Plan cho `{slug}`.\n"
                 f"- **Kết quả kiểm thử**: Toàn bộ test pass 100%."
             ),
-            "model": p.get("model") or "",
+            "model": norm_model,
         }
     if phase == "exec_review":
         return {
@@ -1024,7 +1257,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
                 f"- Toàn bộ hạng mục đạt yêu cầu, không phát hiện lỗi hồi quy.\n\n"
                 f"[REVIEW_VERDICT: PASS]"
             ),
-            "model": p.get("model") or "",
+            "model": norm_model,
         }
     return {
         "ok": True,
@@ -1039,7 +1272,7 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
             f"## 4. Checklist kiểm chứng\n"
             f"- Toàn bộ unit test pass 100%"
         ),
-        "model": p.get("model") or "",
+        "model": norm_model,
     }
 
 
@@ -1102,6 +1335,7 @@ def run_planning_discussion(
     cancel_event: threading.Event | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     governor: Any = None,
+    deadline_mono: float | None = None,
 ) -> dict[str, Any]:
     """Execute a sequential debate-until-consensus Planning Group Chat turn."""
     detail = chat_service.get_conversation_detail(conversation_id)
@@ -1288,6 +1522,7 @@ def run_planning_discussion(
         extra_metadata: dict[str, Any] | None = None,
         responder_override: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         store_session_kind: str = "participant",
+        fresh_prompt_builder: Callable[[], str] | None = None,
     ) -> dict[str, Any]:
         nonlocal executor_session_id
         pid = participant["id"]
@@ -1330,8 +1565,18 @@ def run_planning_discussion(
         )
 
         started_mono = time.monotonic()
+        streamed_partial_output = False
 
         def _agent_progress(prog: dict[str, Any]) -> None:
+            nonlocal streamed_partial_output
+            if isinstance(prog, dict) and (
+                prog.get("partial")
+                or prog.get("partial_reply")
+                or prog.get("delta")
+                or prog.get("chunk")
+                or prog.get("output_chunk")
+            ):
+                streamed_partial_output = True
             st_txt = str(prog.get("stage") or "").strip()
             te = prog.get("tool_event") if isinstance(prog.get("tool_event"), dict) else None
             if not st_txt and te is not None:
@@ -1363,6 +1608,7 @@ def run_planning_discussion(
             if not readonly
             else (f"review:{pid}" if phase == "exec_review" else pid)
         )
+        configured_model = normalize_model_name(participant.get("model"), max_len=120)
         turn_ctx = {
             "conversation_id": conversation_id,
             "planning_turn_id": turn_id,
@@ -1370,7 +1616,7 @@ def run_planning_discussion(
             "feature_id": eff_feature_id,
             "participant": participant,
             "adapter_id": participant["adapter_id"],
-            "model": participant["model"],
+            "model": configured_model,
             "phase": phase,
             "round": round_num,
             "turn_index": turn_index,
@@ -1384,6 +1630,9 @@ def run_planning_discussion(
             "on_progress": _agent_progress,
         }
 
+        if deadline_mono is not None:
+            turn_ctx["deadline_mono"] = deadline_mono
+
         chosen_responder = responder_override if responder_override is not None else agent_responder
         try:
             if chosen_responder is not None:
@@ -1395,20 +1644,70 @@ def run_planning_discussion(
                 "ok": False,
                 "error": str(exc),
                 "reply": f"**⚠️ Lỗi từ {participant['name']} (`{participant['adapter_id']}`)**: `{exc}`",
-                "model": participant["model"],
+                "model": configured_model,
             }
+
+        is_readonly_participant_turn = (
+            bool(readonly)
+            and store_session_kind == "participant"
+            and turn_execution_mode == "review"
+            and phase in _READONLY_RECOVERABLE_PHASES
+        )
+        used_real_resume_sid = is_real_cli_session_id(resume_session_id)
+        is_stale_resume_err = (
+            used_real_resume_sid
+            and is_session_resume_not_found_failure(resp, streamed_partial=streamed_partial_output)
+        )
+        recovery_attempted = False
+        if (
+            is_stale_resume_err
+            and is_readonly_participant_turn
+            and chosen_responder is not None
+            and not responder_has_builtin_session_retry(chosen_responder)
+            and not _is_cancelled()
+        ):
+            has_budget, rem_budget = has_time_budget_for_retry(resp, deadline_mono=deadline_mono)
+            if has_budget:
+                with state_lock:
+                    if participant_sessions.get(pid) == resume_session_id:
+                        participant_sessions.pop(pid, None)
+                if not _is_cancelled():
+                    recovery_attempted = True
+                    fresh_prompt = fresh_prompt_builder() if fresh_prompt_builder is not None else prompt_text
+                    retry_turn_ctx = {
+                        **turn_ctx,
+                        "prompt": fresh_prompt,
+                        "session_id": "",
+                        "session_recovery_attempt": 1,
+                    }
+                    if rem_budget is not None:
+                        retry_turn_ctx["remaining_budget_seconds"] = rem_budget
+                    try:
+                        resp = chosen_responder(retry_turn_ctx)
+                    except Exception as exc:
+                        resp = {
+                            "ok": False,
+                            "error": str(exc),
+                            "reply": f"**⚠️ Lỗi từ {participant['name']} (`{participant['adapter_id']}`)**: `{exc}`",
+                            "model": configured_model,
+                        }
+        elif is_stale_resume_err and store_session_kind == "participant":
+            with state_lock:
+                if participant_sessions.get(pid) == resume_session_id:
+                    participant_sessions.pop(pid, None)
 
         duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
         was_cancelled = bool(resp.get("cancelled")) or _is_cancelled()
         is_ok = bool(resp.get("ok", True)) and not was_cancelled
-        used_model = str(resp.get("model") or participant["model"] or "").strip()
+        used_model = resolve_effective_model(resp.get("model"), configured_model, max_len=120)
         returned_sid = str(resp.get("session_id") or "").strip()
         if is_ok and is_real_cli_session_id(returned_sid):
             with state_lock:
                 if store_session_kind == "executor":
                     executor_session_id = returned_sid
                 elif store_session_kind == "participant":
-                    participant_sessions[pid] = returned_sid
+                    if (not recovery_attempted) or (pid not in participant_sessions):
+                        participant_sessions[pid] = returned_sid
         raw_reply = str(resp.get("reply") or "").strip()
 
         verdict = ""
@@ -1496,7 +1795,7 @@ def run_planning_discussion(
             },
         )
         return {
-            "participant": {**participant, "model": used_model or participant["model"]},
+            "participant": {**participant, "model": used_model or configured_model},
             "phase": phase,
             "round": round_num,
             "ok": is_ok,
@@ -1630,7 +1929,6 @@ def run_planning_discussion(
                     if not res["ok"]:
                         failed_ids.add(p["id"])
                         continue
-                    p["model"] = res["participant"]["model"]
                     my_idx = len(debate_entries)
                     debate_entries.append(res)
                     # Record ONLY this participant's own opening entry as seen,
@@ -1662,6 +1960,7 @@ def run_planning_discussion(
             with state_lock:
                 existing_p_sid = participant_sessions.get(pid, "")
             is_opening = len(debate_entries) == 0
+            fresh_builder: Callable[[], str] | None = None
             if is_opening:
                 prompt_text = build_opening_prompt(
                     project_slug=proj["slug"],
@@ -1688,6 +1987,17 @@ def run_planning_discussion(
                 ])
                 turn_phase = "debate"
                 resume_sid_for_turn = existing_p_sid
+                fresh_builder = lambda _p=p, _active=list(active_this_round), _rnd=rnd, _entries=list(debate_entries): build_sequential_turn_prompt(
+                    project_slug=proj["slug"],
+                    feature_id=eff_feature_id,
+                    participant=_p,
+                    all_participants=_active,
+                    round_num=_rnd,
+                    max_rounds=max_rounds,
+                    compiled_prompt_context=prompt_ctx,
+                    user_goal=content,
+                    prior_entries=_entries,
+                )
             else:
                 prompt_text = build_sequential_turn_prompt(
                     project_slug=proj["slug"],
@@ -1712,6 +2022,7 @@ def run_planning_discussion(
                 parse_verdict=True,
                 is_opening_turn=is_opening,
                 resume_session_id=resume_sid_for_turn,
+                fresh_prompt_builder=fresh_builder,
             )
             global_turn_index += 1
 
@@ -1725,8 +2036,6 @@ def run_planning_discussion(
                 need_input_ids.discard(p["id"])
                 continue
 
-            # Keep latest model name on healthy participant
-            p["model"] = res["participant"]["model"]
             debate_entries.append(res)
             participant_seen_indices[pid] = set(range(len(debate_entries)))
             spoken_ids.add(p["id"])
@@ -1834,7 +2143,8 @@ def run_planning_discussion(
 
         return _result(
             "need_user_input", ok=bool(clar_res["ok"]),
-            adapter_id=synthesizer["adapter_id"], model=synthesizer["model"],
+            adapter_id=synthesizer["adapter_id"],
+            model=resolve_effective_model(clar_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
             agent_message=clar_res["message"], clarification_message=clar_res["message"] if clar_res["ok"] else None,
             work_item=None, run=None,
         )
@@ -1884,7 +2194,8 @@ def run_planning_discussion(
     def _plan_result(**fields: Any) -> dict[str, Any]:
         return _result(
             outcome, ok=bool(synth_res["ok"]), reached_consensus=reached_consensus,
-            adapter_id=synthesizer["adapter_id"], model=synthesizer["model"],
+            adapter_id=synthesizer["adapter_id"],
+            model=resolve_effective_model(synth_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
             agent_message=synth_res["message"], final_plan_message=synth_res["message"] if synth_res["ok"] else None,
             work_item=None, run=None, **fields,
         )
@@ -1963,7 +2274,7 @@ def run_planning_discussion(
             "role": "executor",
             "persona": "Full-permission implementation and verification agent.",
             "adapter_id": str(executor_cfg.get("adapter_id") or synthesizer["adapter_id"]),
-            "model": str(executor_cfg.get("model") or ""),
+            "model": normalize_model_name(executor_cfg.get("model"), max_len=120),
             "is_lead": False,
             "is_executor": True,
         }
@@ -2105,7 +2416,6 @@ def run_planning_discussion(
             was_exec_cancelled = True
             break
 
-        exec_participant["model"] = exec_res["participant"]["model"]
         last_ws_changes = _collect_workspace_changes(proj["canonical_path"], ws_baseline)
 
         if not exec_res["ok"]:
@@ -2171,7 +2481,6 @@ def run_planning_discussion(
                 was_exec_cancelled = True
                 break
 
-            rev["model"] = rev_res["participant"]["model"]
             cycle_review_results.append(rev_res)
 
             if not rev_res["ok"]:
@@ -2207,6 +2516,11 @@ def run_planning_discussion(
             last_feedback = "\n\n".join(cycle_feedback_parts)
             prior_review_notes.append(last_feedback)
             if cycle < max_review_cycles:
+                retry_exec_model = resolve_effective_model(
+                    (last_exec_res or {}).get("participant", {}).get("model"),
+                    exec_participant.get("model"),
+                    max_len=120,
+                )
                 retry_msg = chat_service.append_message(
                     conversation_id=conversation_id,
                     sender="system",
@@ -2215,7 +2529,7 @@ def run_planning_discussion(
                         f"chuyển lại cho {exec_participant['name']} tiếp tục sửa (Vòng {cycle + 1}/{max_review_cycles})..."
                     ),
                     adapter_id=exec_participant["adapter_id"],
-                    model=exec_participant["model"],
+                    model=retry_exec_model,
                     metadata={
                         "kind": "planning_exec_retry",
                         "mode": "planning",
@@ -2280,12 +2594,26 @@ def run_planning_discussion(
         workspace_changes=last_ws_changes,
         error_detail=exec_error_detail,
     )
+    reporter_last_model = next(
+        (
+            r["participant"].get("model")
+            for r in reversed(last_review_results)
+            if (r.get("participant") or {}).get("id") == reporter["id"]
+        ),
+        "",
+    )
+    report_model = resolve_effective_model(reporter_last_model, reporter.get("model"), max_len=120)
+    final_exec_model = resolve_effective_model(
+        (last_exec_res or {}).get("participant", {}).get("model"),
+        exec_participant.get("model"),
+        max_len=120,
+    )
     report_msg = chat_service.append_message(
         conversation_id=conversation_id,
         sender="agent",
         content=report_md,
         adapter_id=reporter["adapter_id"],
-        model=reporter.get("model") or "",
+        model=report_model,
         metadata={
             "mode": "planning",
             "planning_turn_id": turn_id,
@@ -2331,7 +2659,7 @@ def run_planning_discussion(
     return _result(
         final_exec_outcome, ok=overall_ok, reached_consensus=True,
         verified_ok=verified_ok, execution_cycles=cycles_used,
-        adapter_id=exec_participant["adapter_id"], model=exec_participant["model"],
+        adapter_id=exec_participant["adapter_id"], model=final_exec_model,
         error=exec_error_detail if not overall_ok else "",
         agent_message=report_msg, final_plan_message=synth_res["message"] if synth_res["ok"] else None,
         exec_report_message=report_msg, work_item=None, run=None,

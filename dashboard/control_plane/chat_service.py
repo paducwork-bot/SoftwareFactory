@@ -30,7 +30,15 @@ from .contracts import (
 )
 from .db import ControlPlaneDB
 from .governance_store import GovernanceStore
-from .planning_chat import run_planning_discussion
+from .planning_chat import (
+    has_time_budget_for_retry,
+    is_session_resume_not_found_failure,
+    normalize_model_name,
+    resolve_effective_model,
+    responder_has_builtin_session_retry,
+    run_planning_discussion,
+    sanitize_planning_config_models,
+)
 from .run_manager import redact_secrets
 
 
@@ -138,7 +146,7 @@ class ChatService:
         cid = new_id("conv")
         now = utc_now_iso()
         mode_clean = "planning" if str(session_mode or "").strip().lower() == "planning" else "standard"
-        cfg_json = json.dumps(planning_config if isinstance(planning_config, dict) else {}, ensure_ascii=False)
+        cfg_json = json.dumps(sanitize_planning_config_models(planning_config), ensure_ascii=False)
         final_title = title.strip() or (
             f"Feature Chat: {feature_id}"
             if feature_id
@@ -175,7 +183,7 @@ class ChatService:
                 else "standard"
             ) if session_mode is not None else str(existing["session_mode"] or "standard")
             next_cfg_json = (
-                json.dumps(planning_config if isinstance(planning_config, dict) else {}, ensure_ascii=False)
+                json.dumps(sanitize_planning_config_models(planning_config), ensure_ascii=False)
                 if planning_config is not None
                 else str(existing["planning_config_json"] or "{}")
             )
@@ -393,7 +401,7 @@ class ChatService:
             raise ValueError(f"Invalid sender: {sender!r}")
         now = utc_now_iso()
         safe_content = redact_secrets(content)
-        model_clean = str(model or "").strip()[:120]
+        model_clean = normalize_model_name(model, max_len=120)
         meta_json = json.dumps(metadata if isinstance(metadata, dict) else {}, ensure_ascii=False)
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
             cur = conn.execute(
@@ -426,33 +434,21 @@ class ChatService:
         adapter_id: str,
         native_session_id: str,
         context_digest: str,
-        preserve_existing_session: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
-            if preserve_existing_session:
-                conn.execute(
-                    """
-                    INSERT INTO conversation_adapter_sessions(
-                        conversation_id, adapter_id, native_session_id, context_digest, last_used_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(conversation_id, adapter_id) DO NOTHING
-                    """,
-                    (conversation_id, adapter_id, native_session_id, context_digest, now),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO conversation_adapter_sessions(
-                        conversation_id, adapter_id, native_session_id, context_digest, last_used_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(conversation_id, adapter_id) DO UPDATE SET
-                        native_session_id = excluded.native_session_id,
-                        context_digest = excluded.context_digest,
-                        last_used_at = excluded.last_used_at
-                    """,
-                    (conversation_id, adapter_id, native_session_id, context_digest, now),
-                )
+            conn.execute(
+                """
+                INSERT INTO conversation_adapter_sessions(
+                    conversation_id, adapter_id, native_session_id, context_digest, last_used_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id, adapter_id) DO UPDATE SET
+                    native_session_id = excluded.native_session_id,
+                    context_digest = excluded.context_digest,
+                    last_used_at = excluded.last_used_at
+                """,
+                (conversation_id, adapter_id, native_session_id, context_digest, now),
+            )
             conn.execute(
                 "UPDATE conversations SET active_adapter = ?, updated_at = ? WHERE id = ?",
                 (adapter_id, now, conversation_id),
@@ -462,6 +458,72 @@ class ChatService:
                 (conversation_id, adapter_id),
             ).fetchone()
             return dict(row)
+
+    def _insert_adapter_session_if_absent(
+        self,
+        *,
+        conversation_id: str,
+        adapter_id: str,
+        native_session_id: str,
+        context_digest: str,
+    ) -> dict[str, Any]:
+        """Atomic CAS insert for recovery: never clobbers a row written concurrently by another turn."""
+        now = utc_now_iso()
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO conversation_adapter_sessions(
+                    conversation_id, adapter_id, native_session_id, context_digest, last_used_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id, adapter_id) DO NOTHING
+                """,
+                (conversation_id, adapter_id, native_session_id, context_digest, now),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE conversations SET active_adapter = ?, updated_at = ? WHERE id = ?",
+                    (adapter_id, now, conversation_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM conversation_adapter_sessions WHERE conversation_id = ? AND adapter_id = ?",
+                (conversation_id, adapter_id),
+            ).fetchone()
+            return dict(row)
+
+    def _get_adapter_session(
+        self,
+        *,
+        conversation_id: str,
+        adapter_id: str,
+    ) -> dict[str, Any] | None:
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM conversation_adapter_sessions WHERE conversation_id = ? AND adapter_id = ?",
+                (conversation_id, adapter_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _clear_stale_adapter_session_if_matching(
+        self,
+        *,
+        conversation_id: str,
+        adapter_id: str,
+        expected_session_id: str,
+    ) -> bool:
+        stale_sid = str(expected_session_id or "").strip()
+        if not stale_sid:
+            return False
+        with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM conversation_adapter_sessions
+                 WHERE conversation_id = ?
+                   AND adapter_id = ?
+                   AND native_session_id = ?
+                """,
+                (conversation_id, adapter_id, stale_sid),
+            )
+            return cur.rowcount > 0
 
     def send_planning_message(
         self,
@@ -476,6 +538,7 @@ class ChatService:
         cancel_event: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         governor: Any = None,
+        deadline_mono: float | None = None,
     ) -> dict[str, Any]:
         """Run a multi-agent Planning Group Chat debate inside this persistent conversation."""
         return run_planning_discussion(
@@ -490,6 +553,7 @@ class ChatService:
             cancel_event=cancel_event,
             on_event=on_event,
             governor=governor if governor is not None else self.governor,
+            deadline_mono=deadline_mono,
         )
 
     def send_message(
@@ -511,6 +575,7 @@ class ChatService:
         execution_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         cancel_event: threading.Event | None = None,
         on_planning_event: Callable[[dict[str, Any]], None] | None = None,
+        deadline_mono: float | None = None,
     ) -> dict[str, Any]:
         """Process a persistent chat turn: adaptive adapter selection, AC-14 handoff, direct CLI execution modes."""
         raw_mode = str(mode or "auto").strip().lower()
@@ -526,6 +591,7 @@ class ChatService:
                 execution_responder=execution_responder,
                 cancel_event=cancel_event,
                 on_event=on_planning_event,
+                deadline_mono=deadline_mono,
             )
         detail = self.get_conversation_detail(conversation_id)
         if not detail:
@@ -679,13 +745,14 @@ class ChatService:
                 adapter_id=adapter_id,
             )
 
+        req_model = normalize_model_name(model, max_len=120)
         handoff_ctx = {
             "conversation_id": conversation_id,
             "project": proj,
             "feature_id": eff_feature_id,
             "adapter": selected,
             "adapter_id": adapter_id,
-            "model": (model or "").strip(),
+            "model": req_model,
             "native_session_id": handoff_native_session_id,
             "context_mode": context_mode,
             "switched_adapter": switched_adapter,
@@ -696,13 +763,64 @@ class ChatService:
             "visual_mode": (visual_mode or "").strip().lower(),
         }
 
+        if deadline_mono is not None:
+            handoff_ctx["deadline_mono"] = deadline_mono
+
         # 4) Direct interactive CLI execution (Request Review / Auto / Turbo)
         if not is_explicit_work_item:
-            model_used = (model or "").strip()
+            model_used = req_model
             skip_session_upsert = False
+            recovery_attempted = False
             msg_metadata: dict[str, Any] = {"execution_mode": exec_mode}
             if qa_responder is not None:
                 resp = qa_responder(handoff_ctx)
+                is_strictly_readonly_turn = (
+                    exec_mode == "review"
+                    and eff_profile in (ExecutionProfile.INVESTIGATE.value, ExecutionProfile.REVIEW.value)
+                )
+                stale_sid_used = (
+                    handoff_native_session_id
+                    if (can_native_resume and is_real_cli_session_id(handoff_native_session_id))
+                    else ""
+                )
+                if (
+                    stale_sid_used
+                    and is_strictly_readonly_turn
+                    and not responder_has_builtin_session_retry(qa_responder)
+                    and is_session_resume_not_found_failure(resp)
+                    and not (cancel_event is not None and cancel_event.is_set())
+                ):
+                    has_budget, rem_budget = has_time_budget_for_retry(resp, deadline_mono=deadline_mono)
+                    if has_budget:
+                        self._clear_stale_adapter_session_if_matching(
+                            conversation_id=conversation_id,
+                            adapter_id=adapter_id,
+                            expected_session_id=stale_sid_used,
+                        )
+                        if not (cancel_event is not None and cancel_event.is_set()):
+                            compiled = self.compiler.compile_context(
+                                project_dir=proj["canonical_path"],
+                                project_slug=proj["slug"],
+                                feature_id=eff_feature_id,
+                                execution_profile=eff_profile,
+                                conversation_history=all_messages,
+                                token_budget=token_budget,
+                                custom_instructions=content,
+                            )
+                            context_mode = "context_compiler_reconstructed"
+                            handoff_native_session_id = ""
+                            native_session_id = new_id(f"sess_{adapter_id}")
+                            retry_handoff_ctx = {
+                                **handoff_ctx,
+                                "native_session_id": "",
+                                "context_mode": context_mode,
+                                "compiled_context": compiled,
+                                "session_recovery_attempt": 1,
+                            }
+                            if rem_budget is not None:
+                                retry_handoff_ctx["remaining_budget_seconds"] = rem_budget
+                            recovery_attempted = True
+                            resp = qa_responder(retry_handoff_ctx)
                 reply_text = str(resp.get("reply") or "")
                 resp_sid = str(resp.get("native_session_id") or "").strip()
                 skip_session_upsert = bool(resp.get("cancelled")) or bool(resp.get("interrupted")) or (resp.get("ok") is False)
@@ -711,7 +829,7 @@ class ChatService:
                         native_session_id = new_id(f"sess_{adapter_id}")
                     elif resp_sid:
                         native_session_id = resp_sid
-                model_used = str(resp.get("model") or model_used)
+                model_used = resolve_effective_model(resp.get("model"), req_model, max_len=120)
                 if isinstance(resp.get("metadata"), dict):
                     msg_metadata.update(resp["metadata"])
             else:
@@ -729,7 +847,18 @@ class ChatService:
                 metadata=msg_metadata,
             )
             if skip_session_upsert:
-                sess_row = existing_sess
+                sess_row = (
+                    self._get_adapter_session(conversation_id=conversation_id, adapter_id=adapter_id)
+                    if recovery_attempted
+                    else existing_sess
+                )
+            elif recovery_attempted:
+                sess_row = self._insert_adapter_session_if_absent(
+                    conversation_id=conversation_id,
+                    adapter_id=adapter_id,
+                    native_session_id=native_session_id,
+                    context_digest=compiled["context_digest"],
+                )
             else:
                 sess_row = self._upsert_adapter_session(
                     conversation_id=conversation_id,
@@ -784,7 +913,7 @@ class ChatService:
             sender="agent",
             content=summary_txt,
             adapter_id=adapter_id,
-            model=(model or "").strip(),
+            model=req_model,
             linked_work_id=wi["id"] if wi else None,
             linked_run_id=run["id"] if run else None,
         )
