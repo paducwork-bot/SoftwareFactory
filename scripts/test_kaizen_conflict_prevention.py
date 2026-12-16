@@ -298,8 +298,13 @@ class TestKaizenConflictPrevention(unittest.TestCase):
             self.assertFalse((root / "draft.py").exists())
             self.assertIn("src/wip.py", kw["mission_goal"])
             self.assertNotIn("draft.py", kw["mission_goal"])
+            self.assertEqual([g["adapter_id"] for g in kw["verified_gateways"]], ["agy_local", "custom_api_9router"])
             return {"ok": True}
-        with mock.patch("control_plane.autonomous_director.run_factory_multi_agent_self_audit", side_effect=inspect) as audit:
+        available = [{"adapter_id": a} for a in ("agy_local", "codex_local", "custom_api_9router")]
+        with (mock.patch.object(d, "_list_verified_gateways", return_value=available),
+              mock.patch.object(d, "_is_critic_gateway_cooled_down",
+                                side_effect=lambda gw, **kw: gw == "codex_local" and kw.get("use_live_quota_probe")),
+              mock.patch("control_plane.autonomous_director.run_factory_multi_agent_self_audit", side_effect=inspect) as audit):
             d.run_factory_self_audit(factory_signals={"signal_digest": {}})
             audit.assert_called_once()
             self.assertFalse(audit.call_args.args[0].exists())

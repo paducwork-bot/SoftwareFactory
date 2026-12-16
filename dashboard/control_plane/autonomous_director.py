@@ -6292,7 +6292,13 @@ class FactoryMetaDirector:
 
             isolated = _factory_auto_merge("factory", prof)
             goal = state["mission_goal"]
+            gateways = self._list_verified_gateways()
             if isolated:
+                if invoke_fn is None:
+                    # Match live Council routing without putting chat or Mission on cooldown.
+                    gateways = [g for g in gateways if not self._is_critic_gateway_cooled_down(
+                        g["adapter_id"], use_live_quota_probe=True,
+                    )]
                 busy = self._live_dirty_locked_paths("factory")
                 if busy is None or not _main_available(self.sf_root):
                     return {"ok": True, "skipped": True, "reason": "main_unavailable", "proposals": []}
@@ -6306,7 +6312,7 @@ class FactoryMetaDirector:
                 audit_res = run_factory_multi_agent_self_audit(
                     audit_root,
                     digest,
-                    verified_gateways=self._list_verified_gateways(),
+                    verified_gateways=gateways,
                     governor=self.governor,
                     mission_goal=goal,
                     axes_weights=prof.get("axes_weights"),
