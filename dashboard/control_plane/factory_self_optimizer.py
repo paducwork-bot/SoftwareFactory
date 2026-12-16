@@ -171,9 +171,108 @@ _TIMEOUT_TARGET_PATHS: dict[str, list[str]] = {
 
 _CHAT_JOBS_SAMPLE_LIMIT = 20
 _WORK_ITEMS_SAMPLE_LIMIT = 15
+_KAIZEN_CYCLES_SAMPLE_LIMIT = 50
+_KAIZEN_MAX_FAILURE_REASON_BUCKETS = 12
+_KAIZEN_PERCENTILE_LOW_CONFIDENCE_MIN_SAMPLES = 5
+_KAIZEN_ZERO_TOKEN_POLICY = "included_as_valid_sample"
+_KNOWN_KAIZEN_OUTCOMES: frozenset[str] = frozenset({
+    "MERGED",
+    "VERIFIED",
+    "REJECTED",
+    "NEEDS_REVISION",
+    "BASELINE_FAILED",
+    "INFRA_ERROR",
+    "GATEWAY_UNAVAILABLE",
+    "CANCELLED",
+    "ROLLED_BACK",
+    "DEFERRED",
+    "DRY_RUN_PASSED",
+    "RUNNING",
+})
+_NON_FAILURE_KAIZEN_OUTCOMES: frozenset[str] = frozenset({
+    "MERGED",
+    "VERIFIED",
+    "DRY_RUN_PASSED",
+    "RUNNING",
+})
+_VERIFIED_SUCCESS_APPROVAL_STATUSES: frozenset[str] = frozenset({
+    "",
+    "not_required",
+    "approved_merged",
+})
+_KNOWN_KAIZEN_FAILURE_REASONS: frozenset[str] = frozenset({
+    "approved_merge_h1_rollback",
+    "astra_pre_reject",
+    "baseline_already_healthy",
+    "baseline_preflight_failed",
+    "batch_h1_rollback",
+    "builder_auth_error",
+    "builder_binary_unavailable",
+    "builder_model_unsupported",
+    "builder_other",
+    "builder_permission_denied",
+    "builder_quota_exhausted",
+    "builder_resource_busy",
+    "builder_timeout",
+    "builder_wall_cap",
+    "candidate_tests_failed",
+    "concurrency_deferred",
+    "concurrency_limit",
+    "contradictory_critic_approval",
+    "council_concurrency_deferred",
+    "council_rejected",
+    "council_revise_exhausted",
+    "diff_too_large",
+    "dry_run_passed",
+    "empty_diff",
+    "empty_diff_already_resolved",
+    "gateway_unavailable",
+    "git_add_failed",
+    "git_apply_failed",
+    "git_branch_failed",
+    "git_commit_failed",
+    "git_diff_failed",
+    "git_status_unavailable",
+    "immutable_harness_violation",
+    "infra_error",
+    "interrupted_restart",
+    "invalid_empty_target_scope",
+    "lane_collision_deferred",
+    "lease_lost_before_merge",
+    "main_unavailable",
+    "mandatory_critic_unavailable",
+    "merge_conflict",
+    "merge_conflict_deferred",
+    "merge_conflict_requeued",
+    "obsolete_baseline_fix",
+    "operator_cancelled",
+    "operator_rejected",
+    "operator_rejected_branch",
+    "out_of_scope_file_edit",
+    "pareto_cross_axis_regression",
+    "pareto_infra_error",
+    "pareto_insufficient_gain",
+    "pareto_invariant_failed",
+    "pareto_rejected",
+    "pinned_critic_unavailable",
+    "post_merge_h1_rollback",
+    "pre_critic_unavailable",
+    "proposal_evidence_missing",
+    "publication_paused",
+    "quality_rejected",
+    "resource_deferred",
+    "review_tree_changed",
+    "shared_baseline_stop",
+    "unexpected_exit",
+    "verify_infra_error",
+    "worktree_infra_error",
+})
 _SELF_AUDIT_DIGEST_MAX_CHARS = 9500
 _USER_CANCELLED_REASONS: frozenset[str] = frozenset({"cancelled_by_user"})
 _DIGEST_TOP_SOURCES: tuple[str, ...] = ("sessions", "human_feedback", "errors", "kaizen_health", "website_missions")
+_DIGEST_EXCLUDED_FIELDS: dict[str, frozenset[str]] = {
+    "kaizen_health": frozenset({"token_attribution"}),
+}
 
 # Priority order: (source_name, min_budget_share, max_str_chars_per_field)
 _DIGEST_SOURCE_PRIORITY: tuple[tuple[str, float, int], ...] = (
@@ -245,6 +344,163 @@ def _classify_work_item_bucket(status: Any, interventions_raw: Any) -> str:
     return "unknown_intervention"
 
 
+def _classify_kaizen_token_value(raw: Any) -> tuple[int | None, str]:
+    """Classify raw tokens_used into (non_negative_int | None, 'valid'|'missing'|'invalid').
+
+    Never coerces missing (NULL/blank) or invalid (negative/bool/non-integer/non-numeric) to 0.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, "missing"
+    parsed = _parse_non_negative_int(raw)
+    if parsed is None:
+        return None, "invalid"
+    return parsed, "valid"
+
+
+def _normalize_kaizen_outcome_bucket(oc: str, status: str) -> str:
+    """Map stored/inferred outcome_class to one finite canonical bucket or 'UNKNOWN'."""
+    norm = str(oc or "").strip().upper()
+    if norm in _KNOWN_KAIZEN_OUTCOMES:
+        return norm
+    if not norm and str(status or "").strip().lower() == "running":
+        return "RUNNING"
+    return "UNKNOWN"
+
+
+def _normalize_kaizen_failure_reason(raw_reason: Any, outcome_bucket: str) -> str:
+    """Assign each cycle to a finite allowlisted failure bucket, or 'not_applicable'/'unknown'."""
+    norm = str(raw_reason or "").strip().lower()
+    if norm in _KNOWN_KAIZEN_FAILURE_REASONS:
+        return norm
+    if norm in ("", "not_applicable") and outcome_bucket in _NON_FAILURE_KAIZEN_OUTCOMES:
+        return "not_applicable"
+    return "unknown"
+
+
+def _is_verified_merged_kaizen_success(status: str, outcome_bucket: str, approval_status: Any) -> bool:
+    """Only verified merged cycles qualify as success; never exported, pending, rejected, or rolled_back."""
+    if outcome_bucket != "MERGED":
+        return False
+    if str(status or "").strip().lower() != "merged":
+        return False
+    return str(approval_status or "").strip().lower() in _VERIFIED_SUCCESS_APPROVAL_STATUSES
+
+
+def _nearest_rank_percentile(sorted_values: list[int], pct: int) -> int | None:
+    """Exact integer nearest-rank percentile on a pre-sorted list; returns None when empty."""
+    n = len(sorted_values)
+    if n == 0:
+        return None
+    rank = (int(pct) * n + 99) // 100
+    idx = max(0, min(n - 1, rank - 1))
+    return sorted_values[idx]
+
+
+def _finalize_attribution_buckets(
+    raw_buckets: dict[str, list[int]],
+    *,
+    max_buckets: int | None = None,
+    overflow_key: str = "other_failure_reasons",
+) -> dict[str, dict[str, int]]:
+    ordered = sorted(raw_buckets.items(), key=lambda kv: (-kv[1][2], -kv[1][0], kv[0]))
+    if max_buckets is not None and len(ordered) > max_buckets:
+        kept = ordered[:max_buckets]
+        overflow = ordered[max_buckets:]
+        out: dict[str, dict[str, int]] = {
+            k: {"cycles": vals[0], "valid_cycles": vals[1], "tokens": vals[2]}
+            for k, vals in kept
+        }
+        ov_cycles = sum(vals[0] for _, vals in overflow)
+        ov_valid = sum(vals[1] for _, vals in overflow)
+        ov_tokens = sum(vals[2] for _, vals in overflow)
+        if overflow_key in out:
+            out[overflow_key]["cycles"] += ov_cycles
+            out[overflow_key]["valid_cycles"] += ov_valid
+            out[overflow_key]["tokens"] += ov_tokens
+        else:
+            out[overflow_key] = {
+                "cycles": ov_cycles,
+                "valid_cycles": ov_valid,
+                "tokens": ov_tokens,
+            }
+        return out
+    return {
+        k: {"cycles": vals[0], "valid_cycles": vals[1], "tokens": vals[2]}
+        for k, vals in ordered
+    }
+
+
+def _build_kaizen_token_attribution(
+    *,
+    project_slug: str,
+    cohort_cycles: int = 0,
+    sample_limit: int = _KAIZEN_CYCLES_SAMPLE_LIMIT,
+    valid_token_cycles: int = 0,
+    missing_token_cycles: int = 0,
+    invalid_token_cycles: int = 0,
+    zero_token_cycles: int = 0,
+    total_valid_tokens: int = 0,
+    outcome_acc: dict[str, list[int]] | None = None,
+    failure_acc: dict[str, list[int]] | None = None,
+    success_cycles_total: int = 0,
+    success_valid_tokens: list[int] | None = None,
+    success_zero_token_count: int = 0,
+    success_missing_token_count: int = 0,
+    success_invalid_token_count: int = 0,
+) -> dict[str, Any]:
+    """Assemble mutually exclusive, independently reconciled Kaizen token attribution telemetry."""
+    by_outcome = _finalize_attribution_buckets(outcome_acc or {})
+    by_failure_reason = _finalize_attribution_buckets(
+        failure_acc or {},
+        max_buckets=_KAIZEN_MAX_FAILURE_REASON_BUCKETS,
+        overflow_key="other_failure_reasons",
+    )
+    outcome_tokens_total = sum(v["tokens"] for v in by_outcome.values())
+    failure_tokens_total = sum(v["tokens"] for v in by_failure_reason.values())
+
+    sorted_success = sorted(success_valid_tokens) if success_valid_tokens else []
+    sample_count = len(sorted_success)
+    return {
+        "cohort_scope": "recent_sample",
+        "project_slug": project_slug,
+        "window_field": "created_at",
+        "sample_limit": sample_limit,
+        "sample_limit_reached": cohort_cycles >= sample_limit,
+        "cohort_cycles": cohort_cycles,
+        "valid_token_cycles": valid_token_cycles,
+        "missing_token_cycles": missing_token_cycles,
+        "invalid_token_cycles": invalid_token_cycles,
+        "zero_token_cycles": zero_token_cycles,
+        "total_valid_tokens": total_valid_tokens,
+        "dimensions_non_additive": True,
+        "by_outcome": by_outcome,
+        "by_failure_reason": by_failure_reason,
+        "reconciliation": {
+            "outcome_tokens_total": outcome_tokens_total,
+            "failure_reason_tokens_total": failure_tokens_total,
+            "matches_total_valid_tokens": (
+                outcome_tokens_total == total_valid_tokens
+                and failure_tokens_total == total_valid_tokens
+            ),
+        },
+        "success_percentiles": {
+            "success_outcomes": ["MERGED"],
+            "method": "nearest_rank",
+            "advisory_only": True,
+            "zero_token_policy": _KAIZEN_ZERO_TOKEN_POLICY,
+            "low_confidence_threshold": _KAIZEN_PERCENTILE_LOW_CONFIDENCE_MIN_SAMPLES,
+            "low_confidence": sample_count < _KAIZEN_PERCENTILE_LOW_CONFIDENCE_MIN_SAMPLES,
+            "success_cycles_total": success_cycles_total,
+            "sample_count": sample_count,
+            "zero_token_count": success_zero_token_count,
+            "missing_token_count": success_missing_token_count,
+            "invalid_token_count": success_invalid_token_count,
+            "p50_tokens": _nearest_rank_percentile(sorted_success, 50),
+            "p90_tokens": _nearest_rank_percentile(sorted_success, 90),
+        },
+    }
+
+
 def _dumps_compact(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
 
@@ -299,11 +555,12 @@ def _pack_self_audit_digest_json(
     for src_name in _DIGEST_TOP_SOURCES:
         src_dict = raw_digest.get(src_name) if isinstance(raw_digest.get(src_name), dict) else {}
         str_cap = _DIGEST_STR_CAP_BY_SOURCE.get(src_name, 180)
+        excluded_fields = _DIGEST_EXCLUDED_FIELDS.get(src_name, ())
         out_src: dict[str, Any] = {}
         list_fields: dict[str, list[Any]] = {}
         for k, v in src_dict.items():
             sk = str(k)
-            if sk in ("omitted_count", "omitted_by_field"):
+            if sk in ("omitted_count", "omitted_by_field") or sk in excluded_fields:
                 continue
             if isinstance(v, list):
                 list_fields[sk] = v
@@ -786,6 +1043,7 @@ def collect_factory_self_signals(
         "failure_buckets": [],
         "recurring_critic_fixes": [],
         "sample_rejection_reasons": [],
+        "token_attribution": _build_kaizen_token_attribution(project_slug=kaizen_project_slug),
     }
     website_info: dict[str, Any] = {
         "missions_count": 0,
@@ -1149,14 +1407,14 @@ def collect_factory_self_signals(
                     kaizen_health["direct_fixed_opportunities_count"] = int(rk_row["cnt"] or 0)
 
             kc_rows = conn.execute(
-                """
+                f"""
                 SELECT id, project_slug, axis, status, outcome_class, failure_reason,
                        approval_status, tokens_used, summary, rollback_reason,
                        immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
                   FROM kaizen_cycles
                  WHERE created_at >= ? AND project_slug = ?
                  ORDER BY created_at DESC
-                 LIMIT 50
+                 LIMIT {_KAIZEN_CYCLES_SAMPLE_LIMIT}
                 """,
                 (cutoff_iso, kaizen_project_slug),
             ).fetchall()
@@ -1165,10 +1423,23 @@ def collect_factory_self_signals(
             failure_buckets: Counter[str] = Counter()
             fix_samples: list[str] = []
             quality_terminal_count = 0
+            outcome_token_acc: dict[str, list[int]] = {}
+            failure_token_acc: dict[str, list[int]] = {}
+            valid_token_cycles = 0
+            missing_token_cycles = 0
+            invalid_token_cycles = 0
+            zero_token_cycles = 0
+            total_valid_tokens = 0
+            success_cycles_total = 0
+            success_valid_tokens: list[int] = []
+            success_zero_token_count = 0
+            success_missing_token_count = 0
+            success_invalid_token_count = 0
             for kr in kc_rows:
                 st = str(kr["status"] or "")
                 oc = str(kr["outcome_class"] or "").strip().upper()
-                toks = max(0, int(kr["tokens_used"] or 0))
+                valid_toks, tok_state = _classify_kaizen_token_value(kr["tokens_used"])
+                toks = valid_toks if valid_toks is not None else 0
                 summ = str(kr["summary"] or kr["rollback_reason"] or "")
                 low_s = summ.lower()
                 ig = _safe_json(kr["immutable_guard_json"], {})
@@ -1250,6 +1521,43 @@ def collect_factory_self_signals(
                 elif oc == "CANCELLED":
                     kaizen_health["cancelled_count"] += 1
 
+                attr_outcome = _normalize_kaizen_outcome_bucket(oc, st)
+                attr_failure = _normalize_kaizen_failure_reason(kr["failure_reason"], attr_outcome)
+                o_entry = outcome_token_acc.get(attr_outcome)
+                if o_entry is None:
+                    o_entry = [0, 0, 0]
+                    outcome_token_acc[attr_outcome] = o_entry
+                f_entry = failure_token_acc.get(attr_failure)
+                if f_entry is None:
+                    f_entry = [0, 0, 0]
+                    failure_token_acc[attr_failure] = f_entry
+                o_entry[0] += 1
+                f_entry[0] += 1
+                if tok_state == "valid" and valid_toks is not None:
+                    valid_token_cycles += 1
+                    total_valid_tokens += valid_toks
+                    if valid_toks == 0:
+                        zero_token_cycles += 1
+                    o_entry[1] += 1
+                    o_entry[2] += valid_toks
+                    f_entry[1] += 1
+                    f_entry[2] += valid_toks
+                elif tok_state == "missing":
+                    missing_token_cycles += 1
+                else:
+                    invalid_token_cycles += 1
+
+                if _is_verified_merged_kaizen_success(st, attr_outcome, kr["approval_status"]):
+                    success_cycles_total += 1
+                    if tok_state == "valid" and valid_toks is not None:
+                        success_valid_tokens.append(valid_toks)
+                        if valid_toks == 0:
+                            success_zero_token_count += 1
+                    elif tok_state == "missing":
+                        success_missing_token_count += 1
+                    else:
+                        success_invalid_token_count += 1
+
                 if int(cv.get("rounds_completed") or 0) >= 2:
                     kaizen_health["multi_round_revision_count"] += 1
                 if cv.get("astra_pre_rejected"):
@@ -1304,6 +1612,23 @@ def collect_factory_self_signals(
             ]
             kaizen_health["recurring_critic_fixes"] = fix_samples
             kaizen_health["sample_rejection_reasons"] = samples
+            kaizen_health["token_attribution"] = _build_kaizen_token_attribution(
+                project_slug=kaizen_project_slug,
+                cohort_cycles=len(kc_rows),
+                sample_limit=_KAIZEN_CYCLES_SAMPLE_LIMIT,
+                valid_token_cycles=valid_token_cycles,
+                missing_token_cycles=missing_token_cycles,
+                invalid_token_cycles=invalid_token_cycles,
+                zero_token_cycles=zero_token_cycles,
+                total_valid_tokens=total_valid_tokens,
+                outcome_acc=outcome_token_acc,
+                failure_acc=failure_token_acc,
+                success_cycles_total=success_cycles_total,
+                success_valid_tokens=success_valid_tokens,
+                success_zero_token_count=success_zero_token_count,
+                success_missing_token_count=success_missing_token_count,
+                success_invalid_token_count=success_invalid_token_count,
+            )
         except Exception:
             pass
 
