@@ -2029,9 +2029,14 @@ def _make_tool_step_collector(inner_on_progress):
             "label": str(te.get("label") or te.get("name") or "tool")[:120],
             "detail": str(te.get("detail") or "")[:140],
         }
+        rid = str(te.get("resource_id") or "").strip()
+        if rid and compact["state"] == "done":
+            compact["resource_id"] = rid[:120]
         if tid:
             for idx in range(len(collected) - 1, -1, -1):
                 if collected[idx].get("id") == tid:
+                    if "resource_id" not in compact and compact["state"] == "done" and collected[idx].get("resource_id"):
+                        compact["resource_id"] = collected[idx]["resource_id"]
                     collected[idx] = compact
                     return
         collected.append(compact)
@@ -2366,8 +2371,9 @@ def _make_chat_qa_responder(
                 context_tokens_est=compiled.get("context_tokens_est"),
             )
             if isinstance(recorded, dict):
+                observed_events = run.get("tool_events") or finalize_tool_steps(run)
                 resource_feedback.observe(cp.db, recorded.get("run_id"), slug, "chat", shown_ids,
-                                          events=run.get("tool_events"))
+                                          events=observed_events)
         if run.get("cancelled"):
             is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
             return {
@@ -2716,9 +2722,10 @@ def _make_planning_agent_responder(
             else ("planning_review" if phase == "exec_review" else "planning_turn")
         )
         if cp is not None and proj.get("project_id"):
+            observed_plan_events = run.get("tool_events") or finalize_plan_tools(run)
             resource_feedback.observe(cp.db, turn_ctx.get("planning_turn_id"), slug, "planning",
                                       resource_feedback.from_refs(turn_ctx.get("compiled_context") or {}, prompt),
-                                      events=run.get("tool_events"))
+                                      events=observed_plan_events)
             cp.db.record_conversational_run(
                 project_id=str(proj["project_id"]),
                 feature_id=turn_ctx.get("feature_id"),

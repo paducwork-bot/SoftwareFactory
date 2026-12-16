@@ -23,6 +23,34 @@ class BudgetReservationStore:
     def __init__(self, db: ControlPlaneDB) -> None:
         self.db = db
 
+    def project_used_today(
+        self,
+        project_slug: str,
+        *,
+        budget_date_utc: str | None = None,
+    ) -> int:
+        slug = str(project_slug or "").strip()
+        if not slug:
+            return 0
+        day = budget_date_utc or _utc_today()
+        with self.db.connection() as conn:
+            has_cycles = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kaizen_cycles'"
+            ).fetchone() is not None
+            if not has_cycles:
+                return 0
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(tokens_used), 0) AS total
+                  FROM kaizen_cycles
+                 WHERE project_slug = ?
+                   AND substr(started_at, 1, 10) = ?
+                   AND status != 'running'
+                """,
+                (slug, day),
+            ).fetchone()
+            return int(row["total"] or 0) if row else 0
+
     def active_reserved_total(
         self,
         *,
@@ -78,16 +106,41 @@ class BudgetReservationStore:
                     }
 
             if daily_cap is None or used_today is None:
-                drow = conn.execute(
-                    "SELECT daily_token_cap, tokens_used_today, budget_date_utc FROM kaizen_director_state WHERE id = 'global'"
-                ).fetchone()
-                eff_cap = int(daily_cap) if daily_cap is not None else int((drow["daily_token_cap"] if drow else 0) or 0)
-                if used_today is not None:
-                    eff_used = max(0, int(used_today))
-                elif drow and str(drow["budget_date_utc"] or "") == day:
-                    eff_used = max(0, int(drow["tokens_used_today"] or 0))
+                if scope.startswith("project:"):
+                    pslug = str(project_slug or scope[len("project:"):]).strip()
+                    if daily_cap is not None:
+                        eff_cap = int(daily_cap)
+                    else:
+                        prow = conn.execute(
+                            "SELECT daily_token_budget FROM kaizen_profiles WHERE project_slug = ?",
+                            (pslug,),
+                        ).fetchone()
+                        eff_cap = int((prow["daily_token_budget"] if prow else 0) or 0)
+                    if used_today is not None:
+                        eff_used = max(0, int(used_today))
+                    else:
+                        crow_u = conn.execute(
+                            """
+                            SELECT COALESCE(SUM(tokens_used), 0) AS total
+                              FROM kaizen_cycles
+                             WHERE project_slug = ?
+                               AND substr(started_at, 1, 10) = ?
+                               AND status != 'running'
+                            """,
+                            (pslug, day),
+                        ).fetchone()
+                        eff_used = max(0, int(crow_u["total"] or 0)) if crow_u else 0
                 else:
-                    eff_used = 0
+                    drow = conn.execute(
+                        "SELECT daily_token_cap, tokens_used_today, budget_date_utc FROM kaizen_director_state WHERE id = 'global'"
+                    ).fetchone()
+                    eff_cap = int(daily_cap) if daily_cap is not None else int((drow["daily_token_cap"] if drow else 0) or 0)
+                    if used_today is not None:
+                        eff_used = max(0, int(used_today))
+                    elif drow and str(drow["budget_date_utc"] or "") == day:
+                        eff_used = max(0, int(drow["tokens_used_today"] or 0))
+                    else:
+                        eff_used = 0
             else:
                 eff_cap = int(daily_cap)
                 eff_used = max(0, int(used_today))
@@ -221,6 +274,10 @@ class BudgetReservationStore:
             has_cycles = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kaizen_cycles'"
             ).fetchone() is not None
+            has_wi_runs = (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'work_items'").fetchone() is not None
+                and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runs'").fetchone() is not None
+            )
             for r in rows:
                 cid = str(r["cycle_id"])
                 if cid in live:
@@ -228,14 +285,39 @@ class BudgetReservationStore:
                 reason = ""
                 if str(r["budget_date_utc"] or "") < today:
                     reason = "expired_previous_utc_day"
-                elif has_cycles:
-                    crow = conn.execute(
-                        "SELECT status FROM kaizen_cycles WHERE id = ?", (cid,)
-                    ).fetchone()
-                    if crow is None or str(crow["status"] or "") != "running":
-                        reason = f"orphaned_cycle_{crow['status'] if crow else 'missing'}"
+                elif cid.startswith("repair:"):
+                    finding_id = cid[len("repair:"):].strip()
+                    if not finding_id:
+                        reason = "orphaned_repair_empty"
+                    elif has_wi_runs:
+                        arow = conn.execute(
+                            """
+                            SELECT 1
+                              FROM work_items w
+                              JOIN runs rn ON rn.work_item_id = w.id
+                             WHERE w.finding_id = ?
+                               AND rn.finished_at IS NULL
+                               AND rn.execution_status NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted')
+                             LIMIT 1
+                            """,
+                            (finding_id,),
+                        ).fetchone()
+                        if arow is None:
+                            reason = "orphaned_repair_no_active_run"
+                    else:
+                        reason = "orphaned_restart"
                 else:
-                    reason = "orphaned_restart"
+                    base_cid = cid.split("::proj:", 1)[0]
+                    if base_cid in live:
+                        continue
+                    if has_cycles:
+                        crow = conn.execute(
+                            "SELECT status FROM kaizen_cycles WHERE id = ?", (base_cid,)
+                        ).fetchone()
+                        if crow is None or str(crow["status"] or "") != "running":
+                            reason = f"orphaned_cycle_{crow['status'] if crow else 'missing'}"
+                    else:
+                        reason = "orphaned_restart"
                 if reason:
                     conn.execute(
                         """

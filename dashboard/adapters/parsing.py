@@ -26,6 +26,21 @@ _REQ_PERM_RE = re.compile(r'required\s+the\s+["\']?([a-zA-Z0-9_.:-]+)["\']?\s+pe
 _SAFE_CMD_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:-]+$")
 
 
+def _resolve_command_resource_id(cmd_str: str) -> str:
+    """Resolve a canonical resource_id from an untruncated completed command (never raises)."""
+    raw = str(cmd_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        try:
+            from control_plane.resource_feedback import command_id
+        except ImportError:
+            from ..control_plane.resource_feedback import command_id
+        return str(command_id(raw) or "").strip()
+    except Exception:
+        return ""
+
+
 def _is_permission_denial_text(text: str) -> bool:
     low = (text or "").lower()
     if not low:
@@ -823,16 +838,21 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             verb = "Vừa chạy xong"
             ev_state = "done"
         label = f"{verb}: {short_cmd}" if short_cmd else verb
+        te_run: dict[str, Any] = {
+            "id": f"step-{step_idx}" if step_idx is not None else tname,
+            "name": tname,
+            "state": ev_state,
+            "label": label,
+            "detail": short_cmd,
+        }
+        if ev_state == "done" and cmd_str:
+            rid = _resolve_command_resource_id(cmd_str)
+            if rid:
+                te_run["resource_id"] = rid
         return {
             "stage": label,
             "step": is_active,
-            "tool_event": {
-                "id": f"step-{step_idx}" if step_idx is not None else tname,
-                "name": tname,
-                "state": ev_state,
-                "label": label,
-                "detail": short_cmd,
-            },
+            "tool_event": te_run,
         }
 
     if tname in ("grep_search", "find_by_name"):
@@ -941,20 +961,36 @@ def _extract_progress_event(adapter_id: str, raw_line: str) -> dict[str, Any] | 
         itype = str(item.get("type") or "").lower()
         if itype == "command_execution":
             cmd_str = str(item.get("command") or "").strip()
-            m = re.match(r'^/bin/(?:z?sh|bash)\s+-lc\s+"(.*)"$', cmd_str, re.S)
-            short_cmd = (m.group(1) if m else cmd_str).replace("\n", " ").strip()[:80]
-            verb = "Đang chạy lệnh" if ev_type == "item.started" else "Vừa chạy xong"
+            m = re.match(r'^/bin/(?:z?sh|bash)\s+-lc\s+([\'"])(.*)\1$', cmd_str, re.S)
+            unwrapped = (m.group(2) if m else cmd_str).strip()
+            short_cmd = unwrapped.replace("\n", " ").strip()[:80]
+            exit_code = item.get("exit_code")
+            item_status = str(item.get("status") or "").strip().lower()
+            if ev_type == "item.started":
+                ev_state = "running"
+                verb = "Đang chạy lệnh"
+            elif item_status in ("failed", "error") or (exit_code is not None and exit_code != 0):
+                ev_state = "error"
+                verb = "Lỗi chạy lệnh"
+            else:
+                ev_state = "done"
+                verb = "Vừa chạy xong"
             label = f"{verb}: {short_cmd}" if short_cmd else verb
+            te_cmd: dict[str, Any] = {
+                "id": str(item.get("id") or short_cmd[:32] or "cmd"),
+                "name": "command_execution",
+                "state": ev_state,
+                "label": label,
+                "detail": short_cmd,
+            }
+            if ev_state == "done" and unwrapped:
+                rid = _resolve_command_resource_id(unwrapped)
+                if rid:
+                    te_cmd["resource_id"] = rid
             return {
                 "stage": label,
                 "step": ev_type == "item.started",
-                "tool_event": {
-                    "id": str(item.get("id") or short_cmd[:32] or "cmd"),
-                    "name": "command_execution",
-                    "state": "running" if ev_type == "item.started" else "done",
-                    "label": label,
-                    "detail": short_cmd,
-                },
+                "tool_event": te_cmd,
             }
         if itype == "file_change":
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []

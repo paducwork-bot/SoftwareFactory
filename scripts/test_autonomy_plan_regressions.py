@@ -49,7 +49,8 @@ from control_plane.mission_engine import MissionEngine
 from control_plane.proactive_observer import ProactiveObserver
 from control_plane.resource_governor import ResourceGovernor
 from control_plane.retention import RetentionManager
-from control_plane.routines import LearningSignalExtractor
+from control_plane.routines import LearningSignalExtractor, RoutineRunner
+from control_plane.sandbox import SandboxGate
 from control_plane.storage_guard import StorageGuard, StorageGuardConfig
 from control_plane.worktree_manager import (
     WorktreeManager,
@@ -245,6 +246,54 @@ class TestP0AutonomyGuards(_AutonomyBase):
         picked = self.gov.list_eligible_repair_findings(project_id=act["project_id"], limit=1)
         self.assertEqual([f["id"] for f in picked], [elig["id"]])
 
+    def test_p02_fingerprint_dedup_skips_second_open_finding(self) -> None:
+        act, _ = self._seed_project("alpha_fp", status="active")
+        f1 = self.gov.upsert_finding(
+            project_id=act["project_id"],
+            feature_id="feat.a",
+            trigger_source="schedule",
+            category="review_needs_fix",
+            severity="high",
+            evidence={"run": 1},
+            fingerprint="fp_shared_dup",
+        )["finding"]
+        # Same (project_id, fingerprint) while open deduplicates at upsert time via uq_findings_active_fp
+        f1_again = self.gov.upsert_finding(
+            project_id=act["project_id"],
+            feature_id="feat.b",
+            trigger_source="schedule",
+            category="review_needs_fix",
+            severity="high",
+            evidence={"run": 2},
+            fingerprint="fp_shared_dup",
+        )["finding"]
+        self.assertEqual(f1_again["id"], f1["id"])
+
+        # Even if f1 is later resolved/dismissed while its active work_item is still open,
+        # a newly opened finding sharing (project_id, fingerprint) must be skipped by list_eligible_repair_findings.
+        wi = self.db.create_work_item(
+            project_id=act["project_id"],
+            feature_id="feat.a",
+            execution_profile="fix",
+            title="Fix f1",
+            finding_id=f1["id"],
+        )
+        self.assertIsNotNone(wi["id"])
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE findings SET status = 'dismissed' WHERE id = ?", (f1["id"],))
+        f2 = self.gov.upsert_finding(
+            project_id=act["project_id"],
+            feature_id="feat.b",
+            trigger_source="schedule",
+            category="review_needs_fix",
+            severity="high",
+            evidence={"run": 3},
+            fingerprint="fp_shared_dup",
+        )["finding"]
+        self.assertNotEqual(f2["id"], f1["id"])
+        picked = self.gov.list_eligible_repair_findings(project_id=act["project_id"], limit=10)
+        self.assertEqual(picked, [])
+
     def test_p02_advisory_count_not_truncated_at_five(self) -> None:
         import server as dash_server
 
@@ -333,6 +382,88 @@ class TestP0AutonomyGuards(_AutonomyBase):
         self.assertEqual(rec["released_count"], 1)
         self.assertIn(ok_ids[2], rec["released_ids"])
         self.assertEqual(store2.active_reserved_total(), 3_000)
+
+    def test_p04_per_project_budget_and_reconcile_prefixes(self) -> None:
+        act, repo = self._seed_project("p04proj", status="active")
+        store = BudgetReservationStore(self.db)
+        now = utc_now_iso()
+        # Record 20,000 finished tokens today for p04proj
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles(
+                    id, project_slug, axis, playbook_key, status, outcome_class,
+                    tokens_used, started_at, finished_at, created_at
+                ) VALUES ('kc_used_1', 'p04proj', 'energy', 'energy-architecture-hardener',
+                          'merged', 'MERGED', 20000, ?, ?, ?)
+                """,
+                (now, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles(
+                    id, project_slug, axis, playbook_key, status, outcome_class,
+                    tokens_used, started_at, finished_at, created_at
+                ) VALUES ('kc_running_1', 'p04proj', 'energy', 'energy-architecture-hardener',
+                          'running', 'RUNNING', 5000, ?, NULL, ?)
+                """,
+                (now, now),
+            )
+        # Running cycle partial usage must NOT be double-counted in project_used_today
+        self.assertEqual(store.project_used_today("p04proj"), 20_000)
+
+        # Even with 100k global cap, project cap 25k rejects 10k request (20k + 10k > 25k)
+        g_res = store.reserve("cyc_over", 10_000, scope="global", daily_cap=100_000, used_today=0)
+        self.assertTrue(g_res["ok"])
+        p_res = store.reserve(
+            "cyc_over::proj:p04proj",
+            10_000,
+            scope="project:p04proj",
+            project_slug="p04proj",
+            daily_cap=25_000,
+        )
+        self.assertFalse(p_res["ok"])
+        self.assertIn("daily_token_budget_insufficient", p_res["reason"])
+        store.release("cyc_over", reason="project_budget_insufficient")
+        self.assertEqual(store.active_reserved_total(scope="global"), 0)
+
+        # reconcile_orphaned handles ::proj: and repair: prefixes accurately
+        self.assertTrue(store.reserve("cyc_live", 1_000, daily_cap=100_000, used_today=0)["ok"])
+        self.assertTrue(store.reserve("cyc_live::proj:plive", 1_000, scope="project:plive", daily_cap=50_000, used_today=0)["ok"])
+        self.assertTrue(store.reserve("cyc_dead::proj:pdead", 1_000, scope="project:pdead", daily_cap=50_000, used_today=0)["ok"])
+        fnd_live = self.gov.upsert_finding(
+            project_id=act["project_id"],
+            feature_id="feat.live",
+            trigger_source="schedule",
+            category="review_needs_fix",
+            severity="medium",
+            evidence={},
+            fingerprint="fp_repair_live",
+        )["finding"]
+        wi_live = self.db.create_work_item(
+            project_id=act["project_id"],
+            feature_id="feat.live",
+            execution_profile="fix",
+            title="Active repair",
+            finding_id=fnd_live["id"],
+        )
+        self.db.create_run(
+            project_id=act["project_id"],
+            work_item_id=wi_live["id"],
+            feature_id="feat.live",
+            execution_profile="fix",
+            adapter_id="fixture_cli",
+            repo_root=str(repo),
+            execution_cwd=str(repo),
+            log_dir=str(self.tmp_dir),
+        )
+        self.assertTrue(store.reserve(f"repair:{fnd_live['id']}", 2_000, daily_cap=100_000, used_today=0)["ok"])
+        self.assertTrue(store.reserve("repair:fnd_orphan_none", 2_000, daily_cap=100_000, used_today=0)["ok"])
+
+        rec = store.reconcile_orphaned(active_cycle_ids={"cyc_live"})
+        released = set(rec["released_ids"])
+        self.assertEqual(released, {"cyc_dead::proj:pdead", "repair:fnd_orphan_none"})
+        self.assertEqual(store.active_reserved_total(scope="project:plive"), 1_000)
 
     def test_p05_scoped_verify_tests_selection_and_enforcement(self) -> None:
         selected = select_scoped_verify_tests(
@@ -506,6 +637,139 @@ class TestP1DeferredCleanMerge(_AutonomyBase):
         with self.db.connection() as conn:
             self.assertEqual(conn.execute("SELECT integration_status FROM work_items WHERE id=?", (wi_d["id"],)).fetchone()[0], "exported")
 
+    def test_retention_quota_overflow_exports_oldest(self) -> None:
+        proj, repo = self._seed_project("p1q", with_git=True)
+        appr = ApprovalService(self.db, self.guard, self.gov, self.wt)
+        items: list[tuple[str, Path]] = []
+        for idx, ts in enumerate(("2026-12-16T01:00:00Z", "2026-12-16T02:00:00Z", "2026-12-16T03:00:00Z"), start=1):
+            wi, run, verif, manifest = self._create_verified_run(
+                proj=proj, repo=repo, filename=f"q_{idx}.txt", content=f"item {idx}\n",
+            )
+            (repo / "wip.txt").write_text("dirty\n", encoding="utf-8")
+            routed = appr.route_after_verification(run["id"], verif, manifest)
+            self.assertEqual(routed["routed"], "deferred_clean_merge")
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE work_items SET deferred_at = ?, updated_at = ? WHERE id = ?",
+                    (ts, ts, wi["id"]),
+                )
+            items.append((wi["id"], Path(run["worktree_path"])))
+
+        ret = RetentionManager(
+            self.db, self.guard, self.gov, self.wt,
+            deferred_exporter=appr.expire_or_export_deferred,
+            deferred_quota_per_project=2,
+        )
+        rep = ret.run_retention(min_worktree_age_seconds=0)
+        self.assertEqual(len(rep["exported_deferred"]), 1)
+        self.assertEqual(rep["exported_deferred"][0]["work_item_id"], items[0][0])
+        self.assertFalse(items[0][1].exists())
+        self.assertTrue(items[1][1].is_dir())
+        self.assertTrue(items[2][1].is_dir())
+
+    def test_detached_head_without_known_target_branch_escalates(self) -> None:
+        proj, repo = self._seed_project("p1det", with_git=False)
+        _git(repo, "init", "-b", "custom-dev")
+        _git(repo, "config", "user.name", "Test User")
+        _git(repo, "config", "user.email", "test@softwarefactory.local")
+        (repo / "app.txt").write_text("base\n", encoding="utf-8")
+        _git(repo, "add", "app.txt")
+        _git(repo, "commit", "-m", "initial")
+
+        wi, run, verif, manifest = self._create_verified_run(proj=proj, repo=repo)
+        _git(repo, "checkout", "--detach", "HEAD")
+
+        appr = ApprovalService(self.db, self.guard, self.gov, self.wt)
+        routed = appr.route_after_verification(run["id"], verif, manifest)
+        self.assertEqual(routed["routed"], "deferred_clean_merge")
+        self.assertEqual(routed["reason"], "detached_head")
+        self.assertEqual(routed["target_branch"], "")
+
+        # Checkout custom-dev -> retry must NOT blindly merge into unknown target branch
+        _git(repo, "checkout", "custom-dev")
+        retried = appr.retry_deferred_merge(wi["id"])
+        self.assertFalse(retried["merged"])
+        self.assertEqual(retried["status"], "awaiting_approval")
+        self.assertEqual(retried["reason"], "unknown_target_branch")
+        self.assertFalse((repo / "feature.txt").exists())
+
+        # When `main` DOES exist locally, detached HEAD records `main` as target branch
+        proj_m, repo_m = self._seed_project("p1detm", with_git=True)
+        _, run_m, verif_m, man_m = self._create_verified_run(proj=proj_m, repo=repo_m)
+        _git(repo_m, "checkout", "--detach", "HEAD")
+        routed_m = appr.route_after_verification(run_m["id"], verif_m, man_m)
+        self.assertEqual(routed_m["routed"], "deferred_clean_merge")
+        self.assertEqual(routed_m["target_branch"], "main")
+
+    def test_p15_proactive_repair_reserves_defers_and_releases(self) -> None:
+        act, _ = self._seed_project("p1rep", status="active")
+        fnd = self.gov.upsert_finding(
+            project_id=act["project_id"],
+            feature_id="feat.rep",
+            trigger_source="schedule",
+            category="review_needs_fix",
+            severity="high",
+            evidence={"msg": "broken"},
+            fingerprint="fp_p15_rep",
+        )["finding"]
+        self.assertIsNotNone(fnd["id"])
+
+        director = FactoryMetaDirector(self.db, self.guard, self.governor, self.wt, None, sf_root=SF_ROOT)
+        calls: list[dict] = []
+        mode = {"behavior": "ok"}
+
+        class _FakeFixRunner:
+            def start_feature_fix(self, **kwargs):
+                calls.append(kwargs)
+                if mode["behavior"] == "fail":
+                    raise RuntimeError("dispatch boom")
+                return {"id": "run_rep_1"}
+
+        obs = ProactiveObserver(self.db, self.gov, sf_root=self.tmp_dir)
+        ret = RetentionManager(self.db, self.guard, self.gov, self.wt)
+        runner = RoutineRunner(
+            self.db, self.gov, self.governor, obs, ret, SandboxGate(),
+            fix_runner=_FakeFixRunner(),
+            director=director,
+        )
+
+        # Case A: global cap (10k) < default repair estimate (20k) -> budget_deferred
+        director._ensure_director_row()
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE kaizen_director_state SET enabled = 1, daily_token_cap = 10000, max_cycles_per_day = 10 WHERE id = 'global'"
+            )
+        with patch.object(runner.sandbox_gate, "assert_unattended_repair_allowed", return_value=None), \
+             patch.object(obs, "observe_project", return_value={"ok": True}):
+            rep_a = runner.run_maintenance_cycle(
+                project_slug="p1rep", include_retention=False, attempt_proactive_repair=True, force=True,
+            )
+            pr_a = rep_a["projects"][0]
+            self.assertTrue(pr_a["proactive_repair_gate"].startswith("budget_deferred:"), pr_a)
+            self.assertEqual(calls, [])
+            self.assertEqual(director.budget.active_reserved_total(), 0)
+
+            # Case B: sufficient cap, but dispatch raises -> reservation released
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE kaizen_director_state SET daily_token_cap = 100000 WHERE id = 'global'"
+                )
+            mode["behavior"] = "fail"
+            rep_b = runner.run_maintenance_cycle(
+                project_slug="p1rep", include_retention=False, attempt_proactive_repair=True, force=True,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(rep_b["projects"][0]["dispatched_repairs"], [])
+            self.assertEqual(director.budget.active_reserved_total(), 0)
+
+            # Case C: dispatch succeeds -> 20,000 tokens stay reserved until run finishes
+            mode["behavior"] = "ok"
+            rep_c = runner.run_maintenance_cycle(
+                project_slug="p1rep", include_retention=False, attempt_proactive_repair=True, force=True,
+            )
+            self.assertEqual(rep_c["projects"][0]["dispatched_repairs"], ["run_rep_1"])
+            self.assertEqual(director.budget.active_reserved_total(), 20_000)
+
 
 class TestP2MissionLearningFeedback(_AutonomyBase):
     def test_4_retry_changing_resource_per_run_attribution(self) -> None:
@@ -634,12 +898,14 @@ class TestP2MissionLearningFeedback(_AutonomyBase):
         m1 = me.create_mission_from_input(f_input)
         self.assertTrue(m1["ok"] and not m1["deduplicated"] and m1["skip_url_crawl"])
         self.assertEqual(m1["mission"]["target_url"], "")
+        self.assertEqual(m1["mission"]["current_phase"], "org_bootstrap")
         m1_dup = me.create_mission_from_input(f_input)
         self.assertTrue(m1_dup["deduplicated"])
         self.assertEqual(m1_dup["mission_id"], m1["mission_id"])
 
         pf = me._run_preflight_phase(m1["mission_id"])
         self.assertTrue(pf["skipped_url_crawl"])
+        self.assertEqual(me.get_mission_detail(m1["mission_id"])["mission"]["current_phase"], "org_bootstrap")
 
         k_input = MissionInputAdapter.from_kaizen(
             {"id": "kopp_1", "project_slug": "p2c", "title": "Fix recurring bug"},
@@ -721,6 +987,196 @@ class TestP2MissionLearningFeedback(_AutonomyBase):
         gstack_row = next((r for r in sel_after["selected_resources"] if r["id"] == "gstack"), None)
         self.assertIsNotNone(gstack_row)
         self.assertIn("freq_decay:", gstack_row["reason"])
+
+    def test_p21_internal_mission_org_bootstrap_and_http_route(self) -> None:
+        from routes.control_plane import handle_control_plane_post
+        import server as dash_server
+
+        act, _ = self._seed_project("p2http", status="active")
+        me = MissionEngine(self.db, self.guard, self.governor, sf_root=self.tmp_dir)
+        f_in = MissionInputAdapter.from_finding(
+            {"id": "fnd_boot_1", "project_id": act["project_id"], "category": "review_needs_fix", "severity": "high"},
+            project_slug="p2http",
+        )
+        created = me.create_mission_from_input(f_in)
+        mid = created["mission_id"]
+        me.resume_mission(mid, auto_step=False)
+
+        seen_prompts: list[str] = []
+
+        def _fake_invoke(**kwargs):
+            seen_prompts.append(str(kwargs.get("prompt") or ""))
+            return {"ok": True, "parsed": {"backend_terms": [], "ceo_brief": "Internal plan", "custom_roles": []}}
+
+        with patch.object(me, "_invoke_agent_role", side_effect=_fake_invoke):
+            boot = me._step_org_bootstrap(mid, threading.Event())
+        self.assertTrue(boot["ok"])
+        self.assertIn("KHÔNG crawl URL", seen_prompts[0])
+        self.assertIn("fnd_boot_1", seen_prompts[0])
+        det = me.get_mission_detail(mid)
+        roles = {a["role_key"] for a in det["agents"]}
+        self.assertIn("ceo", roles)
+        self.assertIn("team_lead", roles)
+        self.assertEqual(det["mission"]["current_phase"], "architecture_spec")
+        lead = next(a for a in det["agents"] if a["role_key"] == "team_lead")
+        self.assertIsNone(me._plan_backend(det, lead, threading.Event()))
+
+        # HTTP POST /api/missions accepts source_type without target_url and deduplicates (201 -> 200)
+        responses: list[tuple[int, dict]] = []
+        fake_cp = type("CP", (), {"missions": me, "ensure_initialized": lambda self: None})()
+
+        class _FakeHandler:
+            def _cp(self):
+                return fake_cp
+
+            def _json_response(self, payload, status=200):
+                responses.append((status, payload))
+
+        body = {
+            "source_type": "finding",
+            "source_id": "fnd_http_1",
+            "project_slug": "p2http",
+            "objective": "Fix bug without URL",
+        }
+        handled1 = handle_control_plane_post(_FakeHandler(), "/api/missions", body, dash_server)
+        handled2 = handle_control_plane_post(_FakeHandler(), "/api/missions", body, dash_server)
+        self.assertTrue(handled1 and handled2)
+        self.assertEqual(responses[0][0], 201)
+        self.assertFalse(responses[0][1]["deduplicated"])
+        self.assertEqual(responses[0][1]["mission"]["current_phase"], "org_bootstrap")
+        self.assertEqual(responses[1][0], 200)
+        self.assertTrue(responses[1][1]["deduplicated"])
+        self.assertEqual(responses[1][1]["mission_id"], responses[0][1]["mission_id"])
+
+    def test_p25_parsing_collector_and_strict_kaizen_h1(self) -> None:
+        from adapters.parsing import _extract_progress_event
+        import cli_adapters
+        import server as dash_server
+
+        # agy_local run_command completed vs errored
+        agy_ok = json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "python3 -m unittest scripts/test_a.py"}},
+            },
+        })
+        ev_ok = _extract_progress_event("agy_local", agy_ok)
+        self.assertEqual((ev_ok or {}).get("tool_event", {}).get("resource_id"), "softwarefactory/stdlib-test-runners")
+
+        agy_err = json.dumps({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 4,
+                "step_type": "tool",
+                "state": "ERROR",
+                "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "python3 -m unittest scripts/test_a.py"}},
+            },
+        })
+        ev_err = _extract_progress_event("agy_local", agy_err)
+        self.assertNotIn("resource_id", (ev_err or {}).get("tool_event", {}))
+
+        # codex_local command_execution completed vs failed exit_code
+        cx_ok = json.dumps({
+            "type": "item.completed",
+            "item": {"id": "c1", "type": "command_execution", "command": '/bin/zsh -lc "npx vitest run"', "exit_code": 0},
+        })
+        cx_ev_ok = _extract_progress_event("codex_local", cx_ok)
+        self.assertEqual(cx_ev_ok["tool_event"]["state"], "done")
+        self.assertEqual(cx_ev_ok["tool_event"]["resource_id"], "vitest")
+
+        cx_fail = json.dumps({
+            "type": "item.completed",
+            "item": {"id": "c2", "type": "command_execution", "command": '/bin/zsh -lc "npx vitest run"', "exit_code": 1},
+        })
+        cx_ev_fail = _extract_progress_event("codex_local", cx_fail)
+        self.assertEqual(cx_ev_fail["tool_event"]["state"], "error")
+        self.assertNotIn("resource_id", cx_ev_fail["tool_event"])
+
+        # _make_tool_step_collector preserves resource_id on done and drops on error
+        wrapped, finalize = dash_server._make_tool_step_collector(None)
+        wrapped(cx_ev_ok)
+        wrapped(cx_ev_fail)
+        steps = finalize()
+        self.assertEqual(steps[0].get("resource_id"), "vitest")
+        self.assertNotIn("resource_id", steps[1])
+
+        # _trim_cli_tool_events retains earlier attributed event beyond 30-event tail
+        buf: list[dict[str, str]] = []
+        idx: dict[str, int] = {}
+        cli_adapters._record_cli_tool_event(buf, idx, {"id": "s0", "name": "run_command", "state": "done", "resource_id": "biomejs"})
+        for i in range(1, 40):
+            cli_adapters._record_cli_tool_event(buf, idx, {"id": f"s{i}", "name": "view_file", "state": "done"})
+        trimmed = cli_adapters._trim_cli_tool_events(buf)
+        self.assertIn("biomejs", {e.get("resource_id") for e in trimmed})
+
+        # observe() accepts command_execution
+        feedback.observe(self.db, "t_cmd_exec", "factory", "chat", [], events=[cx_ev_ok["tool_event"]])
+        with self.db.connection() as conn:
+            used_raw = conn.execute("SELECT used_json FROM resource_tasks WHERE task_id='t_cmd_exec'").fetchone()[0]
+        self.assertEqual(json.loads(used_raw), ["vitest"])
+
+        # Kaizen merged without post_merge_h1_json.ok stays unknown even if pareto_verdict_json has passed/ok/accepted
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO kaizen_cycles(
+                    id, project_slug, axis, playbook_key, status, outcome_class,
+                    post_merge_h1_json, pareto_verdict_json, started_at, finished_at, created_at
+                ) VALUES ('kc_pareto_only', 'factory', 'energy', 'energy-architecture-hardener',
+                          'merged', 'MERGED', '{}', '{"accepted": true, "passed": true, "ok": true}', ?, ?, ?)
+                """,
+                (now, now, now),
+            )
+        feedback.observe(self.db, "kc_pareto_only", "factory", "director", ["r_po"],
+                         events=[{"name": "run_command", "state": "done", "resource_id": "r_po"}], required=True)
+        feedback.reconcile(self.db)
+        self.assertEqual(feedback.weights(self.db, "factory", "director").get("r_po", 0), 0)
+
+    def test_p26_feedback_shadow_mode_toggle(self) -> None:
+        now = utc_now_iso()
+        for i in range(2):
+            cid = f"kc_sh_{i}"
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO kaizen_cycles(
+                        id, project_slug, axis, playbook_key, status, outcome_class,
+                        post_merge_h1_json, started_at, finished_at, created_at
+                    ) VALUES (?, 'factory', 'energy', 'energy-architecture-hardener',
+                              'merged', 'MERGED', '{"ok": true}', ?, ?, ?)
+                    """,
+                    (cid, now, now, now),
+                )
+            feedback.observe(self.db, cid, "factory", "director", ["gstack"],
+                             events=[{"name": "run_command", "state": "done", "resource_id": "gstack"}], required=True)
+        feedback.reconcile(self.db)
+        self.assertGreater(feedback.weights(self.db, "factory", "director")["gstack"], 0)
+
+        scout = GitHubScoutEngine(self.db, self.guard, sf_root=SF_ROOT)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SF_RESOURCE_FEEDBACK_SHADOW_MODE", None)
+            sel_shadow = scout.select_relevant_resources(
+                project_slug="factory", query="control plane approval", surface="director", limit=5,
+            )
+        self.assertTrue(sel_shadow["feedback_shadow_mode"])
+        gs_shadow = next(r for r in sel_shadow["selected_resources"] if r["id"] == "gstack")
+        self.assertGreater(gs_shadow.get("feedback_shadow", 0), 0)
+        self.assertNotIn("feedback:", gs_shadow["reason"])
+
+        with patch.dict(os.environ, {"SF_RESOURCE_FEEDBACK_SHADOW_MODE": "0"}, clear=False):
+            sel_live = scout.select_relevant_resources(
+                project_slug="factory", query="control plane approval", surface="director", limit=5,
+            )
+        self.assertFalse(sel_live["feedback_shadow_mode"])
+        gs_live = next(r for r in sel_live["selected_resources"] if r["id"] == "gstack")
+        self.assertGreater(gs_live["score"], gs_shadow["score"])
+        self.assertIn("feedback:", gs_live["reason"])
 
 
 class TestAgentChatTruncationFix(unittest.TestCase):

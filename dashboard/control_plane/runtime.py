@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
@@ -184,7 +185,28 @@ class ControlPlaneRuntime:
             if prof == ExecutionProfile.REVIEW.value:
                 self.review_runner.finalize_review_run(run_id)
             elif prof in (ExecutionProfile.FIX.value, ExecutionProfile.BUILD.value):
-                res = self.fix_runner.finalize_fix_run(run_id)
+                try:
+                    res = self.fix_runner.finalize_fix_run(run_id)
+                finally:
+                    try:
+                        wi_id = str(run.get("work_item_id") or "").strip()
+                        if wi_id and hasattr(self.kaizen, "budget"):
+                            with self.db.connection() as conn:
+                                wrow = conn.execute(
+                                    "SELECT finding_id FROM work_items WHERE id = ?",
+                                    (wi_id,),
+                                ).fetchone()
+                            fnd_id = str(wrow["finding_id"] or "").strip() if wrow else ""
+                            if fnd_id:
+                                latest_run = self.db.get_run(run_id) or run
+                                r_key = f"repair:{fnd_id}"
+                                tok = int(latest_run.get("total_tokens") or 0)
+                                if tok > 0:
+                                    self.kaizen.budget.commit(r_key, tok)
+                                else:
+                                    self.kaizen.budget.release(r_key, reason="run_finished_without_usage")
+                    except Exception:
+                        logging.debug("Failed to settle proactive repair budget reservation", exc_info=True)
                 if isinstance(res, dict):
                     proj = self.db.get_project_by_id(run["project_id"])
                     pslug = proj["slug"] if proj else run["project_id"]
@@ -440,14 +462,20 @@ class ControlPlaneRuntime:
                         delay = interval - 60
                         continue
                     delay = interval
-                    for job in (self.routines.run_maintenance_cycle, self.host_cleanup.maybe_run_scheduled_cleanup,
+                    def _scheduled_maintenance_cycle() -> Any:
+                        enable_repair = str(
+                            os.environ.get("SF_ENABLE_SCHEDULED_PROACTIVE_REPAIR", "")
+                        ).strip().lower() in ("1", "true", "yes")
+                        return self.routines.run_maintenance_cycle(attempt_proactive_repair=enable_repair)
+
+                    for job in (_scheduled_maintenance_cycle, self.host_cleanup.maybe_run_scheduled_cleanup,
                                 self.docker.maybe_auto_stop_idle, self.run_manager.dispatch_queued):
                         if self._sched_stop.is_set():
                             break
                         try:
                             job()
                         except Exception:
-                            logging.exception("Maintenance job failed: %s", job.__name__)
+                            logging.exception("Maintenance job failed: %s", getattr(job, "__name__", "maintenance_job"))
 
             t = threading.Thread(target=_loop, daemon=True, name="ControlPlaneMaintenance")
             self._sched_thread = t

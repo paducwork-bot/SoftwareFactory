@@ -2648,6 +2648,7 @@ class MissionEngine:
         playbook_key: str = "website-reverse-engineer",
         horizon_hours: int = 168,
         max_iterations: int = MISSION_ITERATION_BATCH,
+        auto_start: bool = False,
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create (or deduplicate) a URL-optional Mission from a unified `MissionInput` (P2.1).
@@ -2706,7 +2707,7 @@ class MissionEngine:
         now = utc_now_iso()
         horizon = max(1, min(720, int(horizon_hours or 168)))
         max_iter = max(1, int(max_iterations or MISSION_ITERATION_BATCH))
-        initial_phase = "architecture_spec" if skip_crawl else "preflight"
+        initial_phase = "org_bootstrap" if skip_crawl else "preflight"
         self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
         with self.db.transaction(check_headroom=DiskHeadroomMode.NEW_RUN) as conn:
             conn.execute(
@@ -2743,6 +2744,8 @@ class MissionEngine:
             severity="success",
             payload={"mission_input": mi.to_dict(), "skip_url_crawl": skip_crawl, "workspace_path": workspace_path},
         )
+        if auto_start:
+            self.resume_mission(mid, auto_step=True)
         detail = self.get_mission_detail(mid) or {}
         return {
             "ok": True,
@@ -3020,7 +3023,7 @@ class MissionEngine:
             self._update_mission(
                 mission_id,
                 preflight_json=pf,
-                current_phase="architecture_spec",
+                current_phase="org_bootstrap",
                 status="draft" if m.get("status") == "preflight" else m.get("status"),
             )
             return pf
@@ -5892,20 +5895,55 @@ class MissionEngine:
             Path(m["workspace_path"]) / ".mission-artifacts" / "site-recon-summary.md",
             max_chars=2200,
         )
-        directives = (m.get("config") or {}).get("directives") or []
+        cfg = m.get("config") or {}
+        is_internal = bool(cfg.get("skip_url_crawl")) or not str(m.get("resolved_url") or "").strip()
+        mi_cfg = cfg.get("mission_input") if isinstance(cfg.get("mission_input"), dict) else {}
+        target_label = str(
+            m.get("resolved_url") or mi_cfg.get("title") or m.get("title") or m.get("project_slug") or "internal-mission"
+        ).strip()
+        directives = cfg.get("directives") or []
         directives_txt = "\n".join(f"- {d['text']}" for d in directives[-5:])
-        ceo_prompt = (
-            f"Bạn vừa được bổ nhiệm làm CEO của mission reverse-engineer `{m['resolved_url']}` (archetype: `{archetype}`).\n"
-            f"Mục tiêu: Xây dựng web app full-stack multi-user thương mại hóa được, 0 gọi API web gốc, đạt >= {m['target_parity_pct']}% độ giống chức năng & UX.\n"
-            f"Cổng model khả dụng: {[g['adapter_id'] for g in gateways]}.\n"
-            + (f"\n=== BẰNG CHỨNG KHẢO SÁT WEB THẬT (REA RECON) ===\n{recon_excerpt}\n" if recon_excerpt else "")
-            + (f"\n=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n" if directives_txt else "")
-            + f"Chọn tối đa hai backend_terms cho nghiệp vụ phức tạp đã thấy trong REA từ {mission_backend.TERMS}, trang đơn giản trả [].\n"
-            + "Hãy trả về 1 JSON block ngắn với cấu trúc:\n"
-            "```json\n"
-            '{"backend_terms": [], "ceo_brief": "Chiến lược tổng thể 2-3 câu", "custom_roles": [{"role_key": "...", "display_name": "...", "department": "engineering", "system_charter": "..."}]}\n'
-            "```"
-        )
+        if is_internal:
+            mi_obj = str(mi_cfg.get("objective") or m.get("title") or target_label).strip()
+            mi_src = str(mi_cfg.get("source_type") or cfg.get("source_type") or "internal").strip()
+            mi_sid = str(mi_cfg.get("source_id") or cfg.get("source_id") or "").strip()
+            mi_cons = "\n".join(f"- {c}" for c in (mi_cfg.get("constraints") or [])[:10])
+            mi_ac = "\n".join(f"- {a}" for a in (mi_cfg.get("acceptance_criteria") or [])[:10])
+            mi_ev = ""
+            if mi_cfg.get("evidence"):
+                try:
+                    mi_ev = json.dumps(mi_cfg["evidence"], ensure_ascii=False)[:1800]
+                except (TypeError, ValueError):
+                    mi_ev = str(mi_cfg["evidence"])[:1800]
+            ceo_prompt = (
+                f"Bạn vừa được bổ nhiệm làm CEO của mission nội bộ `{target_label}` "
+                f"(nguồn: `{mi_src}`" + (f" / `{mi_sid}`" if mi_sid else "") + f", dự án: `{m.get('project_slug') or ''}`, workspace: `{m['workspace_path']}`).\n"
+                f"KHÔNG crawl URL bên ngoài.\n"
+                f"Mục tiêu: {mi_obj}\n"
+                f"Cổng model khả dụng: {[g['adapter_id'] for g in gateways]}.\n"
+                + (f"\n=== RÀNG BUỘC ===\n{mi_cons}\n" if mi_cons else "")
+                + (f"\n=== TIÊU CHÍ NGHIỆM THU ===\n{mi_ac}\n" if mi_ac else "")
+                + (f"\n=== BẰNG CHỨNG ĐẦU VÀO ===\n{mi_ev}\n" if mi_ev else "")
+                + (f"\n=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n" if directives_txt else "")
+                + f"Chọn tối đa hai backend_terms nếu thực sự cần tái sử dụng backend từ {mission_backend.TERMS}, nếu không trả [].\n"
+                + "Hãy trả về 1 JSON block ngắn với cấu trúc:\n"
+                "```json\n"
+                '{"backend_terms": [], "ceo_brief": "Chiến lược tổng thể 2-3 câu", "custom_roles": [{"role_key": "...", "display_name": "...", "department": "engineering", "system_charter": "..."}]}\n'
+                "```"
+            )
+        else:
+            ceo_prompt = (
+                f"Bạn vừa được bổ nhiệm làm CEO của mission reverse-engineer `{m['resolved_url']}` (archetype: `{archetype}`).\n"
+                f"Mục tiêu: Xây dựng web app full-stack multi-user thương mại hóa được, 0 gọi API web gốc, đạt >= {m['target_parity_pct']}% độ giống chức năng & UX.\n"
+                f"Cổng model khả dụng: {[g['adapter_id'] for g in gateways]}.\n"
+                + (f"\n=== BẰNG CHỨNG KHẢO SÁT WEB THẬT (REA RECON) ===\n{recon_excerpt}\n" if recon_excerpt else "")
+                + (f"\n=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n" if directives_txt else "")
+                + f"Chọn tối đa hai backend_terms cho nghiệp vụ phức tạp đã thấy trong REA từ {mission_backend.TERMS}, trang đơn giản trả [].\n"
+                + "Hãy trả về 1 JSON block ngắn với cấu trúc:\n"
+                "```json\n"
+                '{"backend_terms": [], "ceo_brief": "Chiến lược tổng thể 2-3 câu", "custom_roles": [{"role_key": "...", "display_name": "...", "department": "engineering", "system_charter": "..."}]}\n'
+                "```"
+            )
         ceo_res = self._invoke_agent_role(
             mission=m,
             agent=ceo_row,
@@ -5921,10 +5959,17 @@ class MissionEngine:
             return deferred
         parsed = ceo_res.get("parsed") or {}
         custom_roles = parsed.get("custom_roles") if isinstance(parsed.get("custom_roles"), list) else []
-        ceo_brief = str(parsed.get("ceo_brief") or "").strip() or (
-            f"Tổ chức AI tự vận hành toàn diện cho {m['resolved_url']} ({archetype}): "
-            "phân tách rõ khối Kỹ thuật (xây dựng clean-room multi-user) và khối Kiểm chứng độc lập (QA E2E 1440/390 + UX 99% Critic + Clean-Room Auditor) với đồng thuận >80%."
+        default_brief = (
+            f"Tổ chức AI tự vận hành cho mission nội bộ {target_label}: "
+            f"{str(mi_cfg.get('objective') or target_label)[:220]}. "
+            "Triển khai trong workspace cách ly, không crawl URL ngoài, kiểm chứng độc lập trước khi hợp nhất."
+            if is_internal
+            else (
+                f"Tổ chức AI tự vận hành toàn diện cho {m['resolved_url']} ({archetype}): "
+                "phân tách rõ khối Kỹ thuật (xây dựng clean-room multi-user) và khối Kiểm chứng độc lập (QA E2E 1440/390 + UX 99% Critic + Clean-Room Auditor) với đồng thuận >80%."
+            )
         )
+        ceo_brief = str(parsed.get("ceo_brief") or "").strip() or default_brief
 
         full_roles = design_dynamic_org_chart(
             archetype=archetype,
@@ -6043,6 +6088,8 @@ class MissionEngine:
         summary = m["summary"]
         if "backend_reuse" in summary or not self._run_external_tools or m["playbook_key"] != "website-reverse-engineer":
             return None
+        if bool((m.get("config") or {}).get("skip_url_crawl")) and not summary.get("backend_terms"):
+            return None
         mid = m["id"]
         deferred = None
         discovery_started = time.monotonic()
@@ -6152,9 +6199,21 @@ class MissionEngine:
             if v.get("proposal_type") == "org_plan" and v.get("vote") in ("revise", "reject") and v.get("rationale")
         ][:8]
 
+        spec_cfg = m.get("config") or {}
+        spec_mi = spec_cfg.get("mission_input") if isinstance(spec_cfg.get("mission_input"), dict) else {}
+        spec_target = str(m.get("resolved_url") or spec_mi.get("title") or m.get("title") or m.get("project_slug") or "mission").strip()
+        spec_internal_ctx = (
+            f"=== ĐẦU VÀO MISSION NỘI BỘ ({spec_mi.get('source_type') or 'internal'}) ===\n"
+            f"Mục tiêu: {spec_mi.get('objective') or spec_target}\n"
+            + (f"Tiêu chí nghiệm thu: {json.dumps(spec_mi.get('acceptance_criteria') or [], ensure_ascii=False)}\n" if spec_mi.get("acceptance_criteria") else "")
+            + "\n"
+            if (spec_cfg.get("skip_url_crawl") or not m.get("resolved_url")) and spec_mi
+            else ""
+        )
         spec_prompt = (
-            f"Thiết kế và hoàn thiện tài liệu kiến trúc Clean-Room Multi-User Full-Stack cho `{m['resolved_url']}` tại `{m['workspace_path']}`.\n"
-            f"Danh sách nghĩa vụ REA ({len(detail['obligations'])} mục):\n{ob_lines}\n\n"
+            f"Thiết kế và hoàn thiện tài liệu kiến trúc Clean-Room Multi-User Full-Stack cho `{spec_target}` tại `{m['workspace_path']}`.\n"
+            + spec_internal_ctx
+            + f"Danh sách nghĩa vụ REA ({len(detail['obligations'])} mục):\n{ob_lines}\n\n"
             + (f"=== BẰNG CHỨNG KHẢO SÁT WEB THẬT & API BÊN THỨ 3 ===\n{recon_excerpt}\n\n" if recon_excerpt else "")
             + (f"=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n\n" if directives_txt else "")
             + (

@@ -269,6 +269,12 @@ class ApprovalService:
                 if origin_head.returncode == 0 and origin_head.stdout.strip():
                     ref = origin_head.stdout.strip()
                     initial_target_branch = ref.split("/", 1)[1] if "/" in ref else ref
+            if not initial_target_branch:
+                for candidate_br in ("main", "master"):
+                    chk = run_git(git_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{candidate_br}"])
+                    if chk.returncode == 0:
+                        initial_target_branch = candidate_br
+                        break
             try:
                 res = self.decide_approval(
                     run_id=run_id,
@@ -930,6 +936,24 @@ class ApprovalService:
             if branch_res.returncode != 0 or not branch_res.stdout.strip():
                 return _bump_retry("detached_head")
             current_branch = branch_res.stdout.strip()
+            if not saved_target and str(wi.get("deferred_reason") or "").strip() == "detached_head":
+                now = utc_now_iso()
+                with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
+                        (WorkItemStatus.AWAITING_APPROVAL.value, now, work_item_id),
+                    )
+                    conn.execute(
+                        "UPDATE runs SET approval_status = ?, updated_at = ? WHERE id = ?",
+                        (ApprovalStatus.PENDING.value, now, run_id),
+                    )
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "status": WorkItemStatus.AWAITING_APPROVAL.value,
+                    "reason": "unknown_target_branch",
+                    "work_item_id": work_item_id,
+                }
             if saved_target and current_branch != saved_target:
                 return {
                     **_bump_retry("branch_mismatch"),

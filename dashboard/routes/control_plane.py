@@ -561,6 +561,28 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             max_iterations = srv._parse_int_param(
                 body.get("max_iterations"), MISSION_ITERATION_BATCH, min_val=1, name="max_iterations"
             )
+            raw_mi = body.get("mission_input")
+            if isinstance(raw_mi, dict) or str(body.get("source_type") or "").strip():
+                payload = dict(raw_mi) if isinstance(raw_mi, dict) else dict(body)
+                if not str(payload.get("source_type") or "").strip() and body.get("source_type"):
+                    payload["source_type"] = body["source_type"]
+                if not str(payload.get("project_id") or "").strip() and str(payload.get("project_slug") or "").strip():
+                    payload["project_id"] = str(payload["project_slug"]).strip()
+                if payload.get("source_url") is None and str(body.get("target_url") or "").strip():
+                    payload["source_url"] = str(body.get("target_url")).strip()
+                detail = cp.missions.create_mission_from_input(
+                    payload,
+                    playbook_key=str(body.get("playbook_key") or "website-reverse-engineer").strip(),
+                    horizon_hours=horizon_hours,
+                    max_iterations=max_iterations,
+                    auto_start=bool(body.get("auto_start", False)),
+                    config=body.get("config") if isinstance(body.get("config"), dict) else None,
+                )
+                handler._json_response(
+                    {"ok": True, **detail},
+                    status=200 if detail.get("deduplicated") else 201,
+                )
+                return True
             detail = cp.missions.create_mission(
                 target_url=str(body.get("target_url") or "").strip(),
                 playbook_key=str(body.get("playbook_key") or "website-reverse-engineer").strip(),

@@ -9851,6 +9851,8 @@ class FactoryMetaDirector:
         live_registered = False
         temp_node_modules_link: Path | None = None
         budget_reserved = False
+        proj_budget_key = ""
+        proj_budget_reserved = False
 
         try:
             # Admission can take time. Recheck after publishing our active slot.
@@ -9930,6 +9932,26 @@ class FactoryMetaDirector:
                 if not bres.get("ok"):
                     return {"ok": True, "deferred": True, "reason": str(bres.get("reason") or "daily_token_budget_insufficient")}
                 budget_reserved = True
+                proj_daily_cap = max(0, int(profile.get("daily_token_budget") or 0))
+                if proj_daily_cap > 0:
+                    proj_budget_key = f"{cycle_id}::proj:{project_slug}"
+                    pbres = self.budget.reserve(
+                        proj_budget_key,
+                        est_cost,
+                        scope=f"project:{project_slug}",
+                        project_slug=project_slug,
+                        daily_cap=proj_daily_cap,
+                    )
+                    if not pbres.get("ok"):
+                        self.budget.release(cycle_id, reason="project_budget_insufficient")
+                        budget_reserved = False
+                        proj_budget_key = ""
+                        return {
+                            "ok": True,
+                            "deferred": True,
+                            "reason": f"project_{pbres.get('reason') or 'daily_token_budget_insufficient'}",
+                        }
+                    proj_budget_reserved = True
 
             verified_gws = self._list_verified_gateways()
             decision_impact = classify_kaizen_decision_impact(opp)
@@ -11238,6 +11260,43 @@ class FactoryMetaDirector:
                                     else f"[added_regression_tests rc={added_tests_result.get('returncode')}]\n{add_tail}"
                                 )
                                 cd_mut["verify_output_tail"] = combined_tail[-2400:]
+                        try:
+                            used_v_events: list[dict[str, Any]] = []
+                            cd_obs = cand_report.get("details") if isinstance(cand_report, dict) else {}
+                            ck_obs = cd_obs.get("checks") if isinstance(cd_obs, dict) else {}
+                            vc_obs = ck_obs.get("verify_command") if isinstance(ck_obs, dict) else None
+                            vc_rc = vc_obs.get("returncode") if isinstance(vc_obs, dict) else None
+                            if vcmd_str and isinstance(vc_rc, int) and not isinstance(vc_rc, bool) and vc_rc not in (124, 126, 127):
+                                v_rid = resource_feedback.command_id(vcmd_str)
+                                if v_rid:
+                                    used_v_events.append({
+                                        "name": "run_command",
+                                        "state": "done",
+                                        "resource_id": v_rid,
+                                        "detail": vcmd_str[:120],
+                                    })
+                            if isinstance(added_tests_result, dict):
+                                add_rc = added_tests_result.get("returncode")
+                                add_total = int(added_tests_result.get("passed") or 0) + int(added_tests_result.get("failed") or 0)
+                                if add_total > 0 and add_rc not in (None, 124, 126, 127):
+                                    used_v_events.append({
+                                        "name": "run_command",
+                                        "state": "done",
+                                        "resource_id": "softwarefactory/stdlib-test-runners",
+                                        "detail": "added_regression_tests",
+                                    })
+                            if used_v_events:
+                                resource_feedback.observe(
+                                    self.db,
+                                    cycle_id,
+                                    project_slug,
+                                    "director",
+                                    [],
+                                    events=used_v_events,
+                                    run_id=cycle_id,
+                                )
+                        except Exception:
+                            pass
                 finally:
                     if temp_node_modules_link is not None and temp_node_modules_link.is_symlink():
                         try:
@@ -11969,7 +12028,7 @@ class FactoryMetaDirector:
                         )
                 except Exception:
                     pass
-            if budget_reserved and hasattr(self, "budget"):
+            if (budget_reserved or proj_budget_reserved) and hasattr(self, "budget"):
                 try:
                     actual_tok = None
                     with self.db.connection() as conn:
@@ -11979,10 +12038,16 @@ class FactoryMetaDirector:
                         ).fetchone()
                         if crow is not None and str(crow["status"] or "") != "running" and int(crow["tokens_used"] or 0) > 0:
                             actual_tok = int(crow["tokens_used"])
-                    if actual_tok is not None:
-                        self.budget.commit(cycle_id, actual_tok)
-                    else:
-                        self.budget.release(cycle_id, reason="cycle_exited_without_usage")
+                    if budget_reserved:
+                        if actual_tok is not None:
+                            self.budget.commit(cycle_id, actual_tok)
+                        else:
+                            self.budget.release(cycle_id, reason="cycle_exited_without_usage")
+                    if proj_budget_reserved and proj_budget_key:
+                        if actual_tok is not None:
+                            self.budget.commit(proj_budget_key, actual_tok)
+                        else:
+                            self.budget.release(proj_budget_key, reason="cycle_exited_without_usage")
                 except Exception:
                     pass
             if live_registered:

@@ -131,8 +131,8 @@ def observe(db, task, project, surface, ids, *, required=False, events=None, run
         if not rid:
             continue
         ename = str(e.get("name") or "")
-        if ename == "run_command":
-            used_entries[rid] = "run_command"
+        if ename in ("run_command", "command_execution"):
+            used_entries[rid] = ename
         elif ename == "read_file" or e.get("kind") == "blueprint_read":
             used_entries.setdefault(rid, "read_file")
     used = set(used_entries.keys())
@@ -200,12 +200,7 @@ def command_id(command):
 
 def _kaizen_verification_passed(row: Any) -> bool:
     pm = _safe_json_dict(row["post_merge_h1_json"])
-    if pm.get("ok") is True or pm.get("passed") is True:
-        return True
-    if pm.get("ok") is False or pm.get("passed") is False:
-        return False
-    pv = _safe_json_dict(row["pareto_verdict_json"])
-    return bool(pv.get("passed") is True or pv.get("ok") is True)
+    return bool(pm.get("ok") is True or pm.get("passed") is True)
 
 
 def reconcile(db):

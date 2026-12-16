@@ -27,6 +27,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from .budget_reservation import BudgetReservationStore
 from .contracts import LockConflictError, SandboxGateError, utc_now_iso
 from .db import ControlPlaneDB
 from .governance_store import GovernanceStore
@@ -283,6 +284,8 @@ class RoutineRunner:
                     repair_gate_status = "sandbox_gate_open"
                     # Wire real bounded proactive repair for open eligible findings (filtered BEFORE LIMIT)
                     if self.fix_runner is not None:
+                        budget_store = getattr(self.director, "budget", None) or BudgetReservationStore(self.db)
+                        est_repair_tokens = max(0, int(policy.get("estimated_repair_tokens") or 20_000))
                         open_findings = self.gov.list_eligible_repair_findings(
                             project_id=pid,
                             categories=("review_needs_fix", "review_blocked"),
@@ -293,6 +296,18 @@ class RoutineRunner:
                             fid = str(fnd.get("feature_id") or "").strip()
                             if not fid:
                                 continue
+                            res_key = f"repair:{fnd['id']}"
+                            bres = budget_store.reserve(
+                                res_key,
+                                est_repair_tokens,
+                                scope="global",
+                                project_slug=slug,
+                            )
+                            if not bres.get("ok"):
+                                repair_gate_status = (
+                                    f"budget_deferred: {str(bres.get('reason') or 'daily_token_budget_insufficient')[:120]}"
+                                )
+                                break
                             try:
                                 run = self.fix_runner.start_feature_fix(
                                     project_slug=slug,
@@ -307,9 +322,11 @@ class RoutineRunner:
                                 dispatched_repairs.append(run["id"])
                                 break  # Cap to 1 unattended repair per project per cycle
                             except (LockConflictError, ValueError) as repair_exc:
+                                budget_store.release(res_key, reason="dispatch_failed")
                                 repair_gate_status = f"repair_skipped: {str(repair_exc)[:140]}"
                                 continue
                             except Exception as repair_exc:
+                                budget_store.release(res_key, reason="dispatch_failed")
                                 repair_gate_status = f"repair_skipped: {str(repair_exc)[:140]}"
                                 break
                 except SandboxGateError as exc:

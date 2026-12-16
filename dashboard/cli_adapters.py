@@ -3237,6 +3237,52 @@ class _WarmAgyWorker:
                 pass
 
 
+def _record_cli_tool_event(
+    buf: list[dict[str, str]],
+    idx_map: dict[str, int],
+    te: dict[str, Any],
+) -> None:
+    """Record a compact stream-JSON tool_event while preserving `resource_id` on completed calls."""
+    tid = str(te.get("id") or "")
+    state = str(te.get("state") or "done")[:16]
+    compact: dict[str, str] = {
+        "id": tid,
+        "name": str(te.get("name") or "tool")[:48],
+        "state": state,
+        "label": str(te.get("label") or te.get("name") or "tool")[:120],
+        "detail": str(te.get("detail") or "")[:140],
+    }
+    rid = str(te.get("resource_id") or "").strip()
+    if rid and state == "done":
+        compact["resource_id"] = rid[:120]
+    if tid and tid in idx_map:
+        pos = idx_map[tid]
+        if "resource_id" not in compact and state == "done" and buf[pos].get("resource_id"):
+            compact["resource_id"] = buf[pos]["resource_id"]
+        buf[pos] = compact
+        return
+    if tid:
+        idx_map[tid] = len(buf)
+    buf.append(compact)
+
+
+def _trim_cli_tool_events(buf: list[dict[str, str]], *, max_recent: int = 30, max_attributed: int = 30) -> list[dict[str, str]]:
+    """Keep the most recent tool events plus any earlier `done` events carrying `resource_id`."""
+    if len(buf) <= max_recent:
+        return list(buf)
+    tail_start = len(buf) - max_recent
+    earlier_attr: list[dict[str, str]] = []
+    seen_rids: set[str] = set()
+    for ev in buf[:tail_start]:
+        rid = ev.get("resource_id")
+        if rid and ev.get("state") == "done" and rid not in seen_rids:
+            seen_rids.add(rid)
+            earlier_attr.append(ev)
+            if len(earlier_attr) >= max_attributed:
+                break
+    return earlier_attr + buf[tail_start:]
+
+
 class PersistentAgySessionPool:
     """Thread-safe LRU pool of warm `agy --input-format stream-json` processes."""
 
@@ -3438,6 +3484,8 @@ class PersistentAgySessionPool:
                 stderr_start_seq = worker.stderr_seq
             timed_out = False
             cancelled = False
+            stream_tool_events: list[dict[str, str]] = []
+            stream_tool_idx: dict[str, int] = {}
             saw_result = False
             last_stage = ""
             broken_pipe = False
@@ -3524,23 +3572,28 @@ class PersistentAgySessionPool:
                         last_activity = time.monotonic()
                         saw_output = True
                         child_io_grace_start = None
-                    if on_progress is not None:
+                    want_progress = on_progress is not None or ("run_command" in line or "command_execution" in line)
+                    if want_progress:
                         prog = _extract_progress_event("agy_local", line)
                         if prog:
-                            stage_val = str(prog.get("stage") or "")
-                            has_rich = bool(
-                                prog.get("text_delta")
-                                or prog.get("thought_delta")
-                                or prog.get("tool_event")
-                                or prog.get("step")
-                                or prog.get("preview")
-                            )
-                            if has_rich or stage_val != last_stage:
-                                last_stage = stage_val
-                                try:
-                                    on_progress(prog)
-                                except Exception:
-                                    pass
+                            te_raw = prog.get("tool_event")
+                            if isinstance(te_raw, dict):
+                                _record_cli_tool_event(stream_tool_events, stream_tool_idx, te_raw)
+                            if on_progress is not None:
+                                stage_val = str(prog.get("stage") or "")
+                                has_rich = bool(
+                                    prog.get("text_delta")
+                                    or prog.get("thought_delta")
+                                    or te_raw
+                                    or prog.get("step")
+                                    or prog.get("preview")
+                                )
+                                if has_rich or stage_val != last_stage:
+                                    last_stage = stage_val
+                                    try:
+                                        on_progress(prog)
+                                    except Exception:
+                                        pass
                     # Detect end-of-turn `{"event": "result", ...}` frame
                     stripped = line.strip()
                     if stripped.startswith("{"):
@@ -3608,6 +3661,8 @@ class PersistentAgySessionPool:
                 "raw_stdout": _truncate_head_tail(stdout_text, 20_000),
                 "raw_stderr": _truncate_head_tail(stderr_text, 20_000),
             }
+            if stream_tool_events:
+                run_res["tool_events"] = _trim_cli_tool_events(stream_tool_events)
             if parsed.get("permission_denied"):
                 run_res["permission_denied"] = parsed["permission_denied"]
                 if not ok:
@@ -4034,6 +4089,9 @@ def _execute_prompt_core(
             start_new_session=True,
         )
 
+        stream_tool_events: list[dict[str, str]] = []
+        stream_tool_idx: dict[str, int] = {}
+
         def _drain_stdout() -> None:
             assert proc.stdout is not None
             last_stage = ""
@@ -4047,24 +4105,32 @@ def _execute_prompt_core(
                             q_msg = _detect_fatal_quota_line(line, is_stderr=False)
                             if q_msg:
                                 quota_abort_state["reason"] = q_msg
-                    if on_progress is not None:
+                    want_progress = on_progress is not None or (
+                        aid in ("agy_local", "codex_local")
+                        and ("run_command" in line or "command_execution" in line)
+                    )
+                    if want_progress:
                         prog = _extract_progress_event(aid, line)
                         if prog:
-                            stage_val = str(prog.get("stage") or "")
-                            has_rich = bool(
-                                prog.get("text_delta")
-                                or prog.get("thought_delta")
-                                or prog.get("tool_event")
-                                or prog.get("step")
-                                or prog.get("preview")
-                            )
-                            if not has_rich and stage_val == last_stage:
-                                continue
-                            last_stage = stage_val
-                            try:
-                                on_progress(prog)
-                            except Exception:
-                                pass
+                            te_raw = prog.get("tool_event")
+                            if isinstance(te_raw, dict):
+                                _record_cli_tool_event(stream_tool_events, stream_tool_idx, te_raw)
+                            if on_progress is not None:
+                                stage_val = str(prog.get("stage") or "")
+                                has_rich = bool(
+                                    prog.get("text_delta")
+                                    or prog.get("thought_delta")
+                                    or te_raw
+                                    or prog.get("step")
+                                    or prog.get("preview")
+                                )
+                                if not has_rich and stage_val == last_stage:
+                                    continue
+                                last_stage = stage_val
+                                try:
+                                    on_progress(prog)
+                                except Exception:
+                                    pass
             except Exception:
                 pass
 
@@ -4235,6 +4301,8 @@ def _execute_prompt_core(
         "raw_stdout": _truncate_head_tail(stdout_text, 20_000),
         "raw_stderr": _truncate_head_tail(stderr_text, 20_000),
     }
+    if stream_tool_events:
+        run_record["tool_events"] = _trim_cli_tool_events(stream_tool_events)
     if parsed.get("permission_denied"):
         run_record["permission_denied"] = parsed["permission_denied"]
         if not ok:

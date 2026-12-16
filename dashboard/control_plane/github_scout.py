@@ -3591,6 +3591,10 @@ class GitHubScoutEngine:
         pslug_low = pslug.lower()
         feedback_surface = {"mission_arch":"mission", "mission_build":"mission", "chat_resume":"chat"}.get(surface,surface)
         feedback = resource_feedback.weights(self.db, pslug, feedback_surface) if pslug else {}
+        # P2.6: Shadow mode keeps computed weights observable without mutating ranking until enabled.
+        feedback_shadow = str(os.environ.get("SF_RESOURCE_FEEDBACK_SHADOW_MODE", "1")).strip().lower() not in (
+            "0", "false", "no", "off",
+        )
         unused_suggestions = (
             resource_feedback.unused_suggestion_counts(self.db, pslug, feedback_surface)
             if pslug
@@ -3789,7 +3793,7 @@ class GitHubScoutEngine:
             tldr = str(deep.get("tldr") or r.get("description") or "").strip().replace("\n", " ")[:120]
             apply_hint = str(bp.get("kb_doc_path") or rurl).strip()
             effect = feedback.get(rid.lower(), feedback.get(_repo_key(rurl), 0))
-            if effect:
+            if effect and not feedback_shadow:
                 score += effect
                 reasons.insert(0, f"feedback:{effect:+g}")
             # P2.4/P2.5: Gentle suggestion-frequency decay when repeatedly suggested without usage.
@@ -3814,6 +3818,7 @@ class GitHubScoutEngine:
                 "apply_hint": apply_hint[:120],
                 "kb_doc_path": str(bp.get("kb_doc_path") or "").strip(),
                 "score": round(score, 2),
+                **({"feedback_shadow": round(float(effect), 2)} if (effect and feedback_shadow) else {}),
                 "task_matched": task_matched,
                 "project_fit": project_fit,
                 "reason": "; ".join(reasons[:3]) or "project-stack",
@@ -3896,6 +3901,8 @@ class GitHubScoutEngine:
             "selected_blueprints": scored_bps[:4],
             "watchlist_hits": watchlist_hits,
             "blocked": blocked[:8],
+            "feedback_shadow_mode": feedback_shadow,
+            "feedback_weights": feedback,
             "query_active": bool(
                 any(r["task_matched"] for r in selected_resources)
                 or any(b["task_matched"] for b in scored_bps[:4])
