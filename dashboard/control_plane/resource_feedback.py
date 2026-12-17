@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 from pathlib import Path
@@ -132,14 +133,16 @@ def observe(db, task, project, surface, ids, *, required=False, events=None, run
             continue
         ename = str(e.get("name") or "")
         if ename in ("run_command", "command_execution"):
-            used_entries[rid] = ename
+            used_entries[rid] = "run_command"
         elif ename == "read_file" or e.get("kind") == "blueprint_read":
             used_entries.setdefault(rid, "read_file")
-    used = set(used_entries.keys())
+    used = {rid for rid, src in used_entries.items() if src == "run_command"}
     clean_ids = [str(x).strip() for x in (ids or []) if x is not None and str(x).strip()]
-    if not task or not (clean_ids or required or used):
+    if not task or not (clean_ids or required or used_entries):
         return
     eff_run_id = str(run_id or "").strip()
+    if surface == "director" and not eff_run_id:
+        eff_run_id = task
     now = utc_now_iso()
     try:
         with db.transaction() as conn:
@@ -170,7 +173,8 @@ def observe(db, task, project, surface, ids, *, required=False, events=None, run
                                task_id, run_id, resource_id, project, surface, signal, evidence_src, recorded_at
                            ) VALUES (?, ?, ?, ?, ?, 'used', ?, ?)
                            ON CONFLICT(task_id, run_id, resource_id, signal) DO UPDATE SET
-                               evidence_src = excluded.evidence_src,
+                               evidence_src = CASE WHEN evidence_src='run_command' THEN evidence_src
+                                                   ELSE excluded.evidence_src END,
                                recorded_at = excluded.recorded_at""",
                         (task, eff_run_id, uid, project or "", surface or "", src, now),
                     )
@@ -190,6 +194,8 @@ def command_id(command):
     exe = Path(args[0]).name
     if exe == "node" and "--test" in args[1:]:
         return "softwarefactory/stdlib-test-runners"
+    if exe in ("python", "python3") and len(args) == 2 and re.fullmatch(r"(?:\./)?scripts/test_[\w-]+\.py", args[1]):
+        return "softwarefactory/stdlib-test-runners"
     if exe in ("npx", "pnpm", "bunx") and len(args) > 1:
         exe = args[1]
     elif exe in ("python", "python3") and args[1:2] == ["-m"] and len(args) > 2:
@@ -206,6 +212,8 @@ def _kaizen_verification_passed(row: Any) -> bool:
 def reconcile(db):
     now = utc_now_iso()
     with db.transaction() as conn:
+        if _table_exists(conn, "resource_evaluations"):
+            conn.execute("DELETE FROM resource_evaluations WHERE julianday(recorded_at)<julianday('now','-90 days')")
         conn.execute("DELETE FROM resource_tasks WHERE julianday(created_at)<julianday('now','-90 days')")
         has_rre = _table_exists(conn, "resource_run_evidence")
         has_ror = _table_exists(conn, "resource_outcome_records")
@@ -248,7 +256,7 @@ def reconcile(db):
                 for er in conn.execute(
                     """
                     SELECT resource_id FROM resource_run_evidence
-                     WHERE task_id = ? AND run_id = ? AND signal = 'used'
+                     WHERE task_id = ? AND run_id = ? AND signal = 'used' AND evidence_src != 'read_file'
                     """,
                     (tid, rid),
                 ).fetchall():
@@ -295,7 +303,7 @@ def reconcile(db):
                     for legacy in conn.execute(
                         """
                         SELECT resource_id FROM resource_run_evidence
-                         WHERE task_id = ? AND run_id = '' AND signal = 'used'
+                         WHERE task_id = ? AND run_id = '' AND signal = 'used' AND evidence_src != 'read_file'
                         """,
                         (tid,),
                     ).fetchall():
@@ -347,6 +355,21 @@ def reconcile(db):
             """UPDATE resource_tasks AS t SET tokens=r.total_tokens,duration_ms=r.duration_ms,
                finished_at=r.finished_at FROM runs r WHERE t.task_id=r.id AND t.surface='chat' AND t.finished_at IS NULL"""
         )
+
+        if has_rre and has_ror:
+            for event in conn.execute("""
+                SELECT e.*,r.finished_at,r.execution_status,r.verification_status
+                FROM resource_run_evidence e JOIN runs r ON r.id=e.run_id
+                WHERE e.surface IN ('chat','planning') AND e.signal='used' AND e.evidence_src='run_command'
+                AND r.finished_at IS NOT NULL AND julianday(e.recorded_at)>=julianday('now','-30 days')
+            """):
+                # A conversational response alone does not verify that the tool helped.
+                outcome = "verified" if (event["execution_status"] == "succeeded" and
+                                          event["verification_status"] == "passed") else "unknown"
+                _upsert_outcome(conn, attribution_key=f"chat:{event['task_id']}:{event['run_id']}:{event['resource_id']}",
+                                kind="chat", task_id=event["task_id"], run_id=event["run_id"], backend_id="",
+                                resource_id=event["resource_id"], project=event["project"], surface=event["surface"],
+                                outcome=outcome, rollback=0, manual=0, recorded_at=event["finished_at"])
 
         # ── 3) Kaizen cycles: verified ONLY when merged AND verification_passed AND NOT rolled_back ──
         kc_rows = conn.execute(
@@ -410,7 +433,7 @@ def reconcile(db):
                 used_k = set(_safe_json_list(krow["used_json"]))
                 if has_rre:
                     for er in conn.execute(
-                        "SELECT resource_id FROM resource_run_evidence WHERE task_id = ? AND signal = 'used'",
+                        "SELECT resource_id FROM resource_run_evidence WHERE task_id = ? AND signal = 'used' AND evidence_src != 'read_file'",
                         (cid,),
                     ).fetchall():
                         if er["resource_id"]:
@@ -553,6 +576,8 @@ def unused_suggestion_counts(db, project, surface=""):
              WHERE t.project = ?
                AND (t.surface = ? OR ? = '')
                AND julianday(t.created_at) >= julianday('now', '-30 days')
+               AND NOT EXISTS (SELECT 1 FROM resource_run_evidence e WHERE e.task_id=t.task_id
+                               AND lower(e.resource_id)=lower(s.value) AND e.signal='used')
                AND NOT EXISTS (
                    SELECT 1 FROM json_each(t.used_json) u WHERE lower(u.value) = lower(s.value)
                )
@@ -561,3 +586,123 @@ def unused_suggestion_counts(db, project, surface=""):
             (project, surface, surface),
         ).fetchall()
         return {str(key): int(cnt) for key, cnt in rows if key}
+
+
+def evaluate(db, task, run_id, resource_id, decision, reason):
+    """Record an explicit evaluation, independently of automated task success."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Evaluation requires evidence")
+    with db.transaction() as conn:
+        if not conn.execute("""SELECT 1 FROM resource_run_evidence WHERE task_id=? AND run_id=?
+            AND resource_id=?""", (task, run_id, resource_id)).fetchone():
+            raise ValueError("Unattributed resource")
+        if decision in ("applied", "benefit") and not conn.execute("""SELECT 1 FROM resource_run_evidence
+            WHERE task_id=? AND run_id=? AND resource_id=? AND signal='used'
+              AND evidence_src IN ('run_command','command_execution','snapshot_unittest')""",
+            (task, run_id, resource_id)).fetchone():
+            raise ValueError("No execution evidence")
+        if decision == "benefit" and not conn.execute("""SELECT 1 FROM resource_outcome_records o
+            JOIN resource_tasks t USING(task_id)
+            WHERE o.task_id=? AND o.run_id=? AND o.resource_id=? AND o.outcome='verified'
+              AND o.rollback=0 AND COALESCE(t.rollback,0)=0""",
+            (task, run_id, resource_id)).fetchone():
+            raise ValueError("Benefit requires a verified outcome")
+        conn.execute("""INSERT INTO resource_evaluations VALUES(?,?,?,?,?,?)
+            ON CONFLICT(task_id,run_id,resource_id,decision) DO NOTHING""",
+            (task, run_id, resource_id, decision, reason.strip()[:500], utc_now_iso()))
+
+
+def effectiveness(conn, limit=50):
+    """30-day counts. Compare outcomes within a run, never across retries."""
+    rows = conn.execute("""
+        WITH tasks AS (
+          SELECT * FROM resource_tasks WHERE julianday(created_at)>=julianday('now','-30 days')
+        ), signals AS (
+          SELECT t.task_id,t.project,t.surface,j.value rid,1 shown,0 reads,0 executed,0 gap,0 verified
+          FROM tasks t,json_each(t.suggested_json) j
+          UNION ALL
+          SELECT e.task_id,e.project,e.surface,e.resource_id,e.signal='suggested',
+            e.signal='used' AND e.evidence_src='read_file',
+            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest'),
+            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest') AND t.finished_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM resource_outcome_records o WHERE o.task_id=e.task_id
+             AND o.run_id=e.run_id AND o.resource_id=e.resource_id),0
+          FROM resource_run_evidence e JOIN tasks t USING(task_id)
+          UNION ALL
+          SELECT o.task_id,o.project,o.surface,o.resource_id,0,0,1,0,
+            o.outcome='verified' AND o.rollback=0 AND COALESCE(t.rollback,0)=0
+          FROM resource_outcome_records o JOIN tasks t USING(task_id)
+        ), per_task AS (
+          SELECT project,surface,rid,task_id,max(shown) shown,max(reads) reads,max(executed) executed,
+                 max(gap) gap,max(verified) verified FROM signals GROUP BY project,surface,rid,task_id
+        ), decisions AS (
+          SELECT task_id,resource_id rid,max(decision='rejected') rejected,max(decision='benefit') benefit,
+                 max(decision='trial') trial,max(decision='applied') applied
+          FROM resource_evaluations GROUP BY task_id,resource_id
+        )
+        SELECT project,surface,rid resource,sum(shown) suggested,sum(reads) patterns,sum(executed) executed,
+               sum(gap) gaps,sum(verified) verified,count(d.rejected) evaluated,
+               coalesce(sum(rejected),0) rejected,coalesce(sum(benefit),0) benefits,
+               coalesce(sum(trial),0) trials,coalesce(sum(applied),0) applied
+        FROM per_task LEFT JOIN decisions d USING(task_id,rid)
+        GROUP BY project,surface,rid ORDER BY gaps DESC,suggested DESC,project,surface,rid LIMIT ?
+    """, (limit,))
+    result = []
+    for row in rows:
+        r = dict(row)
+        r["decision"] = ("telemetry_gap" if r["gaps"] else "benefit" if r["benefits"] else
+                         "pattern_reference" if r["patterns"] and not r["executed"] else
+                         "unadopted" if r["rejected"] and not r["applied"] and not r["executed"] else
+                         "unknown")
+        result.append(r)
+    return result
+
+
+def pruning(db, project, surface):
+    """Only repeated, explicit rejections in this context. A later adoption clears the penalty."""
+    if os.getenv("SF_RESOURCE_PRUNING") != "active":
+        return {}
+    with db.connection() as conn:
+        return dict(conn.execute("""
+          SELECT lower(e.resource_id),count(DISTINCT e.task_id) FROM resource_evaluations e
+          JOIN resource_tasks t USING(task_id)
+          WHERE t.project=? AND t.surface=? AND e.decision='rejected'
+          AND julianday(e.recorded_at)>=julianday('now','-30 days')
+          AND NOT EXISTS (SELECT 1 FROM resource_evaluations a JOIN resource_tasks b USING(task_id)
+            WHERE b.project=t.project AND b.surface=t.surface AND a.resource_id=e.resource_id
+            AND a.decision IN ('benefit','applied') AND a.recorded_at>=e.recorded_at)
+          AND NOT EXISTS (SELECT 1 FROM resource_run_evidence r WHERE r.project=t.project AND r.surface=t.surface
+            AND r.resource_id=e.resource_id AND r.signal='used' AND r.recorded_at>=e.recorded_at)
+          GROUP BY lower(e.resource_id),e.reason HAVING count(DISTINCT e.task_id)>1
+        """, (project,surface)))
+
+
+def recover_runner_evidence(db):
+    """Recover only matching unittest counts from saved candidate test results."""
+    rid = "softwarefactory/stdlib-test-runners"
+    recovered = 0
+    with db.transaction() as conn:
+        rows = conn.execute("""SELECT k.id,k.project_slug,k.finished_at,s.metrics_json,t.used_json
+            FROM kaizen_cycles k JOIN kaizen_snapshots s ON s.id=k.candidate_snapshot_id
+            JOIN resource_tasks t ON t.task_id=k.id AND t.project=k.project_slug AND t.surface='director'
+            WHERE k.finished_at IS NOT NULL AND s.project_slug=k.project_slug
+            AND julianday(k.finished_at)>=julianday('now','-30 days')
+            AND NOT EXISTS (SELECT 1 FROM resource_run_evidence e WHERE e.task_id=k.id
+                AND e.resource_id=? AND e.signal='used') ORDER BY k.finished_at DESC LIMIT 200""",(rid,))
+        for row in rows:
+            checks = _safe_json_dict(row["metrics_json"]).get("checks")
+            check = checks.get("verify_command") if isinstance(checks,dict) else None
+            if not isinstance(check,dict) or check.get("infra_error") or check.get("returncode") not in (0,1):
+                continue
+            match = re.search(r"(?m)^Ran ([1-9]\d*) tests? in [0-9.]+s\s*$",str(check.get("summary","")))
+            if not match or int(match[1]) != (check.get("passed") or 0)+(check.get("failed") or 0):
+                continue
+            conn.execute("""INSERT INTO resource_run_evidence
+                (task_id,run_id,resource_id,project,surface,signal,evidence_src,recorded_at)
+                VALUES(?,?,?,?,'director','used','snapshot_unittest',?)""",
+                (row["id"],row["id"],rid,row["project_slug"],row["finished_at"]))
+            used = set(_safe_json_list(row["used_json"]))
+            conn.execute("UPDATE resource_tasks SET used_json=? WHERE task_id=?",
+                         (json.dumps(sorted(used | {rid})),row["id"]))
+            recovered += 1
+    return recovered

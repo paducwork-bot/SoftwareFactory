@@ -868,6 +868,7 @@ function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total 
     target_paths_dirty_in_live_repo: 'Chờ commit',
     target_paths_overlap_exported: 'Chờ duyệt nhánh',
     target_paths_overlap_running: 'Trùng file đang chạy',
+    target_paths_reserved: 'Giữ chỗ cho lỗi ưu tiên',
   };
   let openRank = 0;
   return `
@@ -900,7 +901,7 @@ function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total 
           <div class="kz-row">
             <div class="kz-row-main">
               <div class="kz-row-line">
-                <span class="kz-badges">${queuePill}${axisBadge(o.axis)}</span>
+                <span class="kz-badges">${queuePill}${backlogStatus.scheduler_mode === "active" && Number.isInteger(o.priority_tier) ? kzPill("P" + o.priority_tier) : ""}${axisBadge(o.axis)}</span>
                 <span class="kz-row-title" title="${esc(o.title || '')}">${esc(parsed.title)}</span>
               </div>
               <div class="kz-row-meta-line">
@@ -915,11 +916,49 @@ function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total 
   `;
 }
 
+function renderDirectorFeedback(data) {
+  if (!data) return '';
+  const stats = data.reflection?.window || {};
+  const labels = {
+    pending_verification: 'Chờ xác minh', verified: 'Đã xác minh lỗi', stale: 'Cần kiểm tra lại',
+    pending_recheck: 'Chờ kiểm tra bản sửa', telemetry_gap: 'Thiếu dữ liệu', unknown: 'Chưa kết luận',
+    pattern_reference: 'Tham khảo', benefit: 'Có lợi ích', unadopted: 'Đã từ chối',
+  };
+  const table = (head, rows) => rows.length ? `
+    <div style="overflow:auto;max-height:230px">
+      <table style="width:100%;text-align:left;font-size:12px">
+      <thead><tr>${head.map(v => `<th>${esc(v)}</th>`).join('')}</tr></thead>
+      <tbody>${rows.map(row => `<tr>${row.map(v => `<td>${esc(String(v ?? '—'))}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table>
+    </div>` : '<div class="kz-empty">Chưa có dữ liệu</div>';
+  return `<div class="kz-system-block">
+    <div class="kz-col-title">Hiệu quả Director · tối đa 200 vòng gần nhất trong 14 ngày</div>
+    <div class="kz-signal-row">
+      ${kzPill(`${stats.verified || 0}/${stats.cycles || 0} vòng đã gộp và kiểm chứng`, 'is-cyan')}
+      ${kzPill(`${stats.retry_cycles || 0} lượt chạy lại`)}
+      ${kzPill(`${stats.tokens_per_verified == null ? '—' : fmtTokens(stats.tokens_per_verified)} token mỗi kết quả`)}
+    </div>
+    ${table(['Dự án','Vấn đề','Phạm vi','Trạng thái','Tái phát'], (data.findings || []).map(r =>
+      [r.slug,r.category,r.target_path,labels[r.state] || r.state,r.recurrence_count]))}
+    <details><summary>Nguyên nhân thường gặp và kết quả cải tiến</summary>
+      ${table(['Nguyên nhân','Số lượt'], data.reflection?.frequent || [])}
+      ${table(['Nhóm','Nguyên nhân','Trước','Sau'], (data.reflection?.comparisons || []).map(r =>
+        [r.category,r.reason,`${r.baseline.failures}/${r.baseline.cycles}`,r.after ? `${r.after.failures}/${r.after.cycles}` : 'Đang đo']))}
+    </details>
+    <details><summary>Resource trong 30 ngày · theo dự án và loại tác vụ</summary>
+      ${table(['Dự án','Luồng','Resource','Đề xuất','Đánh giá','Thử','Đọc','Chạy','Áp dụng','Task đạt','Thiếu','Nhận định'],
+        (data.resources || []).map(r => [r.project,r.surface,r.resource,r.suggested,r.evaluated,r.trials,r.patterns,
+          r.executed,r.applied,r.verified,r.gaps,labels[r.decision] || r.decision]))}
+    </details>
+  </div>`;
+}
+
 function renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems }) {
   const watchlistCount = Number(scout.watchlist_count ?? watchlist.length ?? 0);
   const knowledgeTotal = Number(knowledgeRadar.total_items || knowledgeItems.length || 0);
   return `
     <div class="kz-system-body">
+      ${renderDirectorFeedback(kzState.statusData.director_feedback)}
       <div class="kz-system-block">
         <div class="kz-col-head">
           <span class="kz-col-title">3D Frontier &amp; Tín hiệu nguồn</span>
@@ -1133,7 +1172,7 @@ function renderKaizenPanel() {
             : ''}
           ${kzPill(`${activeParallel}/${maxParallel} luồng`, activeParallel > 0 ? 'is-cyan' : '')}
           ${backlogStatus.phase === 'meta_kaizen' ? kzPill(`P1 · Director (${backlogStatus.phase_remaining})`, 'is-cyan') : ''}
-          ${backlogStatus.phase === 'factory' ? kzPill(`P2 · Factory (${backlogStatus.phase_remaining})`, 'is-accent') : ''}
+          ${backlogStatus.phase === 'factory' ? kzPill(`${backlogStatus.scheduler_mode === "active" ? "Bug-First" : "Factory"} (${backlogStatus.phase_remaining})`, 'is-accent') : ''}
           ${backlogStatus.backlog_drain_mode ? kzPill(`Chạy lại: ${backlogStatus.deferred_count || 0} hold · ${backlogStatus.failed_count || 0} fail`, 'is-warn') : ''}
           ${baselineFailed ? kzPill('⚠ Baseline Failed', 'is-err', baselineHealth.failure_signature || '') : ''}
           ${criticFailoverActive ? kzPill(`Fallback: ${criticFailover.fallback_model || criticFailover.fallback_gateway}`, 'is-warn', codexQuotaNote) : ''}

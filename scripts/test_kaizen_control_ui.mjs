@@ -482,3 +482,23 @@ test('Control Plane page unifies Kaizen into top Đang chạy card with detail b
   assert.match(html, /Kiểm tra API login/);
   assert.match(html, /data-live-open-conv="conv-1"/);
 });
+
+test('shows verified priority, reservation and escaped resource telemetry', () => {
+  const panel = loadKaizenPanel();
+  const sample = samplePanelData({ withConflict: false });
+  Object.assign(panel.kzState, sample, { activeTab: 'system' });
+  sample.statusData.director_feedback = {
+    reflection: { window: { cycles: 10, verified: 2 }, frequent: [['test', 3]] },
+    findings: [{ slug: 'demo', state: 'stale' }],
+    resources: [{ resource: '<demo>', decision: 'pattern_reference' }],
+  };
+  panel.renderKaizenPanel();
+  assert.match(panel.root.innerHTML, /2\/10 vòng/);
+  assert.match(panel.root.innerHTML, /&lt;demo&gt;/);
+  assert.match(panel.root.innerHTML, /Cần kiểm tra lại/);
+  panel.kzState.activeTab = 'queue';
+  sample.statusData.backlog_status.scheduler_mode = 'active';
+  sample.projectData.opportunities[1].priority_tier = 1;
+  panel.renderKaizenPanel();
+  assert.match(panel.root.innerHTML, />P1</);
+});

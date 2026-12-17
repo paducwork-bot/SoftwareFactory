@@ -701,6 +701,7 @@ class TestP1DeferredCleanMerge(_AutonomyBase):
         self.assertEqual(routed_m["routed"], "deferred_clean_merge")
         self.assertEqual(routed_m["target_branch"], "main")
 
+    @patch.dict("os.environ", {"SF_FINDING_BRIDGE": "0"})  # pre-bridge budget contract
     def test_p15_proactive_repair_reserves_defers_and_releases(self) -> None:
         act, _ = self._seed_project("p1rep", status="active")
         fnd = self.gov.upsert_finding(

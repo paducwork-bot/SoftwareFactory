@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import threading
 from collections import Counter
@@ -48,9 +49,8 @@ from .path_policy import is_sensitive_path, is_test_or_verification_path
 from .routines import LearningSignalExtractor
 
 DEFAULT_FACTORY_MISSION_GOAL = (
-    "Ưu tiên 1: Director tự tối ưu luồng cải tiến của chính mình (Meta-Kaizen), từ chọn việc, "
-    "phân công và kiểm chứng đến phản biện, phục hồi lỗi và đo hiệu quả. "
-    "Ưu tiên 2: tối ưu lõi SoftwareFactory và các luồng liên quan, gồm chat, planning, "
+    "Bảo vệ baseline và ưu tiên sửa lỗi đã xác minh. Dùng dữ liệu vận hành để giảm retry, "
+    "đo chi phí và hiệu quả trước khi tối ưu Director, chat, planning, "
     "build web, Mission, QA, quản lý tài nguyên và triển khai. Dùng phản hồi và số liệu thực tế. "
     "Chỉ áp dụng thay đổi đã kiểm chứng theo chính sách gộp và triển khai hiện hành."
 )
@@ -58,6 +58,7 @@ DEFAULT_FACTORY_MISSION_GOAL = (
 VALID_FOCUS_MODES: tuple[str, ...] = ("factory_first", "factory_only", "all_projects")
 
 FACTORY_SELF_OPT_CATEGORIES: frozenset[str] = frozenset({
+    "director_reflection",
     "factory_website_flow_hardening",
     "factory_error_and_qa_hardening",
     "factory_session_feedback_upgrade",
@@ -735,7 +736,7 @@ def is_factory_self_opt_opportunity(opportunity: dict[str, Any] | None) -> bool:
         return True
     raw_slug = opportunity.get("project_slug")
     slug = raw_slug.strip().lower() if isinstance(raw_slug, str) else ""
-    if cat == "critic_suggestion" and slug == "factory":
+    if cat in ("critic_suggestion", "verified_bug") and slug == "factory":
         return True
     ev = opportunity.get("evidence")
     if isinstance(ev, dict):
@@ -2509,3 +2510,105 @@ def run_factory_multi_agent_self_audit(
         "models_used": models_used,
         "log_path": log_rel,
     }
+
+
+# Only deterministic operational signals may create hypotheses. Policy rejections
+# remain visible in the report but are never an incentive to weaken a gate.
+_REFLECTION_TARGETS = {
+    "lane_collision_deferred": "dashboard/control_plane/scheduling_policy.py",
+    "interrupted_restart": "dashboard/control_plane/deploy_coordinator.py",
+    "concurrency_limit": "dashboard/control_plane/resource_governor.py",
+    "worktree_infra_error": "dashboard/control_plane/worktree_manager.py",
+    "mandatory_critic_unavailable": "dashboard/control_plane/gateway_cooldowns.py",
+}
+
+
+def reflection_window(conn):
+    return conn.execute("""SELECT c.id,c.status,c.failure_reason,c.tokens_used,c.finished_at,
+        c.duration_ms,c.opportunity_id,o.category, c.post_merge_h1_json
+        FROM kaizen_cycles c JOIN kaizen_opportunities o ON o.id=c.opportunity_id
+        WHERE c.project_slug='factory' AND c.finished_at IS NOT NULL
+        AND julianday(c.finished_at)>=julianday('now','-14 days')
+        AND o.category!='director_reflection' AND c.status!='running'
+        ORDER BY c.finished_at DESC,c.id DESC LIMIT 200""").fetchall()
+
+
+def cohort(rows, reason):
+    affected = [r for r in rows if (r["failure_reason"] == reason if reason else r["status"] == "failed")]
+    def verified_merge(r):
+        proof = _safe_json(r["post_merge_h1_json"], {})
+        return r["status"] == "merged" and isinstance(proof, dict) and (
+            proof.get("ok") is True or proof.get("passed") is True)
+    verified = sum(verified_merge(r) for r in rows)
+    tokens = sum(max(0, r["tokens_used"] or 0) for r in rows)
+    return {"cycles": len(rows), "failures": len(affected), "verified": verified,
+            "affected_tokens": sum(r["tokens_used"] or 0 for r in affected),
+            "rate": len(affected) / len(rows) if rows else None,
+            "tokens_per_verified": round(tokens / verified) if verified else None,
+            "retry_cycles": len(rows) - len({r["opportunity_id"] for r in rows})}
+
+
+def reflect(db, root):
+    """At most one proposal per new window. Freeze evidence through evaluation."""
+    from .contracts import new_id
+    if os.getenv("SF_DIRECTOR_REFLECTION", "active") != "active":
+        return
+    with db.transaction() as conn:
+        rows = reflection_window(conn)
+        if not rows or conn.execute("SELECT 1 FROM director_reflections WHERE latest_cycle=?", (rows[0]["id"],)).fetchone():
+            return
+        # Stale bursts remain in baseline metrics, but do not open new investigations.
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+        groups = Counter((r["category"], r["failure_reason"]) for r in rows
+                         if r["failure_reason"] in _REFLECTION_TARGETS and r["finished_at"] >= cutoff)
+        for (category, reason), n in groups.most_common():
+            if n < 2:
+                break
+            target = _REFLECTION_TARGETS[reason]
+            sample = [r for r in rows if r["category"] == category]
+            if not (root / target).is_file() or not any(r["failure_reason"] == reason for r in sample[:10]):
+                continue
+            cause = f"reflection:{category}:{reason}"
+            if conn.execute("""SELECT 1 FROM director_reflections WHERE cause=? UNION ALL
+                SELECT 1 FROM kaizen_opportunities WHERE project_slug='factory' AND
+                (root_cause_key=? OR (status IN ('open','running','cooldown') AND
+                (category='director_reflection' OR instr(title||description,?)>0))) LIMIT 1""",
+                (cause, cause, reason)).fetchone():
+                continue
+            baseline = cohort(sample, reason)
+            evidence = {"category": category, "reason": reason, "baseline": baseline,
+                        "root_cause": "pending_verification", "signal_source": "factory_self_optimizer",
+                        "opportunity_mode": "reliability_upgrade", "success_metric": "failure_rate",
+                        "verification": "Compare equal-size post-merge samples of the same category",
+                        "risk": "Do not weaken safety, budget, approval, storage or verification gates",
+                        "rollback": "Revert the individual change if the rate or verified yield regresses"}
+            oid, now = new_id("kopp"), utc_now_iso()
+            conn.execute("""INSERT INTO kaizen_opportunities
+                (id,project_slug,axis,playbook_key,category,title,description,target_paths_json,evidence_json,
+                 fingerprint,created_at,updated_at,root_cause_key) VALUES
+                (?,'factory','energy','energy-architecture-hardener','director_reflection',?,?,?,?,?,?,?,?)""",
+                (oid, f"Investigate {reason} in {category} ({n}/{len(sample)})",
+                 "Reproduce first. Reduce avoidable failures without modifying any safety or verification gate.",
+                 json.dumps([target]), json.dumps(evidence), cause, now, now, cause))
+            conn.execute("INSERT INTO director_reflections VALUES(?,?,?,?,?)",
+                         (cause, rows[0]["id"], json.dumps(evidence), oid, now))
+            return oid
+
+
+def report(conn):
+    rows = reflection_window(conn)
+    common = Counter(r["failure_reason"] for r in rows if r["failure_reason"])
+    comparisons = []
+    for item in conn.execute("""SELECT d.baseline_json,o.status,c.finished_at,c.merged_sha
+        FROM director_reflections d JOIN kaizen_opportunities o ON o.id=d.opportunity_id
+        LEFT JOIN kaizen_cycles c ON c.id=o.last_cycle_id ORDER BY d.created_at DESC LIMIT 10"""):
+        ev = json.loads(item["baseline_json"])
+        before = ev["baseline"]
+        after = None
+        if item["status"] == "merged" and item["finished_at"]:
+            group = [r for r in rows if r["category"] == ev["category"] and r["finished_at"] > item["finished_at"]]
+            if len(group) >= before["cycles"]:
+                after = cohort(group[-before["cycles"]:], ev["reason"])
+        comparisons.append({"reason": ev["reason"], "category": ev["category"], "baseline": before,
+                            "after": after, "status": item["status"], "commit": item["merged_sha"]})
+    return {"window": cohort(rows, ""), "frequent": common.most_common(6), "comparisons": comparisons}

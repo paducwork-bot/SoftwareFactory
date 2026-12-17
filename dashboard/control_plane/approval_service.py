@@ -24,6 +24,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
+from . import finding_bridge
 from .contracts import (
     ApprovalStaleError,
     ApprovalStatus,
@@ -767,6 +768,7 @@ class ApprovalService:
                 target_branch=target_branch,
                 resulting_commit=merged_commit,
             )
+            proof = finding_bridge.post_merge_evidence(self.db, wi) if wi.get("finding_id") else None
             now = utc_now_iso()
             with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
                 conn.execute(
@@ -781,12 +783,7 @@ class ApprovalService:
                     """,
                     (WorkItemStatus.DONE.value, IntegrationStatus.MERGED.value, now, now, wi["id"]),
                 )
-                # Mark linked finding as resolved if any
-                if wi.get("finding_id"):
-                    conn.execute(
-                        "UPDATE findings SET status = 'resolved', resolved_at = ?, last_seen_at = ? WHERE id = ?",
-                        (now, now, wi["finding_id"]),
-                    )
+                finding_bridge.finish_repair(conn, wi, proof, now)
 
             delivery = None
             if delivery_id:

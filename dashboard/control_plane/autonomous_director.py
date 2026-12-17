@@ -14,7 +14,7 @@ Orchestrates continuous 3D optimization (Space · Time · Energy) across Softwar
 
 from __future__ import annotations
 
-from . import resource_feedback
+from . import factory_self_optimizer, finding_bridge, resource_feedback, scheduling_policy as policy
 
 import argparse
 import glob
@@ -6204,6 +6204,8 @@ class FactoryMetaDirector:
 
     def refresh_factory_self_signals(self, *, lookback_days: int = 14) -> dict[str, Any]:
         """Mine multi-source signals and upsert prioritized `factory` self-optimization opportunities (0-token)."""
+        finding_bridge.sync(self.db)
+        factory_self_optimizer.reflect(self.db, self.sf_root)
         digest = self.get_factory_signal_digest(lookback_days=lookback_days, persist=True)
         prof = self.get_or_create_profile("factory")
         self._supersede_non_factory_opportunities()
@@ -6555,6 +6557,17 @@ class FactoryMetaDirector:
         critic_failover = self._get_critic_failover_status(use_live_quota_probe=True)
         deploy_coord_status = self.deploy_coord.get_status(active_counts=self._collect_active_deploy_parties())
         backlog_status = self._get_backlog_status("factory")
+        with self.db.connection() as conn:
+            feedback = {
+                "resources": resource_feedback.effectiveness(conn),
+                "reflection": factory_self_optimizer.report(conn),
+                "findings": [dict(row) for row in conn.execute("""
+                    SELECT p.slug,f.category,f.severity,r.target_path,r.state,r.cause_group_key,r.recurrence_count,
+                           r.opportunity_id,f.work_item_id FROM director_remediations r
+                    JOIN findings f ON f.id=r.finding_id JOIN projects_ref p USING(project_id)
+                    WHERE p.status='active' AND f.status IN ('linked','open')
+                    ORDER BY f.last_seen_at DESC LIMIT 50""")],
+            }
         git_sync = self.get_git_sync_status("factory")
         baseline_health = self.get_baseline_health("factory")
         if compact:
@@ -6579,6 +6592,8 @@ class FactoryMetaDirector:
             "deploy_coordination": deploy_coord_status,
             "git_sync": git_sync,
             "backlog_status": backlog_status,
+            "director_feedback": feedback,
+            "scheduler_shadow": getattr(self, "_last_shadow", None),
             "auto_deploy": {
                 "enabled": True,
                 "pending": pending_deploy or (deploy_coord_status if deploy_coord_status.get("active") else None),
@@ -6662,17 +6677,21 @@ class FactoryMetaDirector:
                 # Filter before LIMIT so archived tasks cannot hide the live queue.
                 opps = []
                 cutoff, _, _ = self._factory_phase(conn)
+                if project_slug != "factory":
+                    cutoff = "9999"
+                active = policy.mode(project_slug) == "active"
+                order = (policy.ORDER.format(evidence=_EVIDENCE_PRIORITY_SQL) if active else
+                         f"next_batch, meta_kaizen DESC, retry_rank, {_EVIDENCE_PRIORITY_SQL}, "
+                         "o.roi_score DESC, o.attempt_count, o.created_at, o.id")
                 for r in conn.execute(
                     f"""
                     SELECT o.id, o.status, o.axis, o.title, o.roi_score, o.expected_gain_pct,
                            o.estimated_tokens, o.target_paths_json, {_FACTORY_META_SQL} AS meta_kaizen,
-                           o.created_at > ? AS next_batch
+                           o.created_at > ? AS next_batch, {policy.FIELDS}
                       FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
-                     WHERE o.project_slug = ? AND o.status IN ('running', 'open')
-                     ORDER BY (o.status = 'running') DESC, next_batch ASC, meta_kaizen DESC,
-                              CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
-                              {_EVIDENCE_PRIORITY_SQL},
-                              o.roi_score DESC, o.attempt_count ASC, o.created_at ASC, o.id LIMIT 30
+                     WHERE o.project_slug = ? AND (o.status='running' OR
+                           (o.status='open' AND lc.status IS NOT 'exported' AND {policy.ELIGIBLE}))
+                     ORDER BY (o.status='running') DESC, {order} LIMIT 30
                     """,
                     (cutoff, project_slug),
                 ):
@@ -6845,7 +6864,7 @@ class FactoryMetaDirector:
             SELECT o.created_at, {_FACTORY_META_SQL} AS meta
               FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
              WHERE o.project_slug = 'factory'
-               AND (o.status = 'running' OR (
+               AND (o.status = 'running' OR ({policy.ELIGIBLE} AND
                     o.attempt_count < ? AND (lc.status IS NULL OR lc.status NOT IN ('exported','discarded','rolled_back'))
                     AND (o.status = 'open' OR (o.status = 'cooldown' AND
                         (o.cooldown_until <= ? OR lc.status IN ('failed','deferred'))))
@@ -6860,6 +6879,8 @@ class FactoryMetaDirector:
                 conn.execute("UPDATE kaizen_director_state SET factory_batch_cutoff = ? WHERE id = 'global'", (new_cutoff,))
             cutoff = new_cutoff
         meta_count = sum(r["meta"] for r in current)
+        if policy.mode("factory") == "active":
+            return cutoff, False, len(current)
         return cutoff, bool(meta_count), meta_count or len(current)
 
     @staticmethod
@@ -6872,14 +6893,8 @@ class FactoryMetaDirector:
             f"""
             WITH queue AS (
                 SELECT o.status, CASE
-                    WHEN o.status = 'running' THEN CASE
-                        WHEN EXISTS (SELECT 1 FROM kaizen_cycles c
-                                      WHERE c.opportunity_id = o.id AND c.status = 'deferred') THEN 'deferred'
-                        WHEN EXISTS (SELECT 1 FROM kaizen_cycles c
-                                      WHERE c.opportunity_id = o.id AND c.status = 'failed') THEN 'failed'
-                    END
-                    WHEN o.last_cycle_id = '' THEN 'new'
-                    ELSE lc.status
+                    WHEN o.last_cycle_id = '' AND o.status!='running' THEN 'new'
+                    ELSE {policy.PREVIOUS}
                 END AS outcome
                 FROM kaizen_opportunities o
                 LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
@@ -6911,6 +6926,7 @@ class FactoryMetaDirector:
             "new_count": counts["new_count"],
             "unresolved_backlog_count": retries,
             "backlog_drain_mode": retries > 0,
+            "scheduler_mode": policy.mode(project_slug),
             "phase": ("meta_kaizen" if meta else "factory") if remaining else "idle",
             "phase_remaining": remaining,
         }
@@ -7187,15 +7203,18 @@ class FactoryMetaDirector:
                 filters.append("o.axis = ?")
                 params.append(axis)
 
-        # A running phase (including its last retry) is still a barrier. A file
-        # awaiting commit or branch approval can stay locked indefinitely, so
-        # rank phases instead of filtering out all lower-priority work up front.
+        mode = policy.mode(project_slug)
+        filters.append(policy.ELIGIBLE)
+        if os.getenv("SF_FINDING_BRIDGE", "1") == "0":
+            filters.append("o.category!='verified_bug'")
+        if os.getenv("SF_DIRECTOR_REFLECTION", "active") != "active":
+            filters.append("o.category!='director_reflection'")
+        # Legacy barriers are used only for rollback and shadow comparison.
         running_locked = set(locked)
         active_tier = None
         for row in conn.execute(
             f"""SELECT o.target_paths_json, o.created_at, {_FACTORY_META_SQL} AS meta,
-                       EXISTS (SELECT 1 FROM kaizen_cycles c WHERE c.opportunity_id = o.id
-                               AND c.status IN ('failed', 'deferred')) AS retry
+                       {policy.PREVIOUS} IN ('failed','deferred') AS retry
                   FROM kaizen_opportunities o WHERE o.project_slug = ? AND o.status = 'running'""",
             (project_slug,),
         ):
@@ -7226,20 +7245,28 @@ class FactoryMetaDirector:
             tier_sql = f"""o.created_at > ? AS next_batch, NOT {_FACTORY_META_SQL} AS core,
                            CASE WHEN lc.status IN ('failed','deferred') THEN 0 ELSE 1 END AS fresh"""
             params.insert(0, factory_cutoff)
-        candidates = conn.execute(
-            f"""
-            SELECT o.id, o.target_paths_json, o.last_cycle_id, {tier_sql},
-                   CASE WHEN lc.failure_reason = 'lane_collision_deferred'
-                        THEN lc.immutable_guard_json END AS collision_guard
-              FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
-             WHERE {' AND '.join(filters)}
-             ORDER BY next_batch, core, fresh,
-                      CASE lc.status WHEN 'deferred' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
-                      {_EVIDENCE_PRIORITY_SQL},
-                      o.roi_score DESC, o.attempt_count ASC, o.created_at ASC, o.id
-            """,
-            params,
-        )
+        def ordered_candidates(order):
+            return conn.execute(
+                f"""
+                SELECT o.id, o.target_paths_json, o.last_cycle_id, {tier_sql}, {policy.FIELDS},
+                       CASE WHEN lc.failure_reason = 'lane_collision_deferred'
+                            THEN lc.immutable_guard_json END AS collision_guard
+                  FROM kaizen_opportunities o LEFT JOIN kaizen_cycles lc ON lc.id = o.last_cycle_id
+                 WHERE {' AND '.join(filters)}
+                 ORDER BY {order}
+                """, params,
+            )
+
+        if mode != "disabled":
+            proposed, proposal_reason = policy.choose(
+                ordered_candidates(policy.ORDER.format(evidence=_EVIDENCE_PRIORITY_SQL)), limit,
+                running_locked, exported_locked, dirty_locked, _norm_rel_paths, _paths_conflict,
+                blocked if mode == "active" else None, current_running=bool(active_tier and not active_tier[0]),
+            )
+            if mode == "active":
+                return proposed, proposal_reason
+        candidates = ordered_candidates(f"next_batch, core, fresh, retry_rank, {_EVIDENCE_PRIORITY_SQL}, "
+                                "o.roi_score DESC, o.attempt_count, o.created_at, o.id")
         selected = []
         reason = "no_eligible_opportunity"
         for candidate in candidates:
@@ -7272,6 +7299,11 @@ class FactoryMetaDirector:
             if len(selected) >= limit or not paths:
                 break
             running_locked.update(paths)
+        if mode == "shadow":
+            self._last_shadow = {"project": project_slug, "at": now,
+                                 "legacy": [r["id"] for r in selected],
+                                 "proposed": [r["id"] for r in proposed],
+                                 "reason": proposal_reason}
         return selected, "" if selected else reason
 
     def _claim_next_opportunity(
@@ -7843,7 +7875,7 @@ class FactoryMetaDirector:
         focus = proposals.focused_context(worktree_path, opportunity, ctx_limit * 3 // 4)
         context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:ctx_limit]
         resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
-                                  resource_feedback.from_refs(compiled, context_pack), required=True)
+                                  resource_feedback.from_refs(compiled, context_pack), required=True, run_id=cycle_id)
         headless_ro_note = (
             "HEADLESS REVIEW NOTE: Prefer answering directly from the Context Pack & Evidence below without invoking unnecessary interactive tools.\n"
             if gw_id == "agy_local"
@@ -8038,7 +8070,7 @@ class FactoryMetaDirector:
         focus = proposals.focused_context(worktree_path, dict(opportunity, target_paths=eff_targets), 6000, pre_critique)
         context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:9000]
         resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
-                                  resource_feedback.from_refs(compiled, context_pack), required=True)
+                                  resource_feedback.from_refs(compiled, context_pack), required=True, run_id=cycle_id)
         critique_section = ""
         if isinstance(pre_critique, dict) and pre_critique:
             c_model = str(pre_critique.get("model") or MAJOR_CRITIC_DEFAULT_MODEL)

@@ -2365,7 +2365,8 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertIsNone(st["auto_deploy"]["pending"])
         self.assertIsNotNone(st["auto_deploy"]["last_deploy"])
 
-    def test_22_coordinated_deploy_barrier_and_backlog_first_drain(self) -> None:
+    @mock.patch.dict("os.environ", {"SF_BUG_FIRST": "disabled"})  # rollback contract
+    def test_22_legacy_coordinated_deploy_barrier_and_backlog_first_drain(self) -> None:
         """Verify Factory-Wide Coordinated Deploy Barrier pauses Missions+Kaizen until all turns finish, and Backlog-First clears Deferred/Rejected before Brand-New."""
         from control_plane.mission_engine import MissionEngine
 
@@ -3016,7 +3017,8 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertEqual(other["id"], seeded[-1]["id"])
         self.assertEqual(d._claim_next_opportunity("factory", cycle_id="third"), (None, "target_paths_overlap_running"))
 
-    def test_27_pending_exports_and_final_rejections_do_not_block_retries_or_new_work(self) -> None:
+    @mock.patch.dict("os.environ", {"SF_BUG_FIRST": "disabled"})  # rollback contract
+    def test_27_legacy_pending_exports_and_final_rejections_do_not_block_retries_or_new_work(self) -> None:
         d = self.director
         items = [
             dict(fingerprint=key, axis="time", title=key, category="perf", playbook_key="test",
@@ -3144,7 +3146,8 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertEqual(restored["status"], "active")
 
 
-    def test_31_director_first_then_factory_with_finite_batches(self) -> None:
+    @mock.patch.dict("os.environ", {"SF_BUG_FIRST": "disabled"})  # rollback contract
+    def test_31_legacy_director_first_then_factory_with_finite_batches(self) -> None:
         d = self.director
         def suggestion(key, category, score, title):
             return dict(fingerprint=key, axis="energy", title=title, category=category, playbook_key="test",

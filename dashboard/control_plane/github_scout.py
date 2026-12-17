@@ -3595,6 +3595,7 @@ class GitHubScoutEngine:
         feedback_shadow = str(os.environ.get("SF_RESOURCE_FEEDBACK_SHADOW_MODE", "1")).strip().lower() not in (
             "0", "false", "no", "off",
         )
+        rejections = resource_feedback.pruning(self.db, pslug, feedback_surface)
         unused_suggestions = (
             resource_feedback.unused_suggestion_counts(self.db, pslug, feedback_surface)
             if pslug
@@ -3805,8 +3806,12 @@ class GitHubScoutEngine:
                 )
                 if unused_cnt >= 3:
                     decay = min(4.0, (unused_cnt - 2) * 1.2)
-                    score -= decay
-                    reasons.append(f"freq_decay:-{decay:.1f}")
+                    if not feedback_shadow:
+                        score -= decay
+                    reasons.append(f"freq_decay:-{decay:.1f}" + (" (shadow)" if feedback_shadow else ""))
+                if rid.lower() in rejections:
+                    score -= min(3, rejections[rid.lower()])
+                    reasons.append(f"rejected:{rejections[rid.lower()]}")
             scored_resources.append({
                 "id": rid,
                 "name": rname,

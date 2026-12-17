@@ -84,7 +84,7 @@ from control_plane.gateway_cooldowns import (  # noqa: E402
 from control_plane.planning_chat import normalize_planning_config  # noqa: E402
 from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
 from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
-from control_plane import resource_feedback
+from control_plane import resource_feedback, finding_bridge
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 from control_plane.telegram_agent import SoftwareFactoryTelegramAgent  # noqa: E402
 from routes import chat as chat_routes  # noqa: E402
@@ -2373,7 +2373,7 @@ def _make_chat_qa_responder(
             if isinstance(recorded, dict):
                 observed_events = run.get("tool_events") or finalize_tool_steps(run)
                 resource_feedback.observe(cp.db, recorded.get("run_id"), slug, "chat", shown_ids,
-                                          events=observed_events)
+                                          events=observed_events, run_id=recorded.get("run_id"))
         if run.get("cancelled"):
             is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
             return {
@@ -2723,10 +2723,7 @@ def _make_planning_agent_responder(
         )
         if cp is not None and proj.get("project_id"):
             observed_plan_events = run.get("tool_events") or finalize_plan_tools(run)
-            resource_feedback.observe(cp.db, turn_ctx.get("planning_turn_id"), slug, "planning",
-                                      resource_feedback.from_refs(turn_ctx.get("compiled_context") or {}, prompt),
-                                      events=observed_plan_events)
-            cp.db.record_conversational_run(
+            recorded_plan = cp.db.record_conversational_run(
                 project_id=str(proj["project_id"]),
                 feature_id=turn_ctx.get("feature_id"),
                 conversation_id=conv_id or None,
@@ -2744,6 +2741,10 @@ def _make_planning_agent_responder(
                 session_id=returned_sid,
                 error_message=str(run.get("error") or ""),
             )
+            plan_run = (recorded_plan or {}).get("run_id", "")
+            resource_feedback.observe(cp.db, turn_ctx.get("planning_turn_id") or plan_run, slug, "planning",
+                                      resource_feedback.from_refs(turn_ctx.get("compiled_context") or {}, prompt),
+                                      events=observed_plan_events, run_id=plan_run)
 
         if run.get("cancelled"):
             is_srv_shutdown = bool(shutdown_event is not None and shutdown_event.is_set())
@@ -6207,6 +6208,17 @@ def sync_resource_drift_findings(
             continue
         key = (str(fnd.get("project_id") or ""), str(fnd.get("fingerprint") or ""))
         if key not in active_keys:
+            if fnd["category"] == finding_bridge.ADVISORY:
+                proj = cp.db.get_project_by_slug(str(fnd.get("project_slug") or ""))
+                if not proj:
+                    with cp.db.connection() as conn:
+                        proj = conn.execute("SELECT canonical_path FROM projects_ref WHERE project_id=?",
+                                            (fnd["project_id"],)).fetchone()
+                if not proj:
+                    continue
+                _, scopes = finding_bridge.inspect_finding(dict(fnd, canonical_path=proj["canonical_path"]))
+                if not all(state == "pending_recheck" for _, state in scopes):
+                    continue
             cp.gov.resolve_finding(str(fnd["id"]), status="resolved")
             resolved += 1
 

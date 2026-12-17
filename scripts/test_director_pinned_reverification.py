@@ -722,7 +722,9 @@ class TestDirectorPinnedReverification(unittest.TestCase):
         })
         critic = {**self._critic_agent(), "department": "review", "can_vote": True,
                   "voting_weight": 2.0, "mandatory_for_major": True}
-        with mock.patch.object(cli_adapters, "execute_prompt", return_value={"ok": True, "reply": reply}):
+        # A synthetic vote must not depend on the operator's live CLI quota.
+        with mock.patch.object(self.director, "_is_critic_gateway_cooled_down", return_value=None), \
+             mock.patch.object(cli_adapters, "execute_prompt", return_value={"ok": True, "reply": reply}):
             verdict = self.director._default_council_vote(
                 spawned_agents=[*self._builder_agent(), critic], immutable_guard={"ok": True},
                 pareto_verdict={"accepted": True, "opportunity_mode": "reliability_upgrade", "axis_gains_pct": {}},

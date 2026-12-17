@@ -409,6 +409,7 @@ class GovernanceStore:
         project_id: str | None = None,
         categories: tuple[str, ...] = ("review_needs_fix", "review_blocked"),
         include_project_scoped: bool = False,
+        verified_ids: list[str] | None = None,
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """Select actionable open findings strictly on active projects, applying eligibility & dedup BEFORE LIMIT."""
@@ -423,6 +424,11 @@ class GovernanceStore:
             f"f.category IN ({','.join('?' for _ in cats)})",
         ]
         params: list[Any] = list(cats)
+        if verified_ids is not None:
+            clauses.append("f.id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(verified_ids))
+            clauses.append("""EXISTS (SELECT 1 FROM director_remediations r WHERE r.finding_id=f.id
+                              AND r.state='verified' AND r.evidence_json=f.evidence_json)""")
         if project_id:
             clauses.append("f.project_id = ?")
             params.append(project_id)

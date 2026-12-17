@@ -126,7 +126,36 @@ def main(argv: list[str] | None = None) -> int:
     p_b.add_argument("--disable", action="store_true", help="Disable Kaizen for this project")
     p_b.add_argument("--allow-auto-merge-sensitive", action="store_true", help="Override safety block for sensitive projects")
 
+    sub.add_parser("feedback", help="Report findings, resource evidence and before/after metrics")
+    record = sub.add_parser("evaluate", help="Record a resource evaluation for an observed task and run")
+    for name in ("task", "run", "resource"):
+        record.add_argument(name)
+    record.add_argument("decision", choices=["trial", "applied", "benefit", "failed", "rejected"])
+    record.add_argument("--reason", required=True)
+
     args = parser.parse_args(argv)
+    if args.cmd in ("feedback", "evaluate"):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+        from control_plane import factory_self_optimizer, resource_feedback
+        from control_plane.db import ControlPlaneDB
+        db = ControlPlaneDB(db_path=DEFAULT_DB_PATH)
+        try:
+            if args.cmd == "evaluate":
+                resource_feedback.evaluate(db, args.task, args.run, args.resource, args.decision, args.reason)
+            with db.connection() as conn:
+                result = {"resources": resource_feedback.effectiveness(conn, limit=500),
+                          "reflection": factory_self_optimizer.report(conn),
+                          "findings": [dict(r) for r in conn.execute("""
+                            SELECT p.slug,r.finding_id,r.target_path,r.state,r.recurrence_count,r.verified_at
+                            FROM director_remediations r JOIN findings f ON f.id=r.finding_id
+                            JOIN projects_ref p USING(project_id)
+                            WHERE f.status IN ('open','linked') AND p.status='active'""")]}
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        except (ValueError,sqlite3.Error) as exc:
+            parser.error(str(exc))
+        finally:
+            db.close_all_connections()
     if args.cmd == "status":
         rows = list_profiles()
         if args.as_json:

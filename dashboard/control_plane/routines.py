@@ -27,6 +27,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from . import finding_bridge
 from .budget_reservation import BudgetReservationStore
 from .contracts import LockConflictError, SandboxGateError, utc_now_iso
 from .db import ControlPlaneDB
@@ -275,6 +276,7 @@ class RoutineRunner:
                 })
                 continue
 
+            verified = finding_bridge.sync(self.db, pid)
             repair_gate_status = "not_requested"
             dispatched_repairs: list[str] = []
             if attempt_proactive_repair:
@@ -288,12 +290,26 @@ class RoutineRunner:
                         est_repair_tokens = max(0, int(policy.get("estimated_repair_tokens") or 20_000))
                         open_findings = self.gov.list_eligible_repair_findings(
                             project_id=pid,
-                            categories=("review_needs_fix", "review_blocked"),
-                            include_project_scoped=False,
+                            categories=finding_bridge.REVIEW + ((finding_bridge.ADVISORY,) if verified else ()),
+                            include_project_scoped=bool(verified),
+                            verified_ids=list(verified) if verified is not None else None,
                             limit=10,
                         )
                         for fnd in open_findings:
+                            if verified is not None and fnd["id"] not in verified:
+                                repair_gate_status = "pending_verification"
+                                continue
                             fid = str(fnd.get("feature_id") or "").strip()
+                            extra = {}
+                            if fnd["category"] == finding_bridge.ADVISORY:
+                                fid = "resource.patch"
+                                # Honor existing repair allowlists and deterministic project tests.
+                                locks = verified[fnd["id"]]
+                                requested = locks + [str(Path(lock).with_name("package.json")) for lock in locks]
+                                if not set(requested).issubset(policy.get("allowed_repair_override_list") or []):
+                                    repair_gate_status = "resource_paths_require_approval"
+                                    continue
+                                extra["repair_paths_override"] = requested
                             if not fid:
                                 continue
                             res_key = f"repair:{fnd['id']}"
@@ -318,6 +334,7 @@ class RoutineRunner:
                                     ),
                                     origin_surface="schedule",
                                     finding_id=fnd["id"],
+                                    **extra,
                                 )
                                 dispatched_repairs.append(run["id"])
                                 break  # Cap to 1 unattended repair per project per cycle
