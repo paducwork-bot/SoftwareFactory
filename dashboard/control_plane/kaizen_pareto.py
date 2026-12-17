@@ -11,6 +11,7 @@ Ensures autonomous optimization cycles only ratchet forward:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 DEFAULT_TOLERANCES: dict[str, float] = {
@@ -134,6 +135,553 @@ def _detect_candidate_infra_errors(candidate: dict[str, Any]) -> list[str]:
     return reasons
 
 
+def _parse_nonneg_int(val: Any) -> tuple[bool, int | None]:
+    if val is None or isinstance(val, (bool, float)):
+        return False, None
+    if isinstance(val, int):
+        return (val >= 0), val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return False, None
+        try:
+            parsed = int(s)
+        except ValueError:
+            return False, None
+        return (parsed >= 0), parsed
+    return False, None
+
+
+def _inspect_test_evidence(snapshot: Any, side: str) -> dict[str, Any]:
+    """Extract producer-authentic test evidence and structural validity markers from a snapshot."""
+    invalid_issues: list[str] = []
+    invalid_reasons: list[str] = []
+
+    if not isinstance(snapshot, dict):
+        return {
+            "side": side,
+            "has_passed": False,
+            "passed": None,
+            "has_failed": False,
+            "failed": None,
+            "status": None,
+            "rc": None,
+            "infra": False,
+            "has_structured_checks": False,
+            "core_passed": None,
+            "core_failed": None,
+            "test_entry_failed": None,
+            "verify_entry_failed": None,
+            "added_passed": None,
+            "added_failed": None,
+            "added_ok": None,
+            "added_rc": None,
+            "added_infra": False,
+            "added_files": (),
+            "execution_mode": None,
+            "invalid_issues": [f"{side}_malformed_snapshot"],
+            "invalid_reasons": [f"{side.capitalize()} snapshot is not a JSON object"],
+        }
+
+    # Check persisted metrics_json for truncation/corruption (autonomous_director._save_snapshot caps at 32KB)
+    raw_metrics_json = snapshot.get("metrics_json")
+    if "metrics_json" in snapshot and raw_metrics_json is not None:
+        if not isinstance(raw_metrics_json, str):
+            invalid_issues.append(f"{side}_malformed_metrics_json")
+            invalid_reasons.append(f"{side.capitalize()} 'metrics_json' is not a string")
+        elif raw_metrics_json.strip():
+            try:
+                parsed_mj = json.loads(raw_metrics_json)
+            except (ValueError, TypeError):
+                invalid_issues.append(f"{side}_truncated_metrics_json")
+                invalid_reasons.append(
+                    f"{side.capitalize()} 'metrics_json' is truncated or invalid JSON (incomplete snapshot metadata)"
+                )
+            else:
+                if not isinstance(parsed_mj, dict):
+                    invalid_issues.append(f"{side}_malformed_metrics_json")
+                    invalid_reasons.append(f"{side.capitalize()} 'metrics_json' did not decode to a JSON object")
+
+    # Validate container & checks structure without mutating input
+    active_container: dict[str, Any] | None = None
+    for container_key in ("metrics_detail", "details"):
+        if container_key in snapshot and snapshot.get(container_key) is not None:
+            container_val = snapshot.get(container_key)
+            if not isinstance(container_val, dict):
+                invalid_issues.append(f"{side}_malformed_details_container")
+                invalid_reasons.append(f"{side.capitalize()} '{container_key}' must be a JSON object")
+            elif active_container is None:
+                active_container = container_val
+
+    checks_raw: dict[str, Any] = {}
+    if active_container is not None and "checks" in active_container and active_container.get("checks") is not None:
+        raw_c = active_container.get("checks")
+        if not isinstance(raw_c, dict):
+            invalid_issues.append(f"{side}_malformed_checks_container")
+            invalid_reasons.append(f"{side.capitalize()} 'checks' metadata must be a JSON object")
+        else:
+            checks_raw = {str(k): v for k, v in raw_c.items()}
+
+    # Validate top-level test_passed / test_failed types (non-None, non-bool unparseable values are malformed)
+    has_passed, passed = _parse_int_metric(snapshot, "test_passed")
+    has_failed, failed = _parse_int_metric(snapshot, "test_failed")
+    for metric_key, has_metric, parsed_metric in (
+        ("test_passed", has_passed, passed),
+        ("test_failed", has_failed, failed),
+    ):
+        raw_val = snapshot.get(metric_key)
+        if metric_key in snapshot and raw_val is not None and not isinstance(raw_val, bool):
+            if isinstance(raw_val, float) or not has_metric:
+                invalid_issues.append(f"{side}_malformed_{metric_key}")
+                invalid_reasons.append(f"{side.capitalize()} '{metric_key}' has invalid non-integer value")
+            elif side == "baseline" and parsed_metric is not None and parsed_metric < 0:
+                invalid_issues.append(f"{side}_malformed_{metric_key}")
+                invalid_reasons.append(f"{side.capitalize()} '{metric_key}' has invalid negative value {parsed_metric}")
+
+    status, rc, infra = _extract_check_meta(snapshot, "test")
+    if status is not None and status not in _CANONICAL_STATUSES:
+        invalid_issues.append(f"{side}_malformed_test_status")
+        invalid_reasons.append(f"{side.capitalize()} test status '{status}' is not a canonical status")
+
+    test_entry: dict[str, Any] | None = None
+    verify_entry: dict[str, Any] | None = None
+    added_entry: dict[str, Any] | None = None
+    for ck_name in ("test", "verify_command", "added_regression_tests"):
+        if ck_name in checks_raw and checks_raw[ck_name] is not None:
+            if not isinstance(checks_raw[ck_name], dict):
+                invalid_issues.append(f"{side}_malformed_check_{ck_name}")
+                invalid_reasons.append(f"{side.capitalize()} check '{ck_name}' entry must be a JSON object")
+            elif ck_name == "test":
+                test_entry = checks_raw[ck_name]
+            elif ck_name == "verify_command":
+                verify_entry = checks_raw[ck_name]
+            else:
+                added_entry = checks_raw[ck_name]
+
+    has_structured_checks = bool(test_entry is not None or verify_entry is not None or added_entry is not None)
+
+    def _entry_count(entry: dict[str, Any] | None, ck_name: str, field: str) -> int | None:
+        if entry is None or field not in entry or entry.get(field) is None:
+            return None
+        ok_int, val = _parse_nonneg_int(entry.get(field))
+        if not ok_int:
+            invalid_issues.append(f"{side}_malformed_{ck_name}_{field}")
+            invalid_reasons.append(f"{side.capitalize()} check '{ck_name}.{field}' is not a valid non-negative integer")
+            return None
+        return val
+
+    test_entry_passed = _entry_count(test_entry, "test", "passed")
+    test_entry_failed = _entry_count(test_entry, "test", "failed")
+    verify_entry_passed = _entry_count(verify_entry, "verify_command", "passed")
+    verify_entry_failed = _entry_count(verify_entry, "verify_command", "failed")
+    added_passed = _entry_count(added_entry, "added_regression_tests", "passed")
+    added_failed = _entry_count(added_entry, "added_regression_tests", "failed")
+    added_ok = added_entry.get("ok") if isinstance(added_entry, dict) else None
+    added_rc = _parse_returncode(added_entry.get("returncode")) if isinstance(added_entry, dict) else None
+    added_infra = bool(
+        isinstance(added_entry, dict)
+        and (bool(added_entry.get("infra_error")) or (added_rc in _INFRA_EXIT_CODES))
+    )
+    test_entry_rc = _parse_returncode(test_entry.get("returncode")) if isinstance(test_entry, dict) else None
+    verify_entry_rc = _parse_returncode(verify_entry.get("returncode")) if isinstance(verify_entry, dict) else None
+    infra = bool(infra or (test_entry_rc in _INFRA_EXIT_CODES) or (verify_entry_rc in _INFRA_EXIT_CODES))
+
+    added_files: tuple[str, ...] = ()
+    if isinstance(added_entry, dict) and "files" in added_entry and added_entry.get("files") is not None:
+        raw_files = added_entry.get("files")
+        if not isinstance(raw_files, (list, tuple)) or any(not isinstance(f, str) for f in raw_files):
+            invalid_issues.append(f"{side}_malformed_added_test_files")
+            invalid_reasons.append(f"{side.capitalize()} 'added_regression_tests.files' must be a list of paths")
+        else:
+            added_files = tuple(sorted(f.strip() for f in raw_files if f.strip()))
+
+    if (
+        test_entry_passed is not None
+        and verify_entry_passed is not None
+        and test_entry_passed != verify_entry_passed
+    ):
+        invalid_issues.append(f"{side}_inconsistent_test_and_verify_passed")
+        invalid_reasons.append(
+            f"{side.capitalize()} checks disagree on passing count "
+            f"(test.passed={test_entry_passed} vs verify_command.passed={verify_entry_passed})"
+        )
+
+    if (
+        test_entry_failed is not None
+        and verify_entry_failed is not None
+        and test_entry_failed != verify_entry_failed
+    ):
+        invalid_issues.append(f"{side}_inconsistent_test_and_verify_failed")
+        invalid_reasons.append(
+            f"{side.capitalize()} checks disagree on failing count "
+            f"(test.failed={test_entry_failed} vs verify_command.failed={verify_entry_failed})"
+        )
+
+    core_passed = test_entry_passed if test_entry_passed is not None else verify_entry_passed
+    present_core_failed = [v for v in (test_entry_failed, verify_entry_failed) if v is not None]
+    core_failed = max(present_core_failed) if present_core_failed else None
+
+    if passed is not None and passed >= 0 and core_passed is not None:
+        expected_total = core_passed + (added_passed if added_passed is not None else 0)
+        # Total passing count can never be lower than the structured check sum, and when
+        # `added_regression_tests` explicitly reports a count, total must match `core + added`.
+        # When `added_regression_tests` is absent and `passed > core_passed` (e.g. extra test
+        # suites or callers overriding top-level `test_passed`), core/total drops are still
+        # evaluated fail-closed below without falsely rejecting higher passing totals.
+        if passed < expected_total or (added_passed is not None and passed != expected_total):
+            invalid_issues.append(f"{side}_inconsistent_total_test_passed")
+            invalid_reasons.append(
+                f"{side.capitalize()} total test_passed={passed} contradicts structured check counts "
+                f"(core={core_passed}, added={added_passed or 0})"
+            )
+
+    if failed is not None and failed >= 0:
+        if core_failed is not None:
+            expected_failed = core_failed + (added_failed if added_failed is not None else 0)
+            if failed != expected_failed:
+                invalid_issues.append(f"{side}_inconsistent_total_test_failed")
+                invalid_reasons.append(
+                    f"{side.capitalize()} total test_failed={failed} contradicts structured check failing counts "
+                    f"(core={core_failed}, added={added_failed or 0})"
+                )
+        elif added_failed is not None and failed < added_failed:
+            invalid_issues.append(f"{side}_inconsistent_total_test_failed")
+            invalid_reasons.append(
+                f"{side.capitalize()} total test_failed={failed} contradicts "
+                f"added_regression_tests.failed={added_failed}"
+            )
+
+    if status in ("skipped", "unavailable") and (
+        (passed is not None and passed > 0) or (core_passed is not None and core_passed > 0)
+    ):
+        invalid_issues.append(f"{side}_inconsistent_status_and_passed")
+        invalid_reasons.append(
+            f"{side.capitalize()} test status is '{status}' while reporting positive passed count"
+        )
+
+    # Producer-authentic execution mode:
+    # - kaizen_benchmark.py sets checks["test"]["via"] = "verify_command" for verify_command runs.
+    # - npm test / unittest discover runs omit "via" & checks["verify_command"] and set elapsed_ms + passed/failed status.
+    # - Missing metadata stays None (never inferred as mismatch).
+    execution_mode: str | None = None
+    if test_entry is not None:
+        raw_via = test_entry.get("via")
+        if "via" in test_entry and raw_via is not None:
+            if not isinstance(raw_via, str) or not raw_via.strip():
+                invalid_issues.append(f"{side}_malformed_test_via")
+                invalid_reasons.append(f"{side.capitalize()} check 'test.via' must be a non-empty string")
+            else:
+                execution_mode = raw_via.strip().lower()
+        elif status in ("skipped", "unavailable"):
+            execution_mode = status
+        elif (
+            status in ("passed", "failed")
+            and verify_entry is None
+            and "elapsed_ms" in test_entry
+            and test_entry.get("elapsed_ms") is not None
+        ):
+            execution_mode = "default_runner"
+    elif status in ("skipped", "unavailable"):
+        execution_mode = status
+
+    return {
+        "side": side,
+        "has_passed": has_passed,
+        "passed": passed,
+        "has_failed": has_failed,
+        "failed": failed,
+        "status": status,
+        "rc": rc,
+        "infra": infra,
+        "has_structured_checks": has_structured_checks,
+        "core_passed": core_passed,
+        "core_failed": core_failed,
+        "test_entry_failed": test_entry_failed,
+        "verify_entry_failed": verify_entry_failed,
+        "added_passed": added_passed,
+        "added_failed": added_failed,
+        "added_ok": added_ok,
+        "added_rc": added_rc,
+        "added_infra": added_infra,
+        "added_files": added_files,
+        "execution_mode": execution_mode,
+        "invalid_issues": invalid_issues,
+        "invalid_reasons": invalid_reasons,
+    }
+
+
+def compare_test_manifests(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare producer-authentic test evidence between baseline and candidate snapshots.
+
+    Separates merge-blocking (`blocking=True`, always fail-closed) from diagnostic classification:
+      - `comparable_ok`: no regression or manifest invalidity detected.
+      - `confirmed_regression`: confirmed test failure, non-zero returncode, zero executed tests,
+        core suite pass-count drop under comparable execution, or core drop masked by added tests.
+      - `incomparable_manifest`: proven data corruption/truncation/malformation, execution-mode
+        mismatch, or added-test discovery scope mismatch without confirmed independent test failure.
+      - `indeterminate`: pass count dropped or required count missing on either side while no
+        independent failure or proven data corruption exists — never inferred as infrastructure error.
+    """
+    base_ev = _inspect_test_evidence(baseline, "baseline")
+    cand_ev = _inspect_test_evidence(candidate, "candidate")
+
+    data_invalid_issues = list(base_ev["invalid_issues"]) + list(cand_ev["invalid_issues"])
+    data_invalid_reasons = list(base_ev["invalid_reasons"]) + list(cand_ev["invalid_reasons"])
+
+    def _side_summary(ev: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "total_passed": ev["passed"],
+            "total_failed": ev["failed"],
+            "core_passed": ev["core_passed"],
+            "core_failed": ev["core_failed"],
+            "added_passed": ev["added_passed"],
+            "added_failed": ev["added_failed"],
+            "added_files": list(ev["added_files"]),
+            "execution_mode": ev["execution_mode"],
+            "status": ev["status"],
+            "has_structured_checks": ev["has_structured_checks"],
+        }
+
+    # Collect infra evidence alongside independent test failures and manifest checks before routing.
+    cand_infra_reasons = _detect_candidate_infra_errors(candidate) if isinstance(candidate, dict) else []
+    infra_issues: list[str] = ["candidate_infra_error"] if cand_infra_reasons else []
+    infra_reasons: list[str] = list(cand_infra_reasons)
+    test_check_has_infra = bool(
+        cand_ev["infra"]
+        or (cand_infra_reasons == ["Infrastructure error reported by benchmark"])
+    )
+
+    has_structured_checks = bool(
+        base_ev["has_structured_checks"]
+        or cand_ev["has_structured_checks"]
+        or base_ev["status"] is not None
+        or base_ev["rc"] is not None
+        or cand_ev["status"] is not None
+        or cand_ev["rc"] is not None
+    )
+    base_passed: int | None = base_ev["passed"]
+    cand_passed: int | None = cand_ev["passed"]
+    cand_failed: int | None = cand_ev["failed"]
+    base_has_positive_passed = base_passed is not None and base_passed > 0
+    base_is_explicit_zero = base_ev["has_passed"] and base_passed == 0
+
+    confirmed_issues: list[str] = []
+    confirmed_reasons: list[str] = []
+    incomp_issues: list[str] = []
+    incomp_reasons: list[str] = []
+    missing_issues: list[str] = []
+    missing_reasons: list[str] = []
+    patch_attributable_incomp = False
+
+    # Independent confirmed test failures (NEVER masked by manifest or infra issues)
+    if cand_failed is not None and cand_failed > 0:
+        confirmed_issues.append("candidate_test_failures")
+        confirmed_reasons.append(f"Candidate has {cand_failed} failing test(s) (must be 0)")
+    if cand_ev["test_entry_failed"] is not None and cand_ev["test_entry_failed"] > 0:
+        confirmed_issues.append("candidate_check_test_failures")
+        confirmed_reasons.append(
+            f"Check 'test' reported {cand_ev['test_entry_failed']} failing test(s) (must be 0)"
+        )
+    if cand_ev["verify_entry_failed"] is not None and cand_ev["verify_entry_failed"] > 0:
+        confirmed_issues.append("candidate_check_verify_command_failures")
+        confirmed_reasons.append(
+            f"Check 'verify_command' reported {cand_ev['verify_entry_failed']} failing test(s) (must be 0)"
+        )
+    if not test_check_has_infra:
+        if cand_ev["status"] == "failed":
+            confirmed_issues.append("candidate_test_status_failed")
+            rc_note = f" (returncode={cand_ev['rc']})" if cand_ev["rc"] is not None else ""
+            confirmed_reasons.append(f"Mandatory test check did not pass: status='failed'{rc_note}")
+        if cand_ev["rc"] is not None and cand_ev["rc"] != 0 and cand_ev["rc"] not in _INFRA_EXIT_CODES:
+            confirmed_issues.append("candidate_nonzero_returncode")
+            confirmed_reasons.append(
+                f"Candidate test check exited with non-zero returncode={cand_ev['rc']}"
+            )
+        if has_structured_checks and cand_passed is not None and cand_passed == 0 and (cand_failed or 0) == 0:
+            confirmed_issues.append("candidate_zero_executed_tests")
+            confirmed_reasons.append(
+                "Candidate reported 0 executed tests (test_passed=0, test_failed=0; fail-closed)"
+            )
+    if cand_ev["added_failed"] is not None and cand_ev["added_failed"] > 0:
+        confirmed_issues.append("candidate_added_tests_failed")
+        confirmed_reasons.append(
+            f"Check 'added_regression_tests' reported {cand_ev['added_failed']} failing test(s) (must be 0)"
+        )
+    elif cand_ev["added_ok"] is False and not cand_ev["added_infra"]:
+        confirmed_issues.append("candidate_added_tests_failed")
+        confirmed_reasons.append("Check 'added_regression_tests' failed (ok=False)")
+    elif (
+        cand_ev["added_rc"] is not None
+        and cand_ev["added_rc"] != 0
+        and not cand_ev["added_infra"]
+    ):
+        confirmed_issues.append("candidate_added_tests_failed")
+        confirmed_reasons.append(
+            f"Check 'added_regression_tests' exited with non-zero returncode={cand_ev['added_rc']}"
+        )
+    if (cand_passed is not None and cand_passed < 0) or (cand_failed is not None and cand_failed < 0):
+        confirmed_issues.append("candidate_negative_test_count")
+        confirmed_reasons.append("Candidate reported invalid negative test count")
+
+    # Execution mode / runner comparability (only when evidenced by producer-authentic fields)
+    b_mode = base_ev["execution_mode"]
+    c_mode = cand_ev["execution_mode"]
+    if c_mode in ("unavailable", "skipped") and (base_has_positive_passed or base_ev["status"] == "passed"):
+        incomp_issues.append("candidate_runner_unavailable_or_skipped")
+        incomp_reasons.append(
+            f"Candidate test execution is '{c_mode}' while baseline executed passing tests (incompatible test run)"
+        )
+        patch_attributable_incomp = True
+    elif (
+        b_mode is not None
+        and c_mode is not None
+        and b_mode != c_mode
+        and not (b_mode in ("skipped", "unavailable") and base_is_explicit_zero and cand_ev["status"] == "passed")
+    ):
+        incomp_issues.append("execution_mode_mismatch")
+        incomp_reasons.append(
+            f"Test execution mode mismatch (baseline='{b_mode}' vs candidate='{c_mode}')"
+        )
+        patch_attributable_incomp = True
+
+    total_dropped = base_has_positive_passed and cand_passed is not None and cand_passed < base_passed
+    missing_baseline_count = not base_ev["has_passed"] or base_passed is None
+    missing_candidate_count = (has_structured_checks or base_has_positive_passed) and (
+        not cand_ev["has_passed"] or cand_passed is None
+    )
+    missing_candidate_failed = has_structured_checks and (not cand_ev["has_failed"] or cand_failed is None)
+    missing_required_count = missing_baseline_count or missing_candidate_count or missing_candidate_failed
+    if missing_baseline_count and "baseline_malformed_test_passed" not in base_ev["invalid_issues"]:
+        missing_issues.append("missing_baseline_test_passed")
+        missing_reasons.append(
+            "Baseline is missing 'test_passed' metric (cannot verify passing test parity; fail-closed)"
+        )
+    if (
+        missing_candidate_count
+        and not test_check_has_infra
+        and "candidate_malformed_test_passed" not in cand_ev["invalid_issues"]
+    ):
+        missing_issues.append("missing_candidate_test_passed")
+        missing_reasons.append("Candidate is missing 'test_passed' metric (fail-closed)")
+    if (
+        missing_candidate_failed
+        and not test_check_has_infra
+        and "candidate_malformed_test_failed" not in cand_ev["invalid_issues"]
+    ):
+        missing_issues.append("missing_candidate_test_failed")
+        missing_reasons.append("Candidate is missing 'test_failed' metric (fail-closed)")
+
+    # Core suite comparison (detects core regressions even when masked by newly added tests)
+    b_core = base_ev["core_passed"]
+    c_core = cand_ev["core_passed"]
+    core_verified_intact = False
+    if b_core is not None and c_core is not None and b_core > 0:
+        if c_core < b_core:
+            if not test_check_has_infra:
+                if not data_invalid_issues and not incomp_issues:
+                    if not total_dropped:
+                        confirmed_issues.append("core_suite_drop_masked_by_added_tests")
+                        confirmed_reasons.append(
+                            f"Core test suite passing count dropped from {b_core} to {c_core} "
+                            f"(masked by added_regression_tests total={cand_passed})"
+                        )
+                    else:
+                        confirmed_issues.append("core_suite_pass_count_dropped")
+                        confirmed_reasons.append(
+                            f"Confirmed core test suite regression: passing count dropped from {b_core} to {c_core} "
+                            f"under comparable execution"
+                        )
+                else:
+                    incomp_issues.append("core_suite_pass_count_dropped")
+                    incomp_reasons.append(
+                        f"Core test suite passing count dropped from {b_core} to {c_core} alongside manifest mismatch"
+                    )
+                    patch_attributable_incomp = True
+        else:
+            core_verified_intact = True
+
+    # Discovery / added_regression_tests scope mismatch when total dropped
+    b_added = base_ev["added_passed"] or 0
+    c_added = cand_ev["added_passed"] or 0
+    if total_dropped and not test_check_has_infra and (b_added > 0 or bool(base_ev["added_files"])):
+        if cand_ev["has_structured_checks"]:
+            if b_added > c_added or base_ev["added_files"] != cand_ev["added_files"]:
+                incomp_issues.append("discovery_scope_mismatch")
+                incomp_reasons.append(
+                    f"Test discovery scope mismatch: baseline total ({base_passed}) included {b_added} "
+                    f"cycle-scoped added_regression_tests (files={list(base_ev['added_files'])[:5]}), "
+                    f"whereas candidate ran {c_added} added_regression_tests"
+                )
+                if not core_verified_intact:
+                    patch_attributable_incomp = True
+        else:
+            incomp_issues.append("baseline_added_scope_unmatched")
+            incomp_reasons.append(
+                f"Baseline total ({base_passed}) included {b_added} added_regression_tests, "
+                f"but candidate lacks structured check breakdown to verify core test parity"
+            )
+            patch_attributable_incomp = True
+
+    all_issues = confirmed_issues + infra_issues + data_invalid_issues + incomp_issues + missing_issues
+    all_reasons = confirmed_reasons + infra_reasons + data_invalid_reasons + incomp_reasons + missing_reasons
+
+    # Determine comparability, classification, blocking, and conservative infra-verification routing
+    has_incomparability = bool(infra_issues or data_invalid_issues or incomp_issues)
+    both_structured = bool(base_ev["has_structured_checks"] and cand_ev["has_structured_checks"])
+    both_have_core = b_core is not None and c_core is not None
+
+    if has_incomparability:
+        comparable: bool | None = False
+    elif both_structured and both_have_core and not missing_required_count:
+        comparable = True
+    else:
+        comparable = None
+
+    if confirmed_issues:
+        classification = "confirmed_regression"
+        blocking = True
+        route_to_infra = False
+    elif has_incomparability:
+        classification = "incomparable_manifest"
+        blocking = True
+        # Only route to infra verification for proven infra error, data invalidity, or verified-intact
+        # core scope mismatch; never auto-exempt patch-attributable runner/discovery drift.
+        route_to_infra = not patch_attributable_incomp
+    elif total_dropped or missing_required_count:
+        comparable = None
+        classification = "indeterminate"
+        blocking = True
+        route_to_infra = False
+        if not both_structured:
+            all_issues.append("missing_check_metadata")
+        elif not both_have_core:
+            all_issues.append("missing_core_test_count")
+        elif core_verified_intact and b_core is not None and base_passed is not None and base_passed > b_core:
+            all_issues.append("unaccounted_baseline_extra_tests")
+            all_reasons.append(
+                f"Baseline total ({base_passed}) exceeded core check count ({b_core}) without "
+                f"added_regression_tests metadata; candidate core count ({c_core}) stayed intact"
+            )
+    else:
+        classification = "comparable_ok"
+        blocking = False
+        route_to_infra = False
+
+    return {
+        "comparable": comparable,
+        "classification": classification,
+        "blocking": blocking,
+        "route_to_infra_verification": route_to_infra,
+        "issues": all_issues,
+        "reasons": all_reasons,
+        "baseline": _side_summary(base_ev),
+        "candidate": _side_summary(cand_ev),
+    }
+
+
 def comparable_duplicate_baseline(baseline: dict[str, Any], candidate: dict[str, Any]) -> int | None:
     """Persisted snapshots carry the counting version in metrics_detail, raw reports at top level."""
     def version(metrics: dict[str, Any]) -> int:
@@ -226,8 +774,9 @@ def evaluate_pareto_ratchet(
         }
 
     # ── Gate 1.5: Infrastructure Error Separation (exit 124 timeout / 127 env) ─
+    manifest_cmp = compare_test_manifests(baseline, candidate)
     infra_reasons = _detect_candidate_infra_errors(candidate)
-    if infra_reasons:
+    if infra_reasons and manifest_cmp["classification"] != "confirmed_regression":
         return {
             "accepted": False,
             "verdict": "infra_error",
@@ -246,7 +795,7 @@ def evaluate_pareto_ratchet(
     invariant_failures: list[str] = []
 
     _, base_passed_opt = _parse_int_metric(baseline, "test_passed")
-    base_passed = base_passed_opt if base_passed_opt is not None else 0
+    base_passed_pos = base_passed_opt is not None and base_passed_opt > 0
     has_cand_passed, cand_passed = _parse_int_metric(candidate, "test_passed")
     has_cand_failed, cand_failed = _parse_int_metric(candidate, "test_failed")
     base_test_status, base_test_rc, _ = _extract_check_meta(baseline, "test")
@@ -266,7 +815,7 @@ def evaluate_pareto_ratchet(
         )
     )
 
-    if has_structured_checks or base_passed > 0:
+    if has_structured_checks or base_passed_pos:
         if not has_cand_passed or cand_passed is None:
             invariant_failures.append("Candidate is missing 'test_passed' metric (fail-closed)")
         elif cand_passed < 0:
@@ -310,21 +859,48 @@ def evaluate_pareto_ratchet(
         c_status = str(cdata.get("status") or "").strip().lower() or None
         c_rc = _parse_returncode(cdata.get("returncode"))
         c_ok = cdata.get("ok")
-        if c_status == "failed" or c_ok is False or (c_rc is not None and c_rc != 0):
+        _, c_failed = _parse_int_metric(cdata, "failed")
+        if (
+            c_status == "failed"
+            or c_ok is False
+            or (c_rc is not None and c_rc != 0)
+            or (c_failed is not None and c_failed > 0)
+        ):
             if not any(
                 f"'{cname}'" in r or "Mandatory test check" in r or "test check exited" in r
                 for r in invariant_failures
             ):
-                invariant_failures.append(
-                    f"Check '{cname}' failed (status='{c_status or 'failed'}', returncode={c_rc})"
-                )
+                if (
+                    c_failed is not None
+                    and c_failed > 0
+                    and c_status != "failed"
+                    and c_ok is not False
+                    and (c_rc is None or c_rc == 0)
+                ):
+                    invariant_failures.append(
+                        f"Check '{cname}' reported {c_failed} failing test(s) (must be 0)"
+                    )
+                else:
+                    invariant_failures.append(
+                        f"Check '{cname}' failed (status='{c_status or 'failed'}', returncode={c_rc})"
+                    )
 
     if cand_failed is not None and cand_failed > 0:
         invariant_failures.append(f"Candidate has {cand_failed} failing test(s) (must be 0)")
-    if base_passed > 0 and cand_passed is not None and cand_passed < base_passed:
+    if base_passed_pos and cand_passed is not None and cand_passed < base_passed_opt:
         invariant_failures.append(
-            f"Passing test count dropped from {base_passed} to {cand_passed} (possible skipped/deleted tests)"
+            f"Passing test count dropped from {base_passed_opt} to {cand_passed} (possible skipped/deleted tests)"
         )
+
+    if manifest_cmp["blocking"]:
+        for m_reason in manifest_cmp["reasons"]:
+            if m_reason not in invariant_failures:
+                invariant_failures.append(m_reason)
+        if not invariant_failures:
+            invariant_failures.append(
+                f"Test manifest comparability check blocked merge ({manifest_cmp['classification']})"
+            )
+    manifest_failure_count_before_secondary = len(invariant_failures)
 
     # Secondary static checks (`typecheck`, `lint`): enforce when baseline executed them or had errors > 0,
     # while permitting incremental debt reduction (`base_err > 0` and `cand_err <= base_err`).
@@ -440,6 +1016,11 @@ def evaluate_pareto_ratchet(
                 f"Check '{cname}' failed (status='{c_status or 'failed'}', returncode={c_rc})"
             )
 
+    # Never allow manifest incomparability to route to infra verification when any independent
+    # static/build/custom invariant also failed (guardrail: preserve full coexisting evidence).
+    if len(invariant_failures) > manifest_failure_count_before_secondary and manifest_cmp["route_to_infra_verification"]:
+        manifest_cmp = {**manifest_cmp, "route_to_infra_verification": False}
+
     # Compute exact per-metric % deltas (positive = improvement, negative = regression)
     # In `reliability_upgrade` mode, tiny absolute line/token additions (e.g. a 1–40 line bugfix guard)
     # should not trip percentage bloat thresholds on small repos, while real large bloat is still caught.
@@ -500,6 +1081,7 @@ def evaluate_pareto_ratchet(
             "axis_gains_pct": axis_gains,
             "deltas": deltas,
             "reasons": invariant_failures,
+            "test_manifest_comparison": manifest_cmp,
         }
 
     # ── Gate 3: Target-Axis Minimum Gain (Anti-Diminishing-Returns) ───────────
@@ -518,6 +1100,7 @@ def evaluate_pareto_ratchet(
             "axis_gains_pct": axis_gains,
             "deltas": deltas,
             "reasons": reasons,
+            "test_manifest_comparison": manifest_cmp,
         }
 
     # ── Gate 4: Cross-Axis Non-Degradation (Anti-Oscillation) ─────────────────
@@ -570,6 +1153,7 @@ def evaluate_pareto_ratchet(
             "axis_gains_pct": axis_gains,
             "deltas": deltas,
             "reasons": regressions,
+            "test_manifest_comparison": manifest_cmp,
         }
 
     energy_reason: str | None = None
@@ -605,6 +1189,7 @@ def evaluate_pareto_ratchet(
             "axis_gains_pct": axis_gains,
             "deltas": deltas,
             "reasons": reasons,
+            "test_manifest_comparison": manifest_cmp,
         }
 
     reasons.append(
@@ -623,4 +1208,5 @@ def evaluate_pareto_ratchet(
         "axis_gains_pct": axis_gains,
         "deltas": deltas,
         "reasons": reasons,
+        "test_manifest_comparison": manifest_cmp,
     }
