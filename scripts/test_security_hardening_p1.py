@@ -214,6 +214,60 @@ class TestP13ExecutionAndSandbox(unittest.TestCase):
             self.assertFalse(any("Library/Keychains" in blk for blk in allow_blocks_codex))
             self.assertIn("Library/Keychains", codex_sbpl)
 
+    def test_seatbelt_project_ancestor_lstat_without_sibling_leak(self) -> None:
+        if not Path("/usr/bin/sandbox-exec").is_file():
+            self.skipTest("sandbox-exec unavailable")
+        projects_root = SF_ROOT / "projects"
+        # Pick any nested project directory under projects/ (depth >= 2) and a distinct sibling if present
+        proj_dirs = sorted(
+            p for p in projects_root.glob("*/*")
+            if p.is_dir() and not p.name.startswith(".")
+        )
+        if not proj_dirs:
+            self.skipTest("No nested project under projects/")
+        target = proj_dirs[0]
+        sibling = next((p for p in proj_dirs[1:] if p != target), None)
+        tmp_base = Path("/Volumes/WD_BLACK/System/Temp")
+        with tempfile.TemporaryDirectory(dir=tmp_base, prefix="sf_p13_anc_") as td:
+            scratch = Path(td) / "scratch"
+            scratch.mkdir()
+            probe = (
+                "import os, pathlib, sys\n"
+                f"projects = pathlib.Path({str(projects_root.resolve())!r})\n"
+                f"parent = pathlib.Path({str(target.parent.resolve())!r})\n"
+                f"sibling = {str(sibling.resolve())!r} if {bool(sibling)!r} else None\n"
+                "# Ancestor lstat must succeed (required by Node/pnpm/Turborepo)\n"
+                "os.lstat(projects)\n"
+                "os.lstat(parent)\n"
+                "# Listing projects/ or reading/stating a sibling project must remain EPERM\n"
+                "for label, fn in [('listdir_projects', lambda: os.listdir(projects)), ('listdir_parent', lambda: os.listdir(parent))]:\n"
+                "    try:\n"
+                "        fn()\n"
+                "        print('LEAK:' + label); sys.exit(2)\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "if sibling:\n"
+                "    try:\n"
+                "        os.lstat(sibling)\n"
+                "        print('LEAK:sibling_lstat'); sys.exit(2)\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "print('OK')\n"
+            )
+            env = sandbox.build_allowlisted_subprocess_env()
+            env["TMPDIR"] = str(scratch)
+            wrapped, _ = sandbox.wrap_cmd_in_seatbelt(
+                [sys.executable, "-c", probe],
+                execution_cwd=target,
+                scratch_dir=scratch,
+                adapter_id="custom_cli",
+                readonly_workspace=False,
+                network_policy="deny_all",
+            )
+            res = subprocess.run(wrapped, cwd=str(target), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout} stderr={res.stderr}")
+            self.assertEqual(res.stdout.strip(), "OK")
+
     def test_kaizen_benchmark_rejects_shell_injection_and_allows_safe_steps(self) -> None:
         steps, err = kaizen_benchmark._parse_safe_verify_steps("python3 -m unittest discover && pytest -q")
         self.assertEqual(err, "")

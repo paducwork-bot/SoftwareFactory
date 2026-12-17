@@ -118,7 +118,7 @@ MAX_TOOL_OUTPUT_CHARS = 24_000
 MAX_READ_LINES = 400
 MAX_READ_FILE_BYTES = 2 * 1024 * 1024
 MAX_CMD_OUTPUT_CHARS = 16_000
-MAX_CMD_TIMEOUT_SECONDS = 120.0
+MAX_CMD_TIMEOUT_SECONDS = 240.0
 
 READONLY_TOOL_NAMES: frozenset[str] = frozenset({
     "list_dir",
@@ -493,7 +493,8 @@ _TOOL_CATALOG: list[dict[str, Any]] = [
         "name": "run_command",
         "readonly": False,
         "description": (
-            "Execute a shell command inside the workspace directory (e.g. unit tests, linters, git diff, build checks). "
+            "Execute a shell command inside the workspace directory (e.g. package updates, unit tests, linters, git diff, build checks). "
+            "WD_BLACK package caches/stores (NPM_CONFIG_CACHE, PNPM_STORE_DIR, PIP_CACHE_DIR, UV_CACHE_DIR, TMPDIR) are already pre-configured and writable; no need to run `source wd_black_env.sh`. "
             "Prefer read_file/grep_search/find_files/workspace_stats for pure file inspection."
         ),
         "parameters": {
@@ -509,7 +510,7 @@ _TOOL_CATALOG: list[dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Command timeout in seconds (default: 30, max: 120).",
+                    "description": "Command timeout in seconds (default: 30 in auto, 90 in turbo; max: 240).",
                 },
             },
             "required": ["command"],
@@ -1316,10 +1317,11 @@ def _tool_run_command(
     if not cwd_path.is_dir():
         return False, f"Thư mục làm việc `{rel_posix or '.'}` không tồn tại."
 
+    default_timeout = 90.0 if mode_norm == "turbo" else 30.0
     try:
-        timeout_s = max(2.0, min(MAX_CMD_TIMEOUT_SECONDS, float(args.get("timeout_seconds") or 30)))
+        timeout_s = max(2.0, min(MAX_CMD_TIMEOUT_SECONDS, float(args.get("timeout_seconds") or default_timeout)))
     except (TypeError, ValueError):
-        timeout_s = 30.0
+        timeout_s = default_timeout
 
     # P1.3: Allowlisted subprocess env + Seatbelt kernel isolation (fail-closed)
     import tempfile
@@ -1353,6 +1355,8 @@ def _tool_run_command(
 
     try:
         env["TMPDIR"] = sb_td.name
+        env.setdefault("XDG_CACHE_HOME", str(Path(sb_td.name) / "xdg-cache"))
+        env.setdefault("XDG_STATE_HOME", str(Path(sb_td.name) / "xdg-state"))
         try:
             wrapped_cmd, _ = wrap_cmd_in_seatbelt(
                 [shell_bin, "-c", cmd],

@@ -116,6 +116,29 @@ def codex_uses_blocked_local_router(env: dict[str, str] | None = None) -> bool:
         return False
 
 
+_WD_BLACK_PACKAGE_CACHE_REL: tuple[str, ...] = (
+    ".pnpm-store",
+    "System/Caches/npm_cache",
+    "System/Caches/pnpm",
+    "System/Caches/yarn",
+    "System/Caches/corepack",
+    "System/Caches/pip_cache",
+    "System/Caches/uv",
+    "System/Caches/bun",
+    "System/Caches/node-gyp",
+    "System/Caches/typescript",
+    "System/Caches/go-mod",
+    "System/Caches/go-build",
+    "System/Environments/cargo",
+)
+
+
+def wd_black_package_cache_paths(volume_root: Path | str = "/Volumes/WD_BLACK") -> list[str]:
+    """Return scoped WD_BLACK package-manager cache/store directories allowed in writable runs."""
+    vol = Path(volume_root).resolve()
+    return [str(vol / rel) for rel in _WD_BLACK_PACKAGE_CACHE_REL]
+
+
 def _sbpl_quote(path_str: str) -> str:
     escaped = path_str.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
@@ -171,6 +194,8 @@ def build_sbpl_profile(
         str(scratch_path),
         str(vol / "System" / "Environments"),
         str(vol / "System" / "Caches"),
+        str(vol / ".pnpm-store"),
+        str(vol / "System" / "Scripts" / "wd_black_env.sh"),
         str(home / ".local" / "bin"),
     ]
     read_allow.extend(scope.get("read_dirs", []))
@@ -183,6 +208,7 @@ def build_sbpl_profile(
     ]
     if not readonly_workspace:
         write_allow.append(str(cwd_path))
+        write_allow.extend(wd_black_package_cache_paths(vol))
     write_allow.extend(scope.get("write_dirs", []))
     if extra_write_paths:
         write_allow.extend(extra_write_paths)
@@ -316,6 +342,18 @@ def build_sbpl_profile(
     if cwd_inside_projects:
         lines.append(f"(deny file-read* (subpath {_sbpl_quote(str(projects_dir))}))")
         lines.append(f"(deny file-write* (subpath {_sbpl_quote(str(projects_dir))}))")
+        # Allow lstat/stat ONLY on literal ancestor directories leading to cwd_path so
+        # Node/pnpm/Turborepo realpath probes work without exposing readdir or sibling projects.
+        ancestors: list[Path] = []
+        cur = cwd_path.parent
+        while cur != projects_dir and projects_dir in cur.parents:
+            ancestors.append(cur)
+            cur = cur.parent
+        ancestors.append(projects_dir)
+        lines.append("(allow file-read-metadata")
+        for anc in reversed(ancestors):
+            lines.append(f"    (literal {_sbpl_quote(str(anc))})")
+        lines.append(")")
     lines.append("")
     lines.append(";; 3. Explicitly allow reading ONLY scoped workspace, runtimes, and selected adapter auth")
     lines.append("(allow file-read-data")
@@ -461,10 +499,22 @@ _SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset({
     "NODE_ENV",
     "NPM_CONFIG_CACHE",
     "NPM_CONFIG_PREFIX",
+    "NPM_CONFIG_STORE_DIR",
+    "npm_config_store_dir",
+    "npm_config_cache_dir",
+    "npm_config_state_dir",
+    "npm_config_manage_package_manager_versions",
     "PNPM_HOME",
     "PNPM_STORE_DIR",
+    "YARN_CACHE_FOLDER",
+    "COREPACK_HOME",
+    "BUN_INSTALL",
+    "BUN_INSTALL_CACHE_DIR",
+    "NODE_GYP_CACHE",
     "UV_CACHE_DIR",
     "PIP_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "SF_ROOT",
     "SF_STORAGE_VOLUME",
 })
@@ -488,8 +538,22 @@ def build_allowlisted_subprocess_env(
         out.setdefault("TMPDIR", str(vol / "System" / "Temp"))
         out.setdefault("NPM_CONFIG_CACHE", str(vol / "System" / "Caches" / "npm_cache"))
         out.setdefault("NPM_CONFIG_PREFIX", str(vol / "System" / "Environments" / "npm-global"))
+        out.setdefault("PNPM_HOME", str(vol / "System" / "Environments" / "pnpm"))
+        out.setdefault("PNPM_STORE_DIR", str(vol / ".pnpm-store"))
+        out.setdefault("npm_config_store_dir", str(vol / ".pnpm-store"))
+        out.setdefault("npm_config_cache_dir", str(vol / "System" / "Caches" / "pnpm"))
+        out.setdefault("npm_config_state_dir", str(vol / "System" / "Caches" / "pnpm"))
+        out.setdefault("npm_config_manage_package_manager_versions", "false")
+        out.setdefault("YARN_CACHE_FOLDER", str(vol / "System" / "Caches" / "yarn"))
+        out.setdefault("COREPACK_HOME", str(vol / "System" / "Caches" / "corepack"))
+        out.setdefault("BUN_INSTALL", str(vol / "System" / "Environments" / "bun"))
+        out.setdefault("BUN_INSTALL_CACHE_DIR", str(vol / "System" / "Caches" / "bun"))
+        out.setdefault("NODE_GYP_CACHE", str(vol / "System" / "Caches" / "node-gyp"))
+        out.setdefault("PIP_CACHE_DIR", str(vol / "System" / "Caches" / "pip_cache"))
+        out.setdefault("UV_CACHE_DIR", str(vol / "System" / "Caches" / "uv"))
     extra_paths = [
         str(vol / "System" / "Environments" / "npm-global" / "bin"),
+        str(vol / "System" / "Environments" / "pnpm"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/bin",
