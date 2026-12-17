@@ -23,6 +23,7 @@ SoftwareFactory (`factory`) BEFORE optimizing downstream projects:
 from __future__ import annotations
 
 import errno
+import heapq
 import json
 import keyword
 import math
@@ -305,8 +306,133 @@ _DIGEST_TOKEN_PROJECTION_MAX_ITEMS = 3
 _USER_CANCELLED_REASONS: frozenset[str] = frozenset({"cancelled_by_user"})
 _DIGEST_TOP_SOURCES: tuple[str, ...] = ("sessions", "human_feedback", "errors", "kaizen_health", "website_missions")
 _DIGEST_EXCLUDED_FIELDS: dict[str, frozenset[str]] = {
-    "kaizen_health": frozenset({"token_attribution"}),
+    "kaizen_health": frozenset({"token_attribution", "failure_fingerprint_shadow"}),
 }
+
+_KAIZEN_FINGERPRINT_SCHEMA_VERSION = 1
+_KAIZEN_CONTEXT_KEY_NAMESPACE = "kaizen.context_key"
+_KAIZEN_FAILURE_SIG_NAMESPACE = "kaizen.failure_signature"
+_KAIZEN_SHADOW_MODE_OBSERVE_ONLY = "observe_only"
+_KAIZEN_SHADOW_MAX_GROUPS = 25
+_KAIZEN_BENCHMARK_ENV_ALLOWLIST: tuple[str, ...] = (
+    "runner",
+    "python_version",
+    "node_version",
+    "os_name",
+    "arch",
+    "verify_command",
+    "opportunity_mode",
+    "merge_policy",
+    "test_via",
+)
+_KAIZEN_STRATEGY_FIELD_ALLOWLIST: tuple[str, ...] = (
+    "strategy_id",
+    "fix_strategy",
+    "playbook_key",
+    "category",
+    "builder_model",
+    "root_cause_key",
+    "proposal_fingerprint",
+    "approach",
+)
+_VOLATILE_WORKTREE_PREFIX_RE = re.compile(
+    r"(?:/Volumes/WD_BLACK/System/Temp/sf-worktrees/[^/\s'\"]+/[^/\s'\"]+/)"
+)
+_VOLATILE_TEMP_PATH_RE = re.compile(
+    r"(?:/Volumes/WD_BLACK/System/Temp/(?:sf-worktrees|sf_cli_sb_)[^\s'\"]+|"
+    r"/(?:private/)?tmp/[^\s'\"]+|/var/folders/[^\s'\"]+)"
+)
+_UNITTEST_FAIL_QUAL_RE = re.compile(
+    r"^(?:FAIL|ERROR):\s+([A-Za-z0-9_.\-/]+)\s+\(([^)\r\n]+)\)"
+    r"(?:\s+((?:\[[^\]\r\n]+\]|\([^)\r\n]+\))(?:\s+(?:\[[^\]\r\n]+\]|\([^)\r\n]+\)))*))?\s*$"
+)
+_UNITTEST_FAIL_SIMPLE_RE = re.compile(r"^(?:FAIL|ERROR):\s+([A-Za-z0-9_.\-/:]+)\s*$")
+_PYTEST_FAIL_ID_RE = re.compile(r"^(?:FAILED|ERROR)\s+([^\s]+::[^\s\[]+(?:\[[^\]\r\n]*\])?)(?:\s+-\s+.*)?$")
+_TAP_NOT_OK_ID_RE = re.compile(r"^\s*not ok\s+\d+\s*-\s*(.+?)\s*$")
+_VITEST_FAIL_ID_RE = re.compile(r"^\s*(?:FAIL|×|✖)\s+([^\s]+\.(?:test|spec)\.[A-Za-z0-9]+(?:\s+>\s+[^\r\n]+)?)\s*$")
+
+_SHADOW_GATEWAY_REASONS: frozenset[str] = frozenset({
+    "gateway_unavailable",
+    "pre_critic_unavailable",
+    "mandatory_critic_unavailable",
+    "pinned_critic_unavailable",
+    "builder_auth_error",
+    "builder_quota_exhausted",
+    "builder_permission_denied",
+    "builder_model_unsupported",
+})
+_SHADOW_TIMEOUT_REASONS: frozenset[str] = frozenset({
+    "builder_timeout",
+    "builder_wall_cap",
+})
+_SHADOW_CMD_NOT_FOUND_REASONS: frozenset[str] = frozenset({
+    "builder_binary_unavailable",
+})
+_SHADOW_EMPTY_DIFF_REASONS: frozenset[str] = frozenset({
+    "empty_diff",
+    "empty_diff_already_resolved",
+})
+_SHADOW_HARNESS_VIOLATION_REASONS: frozenset[str] = frozenset({
+    "immutable_harness_violation",
+    "out_of_scope_file_edit",
+    "diff_too_large",
+    "review_tree_changed",
+})
+_SHADOW_BASELINE_REASONS: frozenset[str] = frozenset({
+    "baseline_preflight_failed",
+    "shared_baseline_stop",
+})
+_SHADOW_INFRA_REASONS: frozenset[str] = frozenset({
+    "infra_error",
+    "verify_infra_error",
+    "worktree_infra_error",
+    "pareto_infra_error",
+    "git_add_failed",
+    "git_apply_failed",
+    "git_branch_failed",
+    "git_commit_failed",
+    "git_diff_failed",
+    "git_status_unavailable",
+    "interrupted_restart",
+    "main_unavailable",
+    "lease_lost_before_merge",
+    "builder_resource_busy",
+    "unexpected_exit",
+})
+_SHADOW_NON_TEST_REJECTION_REASONS: frozenset[str] = frozenset({
+    "astra_pre_reject",
+    "council_rejected",
+    "council_revise_exhausted",
+    "pareto_insufficient_gain",
+    "pareto_cross_axis_regression",
+    "pareto_rejected",
+    "quality_rejected",
+    "operator_rejected",
+    "operator_rejected_branch",
+    "proposal_evidence_missing",
+    "contradictory_critic_approval",
+    "invalid_empty_target_scope",
+    "merge_conflict",
+    "merge_conflict_deferred",
+    "merge_conflict_requeued",
+    "publication_paused",
+    "obsolete_baseline_fix",
+    "baseline_already_healthy",
+})
+_SHADOW_FAILURE_CLASSES: tuple[str, ...] = (
+    "deterministic_test_regression",
+    "baseline_failure",
+    "gateway_unavailable",
+    "timeout",
+    "command_not_found",
+    "empty_diff",
+    "harness_violation",
+    "infra_error",
+    "flaky_or_non_deterministic",
+    "incomplete_data",
+    "non_test_rejection",
+    "non_failure",
+)
 
 # Priority order: (source_name, min_budget_share, max_str_chars_per_field)
 _DIGEST_SOURCE_PRIORITY: tuple[tuple[str, float, int], ...] = (
@@ -531,6 +657,1127 @@ def _build_kaizen_token_attribution(
             "invalid_token_count": success_invalid_token_count,
             "p50_tokens": _nearest_rank_percentile(sorted_success, 50),
             "p90_tokens": _nearest_rank_percentile(sorted_success, 90),
+        },
+    }
+
+
+def _row_get(row: Any, key: str, default: Any = None, *, row_keys: frozenset[str] | None = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    if row_keys is not None:
+        return row[key] if key in row_keys else default
+    try:
+        if key in row.keys():
+            return row[key]
+    except Exception:
+        pass
+    return default
+
+
+def _fast_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or raw == "{}":
+        return {}
+    return _safe_json(raw, {})
+
+
+def _fast_json_list(raw: Any) -> list[Any] | None:
+    if isinstance(raw, list):
+        return raw
+    if not raw or raw == "[]":
+        return None
+    parsed = _safe_json(raw, [])
+    return parsed if isinstance(parsed, list) and parsed else None
+
+
+def _sanitize_shadow_scalar(
+    raw: Any,
+    *,
+    max_len: int = 240,
+    strip_volatile_paths: bool = True,
+) -> str | None:
+    """Sanitize a scalar metadata value while preserving exact casing and redacting secrets/temp paths."""
+    if raw is None or isinstance(raw, (dict, list, tuple, set)):
+        return None
+    if isinstance(raw, bool):
+        return "true" if raw else "false"
+    if isinstance(raw, int):
+        return str(raw)
+    if isinstance(raw, float):
+        return str(raw) if math.isfinite(raw) else None
+    if not isinstance(raw, str):
+        return None
+    txt = _ANSI_ESCAPE_RE.sub("", raw).strip()
+    if not txt:
+        return None
+    if strip_volatile_paths:
+        txt = _VOLATILE_TEMP_PATH_RE.sub("<volatile_tmp>", txt)
+    cleaned = _redact_sensitive_text(txt, max_len=max_len)
+    return cleaned if cleaned else None
+
+
+def _sanitize_benchmark_env(raw_env: Any) -> dict[str, str]:
+    """Keep ONLY allowlisted benchmark environment metadata; drop raw env vars, secrets, and temp paths."""
+    if not isinstance(raw_env, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in _KAIZEN_BENCHMARK_ENV_ALLOWLIST:
+        if key not in raw_env:
+            continue
+        val = _sanitize_shadow_scalar(raw_env.get(key), max_len=240, strip_volatile_paths=True)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def _normalize_scope_paths_case_preserving(paths: Any) -> list[str]:
+    """Canonicalize proposal target_paths preserving exact casing; deduplicate and sort."""
+    if paths is None or isinstance(paths, (str, bytes, dict)):
+        return []
+    out: set[str] = set()
+    for raw in paths:
+        if not isinstance(raw, str):
+            continue
+        s = _ANSI_ESCAPE_RE.sub("", raw).strip().replace("\\", "/")
+        if not s or "\x00" in s:
+            continue
+        s = _VOLATILE_WORKTREE_PREFIX_RE.sub("", s)
+        while s.startswith("./"):
+            s = s[2:]
+        if not s or _VOLATILE_TEMP_PATH_RE.match(s) or is_sensitive_path(s):
+            continue
+        out.add(s)
+    return sorted(out)
+
+
+def _normalize_fix_strategy(raw_strategy: Any) -> str | dict[str, str] | None:
+    """Canonicalize pre-execution fix strategy preserving exact casing and distinguishing missing values."""
+    if raw_strategy is None:
+        return None
+    if isinstance(raw_strategy, str):
+        return _sanitize_shadow_scalar(raw_strategy, max_len=240, strip_volatile_paths=True)
+    if isinstance(raw_strategy, dict):
+        out: dict[str, str] = {}
+        for key in _KAIZEN_STRATEGY_FIELD_ALLOWLIST:
+            if key not in raw_strategy:
+                continue
+            val = _sanitize_shadow_scalar(raw_strategy.get(key), max_len=240, strip_volatile_paths=True)
+            if val is not None:
+                out[key] = val
+        return out if out else None
+    return None
+
+
+def _normalize_failed_test_ids(raw_ids: Any) -> list[str]:
+    """Deduplicate and canonically sort failed test IDs while preserving exact casing and internal delimiters."""
+    if raw_ids is None or isinstance(raw_ids, (str, bytes, dict)):
+        return []
+    seen: set[str] = set()
+    for raw in raw_ids:
+        if not isinstance(raw, str):
+            continue
+        s = _ANSI_ESCAPE_RE.sub("", raw).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+        if not s:
+            continue
+        s = _SENSITIVE_TOKEN_RE.sub("[REDACTED]", s)
+        s = _SENSITIVE_BEARER_RE.sub(r"\1 [REDACTED]", s)
+        s = _SENSITIVE_KV_RE.sub(r"\1=[REDACTED]", s)
+        s = _VOLATILE_TEMP_PATH_RE.sub("<volatile_tmp>", s)
+        seen.add(s)
+    return sorted(seen)
+
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    """Parse an ISO-8601 timestamp into UTC epoch seconds, or None if missing/malformed."""
+    if not isinstance(raw, str):
+        return None
+    txt = raw.strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _extract_failed_test_ids_from_output(output_tail: Any) -> list[str]:
+    """Conservatively parse structured failed test IDs from bounded verification output, preserving casing."""
+    if not isinstance(output_tail, str) or not output_tail.strip():
+        return []
+    clean = _ANSI_ESCAPE_RE.sub("", output_tail)
+    found: list[str] = []
+    for raw_ln in clean.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m_q = _UNITTEST_FAIL_QUAL_RE.match(ln)
+        if m_q:
+            qid = m_q.group(2).strip()
+            sub = (m_q.group(3) or "").strip()
+            found.append(f"{qid} {sub}" if sub else qid)
+            continue
+        m_s = _UNITTEST_FAIL_SIMPLE_RE.match(ln)
+        if m_s:
+            cand = m_s.group(1).strip()
+            if cand.lower() not in ("failed", "error", "errors", "failure", "failures"):
+                found.append(cand)
+            continue
+        m_p = _PYTEST_FAIL_ID_RE.match(ln)
+        if m_p:
+            found.append(m_p.group(1).strip())
+            continue
+        m_t = _TAP_NOT_OK_ID_RE.match(raw_ln)
+        if m_t:
+            tid = m_t.group(1).split(" # ", 1)[0].strip()
+            if tid:
+                found.append(tid)
+            continue
+        m_v = _VITEST_FAIL_ID_RE.match(raw_ln)
+        if m_v:
+            found.append(m_v.group(1).strip())
+    return _normalize_failed_test_ids(found)
+
+
+def _canonical_fingerprint_digest(envelope: dict[str, Any]) -> str:
+    """Hash a single canonical JSON payload through shared `_fingerprint` without `|` field-join ambiguity."""
+    payload = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _fingerprint(payload)
+
+
+def _tagged_field(value: Any, present: bool) -> dict[str, Any]:
+    return {"present": True, "value": value} if present else {"present": False}
+
+
+def build_kaizen_context_key(
+    *,
+    project_slug: str = "factory",
+    baseline_commit: Any = None,
+    harness_version: Any = None,
+    benchmark_env: dict[str, Any] | None = None,
+    proposal_scope: Iterable[str] | None = None,
+    fix_strategy: Any = None,
+) -> dict[str, Any]:
+    """Build a versioned, namespaced pre-execution context key for `factory` Kaizen cycles.
+
+    Uses ONLY pre-execution identity inputs (never post-execution test results). Distinguishes missing
+    fields from valid values, preserves exact path/strategy casing, and strips non-allowlisted env data.
+    """
+    slug = str(project_slug or "").strip()
+    if slug != "factory":
+        return {
+            "namespace": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+            "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+            "project_slug": slug,
+            "applicable": False,
+            "status": "not_applicable",
+            "context_key": "",
+            "complete": False,
+            "field_presence": {
+                "baseline_commit": False,
+                "harness_version": False,
+                "benchmark_env": False,
+                "proposal_scope": False,
+                "fix_strategy": False,
+            },
+            "missing_fields": [
+                "baseline_commit",
+                "harness_version",
+                "benchmark_env",
+                "proposal_scope",
+                "fix_strategy",
+            ],
+            "sanitized_env": {},
+            "normalized_scope": [],
+        }
+
+    norm_commit = _sanitize_shadow_scalar(baseline_commit, max_len=128, strip_volatile_paths=False)
+    norm_harness = _sanitize_shadow_scalar(harness_version, max_len=128, strip_volatile_paths=True)
+    sanitized_env = _sanitize_benchmark_env(benchmark_env)
+    norm_scope = _normalize_scope_paths_case_preserving(proposal_scope)
+    norm_strategy = _normalize_fix_strategy(fix_strategy)
+
+    presence = {
+        "baseline_commit": norm_commit is not None,
+        "harness_version": norm_harness is not None,
+        "benchmark_env": bool(sanitized_env),
+        "proposal_scope": bool(norm_scope),
+        "fix_strategy": norm_strategy is not None,
+    }
+    missing = [k for k, ok in presence.items() if not ok]
+    complete = not missing
+    if not any(presence.values()):
+        return {
+            "namespace": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+            "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+            "project_slug": slug,
+            "applicable": True,
+            "status": "insufficient",
+            "context_key": "",
+            "complete": False,
+            "field_presence": presence,
+            "missing_fields": missing,
+            "sanitized_env": sanitized_env,
+            "normalized_scope": norm_scope,
+        }
+
+    envelope = {
+        "namespace": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+        "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+        "project_slug": _tagged_field(slug, True),
+        "baseline_commit": _tagged_field(norm_commit, presence["baseline_commit"]),
+        "harness_version": _tagged_field(norm_harness, presence["harness_version"]),
+        "benchmark_env": _tagged_field(sanitized_env, presence["benchmark_env"]),
+        "proposal_scope": _tagged_field(norm_scope, presence["proposal_scope"]),
+        "fix_strategy": _tagged_field(norm_strategy, presence["fix_strategy"]),
+    }
+    digest = _canonical_fingerprint_digest(envelope)
+    return {
+        "namespace": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+        "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+        "project_slug": slug,
+        "applicable": True,
+        "status": "complete" if complete else "partial",
+        "context_key": f"ctx:v{_KAIZEN_FINGERPRINT_SCHEMA_VERSION}:{digest}",
+        "complete": complete,
+        "field_presence": presence,
+        "missing_fields": missing,
+        "sanitized_env": sanitized_env,
+        "normalized_scope": norm_scope,
+    }
+
+
+def _collect_check_returncodes_and_flags(
+    candidate_metrics: dict[str, Any] | None,
+    pareto_verdict: dict[str, Any] | None,
+) -> tuple[set[int], bool, bool, bool]:
+    """Read upstream check returncodes and infra/unavailable/timeout flags without altering Pareto."""
+    rcs: set[int] = set()
+    infra_flag = False
+    unavail_flag = False
+    timeout_text = False
+    cmd_not_found_text = False
+
+    def _add_rc(val: Any) -> None:
+        if isinstance(val, int) and not isinstance(val, bool):
+            rcs.add(val)
+
+    cm = candidate_metrics if isinstance(candidate_metrics, dict) else {}
+    if cm.get("infra_error") is True:
+        infra_flag = True
+    for cname in ("test", "typecheck", "lint", "build"):
+        _add_rc(cm.get(f"{cname}_returncode"))
+        if str(cm.get(f"{cname}_status") or "").strip().lower() == "unavailable":
+            unavail_flag = True
+    checks = cm.get("checks")
+    if not isinstance(checks, dict):
+        det = cm.get("details") or cm.get("metrics_detail")
+        checks = det.get("checks") if isinstance(det, dict) else None
+    if isinstance(checks, dict):
+        for cdata in checks.values():
+            if not isinstance(cdata, dict):
+                continue
+            _add_rc(cdata.get("returncode"))
+            if cdata.get("infra_error") is True:
+                infra_flag = True
+            if str(cdata.get("status") or "").strip().lower() == "unavailable":
+                unavail_flag = True
+
+    pv = pareto_verdict if isinstance(pareto_verdict, dict) else {}
+    if pv.get("infra_error") is True or str(pv.get("verdict") or "").strip().lower() == "infra_error":
+        infra_flag = True
+    for rsn in (pv.get("reasons") or ()):
+        low = str(rsn or "").lower()
+        if "exit code 124" in low or "timeout" in low or "timed out" in low:
+            timeout_text = True
+        if "exit code 127" in low or "command not found" in low:
+            cmd_not_found_text = True
+        if "status='unavailable'" in low:
+            unavail_flag = True
+
+    return rcs, infra_flag or unavail_flag, timeout_text, cmd_not_found_text
+
+
+def build_kaizen_failure_signature(
+    *,
+    project_slug: str = "factory",
+    outcome_class: Any = None,
+    status: Any = None,
+    failure_reason: Any = None,
+    failed_test_ids: Iterable[str] | None = None,
+    expected_failed_count: Any = None,
+    test_ids_truncated: bool = False,
+    is_flaky: bool = False,
+    pareto_verdict: dict[str, Any] | None = None,
+    immutable_guard: dict[str, Any] | None = None,
+    council_verdict: dict[str, Any] | None = None,
+    candidate_metrics: dict[str, Any] | None = None,
+    baseline_test_failed: Any = None,
+    baseline_metrics: dict[str, Any] | None = None,
+    output_tail: str | None = None,
+) -> dict[str, Any]:
+    """Build a versioned, namespaced post-execution failure signature for deterministic test regressions only.
+
+    Never uses test failure counts as an identifier. Strictly separates gateway, pre_critic_unavailable,
+    timeout, command-not-found, empty_diff, harness violation, infra error, flaky test, non-test rejection,
+    and incomplete data from deterministic test regressions.
+    """
+    slug = str(project_slug or "").strip()
+
+    def _ineligible(fclass: str, *, applicable: bool = True, test_id_source: str = "none") -> dict[str, Any]:
+        return {
+            "namespace": _KAIZEN_FAILURE_SIG_NAMESPACE,
+            "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+            "project_slug": slug,
+            "applicable": applicable,
+            "eligible": False,
+            "failure_class": fclass,
+            "failure_signature": "",
+            "normalized_failed_test_ids": [],
+            "test_id_source": test_id_source,
+            "complete": False,
+        }
+
+    if slug != "factory":
+        return _ineligible("not_applicable", applicable=False)
+
+    st = str(status or "").strip().lower()
+    oc = _normalize_kaizen_outcome_bucket(str(outcome_class or ""), st)
+    raw_fr = str(failure_reason or "").strip().lower()
+    fr = _normalize_kaizen_failure_reason(raw_fr, oc)
+    cv = council_verdict if isinstance(council_verdict, dict) else {}
+    ig = immutable_guard if isinstance(immutable_guard, dict) else {}
+    pv = pareto_verdict if isinstance(pareto_verdict, dict) else {}
+    cm = candidate_metrics if isinstance(candidate_metrics, dict) else {}
+
+    if oc in _NON_FAILURE_KAIZEN_OUTCOMES or oc in ("CANCELLED", "DEFERRED"):
+        return _ineligible("non_failure")
+
+    if (
+        oc == "GATEWAY_UNAVAILABLE"
+        or fr in _SHADOW_GATEWAY_REASONS
+        or bool(cv.get("astra_pre_failed"))
+        or any(isinstance(v, dict) and bool(v.get("mandatory_critic_failed")) for v in (cv.get("votes") or ()))
+    ):
+        return _ineligible("gateway_unavailable")
+
+    rcs, infra_flag, timeout_text, cmd_not_found_text = _collect_check_returncodes_and_flags(cm, pv)
+
+    if fr in _SHADOW_TIMEOUT_REASONS or 124 in rcs or timeout_text:
+        return _ineligible("timeout")
+
+    if fr in _SHADOW_CMD_NOT_FOUND_REASONS or 127 in rcs or cmd_not_found_text:
+        return _ineligible("command_not_found")
+
+    if fr in _SHADOW_EMPTY_DIFF_REASONS:
+        return _ineligible("empty_diff")
+
+    if (
+        fr in _SHADOW_HARNESS_VIOLATION_REASONS
+        or (ig and ig.get("ok") is False)
+        or any("immutable verification harness violation" in str(r or "").lower() for r in (pv.get("reasons") or ()))
+    ):
+        return _ineligible("harness_violation")
+
+    if oc == "BASELINE_FAILED" or fr in _SHADOW_BASELINE_REASONS:
+        return _ineligible("baseline_failure")
+
+    if oc == "INFRA_ERROR" or fr in _SHADOW_INFRA_REASONS or infra_flag:
+        return _ineligible("infra_error")
+
+    base_failed = _parse_non_negative_int(baseline_test_failed)
+    if base_failed is None and isinstance(baseline_metrics, dict):
+        base_failed = _parse_non_negative_int(baseline_metrics.get("test_failed"))
+        if base_failed is None and isinstance(baseline_metrics.get("checks"), dict):
+            bt = baseline_metrics["checks"].get("test")
+            if isinstance(bt, dict):
+                base_failed = _parse_non_negative_int(bt.get("failed"))
+    if base_failed is not None and base_failed > 0:
+        return _ineligible("baseline_failure")
+
+    if fr in _SHADOW_NON_TEST_REJECTION_REASONS:
+        return _ineligible("non_test_rejection")
+
+    if raw_fr and fr == "unknown":
+        return _ineligible("incomplete_data")
+
+    flaky_flagged = bool(
+        is_flaky
+        or cm.get("is_flaky")
+        or cm.get("flaky")
+        or cm.get("flaky_tests")
+        or cv.get("is_flaky")
+        or cv.get("flaky_tests")
+    )
+    if flaky_flagged:
+        return _ineligible("flaky_or_non_deterministic")
+
+    test_id_source = "none"
+    if failed_test_ids is not None:
+        norm_ids = _normalize_failed_test_ids(failed_test_ids)
+        test_id_source = "explicit" if norm_ids else "none"
+    else:
+        norm_ids = _extract_failed_test_ids_from_output(output_tail)
+        test_id_source = "output_tail" if norm_ids else "none"
+
+    exp_failed = _parse_non_negative_int(expected_failed_count)
+    truncated = bool(test_ids_truncated) or (
+        exp_failed is not None and exp_failed > 0 and len(norm_ids) < exp_failed
+    )
+    if not norm_ids or truncated:
+        return _ineligible("incomplete_data", test_id_source=test_id_source)
+
+    envelope = {
+        "namespace": _KAIZEN_FAILURE_SIG_NAMESPACE,
+        "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+        "failure_class": "deterministic_test_regression",
+        "failed_test_ids": _tagged_field(norm_ids, True),
+    }
+    digest = _canonical_fingerprint_digest(envelope)
+    return {
+        "namespace": _KAIZEN_FAILURE_SIG_NAMESPACE,
+        "version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+        "project_slug": slug,
+        "applicable": True,
+        "eligible": True,
+        "failure_class": "deterministic_test_regression",
+        "failure_signature": f"fail:v{_KAIZEN_FINGERPRINT_SCHEMA_VERSION}:{digest}",
+        "normalized_failed_test_ids": norm_ids,
+        "test_id_source": test_id_source,
+        "complete": True,
+    }
+
+
+def _extract_cycle_shadow_record(row: Any, *, row_keys: frozenset[str] | None = None) -> dict[str, Any]:
+    """Normalize a DB row or dict into pre-execution context + post-execution failure evidence without fabrication."""
+    if isinstance(row, dict):
+        rk = None
+    elif row_keys is not None:
+        rk = row_keys
+    else:
+        try:
+            rk = frozenset(row.keys())
+        except Exception:
+            rk = None
+
+    def _g(key: str, default: Any = None) -> Any:
+        return _row_get(row, key, default, row_keys=rk)
+
+    cid = str(_g("id", "") or "").strip()
+    slug = str(_g("project_slug", "factory") or "factory").strip()
+    st = str(_g("status", "") or "").strip()
+    raw_oc = str(_g("outcome_class", "") or "").strip().upper()
+    summ = str(_g("summary", "") or _g("rollback_reason", "") or "")
+    low_s = summ.lower()
+
+    ig = _fast_json_dict(_g("immutable_guard_json", _g("immutable_guard")))
+    cv = _fast_json_dict(_g("council_verdict_json", _g("council_verdict")))
+    pv = _fast_json_dict(_g("pareto_verdict_json", _g("pareto_verdict")))
+    ev = _fast_json_dict(_g("opp_evidence_json", _g("evidence_json", _g("evidence"))))
+    cand_meta = _fast_json_dict(_g("candidate_metrics_json", _g("candidate_metrics")))
+    base_meta = _fast_json_dict(_g("baseline_metrics_json", _g("baseline_metrics")))
+
+    if not raw_oc:
+        if st == "merged":
+            raw_oc = "MERGED"
+        elif st == "exported":
+            raw_oc = "VERIFIED"
+        elif st == "rolled_back":
+            raw_oc = "ROLLED_BACK"
+        elif st == "deferred" and "baseline verify preflight failed" in low_s:
+            raw_oc = "BASELINE_FAILED"
+        elif st == "deferred":
+            raw_oc = "DEFERRED"
+        elif st == "discarded" and "cancelled by operator" in low_s:
+            raw_oc = "CANCELLED"
+        elif st == "discarded" and "shadow/dry-run" in low_s:
+            raw_oc = "DRY_RUN_PASSED"
+        elif cv.get("astra_pre_failed") or any(
+            isinstance(v, dict) and v.get("mandatory_critic_failed") for v in (cv.get("votes") or ())
+        ):
+            raw_oc = "GATEWAY_UNAVAILABLE"
+        elif st == "failed":
+            raw_oc = (
+                "GATEWAY_UNAVAILABLE"
+                if any(t in low_s for t in ("out of credits", "quota", "no valid json", "mandatory critic", "unavailable"))
+                else "INFRA_ERROR"
+            )
+        elif st == "discarded":
+            raw_oc = "REJECTED"
+
+    oc = _normalize_kaizen_outcome_bucket(raw_oc, st)
+    raw_fr = _g("failure_reason", "")
+    fr = _normalize_kaizen_failure_reason(raw_fr, oc)
+
+    # Pre-execution baseline commit (never fabricated)
+    baseline_commit = (
+        _g("baseline_commit")
+        or _g("base_sha")
+        or _g("baseline_git_sha")
+        or ev.get("base_sha")
+    )
+
+    # Pre-execution harness version (ONLY when explicitly recorded pre-execution; never fabricated)
+    harness_version = _g("harness_version")
+    if harness_version is None:
+        for container in (ev, base_meta):
+            if container and container.get("harness_version") is not None:
+                harness_version = container.get("harness_version")
+                break
+
+    # Pre-execution allowlisted benchmark environment metadata (strictly pre-execution sources only)
+    env_merged: dict[str, Any] = {}
+    for src_env in (
+        base_meta.get("benchmark_env") if base_meta else None,
+        ev.get("benchmark_env") if ev else None,
+        _g("benchmark_env"),
+    ):
+        if isinstance(src_env, dict):
+            env_merged.update(src_env)
+    prof_vcmd = _g("profile_verify_command") or ev.get("verify_command")
+    if prof_vcmd and "verify_command" not in env_merged:
+        env_merged["verify_command"] = prof_vcmd
+    opp_mode = ev.get("opportunity_mode") if ev else None
+    if opp_mode and "opportunity_mode" not in env_merged:
+        env_merged["opportunity_mode"] = opp_mode
+    mpol = _g("merge_policy")
+    if mpol and "merge_policy" not in env_merged:
+        env_merged["merge_policy"] = mpol
+    base_checks = base_meta.get("checks") if isinstance(base_meta.get("checks"), dict) else {}
+    base_test_chk = base_checks.get("test") if isinstance(base_checks.get("test"), dict) else {}
+    if base_test_chk.get("via") and "test_via" not in env_merged:
+        env_merged["test_via"] = base_test_chk.get("via")
+    cand_checks = cand_meta.get("checks") if isinstance(cand_meta.get("checks"), dict) else {}
+    test_chk = cand_checks.get("test") if isinstance(cand_checks.get("test"), dict) else {}
+
+    # Pre-execution proposal scope (ONLY pre-execution target_paths; never post-execution touched_paths!)
+    raw_scope = _g("proposal_scope")
+    if raw_scope is None:
+        raw_scope = _g("target_paths")
+    if raw_scope is None:
+        raw_scope = _fast_json_list(_g("opp_target_paths_json"))
+
+    # Pre-execution fix strategy (explicit or structured pre-execution strategy fields)
+    raw_strategy = _g("fix_strategy")
+    if raw_strategy is None and ev and ev.get("fix_strategy") is not None:
+        raw_strategy = ev.get("fix_strategy")
+    if raw_strategy is None:
+        strat_dict: dict[str, Any] = {}
+        for dst_k, src_val in (
+            ("playbook_key", _g("playbook_key")),
+            ("category", _g("opp_category", _g("category"))),
+            ("builder_model", _g("builder_model")),
+            ("root_cause_key", _g("opp_root_cause_key", _g("root_cause_key"))),
+            ("proposal_fingerprint", _g("opp_fingerprint", _g("proposal_fingerprint"))),
+        ):
+            if src_val is not None and str(src_val).strip():
+                strat_dict[dst_k] = src_val
+        raw_strategy = strat_dict if strat_dict else None
+
+    ctx = build_kaizen_context_key(
+        project_slug=slug,
+        baseline_commit=baseline_commit,
+        harness_version=harness_version,
+        benchmark_env=env_merged,
+        proposal_scope=raw_scope,
+        fix_strategy=raw_strategy,
+    )
+
+    # Post-execution failed test IDs (explicit list first; conservative tail parse fallback)
+    explicit_ids = _g("failed_test_ids")
+    if explicit_ids is None and cand_meta and cand_meta.get("failed_test_ids") is not None:
+        explicit_ids = cand_meta.get("failed_test_ids")
+    if explicit_ids is None and test_chk and test_chk.get("failed_test_ids") is not None:
+        explicit_ids = test_chk.get("failed_test_ids")
+    if explicit_ids is None and pv and pv.get("failed_test_ids") is not None:
+        explicit_ids = pv.get("failed_test_ids")
+
+    output_tail = _g("output_tail")
+    if output_tail is None and explicit_ids is None:
+        tail_parts: list[str] = []
+        if cand_meta:
+            for tk in ("verify_output_tail", "test_output_tail"):
+                tv = cand_meta.get(tk)
+                if isinstance(tv, str) and tv.strip():
+                    tail_parts.append(tv)
+        if cand_checks:
+            for ck_name in ("verify_command", "test", "added_regression_tests"):
+                ck = cand_checks.get(ck_name)
+                if isinstance(ck, dict):
+                    for subk in ("output_tail", "summary"):
+                        sv = ck.get(subk)
+                        if isinstance(sv, str) and sv.strip():
+                            tail_parts.append(sv)
+        if not tail_parts and cv:
+            for turn in reversed(cv.get("debate_transcript") or ()):
+                if isinstance(turn, dict) and turn.get("phase") == "verification_failed":
+                    tt = turn.get("test_tail")
+                    if isinstance(tt, str) and tt.strip():
+                        tail_parts.append(tt)
+                    break
+        output_tail = "\n".join(tail_parts) if tail_parts else None
+
+    expected_failed = _g("expected_failed_count")
+    if expected_failed is None:
+        expected_failed = _g("candidate_test_failed")
+    if expected_failed is None and cand_meta:
+        expected_failed = cand_meta.get("test_failed")
+    if expected_failed is None and test_chk:
+        expected_failed = test_chk.get("failed")
+
+    fsig = build_kaizen_failure_signature(
+        project_slug=slug,
+        outcome_class=oc,
+        status=st,
+        failure_reason=raw_fr,
+        failed_test_ids=explicit_ids,
+        expected_failed_count=expected_failed,
+        test_ids_truncated=bool(_g("test_ids_truncated", False)),
+        is_flaky=bool(_g("is_flaky", False)),
+        pareto_verdict=pv,
+        immutable_guard=ig,
+        council_verdict=cv,
+        candidate_metrics=cand_meta,
+        baseline_test_failed=_g("baseline_test_failed"),
+        baseline_metrics=base_meta,
+        output_tail=output_tail,
+    )
+
+    valid_toks, tok_state = _classify_kaizen_token_value(_g("tokens_used"))
+    pre_toks = 0
+    raw_pre = _g("pre_critique_tokens")
+    if raw_pre is None and cv and isinstance(cv.get("pre_critique"), dict):
+        raw_pre = cv["pre_critique"].get("tokens_used")
+    pre_valid, pre_state = _classify_kaizen_token_value(raw_pre)
+    if pre_state == "valid" and pre_valid is not None:
+        pre_toks = pre_valid
+    pre_excluded = min(valid_toks, pre_toks) if (tok_state == "valid" and valid_toks is not None) else 0
+    after_block_toks = max(0, valid_toks - pre_excluded) if (tok_state == "valid" and valid_toks is not None) else None
+
+    created_at = str(_g("created_at", "") or "").strip()
+    started_at = str(_g("started_at", "") or "").strip()
+    finished_at = str(_g("finished_at", "") or "").strip()
+    decision_ts = started_at or created_at
+    decision_epoch = _parse_iso_epoch(decision_ts)
+    finished_epoch = _parse_iso_epoch(finished_at)
+    available_epoch: float | None = None
+    if finished_epoch is not None:
+        available_epoch = max(decision_epoch, finished_epoch) if decision_epoch is not None else finished_epoch
+    available_ts = finished_at if available_epoch is not None else ""
+    cycle_cooldown = str(_g("cooldown_until", "") or "").strip()
+    cycle_cooldown_epoch = _parse_iso_epoch(cycle_cooldown)
+
+    opp_cat = str(_g("opp_category", _g("category", "")) or "").strip().lower()
+    sig_src = str(ev.get("signal_source") or "").strip() if ev else ""
+    is_self_audit = slug == "factory" and (
+        sig_src == _SELF_AUDIT_SIGNAL_SOURCE or opp_cat in FACTORY_SELF_OPT_CATEGORIES
+    )
+
+    approval_status = _g("approval_status", "")
+    is_success = _is_verified_merged_kaizen_success(st, oc, approval_status) or oc == "VERIFIED"
+
+    return {
+        "cycle_id": cid,
+        "project_slug": slug,
+        "opportunity_id": str(_g("opportunity_id", "") or "").strip(),
+        "root_cause_key": str(_g("opp_root_cause_key", _g("root_cause_key", "")) or "").strip(),
+        "attempt_count": _parse_non_negative_int(_g("opp_attempt_count", _g("attempt_count"))) or 0,
+        "cooldown_until": cycle_cooldown,
+        "cooldown_until_epoch": cycle_cooldown_epoch,
+        "outcome_class": oc,
+        "failure_reason": fr,
+        "is_success": is_success,
+        "is_self_audit": is_self_audit,
+        "decision_ts": decision_ts,
+        "decision_epoch": decision_epoch,
+        "available_ts": available_ts,
+        "available_epoch": available_epoch,
+        "baseline_commit": _sanitize_shadow_scalar(baseline_commit, max_len=128, strip_volatile_paths=False) or "",
+        "token_state": tok_state,
+        "valid_tokens": valid_toks,
+        "pre_block_tokens_excluded": pre_excluded,
+        "tokens_after_block_point": after_block_toks,
+        "context": ctx,
+        "failure": fsig,
+    }
+
+
+def analyze_kaizen_failure_fingerprint_shadow(
+    cycles: Iterable[Any],
+    *,
+    project_slug: str = "factory",
+    verification_cost_tokens: int = 0,
+) -> dict[str, Any]:
+    """Observe-only shadow matching & strict chronological replay for `factory` Kaizen cycles.
+
+    Never blocks, defers, cancels, or mutates any cycle, outcome, or Pareto verdict. Stops at honest
+    coverage reporting when identity fields are incomplete, separates non-test/infra/gateway/flaky
+    failures from deterministic test regressions, deduplicates against existing suppression, and vetoes
+    suppression on false-blocking any known success, insufficient identity, or negative net savings.
+    """
+    slug = str(project_slug or "").strip()
+    if slug != "factory":
+        return {
+            "mode": _KAIZEN_SHADOW_MODE_OBSERVE_ONLY,
+            "blocked": False,
+            "namespace": {
+                "context_key": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+                "failure_signature": _KAIZEN_FAILURE_SIG_NAMESPACE,
+                "schema_version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+            },
+            "project_slug": slug,
+            "status": "not_applicable",
+            "cohort_cycles": 0,
+        }
+
+    raw_list = list(cycles) if cycles is not None else []
+    shared_row_keys: frozenset[str] | None = None
+    if raw_list and not isinstance(raw_list[0], dict):
+        try:
+            shared_row_keys = frozenset(raw_list[0].keys())
+        except Exception:
+            shared_row_keys = None
+    records = [
+        rec
+        for rec in (
+            _extract_cycle_shadow_record(raw, row_keys=None if isinstance(raw, dict) else shared_row_keys)
+            for raw in raw_list
+        )
+        if rec["project_slug"] == "factory"
+    ]
+    n_cycles = len(records)
+    verif_cost = max(0, _parse_non_negative_int(verification_cost_tokens) or 0)
+
+    cov_fields = ("baseline_commit", "harness_version", "benchmark_env", "proposal_scope", "fix_strategy")
+    field_present_counts: dict[str, int] = {k: 0 for k in cov_fields}
+    failed_ids_present = 0
+    complete_context_cycles = 0
+    deterministic_cycles = 0
+    complete_deterministic_cycles = 0
+    self_audit_cycles = 0
+
+    class_counts: dict[str, int] = {cls: 0 for cls in _SHADOW_FAILURE_CLASSES}
+    valid_token_cycles = 0
+    missing_token_cycles = 0
+    invalid_token_cycles = 0
+    total_valid_tokens = 0
+
+    # Strict UTC chronological sort: dated cycles first by (decision_epoch, cycle_id); undated cycles last
+    ordered = sorted(
+        records,
+        key=lambda r: (
+            0 if r["decision_epoch"] is not None else 1,
+            r["decision_epoch"] if r["decision_epoch"] is not None else 0.0,
+            r["cycle_id"],
+        ),
+    )
+
+    # Causal visibility queue: prior cycles only become visible once finished_at (available_epoch) <= current.decision_epoch
+    pending_heap: list[tuple[float, str, int]] = []
+    prior_det_failures_by_ctx: dict[str, list[dict[str, Any]]] = {}
+    prior_rejected_opps: set[str] = set()
+    prior_rejected_root_causes: set[str] = set()
+    prior_baseline_failed_commits: set[str] = set()
+    prior_opp_attempts: Counter[str] = Counter()
+    prior_opp_cooldowns: dict[str, float] = {}
+    contexts_with_prior_success: set[str] = set()
+
+    # Aggregators for metrics
+    ctx_groups: dict[str, dict[str, Any]] = {}
+    fsig_groups: dict[str, dict[str, Any]] = {}
+
+    shadow_matched_cycles = 0
+    already_covered_count = 0
+    net_new_shadow_matches = 0
+    evidence_backed_repeat_failures = 0
+    net_new_evidence_backed_repeats = 0
+    context_match_different_failure = 0
+    success_after_similar_failure_count = 0
+    unknown_token_matched_cycles = 0
+    unknown_token_net_new_repeats = 0
+    pre_block_tokens_excluded_net_new_repeats = 0
+    tokens_after_block_matched = 0
+    tokens_after_block_repeat_gross = 0
+    tokens_after_block_net_new_repeats = 0
+
+    def _ingest_visible_prior(prev: dict[str, Any]) -> None:
+        p_ctx = prev["context"]
+        p_fail = prev["failure"]
+        p_oid = prev["opportunity_id"]
+        if p_oid:
+            prior_opp_attempts[p_oid] += 1
+            if prev["cooldown_until_epoch"] is not None:
+                prev_cd = prior_opp_cooldowns.get(p_oid)
+                if prev_cd is None or prev["cooldown_until_epoch"] > prev_cd:
+                    prior_opp_cooldowns[p_oid] = prev["cooldown_until_epoch"]
+            if prev["outcome_class"] == "REJECTED":
+                prior_rejected_opps.add(p_oid)
+        if prev["root_cause_key"] and prev["outcome_class"] == "REJECTED":
+            prior_rejected_root_causes.add(prev["root_cause_key"])
+        if prev["outcome_class"] == "BASELINE_FAILED" and prev["baseline_commit"]:
+            prior_baseline_failed_commits.add(prev["baseline_commit"])
+        if p_ctx["complete"] and p_ctx["context_key"]:
+            ckey = p_ctx["context_key"]
+            if prev["is_success"]:
+                contexts_with_prior_success.add(ckey)
+            elif p_fail["eligible"] and p_fail["failure_signature"]:
+                prior_det_failures_by_ctx.setdefault(ckey, []).append(prev)
+
+    for idx, rec in enumerate(ordered):
+        cur_epoch = rec["decision_epoch"]
+        if cur_epoch is not None:
+            while pending_heap and pending_heap[0][0] <= cur_epoch:
+                _, _, prev_idx = heapq.heappop(pending_heap)
+                _ingest_visible_prior(ordered[prev_idx])
+
+        ctx = rec["context"]
+        fail = rec["failure"]
+        if rec["is_self_audit"]:
+            self_audit_cycles += 1
+
+        for k in cov_fields:
+            if ctx["field_presence"][k]:
+                field_present_counts[k] += 1
+        if fail["normalized_failed_test_ids"]:
+            failed_ids_present += 1
+        if ctx["complete"]:
+            complete_context_cycles += 1
+        if fail["eligible"]:
+            deterministic_cycles += 1
+        if ctx["complete"] and fail["eligible"]:
+            complete_deterministic_cycles += 1
+
+        fcls = fail["failure_class"]
+        if fcls in class_counts:
+            class_counts[fcls] += 1
+
+        tok_state = rec["token_state"]
+        vtoks = rec["valid_tokens"]
+        ab_toks = rec["tokens_after_block_point"]
+        if tok_state == "valid" and vtoks is not None:
+            valid_token_cycles += 1
+            total_valid_tokens += vtoks
+        elif tok_state == "missing":
+            missing_token_cycles += 1
+        else:
+            invalid_token_cycles += 1
+
+        # Track per-context and per-failure-signature token attribution
+        ckey = ctx["context_key"] if ctx["complete"] else ""
+        fsig = fail["failure_signature"] if fail["eligible"] else ""
+
+        if ckey:
+            cg = ctx_groups.get(ckey)
+            if cg is None:
+                cg = {
+                    "cycles": 0,
+                    "valid_token_cycles": 0,
+                    "total_valid_tokens": 0,
+                    "tokens_after_block_point": 0,
+                    "deterministic_failures": 0,
+                    "successes": 0,
+                    "failure_sigs": set(),
+                }
+                ctx_groups[ckey] = cg
+            cg["cycles"] += 1
+            if tok_state == "valid" and vtoks is not None:
+                cg["valid_token_cycles"] += 1
+                cg["total_valid_tokens"] += vtoks
+                cg["tokens_after_block_point"] += ab_toks or 0
+            if fail["eligible"]:
+                cg["deterministic_failures"] += 1
+                cg["failure_sigs"].add(fsig)
+            if rec["is_success"]:
+                cg["successes"] += 1
+
+        if fsig:
+            fg = fsig_groups.get(fsig)
+            if fg is None:
+                fg = {
+                    "cycles": 0,
+                    "valid_token_cycles": 0,
+                    "total_valid_tokens": 0,
+                    "tokens_after_block_point": 0,
+                    "context_keys": set(),
+                }
+                fsig_groups[fsig] = fg
+            fg["cycles"] += 1
+            if tok_state == "valid" and vtoks is not None:
+                fg["valid_token_cycles"] += 1
+                fg["total_valid_tokens"] += vtoks
+                fg["tokens_after_block_point"] += ab_toks or 0
+            if ckey:
+                fg["context_keys"].add(ckey)
+
+        # Observe-only pre-execution shadow match against STRICTLY PRIOR completed deterministic failures
+        if cur_epoch is not None and ckey and ckey in prior_det_failures_by_ctx:
+            prior_matches = prior_det_failures_by_ctx[ckey]
+            shadow_matched_cycles += 1
+            if ab_toks is not None:
+                tokens_after_block_matched += ab_toks
+            else:
+                unknown_token_matched_cycles += 1
+
+            oid = rec["opportunity_id"]
+            rck = rec["root_cause_key"]
+            cd_epoch = prior_opp_cooldowns.get(oid) if oid else None
+            covered_existing = bool(
+                (oid and (oid in prior_rejected_opps or prior_opp_attempts.get(oid, 0) >= 3))
+                or (cd_epoch is not None and cd_epoch > cur_epoch)
+                or (rck and rck in prior_rejected_root_causes)
+                or (rec["baseline_commit"] and rec["baseline_commit"] in prior_baseline_failed_commits)
+            )
+            if covered_existing:
+                already_covered_count += 1
+            else:
+                net_new_shadow_matches += 1
+
+            prior_sigs = {p["failure"]["failure_signature"] for p in prior_matches}
+            if rec["is_success"]:
+                success_after_similar_failure_count += 1
+            elif fsig and fsig in prior_sigs and ckey not in contexts_with_prior_success:
+                evidence_backed_repeat_failures += 1
+                if ab_toks is not None:
+                    tokens_after_block_repeat_gross += ab_toks
+                if not covered_existing:
+                    net_new_evidence_backed_repeats += 1
+                    if ab_toks is not None:
+                        tokens_after_block_net_new_repeats += ab_toks
+                        pre_block_tokens_excluded_net_new_repeats += rec["pre_block_tokens_excluded"]
+                    else:
+                        unknown_token_net_new_repeats += 1
+            else:
+                context_match_different_failure += 1
+
+        if rec["available_epoch"] is not None:
+            heapq.heappush(pending_heap, (rec["available_epoch"], rec["cycle_id"], idx))
+
+    def _cov_entry(present: int) -> dict[str, Any]:
+        return {
+            "present": present,
+            "missing": max(0, n_cycles - present),
+            "coverage_pct": round((present / n_cycles) * 100.0, 1) if n_cycles > 0 else 0.0,
+        }
+
+    verification_overhead_est = net_new_shadow_matches * verif_cost
+    net_avoidable_tokens_est = tokens_after_block_net_new_repeats - verification_overhead_est
+    success_rate_after_fail = (
+        round((success_after_similar_failure_count / shadow_matched_cycles) * 100.0, 1)
+        if shadow_matched_cycles > 0
+        else 0.0
+    )
+
+    if n_cycles == 0:
+        report_status = "empty_cohort"
+    elif complete_context_cycles == 0 or deterministic_cycles == 0:
+        report_status = "coverage_only_insufficient_identity"
+    else:
+        report_status = "evaluated"
+
+    veto_reasons: list[str] = []
+    if complete_context_cycles == 0 or deterministic_cycles == 0:
+        veto_reasons.append("insufficient_identity_coverage")
+    if success_after_similar_failure_count > 0:
+        veto_reasons.append("false_block_known_success")
+    if net_new_evidence_backed_repeats == 0:
+        veto_reasons.append("no_net_new_evidence_backed_repeats")
+    if net_avoidable_tokens_est <= 0:
+        veto_reasons.append("verification_cost_exceeds_savings")
+
+    dup_ctx_groups = sum(1 for g in ctx_groups.values() if g["cycles"] >= 2)
+    dup_fsig_groups = sum(1 for g in fsig_groups.values() if g["cycles"] >= 2)
+
+    top_fsigs = [
+        {
+            "failure_signature": k,
+            "cycles": g["cycles"],
+            "valid_token_cycles": g["valid_token_cycles"],
+            "total_valid_tokens": g["total_valid_tokens"],
+            "tokens_after_block_point": g["tokens_after_block_point"],
+            "distinct_context_keys": len(g["context_keys"]),
+        }
+        for k, g in sorted(
+            fsig_groups.items(),
+            key=lambda kv: (-kv[1]["total_valid_tokens"], -kv[1]["cycles"], kv[0]),
+        )[:_KAIZEN_SHADOW_MAX_GROUPS]
+    ]
+    top_ctxs = [
+        {
+            "context_key": k,
+            "cycles": g["cycles"],
+            "valid_token_cycles": g["valid_token_cycles"],
+            "total_valid_tokens": g["total_valid_tokens"],
+            "tokens_after_block_point": g["tokens_after_block_point"],
+            "deterministic_failures": g["deterministic_failures"],
+            "successes": g["successes"],
+            "distinct_failure_signatures": len(g["failure_sigs"]),
+        }
+        for k, g in sorted(
+            ctx_groups.items(),
+            key=lambda kv: (-kv[1]["total_valid_tokens"], -kv[1]["cycles"], kv[0]),
+        )[:_KAIZEN_SHADOW_MAX_GROUPS]
+    ]
+
+    return {
+        "mode": _KAIZEN_SHADOW_MODE_OBSERVE_ONLY,
+        "blocked": False,
+        "namespace": {
+            "context_key": _KAIZEN_CONTEXT_KEY_NAMESPACE,
+            "failure_signature": _KAIZEN_FAILURE_SIG_NAMESPACE,
+            "schema_version": _KAIZEN_FINGERPRINT_SCHEMA_VERSION,
+        },
+        "project_slug": slug,
+        "status": report_status,
+        "cohort_cycles": n_cycles,
+        "self_audit_cycles": self_audit_cycles,
+        "field_coverage": {
+            **{k: _cov_entry(field_present_counts[k]) for k in cov_fields},
+            "failed_test_ids": _cov_entry(failed_ids_present),
+            "complete_context_cycles": complete_context_cycles,
+            "complete_context_pct": round((complete_context_cycles / n_cycles) * 100.0, 1) if n_cycles > 0 else 0.0,
+            "deterministic_test_regression_cycles": deterministic_cycles,
+            "complete_deterministic_cycles": complete_deterministic_cycles,
+        },
+        "failure_classification_counts": class_counts,
+        "token_quality": {
+            "valid_token_cycles": valid_token_cycles,
+            "missing_token_cycles": missing_token_cycles,
+            "invalid_token_cycles": invalid_token_cycles,
+            "total_valid_tokens": total_valid_tokens,
+        },
+        "replay": {
+            "chronological_strict": True,
+            "unique_complete_context_keys": len(ctx_groups),
+            "unique_failure_signatures": len(fsig_groups),
+            "duplicate_context_groups": dup_ctx_groups,
+            "duplicate_failure_signature_groups": dup_fsig_groups,
+            "shadow_matched_cycles": shadow_matched_cycles,
+            "already_covered_by_existing_suppression": already_covered_count,
+            "net_new_shadow_matches": net_new_shadow_matches,
+            "evidence_backed_repeat_failures": evidence_backed_repeat_failures,
+            "net_new_evidence_backed_repeats": net_new_evidence_backed_repeats,
+            "context_match_different_failure": context_match_different_failure,
+            "success_after_similar_failure_count": success_after_similar_failure_count,
+            "success_rate_after_similar_failure_pct": success_rate_after_fail,
+            "tokens_after_block_point_matched": tokens_after_block_matched,
+            "tokens_after_block_point_repeat_gross": tokens_after_block_repeat_gross,
+            "tokens_after_block_point_net_new_repeats": tokens_after_block_net_new_repeats,
+            "pre_block_tokens_excluded_net_new_repeats": pre_block_tokens_excluded_net_new_repeats,
+            "unknown_token_matched_cycles": unknown_token_matched_cycles,
+            "unknown_token_net_new_repeats": unknown_token_net_new_repeats,
+            "verification_cost_tokens_per_match": verif_cost,
+            "verification_overhead_tokens_est": verification_overhead_est,
+            "net_avoidable_tokens_est": net_avoidable_tokens_est,
+        },
+        "tokens_by_failure_signature": top_fsigs,
+        "tokens_by_context_key": top_ctxs,
+        "suppression_readiness": {
+            "eligible_for_future_enforcement": not veto_reasons,
+            "vetoed": bool(veto_reasons),
+            "veto_reasons": veto_reasons,
         },
     }
 
@@ -1197,6 +2444,10 @@ def collect_factory_self_signals(
         "recurring_critic_fixes": [],
         "sample_rejection_reasons": [],
         "token_attribution": _build_kaizen_token_attribution(project_slug=kaizen_project_slug),
+        "failure_fingerprint_shadow": analyze_kaizen_failure_fingerprint_shadow(
+            (),
+            project_slug=kaizen_project_slug,
+        ),
     }
     website_info: dict[str, Any] = {
         "missions_count": 0,
@@ -1559,18 +2810,67 @@ def collect_factory_self_signals(
                 elif rk_row["resolution_kind"] == "direct_fixed":
                     kaizen_health["direct_fixed_opportunities_count"] = int(rk_row["cnt"] or 0)
 
-            kc_rows = conn.execute(
-                f"""
-                SELECT id, project_slug, axis, status, outcome_class, failure_reason,
-                       approval_status, tokens_used, summary, rollback_reason,
-                       immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
-                  FROM kaizen_cycles
-                 WHERE created_at >= ? AND project_slug = ?
-                 ORDER BY created_at DESC
-                 LIMIT {_KAIZEN_CYCLES_SAMPLE_LIMIT}
-                """,
-                (cutoff_iso, kaizen_project_slug),
-            ).fetchall()
+            kc_rows: list[Any] = []
+            if kaizen_project_slug == "factory":
+                try:
+                    kc_rows = conn.execute(
+                        f"""
+                        SELECT kc.id, kc.project_slug, kc.axis, kc.status, kc.outcome_class, kc.failure_reason,
+                               kc.approval_status, kc.tokens_used, kc.summary, kc.rollback_reason,
+                               kc.immutable_guard_json, kc.council_verdict_json, kc.pareto_verdict_json,
+                               kc.created_at, kc.started_at, kc.finished_at, kc.base_sha, kc.playbook_key,
+                               kc.merge_policy, kc.builder_model, kc.opportunity_id, kc.resumed_from_cycle_id,
+                               ko.category AS opp_category,
+                               ko.target_paths_json AS opp_target_paths_json,
+                               ko.evidence_json AS opp_evidence_json,
+                               ko.fingerprint AS opp_fingerprint,
+                               ko.root_cause_key AS opp_root_cause_key,
+                               ko.status AS opp_status,
+                               ko.cooldown_until AS opp_cooldown_until,
+                               ko.attempt_count AS opp_attempt_count,
+                               ks_base.git_sha AS baseline_git_sha,
+                               ks_base.test_failed AS baseline_test_failed,
+                               ks_base.metrics_json AS baseline_metrics_json,
+                               ks_cand.test_failed AS candidate_test_failed,
+                               ks_cand.metrics_json AS candidate_metrics_json,
+                               kp.verify_command AS profile_verify_command
+                          FROM kaizen_cycles kc
+                          LEFT JOIN kaizen_opportunities ko ON ko.id = kc.opportunity_id
+                          LEFT JOIN kaizen_snapshots ks_base ON ks_base.id = kc.baseline_snapshot_id
+                          LEFT JOIN kaizen_snapshots ks_cand ON ks_cand.id = kc.candidate_snapshot_id
+                          LEFT JOIN kaizen_profiles kp ON kp.project_slug = kc.project_slug
+                         WHERE kc.created_at >= ? AND kc.project_slug = ?
+                         ORDER BY kc.created_at DESC
+                         LIMIT {_KAIZEN_CYCLES_SAMPLE_LIMIT}
+                        """,
+                        (cutoff_iso, kaizen_project_slug),
+                    ).fetchall()
+                except Exception:
+                    kc_rows = conn.execute(
+                        f"""
+                        SELECT id, project_slug, axis, status, outcome_class, failure_reason,
+                               approval_status, tokens_used, summary, rollback_reason,
+                               immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
+                          FROM kaizen_cycles
+                         WHERE created_at >= ? AND project_slug = ?
+                         ORDER BY created_at DESC
+                         LIMIT {_KAIZEN_CYCLES_SAMPLE_LIMIT}
+                        """,
+                        (cutoff_iso, kaizen_project_slug),
+                    ).fetchall()
+            else:
+                kc_rows = conn.execute(
+                    f"""
+                    SELECT id, project_slug, axis, status, outcome_class, failure_reason,
+                           approval_status, tokens_used, summary, rollback_reason,
+                           immutable_guard_json, council_verdict_json, pareto_verdict_json, created_at
+                      FROM kaizen_cycles
+                     WHERE created_at >= ? AND project_slug = ?
+                     ORDER BY created_at DESC
+                     LIMIT {_KAIZEN_CYCLES_SAMPLE_LIMIT}
+                    """,
+                    (cutoff_iso, kaizen_project_slug),
+                ).fetchall()
             kaizen_health["recent_cycles_total"] = len(kc_rows)
             samples: list[dict[str, Any]] = []
             failure_buckets: Counter[str] = Counter()
@@ -1781,6 +3081,10 @@ def collect_factory_self_signals(
                 success_zero_token_count=success_zero_token_count,
                 success_missing_token_count=success_missing_token_count,
                 success_invalid_token_count=success_invalid_token_count,
+            )
+            kaizen_health["failure_fingerprint_shadow"] = analyze_kaizen_failure_fingerprint_shadow(
+                kc_rows,
+                project_slug=kaizen_project_slug,
             )
         except Exception:
             pass
