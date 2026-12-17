@@ -9,7 +9,8 @@ Zero-dependency Python 3 library driving real Google Chrome over CDP (`ManagedCh
 - `web_qa/cdp_driver.py`: Pure-Python loopback WebSocket + CDP tab driver supporting persistent profile tabs, clean isolated incognito contexts (`Target.createBrowserContext`), popup tab attachment, and auxiliary Gmail tabs, plus real-time console/exception/network telemetry.
 - `web_qa/google_oauth.py`: Google / Gmail OAuth flow driver (popup & same-tab redirect, Account Chooser, Consent screen) + `gmail-status` / `gmail-setup` Chrome profile session helpers.
 - `web_qa/mail_verifier.py`: 3-tier read-only Gmail verification fetcher (`gmail-cli` -> `imap` -> `chrome-gmail`) with EN/VI OTP code and verification/magic link extraction.
-- `web_qa/blackbox_engine.py`: Full `discover` -> `signup` (with auto Gmail OTP/link) / `login` (Email or `--via-google`) -> `reload_persistence` -> `explore` / `scenario` -> `logout_relogin` orchestrator.
+- `web_qa/totp.py`: Zero-dependency offline RFC 6238 TOTP generator (Base32 secret & `otpauth://totp/...` URI, `SHA1`/`SHA256`/`SHA512`, `6–8` digits, `5–300s` period, fresh-step guard) + read-only 2FA setup DOM inspector (`INSPECT_TOTP_SETUP_JS`) with screenshot-blur selectors.
+- `web_qa/blackbox_engine.py`: Full `discover` -> `signup` (with auto Gmail OTP/link) / `login` (Email + optional offline TOTP 2FA or `--via-google`) -> optional `setup_2fa` (enrolls TOTP, blurs QR/secret in screenshots, saves to `0600` vault) -> `reload_persistence` -> `explore` / `scenario` -> `logout_relogin` orchestrator.
 - `web_qa/reporting.py`: Redacted JSON + Markdown + Blueprint + Screenshot evidence writer under `assessments/web-qa/`.
 
 ## Quick Programmatic Usage

@@ -50,6 +50,8 @@
    - Hỗ trợ `--via-google` / `--auth-provider google` (hoặc tự fallback nếu web OAuth-only hoặc passwordless magic-link): bấm nút "Continue with Google" / GSI iframe, xử lý cả popup lẫn redirect, chọn tài khoản Gmail & xác nhận consent
    - Tự động hoàn tất **luồng Onboarding nhiều bước** sau khi đăng nhập/đăng ký (điền workspace/company/website/description, chọn dropdown `<select>` & ARIA combobox, radio, thẻ lựa chọn role/goal, tick điều khoản, tự bỏ qua bước mời đồng đội/kết nối ngoài, chọn gói miễn phí và dừng sạch nếu gặp paywall thẻ tín dụng hoặc CAPTCHA)
    - Nếu chưa có tài khoản & bật --auto-register -> tự động gọi Bước 2
+   - Hỗ trợ **2FA (Authenticator app / TOTP RFC 6238)** hoàn toàn offline: nhận diện riêng màn 2FA (`totp_2fa_detected`) tách khỏi OTP email, tự sinh mã 6–8 chữ số (`SHA1`/`SHA256`/`SHA512`) từ khóa Base32 hoặc `otpauth://totp/...` truyền qua `SF_WEBQA_TOTP_SECRET` / `--totp-secret` hoặc đã lưu trong vault `0600` (không bao giờ gửi secret ra web ngoài). Nếu thiếu secret sẽ dừng sạch với blocker `needs_totp_2fa` (hoặc chờ người dùng nhập tay khi chạy `--interactive`).
+   - Hỗ trợ **tự thiết lập 2FA (`setup-2fa` / `--setup-2fa`)**: tìm trang bảo mật (hoặc `--setup-2fa-url`), xác nhận lại mật khẩu nếu có, đọc khóa Base32 / `otpauth://` từ DOM (tự làm mờ QR & secret trước khi chụp ảnh PNG), gửi mã TOTP xác minh và lưu secret đã che vào vault `0600`.
    - Reload toàn trang (F5) để xác nhận cookie/token giữ phiên ổn định
      │
      ▼
@@ -95,8 +97,13 @@ sf webqa mail-check --to paduc.work@gmail.com --site onlydict.com --mail-source 
 # 6. Chạy tạo tài khoản sạch trong incognito context (không ảnh hưởng cookie đang lưu)
 sf webqa run https://<site-url>/ --signup-new --fresh-context
 
-# 7. Xem / xoá danh sách tài khoản test đã tạo (mật khẩu luôn được che)
+# 7. Đăng nhập có 2FA (TOTP offline) hoặc tự bật 2FA & kiểm tra roundtrip đăng xuất -> đăng nhập lại
+SF_WEBQA_EMAIL=qa@example.com SF_WEBQA_PASSWORD=... SF_WEBQA_TOTP_SECRET=... sf webqa login https://<site-url>/ --auth-provider email
+SF_WEBQA_EMAIL=qa@example.com SF_WEBQA_PASSWORD=... sf webqa setup-2fa https://<site-url>/ --setup-2fa-url /settings/security --verify-roundtrip
+
+# 8. Xem / lưu khóa TOTP / xoá danh sách tài khoản test đã tạo (mật khẩu & secret luôn được che)
 sf webqa accounts list
+SF_WEBQA_TOTP_SECRET=<base32-or-otpauth-uri> sf webqa accounts set-totp https://<site-url>/ --email qa@example.com
 sf webqa accounts clear https://trade.mexxai.com/
 ```
 
@@ -120,7 +127,7 @@ Có thể truyền file JSON đặt bên ngoài `projects/` (ví dụ `sandbox/q
 }
 ```
 
-Các action hỗ trợ: `goto`, `click_text`, `click`, `fill`, `press`, `wait`, `reload`, `screenshot`, `assert_text`, `assert_url_contains`.
+Các action hỗ trợ: `goto`, `click_text`, `click`, `fill`, `press`, `wait`, `reload`, `screenshot` (hỗ trợ `redact_selectors` / `redact_2fa`), `capture_totp_secret`, `fill_totp` (hỗ trợ `fresh_step`, `min_remaining`, `submit`, `trust_device`), `setup_2fa`, `assert_text`, `assert_url_contains`, `assert_no_errors`.
 
 ---
 

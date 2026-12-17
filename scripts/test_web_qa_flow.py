@@ -1288,5 +1288,660 @@ class GmailOtpAndGoogleOAuthTests(unittest.TestCase):
             self.assertTrue(any(b["code"] == "captcha_on_onboarding" for b in rep_cap["blockers"]))
 
 
+class _FakeTotpWebAppDriver(_FakeWebAppDriver):
+    """Simulates a generic SPA with 2-step email -> password -> TOTP 2FA login and /settings/security enrollment."""
+
+    def __init__(
+        self,
+        *,
+        origin: str = "https://twofa-app.example.com",
+        totp_secret: str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+        two_factor_enabled: bool = True,
+        reject_first_totp_status: int | None = None,
+        clock_fn: Any = None,
+        split_otp: bool = False,
+    ) -> None:
+        super().__init__(origin=origin)
+        self.totp_secret = totp_secret
+        self.two_factor_enabled = two_factor_enabled
+        self.reject_first_totp_status = reject_first_totp_status
+        self.clock_fn = clock_fn or (lambda: 1700000010.0)
+        self.split_otp = split_otp
+        self.login_step: str = "email"  # email | password | totp
+        self.setup_modal: str | None = None  # None | password | qr
+        self.totp_attempts: int = 0
+        self.used_counters: list[int] = []
+        self.blur_applied: bool = False
+        self.blur_restored: bool = False
+        self.trust_device_checked: bool = False
+        self.pending_email: str = ""
+
+    def goto(self, url: str, **kwargs: Any) -> dict[str, Any]:
+        super().goto(url, **kwargs)
+        self.setup_modal = None
+        self.login_step = "email"
+        return {"frameId": "main"}
+
+    def get_current_url(self) -> str:
+        return self.url
+
+    def eval_js(self, expression: str, **kwargs: Any) -> Any:
+        from web_qa import INSPECT_TOTP_SETUP_JS
+
+        if expression == INSPECT_TOTP_SETUP_JS or "RE_2FA_CONTEXT" in expression:
+            on_security = "/settings/security" in self.url
+            if self.setup_modal == "password":
+                return {
+                    "url": self.url,
+                    "has_open_modal": True,
+                    "scope_looks_like_2fa": True,
+                    "status": "unknown",
+                    "has_qr": False,
+                    "qr_kind": "",
+                    "has_password_prompt": True,
+                    "password_selector": "#setup-2fa-pwd",
+                    "has_otp_input": False,
+                    "otpauth_uri": "",
+                    "manual_secret": "",
+                    "setup_triggers": [],
+                    "disable_triggers": [],
+                    "reveal_secret_triggers": [],
+                    "security_links": [],
+                    "redact_selectors": [],
+                }
+            if self.setup_modal == "qr":
+                return {
+                    "url": self.url,
+                    "has_open_modal": True,
+                    "scope_looks_like_2fa": True,
+                    "status": "unknown",
+                    "has_qr": True,
+                    "qr_kind": "img",
+                    "has_password_prompt": False,
+                    "password_selector": "",
+                    "has_otp_input": True,
+                    "otpauth_uri": f"otpauth://totp/TwoFaApp:{self.pending_email or 'qa@example.com'}?secret={self.totp_secret}&issuer=TwoFaApp",
+                    "manual_secret": self.totp_secret,
+                    "setup_triggers": [],
+                    "disable_triggers": [],
+                    "reveal_secret_triggers": [],
+                    "security_links": [],
+                    "redact_selectors": ["#qr-img", "#manual-secret"],
+                }
+            return {
+                "url": self.url,
+                "has_open_modal": False,
+                "scope_looks_like_2fa": on_security,
+                "status": ("enabled" if self.two_factor_enabled else "disabled") if on_security else "unknown",
+                "has_qr": False,
+                "qr_kind": "",
+                "has_password_prompt": False,
+                "password_selector": "",
+                "has_otp_input": False,
+                "otpauth_uri": "",
+                "manual_secret": "",
+                "setup_triggers": [{"selector": "#btn-enable-2fa", "text": "Thiết lập 2FA", "tag": "button", "role": "", "in_modal": False}] if (on_security and not self.two_factor_enabled) else [],
+                "disable_triggers": [{"selector": "#btn-disable-2fa", "text": "Tắt 2FA", "tag": "button", "role": "", "in_modal": False}] if (on_security and self.two_factor_enabled) else [],
+                "reveal_secret_triggers": [],
+                "security_links": [{"selector": "#lnk-security", "text": "Bảo mật", "href": "/settings/security", "in_modal": False}] if not on_security else [],
+                "redact_selectors": [],
+            }
+        if "blur(18px)" in expression:
+            self.blur_applied = True
+            return None
+        if "data-sf-prev-filter" in expression:
+            self.blur_restored = True
+            return None
+        return None
+
+    def set_checkbox(self, selector: str, checked: bool = True) -> dict[str, Any]:
+        if selector == "#chk-trust-device":
+            self.trust_device_checked = bool(checked)
+        return super().set_checkbox(selector, checked)
+
+    def _emit_post(self, path: str, status: int) -> None:
+        req_id = f"req-{len(self.telemetry.api_responses) + 1}-{status}"
+        self.telemetry.on_cdp_event("Network.requestWillBeSent", {"requestId": req_id, "type": "Fetch", "request": {"url": f"{self.origin}{path}", "method": "POST"}})
+        self.telemetry.on_cdp_event("Network.responseReceived", {"requestId": req_id, "type": "Fetch", "response": {"url": f"{self.origin}{path}", "status": status}})
+
+    def _read_entered_otp(self) -> str:
+        if self.split_otp:
+            return "".join(str(self.inputs.get(f"#otp-d-{i}") or "") for i in range(6))
+        return str(self.inputs.get("#otp-input") or "")
+
+    def click_selector(self, selector: str) -> dict[str, Any]:
+        from web_qa import generate_totp
+
+        self.alerts = []
+        if selector == "#btn-open-signin":
+            self.modal = "login"
+            self.login_step = "email"
+            return {"ok": True}
+        if selector == "#btn-email-next":
+            self.pending_email = str(self.inputs.get("#login-email") or "")
+            self.login_step = "password"
+            return {"ok": True}
+        if selector == "#btn-pwd-submit":
+            email = str(self.inputs.get("#login-email") or self.pending_email)
+            pwd = str(self.inputs.get("#login-password") or "")
+            if self.registered_users.get(email) != pwd:
+                self.alerts = ["Invalid email or password"]
+                self._emit_post("/api/auth/sign-in/email", 401)
+                return {"ok": True}
+            self.pending_email = email
+            if self.two_factor_enabled:
+                # Pending 2FA cookie contains "auth" (like Better Auth) and must NOT be treated as logged in
+                self.cookies.add("__Secure-better-auth.two_factor")
+                self.login_step = "totp"
+                self._emit_post("/api/auth/sign-in/email", 200)
+            else:
+                self.cookies.add("session_id")
+                self.logged_in = True
+                self.modal = None
+                self._emit_post("/api/auth/sign-in/email", 200)
+            return {"ok": True}
+        if selector == "#btn-otp-submit":
+            entered = self._read_entered_otp()
+            self.totp_attempts += 1
+            if self.reject_first_totp_status is not None and self.totp_attempts == 1:
+                st = self.reject_first_totp_status
+                self.alerts = ["Nhập sai quá nhiều lần." if st == 429 else "Mã xác thực không đúng hoặc đã hết hạn."]
+                self._emit_post("/api/auth/two-factor/verify-totp", st)
+                return {"ok": True}
+            expected = generate_totp(self.totp_secret, for_time=float(self.clock_fn()))
+            if entered == expected.code and expected.counter not in self.used_counters:
+                self.used_counters.append(expected.counter)
+                if self.setup_modal == "qr":
+                    self.two_factor_enabled = True
+                    self.setup_modal = None
+                else:
+                    self.cookies.discard("__Secure-better-auth.two_factor")
+                    self.cookies.add("session_id")
+                    self.logged_in = True
+                    self.modal = None
+                self._emit_post("/api/auth/two-factor/verify-totp", 200)
+            else:
+                self.alerts = ["Mã xác thực không đúng hoặc đã hết hạn."]
+                self._emit_post("/api/auth/two-factor/verify-totp", 400)
+            return {"ok": True}
+        if selector == "#btn-enable-2fa":
+            self.setup_modal = "password"
+            return {"ok": True}
+        if selector == "#btn-setup-pwd-next":
+            if self.inputs.get("#setup-2fa-pwd") == self.registered_users.get(self.pending_email):
+                self.setup_modal = "qr"
+                self._emit_post("/api/auth/two-factor/enable", 200)
+            else:
+                self.alerts = ["Mật khẩu hiện tại không đúng."]
+                self._emit_post("/api/auth/two-factor/enable", 400)
+            return {"ok": True}
+        if selector == "#btn-logout":
+            self.logged_in = False
+            self.cookies.clear()
+            self.url = f"{self.origin}/"
+            self.setup_modal = None
+            return {"ok": True}
+        return super().click_selector(selector)
+
+    def inspect_page(self) -> dict[str, Any]:
+        from urllib.parse import urlparse
+
+        forms: list[dict[str, Any]] = []
+        totp_2fa = False
+        totp_hints: list[str] = []
+        oauth_trigs: list[dict[str, Any]] = []
+        login_trigs: list[dict[str, Any]] = []
+        logout_trigs: list[dict[str, Any]] = []
+
+        if self.logged_in:
+            logout_trigs = [{"selector": "#btn-logout", "text": "Đăng xuất", "in_header": True, "in_modal": False}]
+        else:
+            login_trigs = [{"selector": "#btn-open-signin", "text": "Đăng nhập", "in_header": True, "in_modal": False}]
+
+        def _otp_form_dict(heading: str, include_trust: bool) -> dict[str, Any]:
+            if self.split_otp:
+                flds = [{"selector": f"#otp-d-{i}", "role": "otp_digit", "otp_index": i, "input_type": "text", "disabled": False} for i in range(6)]
+                roles = ["otp_digit"]
+            else:
+                flds = [{"selector": "#otp-input", "role": "otp_code", "input_type": "text", "disabled": False}]
+                roles = ["otp_code"]
+            if include_trust:
+                flds.append({"selector": "#chk-trust-device", "role": "trust_device_checkbox", "input_type": "checkbox", "disabled": False})
+                roles.append("trust_device_checkbox")
+            return {
+                "form_kind": "otp",
+                "is_split_otp": self.split_otp,
+                "in_modal": True,
+                "heading": heading,
+                "field_roles": roles,
+                "fields": flds,
+                "submit_button": {"selector": "#btn-otp-submit", "text": "Xác nhận", "disabled": False},
+                "trust_device_selector": "#chk-trust-device" if include_trust else None,
+            }
+
+        if self.modal == "login":
+            oauth_trigs = [{"selector": "#btn-google", "text": "Tiếp tục với Google", "provider": "google", "in_modal": True}]
+            if self.login_step == "email":
+                forms.append({
+                    "form_kind": "login",
+                    "is_combined_auth": True,
+                    "in_modal": True,
+                    "heading": "Đăng nhập hoặc đăng ký",
+                    "field_roles": ["email"],
+                    "fields": [{"selector": "#login-email", "role": "email", "input_type": "email", "disabled": False}],
+                    "submit_button": {"selector": "#btn-email-next", "text": "Tiếp tục", "disabled": False},
+                })
+            elif self.login_step == "password":
+                forms.append({
+                    "form_kind": "login",
+                    "in_modal": True,
+                    "heading": "Nhập mật khẩu",
+                    "field_roles": ["password"],
+                    "fields": [{"selector": "#login-password", "role": "password", "input_type": "password", "disabled": False}],
+                    "submit_button": {"selector": "#btn-pwd-submit", "text": "Đăng nhập", "disabled": False},
+                })
+            elif self.login_step == "totp":
+                totp_2fa = True
+                totp_hints = ["Xác thực hai lớp", "Mở Google Authenticator và nhập mã 6 chữ số."]
+                forms.append(_otp_form_dict("Xác thực hai lớp", include_trust=True))
+
+        if self.setup_modal == "password":
+            forms.append({
+                "form_kind": "login",
+                "in_modal": True,
+                "heading": "Xác nhận mật khẩu",
+                "field_roles": ["password"],
+                "fields": [{"selector": "#setup-2fa-pwd", "role": "password", "input_type": "password", "disabled": False}],
+                "submit_button": {"selector": "#btn-setup-pwd-next", "text": "Tiếp tục", "disabled": False},
+            })
+        elif self.setup_modal == "qr":
+            forms.append(_otp_form_dict("Quét mã QR xác thực", include_trust=False))
+
+        state = "authenticated" if self.logged_in else ("unauthenticated" if (login_trigs or forms) else "unknown")
+        return {
+            "url": self.url,
+            "origin": self.origin,
+            "pathname": urlparse(self.url).path or "/",
+            "title": "TwoFaApp",
+            "has_open_modal": bool(self.modal or self.setup_modal),
+            "visible_text_len": 200,
+            "body_text_sample": "TwoFaApp workspace",
+            "headings": ["TwoFaApp"],
+            "error_overlay": {"detected": False, "reasons": []},
+            "gates": {
+                "captcha_detected": False,
+                "captcha_solved": False,
+                "captcha_providers": [],
+                "email_verification_detected": False,
+                "email_verification_hints": [],
+                "totp_2fa_detected": totp_2fa,
+                "totp_2fa_hints": totp_hints,
+                "oauth_only_detected": False,
+            },
+            "auth_state": {"state": state, "confidence": 0.9, "authenticated_signals": [], "unauthenticated_signals": []},
+            "triggers": {"login": login_trigs, "signup": [], "logout": logout_trigs, "oauth": oauth_trigs, "account_menu": []},
+            "forms": forms,
+            "alerts": list(self.alerts),
+            "explore_targets": {"nav_links": [], "tabs": [], "search_inputs": [], "safe_buttons": []},
+        }
+
+
+class TotpTwoFactorTests(unittest.TestCase):
+    def _make_temp_sf_root(self, td: str) -> Path:
+        root = Path(td)
+        (root / "shared" / "credentials").mkdir(parents=True, exist_ok=True)
+        (root / "assessments").mkdir(parents=True, exist_ok=True)
+        (root / "factory.yaml").write_text("shared:\n  chrome_profiles:\n    default_profile: web-qa\n", encoding="utf-8")
+        return root
+
+    def test_totp_rfc6238_vectors_and_otpauth_uri(self):
+        import base64
+        from web_qa import generate_totp, normalize_totp_secret, parse_totp_config
+
+        # RFC 6238 Appendix B ASCII secrets
+        sha1_secret = base64.b32encode(b"12345678901234567890").decode("ascii")
+        sha256_secret = base64.b32encode(b"12345678901234567890123456789012").decode("ascii")
+        sha512_secret = base64.b32encode(b"1234567890123456789012345678901234567890123456789012345678901234").decode("ascii")
+
+        for ts, exp1, exp256, exp512 in (
+            (59, "94287082", "46119246", "90693936"),
+            (1111111109, "07081804", "68084774", "25091201"),
+            (1234567890, "89005924", "91819424", "93441116"),
+            (2000000000, "69279037", "90698825", "38618901"),
+            (20000000000, "65353130", "77737706", "47863826"),
+        ):
+            self.assertEqual(generate_totp(sha1_secret, for_time=ts, digits=8, period=30, algorithm="SHA1").code, exp1)
+            self.assertEqual(generate_totp(sha256_secret, for_time=ts, digits=8, period=30, algorithm="SHA256").code, exp256)
+            self.assertEqual(generate_totp(sha512_secret, for_time=ts, digits=8, period=30, algorithm="SHA512").code, exp512)
+
+        # Normalization (spaces, hyphens, lowercase, padding) & otpauth:// URI
+        grouped = "jbsw-y3dp ehpk 3pxp==="
+        self.assertEqual(normalize_totp_secret(grouped), "JBSWY3DPEHPK3PXP")
+        uri = f"otpauth://totp/Acme:qa%40example.com?secret={sha256_secret}&issuer=Acme&algorithm=SHA256&digits=8&period=30"
+        cfg = parse_totp_config(uri)
+        self.assertEqual((cfg.digits, cfg.period, cfg.algorithm, cfg.issuer), (8, 30, "SHA256", "Acme"))
+        self.assertEqual(generate_totp(cfg, for_time=59).code, "46119246")
+        self.assertNotIn(sha256_secret, json.dumps(cfg.to_safe_dict()))
+
+        # Invalid secret / hotp rejected without echoing secret
+        bad = "NOT-VALID-BASE32-SECRET-0189!"
+        with self.assertRaises(ValueError) as ctx:
+            normalize_totp_secret(bad)
+        self.assertNotIn(bad, str(ctx.exception))
+        with self.assertRaises(ValueError):
+            parse_totp_config(f"otpauth://hotp/Acme:qa?secret={sha1_secret}&counter=1")
+
+    def test_totp_wait_and_generate_fresh_step_and_extract(self):
+        from web_qa import extract_totp_secret_from_text, wait_and_generate_totp
+
+        sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        now = [1700000008.0]  # 1700000008 % 30 == 28 -> remaining == 2s (< 6s)
+        slept: list[float] = []
+
+        def fake_sleep(dt: float) -> None:
+            slept.append(dt)
+            now[0] += dt
+
+        c1 = wait_and_generate_totp(sec, min_remaining_seconds=6.0, now_fn=lambda: now[0], sleep_fn=fake_sleep)
+        self.assertGreaterEqual(c1.remaining_seconds, 6.0)
+        self.assertTrue(slept)
+
+        # Requesting exclude_counter == c1.counter forces waiting into the next 30s window
+        c2 = wait_and_generate_totp(sec, min_remaining_seconds=6.0, exclude_counter=c1.counter, now_fn=lambda: now[0], sleep_fn=fake_sleep)
+        self.assertGreater(c2.counter, c1.counter)
+
+        self.assertEqual(extract_totp_secret_from_text("Manual key: JBSW Y3DP EHPK 3PXP JBSW Y3DP"), "JBSWY3DPEHPK3PXPJBSWY3DP")
+        self.assertTrue((extract_totp_secret_from_text(f"Link otpauth://totp/App:u?secret={sec}&issuer=App.") or "").startswith("otpauth://totp/"))
+        self.assertIsNone(extract_totp_secret_from_text("Open AUTHENTICATORAPP on your phone"))
+        self.assertIsNone(extract_totp_secret_from_text("OPEN YOUR AUTH CODE NOW"))
+
+    def test_vault_totp_persistence_preserve_and_redaction(self):
+        from web_qa import AccountVault, redact_secrets_in_obj, redact_text
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            vault = AccountVault(sf_root=root)
+            sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+            saved = vault.save_account(
+                "https://app.example.com",
+                {"email": "qa@example.com", "password": "SuperPassword!123", "totp_secret": sec},
+            )
+            self.assertTrue(saved["has_totp"])
+            self.assertEqual(saved["password"], "<REDACTED>")
+            self.assertEqual(saved["totp_secret"], "<REDACTED>")
+
+            # Re-saving without totp_secret preserves existing secret
+            vault.save_account("https://app.example.com", {"email": "qa@example.com", "password": "NewPassword!456"})
+            full = vault.get_latest_account("https://app.example.com", include_secrets=True)
+            assert full is not None
+            self.assertEqual(full["totp_secret"], sec)
+
+            # Clear via update_totp
+            self.assertTrue(vault.update_totp("https://app.example.com", "qa@example.com", None))
+            after = vault.get_latest_account("https://app.example.com", include_secrets=False)
+            assert after is not None
+            self.assertFalse(after["has_totp"])
+
+            # Redaction strips otpauth URI & totp_secret keys
+            raw_txt = f"uri=otpauth://totp/App:qa?secret={sec}&issuer=App totp_secret={sec}"
+            self.assertNotIn(sec, redact_text(raw_txt))
+            red = redact_secrets_in_obj({"totp_secret": sec, "manual_secret": sec, "backup_codes": ["aaa"], "safe": "ok"})
+            self.assertEqual((red["totp_secret"], red["manual_secret"], red["backup_codes"], red["safe"]), ("<REDACTED>", "<REDACTED>", "<REDACTED>", "ok"))
+
+    def test_totp_setup_inspector_js_syntax_valid_in_node(self):
+        from web_qa import INSPECT_PAGE_JS, INSPECT_TOTP_SETUP_JS
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available")
+        for name, script in (("INSPECT_TOTP_SETUP_JS", INSPECT_TOTP_SETUP_JS), ("INSPECT_PAGE_JS", INSPECT_PAGE_JS)):
+            proc = subprocess.run([node_bin, "-e", f"new Function({json.dumps(script)});"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, f"{name} JS syntax error: {proc.stderr}")
+
+    def test_mission_auth_sanitize_strips_totp_secret_and_infers_2fa(self):
+        from web_qa import AccountVault
+
+        dash_dir = str(Path(__file__).resolve().parent.parent / "dashboard")
+        if dash_dir not in sys.path:
+            sys.path.insert(0, dash_dir)
+        from control_plane.mission_blackbox_auth import (
+            _infer_auth_method,
+            build_mission_auth_instructions,
+            sanitize_mission_auth_config,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+            sanitized = sanitize_mission_auth_config(
+                root,
+                "https://app.example.com/login",
+                {
+                    "blackbox_email": "qa@example.com",
+                    "blackbox_password": "SuperPassword!123",
+                    "blackbox_totp_secret": sec,
+                    "totp_uri": f"otpauth://totp/App:qa?secret={sec}",
+                    "blackbox_totp_trust_device": True,
+                },
+            )
+            self.assertNotIn(sec, json.dumps(sanitized))
+            self.assertNotIn("SuperPassword!123", json.dumps(sanitized))
+            self.assertTrue(sanitized.get("blackbox_totp_in_vault"))
+            self.assertTrue(sanitized.get("blackbox_totp_trust_device"))
+            rec = AccountVault(sf_root=root).get_latest_account("https://app.example.com", include_secrets=True)
+            assert rec is not None
+            self.assertEqual(rec.get("totp_secret"), sec)
+
+            self.assertEqual(
+                _infer_auth_method({
+                    "summary": {"authenticated": True, "totp_2fa_used": True},
+                    "steps": [{"phase": "login", "action": "verify_login", "status": "ok"}],
+                }),
+                "email_password_2fa",
+            )
+            instr = build_mission_auth_instructions(
+                chrome_profile="web-qa",
+                cdp_port=9226,
+                target_url="https://app.example.com",
+                blockers=[{"code": "needs_totp_2fa", "message": "missing"}],
+            )
+            self.assertIn("set-totp", instr)
+
+    def test_login_2step_with_totp_2fa_and_pending_cookie(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+            now = [1700000015.0]  # remaining = 25s
+            drv = _FakeTotpWebAppDriver(totp_secret=sec, two_factor_enabled=True, clock_fn=lambda: now[0], split_otp=True)
+            drv.registered_users["qa@example.com"] = "StrongPass!12345"
+
+            with mock.patch("web_qa.totp.time.time", side_effect=lambda: now[0]):
+                rep = BlackBoxWebQAFlow(
+                    FlowConfig(
+                        target_url="https://twofa-app.example.com/",
+                        mode="login",
+                        auth_provider="email",
+                        mail_source="none",
+                        email="qa@example.com",
+                        password="StrongPass!12345",
+                        totp_secret=sec,
+                        totp_trust_device=True,
+                        auto_register=False,
+                        auto_onboarding=False,
+                        pacing_scale=0.0,
+                        sf_root=root,
+                    ),
+                    driver_factory=lambda **kw: drv,
+                    sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                ).execute()
+
+            self.assertEqual(rep["verdict"], "PASS", json.dumps(rep["steps"], indent=2))
+            self.assertTrue(rep["summary"]["authenticated"])
+            self.assertTrue(rep["summary"]["totp_2fa_used"])
+            self.assertTrue(rep["summary"]["reload_persisted"])
+            self.assertTrue(drv.trust_device_checked)
+            self.assertEqual(drv.totp_attempts, 1)
+            # Raw secret must never appear in persisted report files
+            report_json = Path(rep["artifacts"]["report_json"]).read_text(encoding="utf-8")
+            report_md = Path(rep["artifacts"]["report_md"]).read_text(encoding="utf-8")
+            self.assertNotIn(sec, report_json)
+            self.assertNotIn(sec, report_md)
+
+    def test_login_totp_missing_secret_blocks_cleanly_without_polling_gmail(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            drv = _FakeTotpWebAppDriver(two_factor_enabled=True)
+            drv.registered_users["qa@example.com"] = "StrongPass!12345"
+            mail = _FakeMailFetcher(artifact=None)
+
+            rep = BlackBoxWebQAFlow(
+                FlowConfig(
+                    target_url="https://twofa-app.example.com/",
+                    mode="login",
+                    auth_provider="email",
+                    email="qa@example.com",
+                    password="StrongPass!12345",
+                    auto_register=False,
+                    auto_onboarding=False,
+                    pacing_scale=0.0,
+                    sf_root=root,
+                ),
+                driver_factory=lambda **kw: drv,
+                mail_fetcher=mail,
+                sleep_fn=lambda _: None,
+            ).execute()
+
+            self.assertEqual(rep["verdict"], "BLOCKED")
+            self.assertFalse(rep["summary"]["authenticated"])
+            self.assertEqual([b["code"] for b in rep["blockers"]], ["needs_totp_2fa"])
+            self.assertEqual(mail.last_recipient, "")
+
+    def test_login_totp_retry_once_and_no_retry_on_429(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+            # 1. HTTP 400 on first attempt -> waits for next window, retries once, succeeds
+            now1 = [1700000015.0]
+            drv1 = _FakeTotpWebAppDriver(totp_secret=sec, two_factor_enabled=True, reject_first_totp_status=400, clock_fn=lambda: now1[0])
+            drv1.registered_users["qa@example.com"] = "StrongPass!12345"
+            with mock.patch("web_qa.totp.time.time", side_effect=lambda: now1[0]):
+                rep1 = BlackBoxWebQAFlow(
+                    FlowConfig(
+                        target_url="https://twofa-app.example.com/",
+                        mode="login",
+                        auth_provider="email",
+                        mail_source="none",
+                        email="qa@example.com",
+                        password="StrongPass!12345",
+                        totp_secret=sec,
+                        auto_register=False,
+                        auto_onboarding=False,
+                        pacing_scale=0.0,
+                        sf_root=root,
+                    ),
+                    driver_factory=lambda **kw: drv1,
+                    sleep_fn=lambda dt: now1.__setitem__(0, now1[0] + dt),
+                ).execute()
+            self.assertEqual(drv1.totp_attempts, 2)
+            self.assertTrue(rep1["summary"]["authenticated"])
+            self.assertIn(rep1["verdict"], ("PASS", "WARN"))
+
+            # 2. HTTP 429 rate limit -> stops immediately (1 attempt only, never hammers lockout)
+            now2 = [1700000115.0]
+            drv2 = _FakeTotpWebAppDriver(totp_secret=sec, two_factor_enabled=True, reject_first_totp_status=429, clock_fn=lambda: now2[0])
+            drv2.registered_users["qa@example.com"] = "StrongPass!12345"
+            with mock.patch("web_qa.totp.time.time", side_effect=lambda: now2[0]):
+                rep2 = BlackBoxWebQAFlow(
+                    FlowConfig(
+                        target_url="https://twofa-app.example.com/",
+                        mode="login",
+                        auth_provider="email",
+                        mail_source="none",
+                        email="qa@example.com",
+                        password="StrongPass!12345",
+                        totp_secret=sec,
+                        auto_register=False,
+                        auto_onboarding=False,
+                        pacing_scale=0.0,
+                        sf_root=root,
+                    ),
+                    driver_factory=lambda **kw: drv2,
+                    sleep_fn=lambda dt: now2.__setitem__(0, now2[0] + dt),
+                ).execute()
+            self.assertEqual(drv2.totp_attempts, 1)
+            self.assertEqual(rep2["verdict"], "FAIL")
+
+    def test_setup_2fa_mode_and_roundtrip_relogin_with_fresh_totp(self):
+        from unittest import mock
+        from web_qa import AccountVault
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            sec = "MZXW6YTBOI5W24LPOVZWK4TBMVZXIZLO"
+            now = [1700000015.0]
+            drv = _FakeTotpWebAppDriver(totp_secret=sec, two_factor_enabled=False, clock_fn=lambda: now[0])
+            drv.registered_users["qa@example.com"] = "StrongPass!12345"
+
+            with mock.patch("web_qa.totp.time.time", side_effect=lambda: now[0]):
+                rep = BlackBoxWebQAFlow(
+                    FlowConfig(
+                        target_url="https://twofa-app.example.com/",
+                        mode="setup_2fa",
+                        setup_2fa=True,
+                        verify_roundtrip=True,
+                        auth_provider="email",
+                        mail_source="none",
+                        email="qa@example.com",
+                        password="StrongPass!12345",
+                        auto_register=False,
+                        auto_onboarding=False,
+                        pacing_scale=0.0,
+                        sf_root=root,
+                    ),
+                    driver_factory=lambda **kw: drv,
+                    sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                ).execute()
+
+            self.assertEqual(rep["verdict"], "PASS", json.dumps(rep["steps"], indent=2))
+            self.assertTrue(rep["summary"]["totp_2fa_enrolled"])
+            self.assertTrue(rep["summary"]["totp_2fa_used"])
+            self.assertTrue(rep["summary"]["roundtrip_verified"])
+            self.assertTrue(drv.blur_applied and drv.blur_restored)
+            # Setup and re-login must have used two strictly distinct TOTP counters
+            self.assertEqual(len(drv.used_counters), 2)
+            self.assertGreater(drv.used_counters[1], drv.used_counters[0])
+            # Vault stored the enrolled secret
+            stored = AccountVault(sf_root=root).get_latest_account("https://twofa-app.example.com", include_secrets=True)
+            assert stored is not None
+            self.assertEqual(stored.get("totp_secret"), sec)
+            # Zero secret leakage in reports
+            self.assertNotIn(sec, Path(rep["artifacts"]["report_json"]).read_text(encoding="utf-8"))
+            self.assertNotIn(sec, Path(rep["artifacts"]["report_md"]).read_text(encoding="utf-8"))
+
+    def test_cli_accounts_set_totp_and_list_redacted(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import web_qa_flow
+
+        with tempfile.TemporaryDirectory() as td:
+            root = self._make_temp_sf_root(td)
+            sec = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+            buf = io.StringIO()
+            with mock.patch.object(web_qa_flow, "SF_ROOT", root), redirect_stdout(buf):
+                rc1 = web_qa_flow.main(["accounts", "set-totp", "https://cli-2fa.example.com", "--email", "qa@example.com", "--totp-secret", sec])
+                rc2 = web_qa_flow.main(["accounts", "list", "--url", "https://cli-2fa.example.com"])
+                rc3 = web_qa_flow.main(["accounts", "set-totp", "https://cli-2fa.example.com", "--email", "qa@example.com", "--clear"])
+            out = buf.getvalue()
+            self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+            self.assertIn("totp=yes", out)
+            self.assertNotIn(sec, out)
+
+
 if __name__ == "__main__":
     unittest.main()

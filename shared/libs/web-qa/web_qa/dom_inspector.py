@@ -171,7 +171,10 @@ INSPECT_PAGE_JS = r"""
   const RE_OAUTH = /\b(google|github|apple|facebook|discord|microsoft|twitter|x\.com|sso|continue\s+with)\b|đăng\s*nhập\s*bằng\s*(google|github|apple|facebook)/i;
   const RE_ACCOUNT_MENU = /\b(my\s*account|user\s*menu|profile|avatar)\b|tài\s*khoản\s*của\s*tôi|hồ\s*sơ|cá\s*nhân/i;
   const RE_DESTRUCTIVE = /\b(delete|remove|destroy|drop|erase|purge|clear\s*all|reset|revoke|deactivate|close\s*account|cancel\s*subscription|unsubscribe|pay|checkout|purchase|subscribe|upgrade|billing|buy|sell|long|short|place\s*order|submit\s*order|execute|trade\s*now|withdraw|deposit|transfer|send\s*funds|connect\s*wallet|log[\s-]?out|logout|sign[\s-]?out)\b|x[oó]a|gỡ\s*bỏ|h[ủu]y\s*(gói|đăng\s*k[ýí])|thanh\s*toán|mua\s*ngay|\b(mua|bán)\b|đặt\s*lệnh|vào\s*lệnh|rút\s*tiền|nạp\s*tiền|chuyển\s*tiền|kh[oó]a\s*tài\s*khoản|đóng\s*tài\s*khoản|đăng\s*xuất/i;
-  const RE_EMAIL_VERIFY = /\b(verify\s+your\s+email|check\s+your\s+(email|inbox)|confirmation\s+email|confirm\s+your\s+email|verification\s+code|enter\s+(the\s+)?(6-digit\s+)?code|magic\s+link|sign[- ]?in\s+link\s+(was\s+|has\s+been\s+)?sent|sent\s+(you\s+)?a\s+(sign[- ]?in|log[- ]?in)\s+link|resend\s+(code|email|verification|link)|one-time\s+passcode|2fa|two-factor)\b|xác\s*(minh|thực)\s*email|kiểm\s*tra\s*(email|hộp\s*thư)|mã\s*xác\s*(thực|nhận)|nhập\s*mã\s*otp|gửi\s*lại\s*mã|đã\s*gửi\s*(liên\s*kết|link)\s*đăng\s*nhập/i;
+  const RE_TOTP_2FA = /\b(google\s*authenticator|microsoft\s*authenticator|authenticator(\s*app)?|authy|1password|bitwarden|apple\s*passwords|totp|2fa|two[- ]?factor|2[- ]?step\s*verif\w*|multi[- ]?factor|mfa|backup\s*code|recovery\s*code)\b|xác\s*thực\s*(hai|2|đa)\s*(lớp|yếu\s*tố|bước)|ứng\s*dụng\s*xác\s*thực|mã\s*(dự\s*phòng|khôi\s*phục)/i;
+  const RE_TRUST_DEVICE = /\b(trust\s*(this\s*)?(device|browser)|don'?t\s*ask\s*again|remember\s*(this\s*)?(device|browser))\b|tin\s*cậy\s*thiết\s*bị|không\s*hỏi\s*lại\s*trên\s*thiết\s*bị/i;
+  const RE_EMAIL_VERIFY_EXPLICIT = /\b(verify\s+your\s+email|check\s+your\s+(email|inbox)|sent\s+(to\s+)?your\s+email|confirmation\s+email|confirm\s+your\s+email|magic\s+link|sign[- ]?in\s+link\s+(was\s+|has\s+been\s+)?sent|sent\s+(you\s+)?a\s+(sign[- ]?in|log[- ]?in)\s+link|resend\s+(code|email|verification|link))\b|xác\s*(minh|thực)\s*email|kiểm\s*tra\s*(email|hộp\s*thư)|gửi\s*lại\s*(mã|email)|đã\s*gửi\s*(liên\s*kết|link)\s*đăng\s*nhập/i;
+  const RE_EMAIL_VERIFY = /\b(verify\s+your\s+email|check\s+your\s+(email|inbox)|confirmation\s+email|confirm\s+your\s+email|verification\s+code|enter\s+(the\s+)?(6-digit\s+)?code|magic\s+link|sign[- ]?in\s+link\s+(was\s+|has\s+been\s+)?sent|sent\s+(you\s+)?a\s+(sign[- ]?in|log[- ]?in)\s+link|resend\s+(code|email|verification|link)|one-time\s+passcode)\b|xác\s*(minh|thực)\s*email|kiểm\s*tra\s*(email|hộp\s*thư)|mã\s*xác\s*(thực|nhận)|nhập\s*mã\s*otp|gửi\s*lại\s*mã|đã\s*gửi\s*(liên\s*kết|link)\s*đăng\s*nhập/i;
 
   function detectOAuthProvider(text) {
     const s = lower(text);
@@ -195,6 +198,9 @@ INSPECT_PAGE_JS = r"""
     if (type === 'checkbox' || roleAttr === 'checkbox') {
       if (/terms|privacy|agree|policy|accept|điều\s*khoản|chính\s*sách|đồng\s*ý/i.test(combined)) {
         return 'terms_checkbox';
+      }
+      if (RE_TRUST_DEVICE.test(combined)) {
+        return 'trust_device_checkbox';
       }
       if (/remember|keep\s*me|stay\s*signed|ghi\s*nhớ|duy\s*trì/i.test(combined)) {
         return 'remember_checkbox';
@@ -315,21 +321,43 @@ INSPECT_PAGE_JS = r"""
     captchaProviders.push('cloudflare_challenge');
   }
 
+  const openDialogsForGates = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]')).filter(isVisible);
+  const gateScope = openDialogsForGates.length > 0 ? openDialogsForGates[openDialogsForGates.length - 1] : document;
   const emailVerificationHints = [];
+  const totp2faHints = [];
   const headAndAlertTexts = [];
-  headings.forEach((h) => headAndAlertTexts.push(h));
-  Array.from(document.querySelectorAll('[role="alert"], [aria-live], p, div[class*="status"], div[class*="notice"], div[class*="verify"]'))
-    .filter(isVisible)
-    .slice(0, 40)
-    .forEach((el) => {
-      const t = norm(el.innerText || el.textContent);
-      if (t && t.length <= 260) headAndAlertTexts.push(t);
-    });
+  const seenGateText = new Set();
+  const pushGateText = (raw) => {
+    const t = norm(raw);
+    if (!t || t.length > 260 || seenGateText.has(t)) return;
+    seenGateText.add(t);
+    headAndAlertTexts.push(t);
+  };
+  if (openDialogsForGates.length > 0) {
+    Array.from(gateScope.querySelectorAll('h1, h2, h3, [role="heading"], [role="alert"], [aria-live], p, label, span, div[class*="status"], div[class*="notice"], div[class*="verify"]'))
+      .filter(isVisible)
+      .slice(0, 60)
+      .forEach((el) => pushGateText(el.innerText || el.textContent));
+  } else {
+    headings.forEach((h) => pushGateText(h));
+    Array.from(document.querySelectorAll('[role="alert"], [aria-live], p, label, div[class*="status"], div[class*="notice"], div[class*="verify"]'))
+      .filter(isVisible)
+      .slice(0, 50)
+      .forEach((el) => pushGateText(el.innerText || el.textContent));
+  }
+  let hasExplicitEmailVerify = false;
   for (const txt of headAndAlertTexts) {
+    if (RE_TOTP_2FA.test(txt)) {
+      totp2faHints.push(txt.slice(0, 180));
+    }
+    if (RE_EMAIL_VERIFY_EXPLICIT.test(txt)) {
+      hasExplicitEmailVerify = true;
+    }
     if (RE_EMAIL_VERIFY.test(txt)) {
       emailVerificationHints.push(txt.slice(0, 180));
     }
   }
+  const rawTotp2faHints = totp2faHints.slice();
 
   // 4. Storage key names ONLY (NEVER read values!)
   const authKeyPattern = /token|auth|session|jwt|user|account|sb-|next-auth|supabase|clerk|firebase|logged|credential/i;
@@ -561,8 +589,25 @@ INSPECT_PAGE_JS = r"""
   const forms = [];
   for (const { container, inputs } of formContainers) {
     const inModal = isInsideModal(container) || container.matches?.('[role="dialog"], [aria-modal="true"], dialog[open]');
-    const containerHeadingNode = container.querySelector('h1, h2, h3, [role="heading"]');
-    const heading = containerHeadingNode ? norm(containerHeadingNode.innerText || containerHeadingNode.textContent) : '';
+    const modalAncestor = container.closest && container.closest('[role="dialog"], [aria-modal="true"], dialog[open]');
+    let containerHeadingNode = container.querySelector('h1, h2, h3, [role="heading"]');
+    if (!containerHeadingNode && modalAncestor) {
+      containerHeadingNode = modalAncestor.querySelector('h1, h2, h3, [role="heading"]');
+    }
+    let heading = containerHeadingNode ? norm(containerHeadingNode.innerText || containerHeadingNode.textContent) : '';
+    if (!heading && modalAncestor) {
+      const lb = modalAncestor.getAttribute('aria-labelledby');
+      if (lb) {
+        heading = lb
+          .split(/\s+/)
+          .map((lid) => {
+            const node = document.getElementById(lid);
+            return node ? norm(node.innerText || node.textContent) : '';
+          })
+          .filter(Boolean)
+          .join(' ');
+      }
+    }
     const containerText = norm(container.innerText || container.textContent).slice(0, 600);
 
     let pwdCount = 0;
@@ -684,41 +729,56 @@ INSPECT_PAGE_JS = r"""
     const roleSet = new Set(fields.map((f) => f.role));
     const submitText = submitBtn ? submitBtn.text : '';
     const hintText = `${heading} ${submitText} ${window.location.pathname}`;
+    const isCombinedAuth = RE_LOGIN.test(hintText) && RE_SIGNUP.test(hintText);
+    const hasContinueSubmit = /\b(continue|next)\b|tiếp\s*tục/i.test(submitText);
     let formKind = 'other';
     if ((roleSet.has('otp_code') || roleSet.has('otp_digit')) && !roleSet.has('password')) {
       formKind = 'otp';
     } else if (roleSet.has('search') && !roleSet.has('password') && !roleSet.has('email')) {
       formKind = 'search';
     } else if (
+      isCombinedAuth &&
+      roleSet.has('email') &&
+      !roleSet.has('confirm_password') &&
+      !roleSet.has('display_name') &&
+      !roleSet.has('terms_checkbox') &&
+      fields.length <= 2
+    ) {
+      // Unified email-first auth modal (e.g. "Sign in or sign up" / "Đăng nhập hoặc đăng ký")
+      formKind = 'login';
+    } else if (
       roleSet.has('confirm_password') ||
       (roleSet.has('password') && (roleSet.has('display_name') || roleSet.has('first_name') || roleSet.has('terms_checkbox'))) ||
-      ((roleSet.has('email') || roleSet.has('username') || roleSet.has('password')) && RE_SIGNUP.test(hintText) && !RE_LOGIN.test(submitText))
+      ((roleSet.has('email') || roleSet.has('username') || roleSet.has('password')) && RE_SIGNUP.test(hintText) && !RE_LOGIN.test(submitText) && !isCombinedAuth)
     ) {
       formKind = 'signup';
     } else if (
       roleSet.has('password') &&
-      (roleSet.has('email') || roleSet.has('username') || roleSet.has('other') || RE_LOGIN.test(hintText))
+      (roleSet.has('email') || roleSet.has('username') || roleSet.has('other') || RE_LOGIN.test(hintText) || (inModal && fields.length <= 3))
     ) {
       formKind = 'login';
     } else if (
       roleSet.has('email') &&
       !roleSet.has('phone') &&
       fields.length <= 2 &&
-      (RE_LOGIN.test(hintText) || RE_SIGNUP.test(hintText))
+      (RE_LOGIN.test(hintText) || RE_SIGNUP.test(hintText) || (inModal && hasContinueSubmit))
     ) {
-      formKind = RE_SIGNUP.test(hintText) ? 'signup' : 'login';
+      formKind = RE_SIGNUP.test(hintText) && !RE_LOGIN.test(hintText) ? 'signup' : 'login';
     }
 
     if (submitBtn) delete submitBtn._score;
+    const trustDeviceField = fields.find((f) => f.role === 'trust_device_checkbox') || null;
 
     forms.push({
       form_kind: formKind,
       is_split_otp: Boolean(isSplitOtp),
+      is_combined_auth: Boolean(isCombinedAuth),
       in_modal: Boolean(inModal),
       heading: heading.slice(0, 120),
       field_roles: Array.from(roleSet),
       fields,
       submit_button: submitBtn,
+      trust_device_selector: trustDeviceField ? trustDeviceField.selector : null,
       mode_switch_triggers: modeSwitchTriggers.slice(0, 8),
       text_snippet: containerText.slice(0, 260),
     });
@@ -819,8 +879,21 @@ INSPECT_PAGE_JS = r"""
     authConfidence = 0.7;
   }
 
+  const hasOtpForm = forms.some((f) => f.form_kind === 'otp');
+  const hasModalCredentialInput = forms.some(
+    (f) => f.in_modal && (f.field_roles.includes('password') || f.field_roles.includes('email'))
+  );
+  const on2faPath = /\/(2fa|two[-_]?factor|mfa|totp|otp|challenge)\b/i.test(window.location.pathname || '');
+  const totp2faDetected =
+    rawTotp2faHints.length > 0 &&
+    (hasOtpForm || on2faPath || (openDialogsForGates.length > 0 && !hasModalCredentialInput));
+  // When an active modal/page explicitly asks for authenticator-app TOTP (without email-sent cues),
+  // do not also flag it as an email-verification gate.
+  const emailVerificationDetected = hasExplicitEmailVerify || (emailVerificationHints.length > 0 && !totp2faDetected);
   const oauthOnlyDetected =
     triggers.oauth.length > 0 &&
+    !hasOtpForm &&
+    !hasModalCredentialInput &&
     visibleAuthForms.every((f) => !f.field_roles.includes('password') && !f.field_roles.includes('email'));
 
   // 9. Safe interactive surfaces for post-auth black-box exploration
@@ -919,8 +992,10 @@ INSPECT_PAGE_JS = r"""
       captcha_detected: captchaProviders.length > 0,
       captcha_solved: captchaSolved,
       captcha_providers: captchaProviders,
-      email_verification_detected: emailVerificationHints.length > 0,
-      email_verification_hints: emailVerificationHints.slice(0, 6),
+      email_verification_detected: emailVerificationDetected,
+      email_verification_hints: emailVerificationDetected ? emailVerificationHints.slice(0, 6) : [],
+      totp_2fa_detected: totp2faDetected,
+      totp_2fa_hints: totp2faHints.slice(0, 6),
       oauth_only_detected: oauthOnlyDetected,
     },
     auth_state: {

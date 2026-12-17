@@ -169,8 +169,11 @@ def sanitize_mission_auth_config(
     """
     cfg = dict(config or {})
 
-    # Extract and ALWAYS strip raw password keys from persisted mission config
-    raw_password = str(cfg.pop("blackbox_password", "") or cfg.pop("password", "") or "").strip()
+    # Extract and ALWAYS strip ALL raw password / TOTP secret keys (avoid short-circuit `or` skipping later pops)
+    popped_pwds = [cfg.pop(k, "") for k in ("blackbox_password", "password")]
+    raw_password = next((str(v).strip() for v in popped_pwds if str(v or "").strip()), "")
+    popped_totps = [cfg.pop(k, "") for k in ("blackbox_totp_secret", "totp_secret", "blackbox_totp_uri", "totp_uri")]
+    raw_totp_secret = next((str(v).strip() for v in popped_totps if str(v or "").strip()), "")
     raw_email = str(cfg.get("blackbox_email") or cfg.pop("email", "") or "").strip()
 
     auto_bb = cfg.get("auto_blackbox_login", True)
@@ -200,6 +203,7 @@ def sanitize_mission_auth_config(
     cfg["blackbox_auto_register"] = bool(cfg.get("blackbox_auto_register", True))
     cfg["blackbox_auto_onboarding"] = bool(cfg.get("blackbox_auto_onboarding", True))
     cfg["blackbox_keep_open"] = bool(cfg.get("blackbox_keep_open", True))
+    cfg["blackbox_totp_trust_device"] = bool(cfg.get("blackbox_totp_trust_device", False))
     if isinstance(cfg.get("blackbox_onboarding_profile"), dict):
         cfg["blackbox_onboarding_profile"] = {
             str(k).strip(): str(v).strip()[:160]
@@ -207,14 +211,13 @@ def sanitize_mission_auth_config(
             if str(k).strip() and str(v or "").strip()
         }
 
-    if raw_email and raw_password and target_url:
+    if raw_email and target_url and (raw_password or raw_totp_secret):
         try:
             wqa = _import_web_qa(sf_root)
             _, origin, _ = wqa.validate_target_url(target_url)
             vault = wqa.AccountVault(sf_root=Path(sf_root).resolve())
-            vault.save_account(
-                origin,
-                {
+            if raw_password:
+                acct_payload: dict[str, Any] = {
                     "origin": origin,
                     "email": raw_email,
                     "username": str(cfg.get("blackbox_username") or raw_email),
@@ -222,11 +225,18 @@ def sanitize_mission_auth_config(
                     "synthetic": False,
                     "status": "active",
                     "note": "mission_explicit",
-                },
-            )
-            cfg["blackbox_credentials_in_vault"] = True
+                }
+                if raw_totp_secret:
+                    acct_payload["totp_secret"] = raw_totp_secret
+                vault.save_account(origin, acct_payload)
+                cfg["blackbox_credentials_in_vault"] = True
+                if raw_totp_secret:
+                    cfg["blackbox_totp_in_vault"] = True
+            elif raw_totp_secret:
+                if vault.update_totp(origin, raw_email, raw_totp_secret, create_if_missing=True):
+                    cfg["blackbox_totp_in_vault"] = True
         except Exception:
-            # Even if vault save fails, never re-insert raw_password into config_json
+            # Even if vault save fails, never re-insert raw_password/raw_totp_secret into config_json
             pass
 
     return cfg
@@ -306,7 +316,13 @@ def _infer_auth_method(report: dict[str, Any]) -> str:
         return "auto_signup_otp"
     if used_signup:
         return "auto_signup"
+    used_totp = bool(summary.get("totp_2fa_used")) or any(
+        s.get("action") in ("fill_totp_2fa", "interactive_totp_2fa") and s.get("status") == "ok"
+        for s in steps
+    )
     used_login = any(s.get("phase") == "login" and s.get("action") == "verify_login" and s.get("status") == "ok" for s in steps)
+    if used_login and used_totp:
+        return "email_password_2fa"
     if used_login:
         return "email_password"
     if summary.get("authenticated"):
@@ -355,6 +371,14 @@ def build_mission_auth_instructions(
             f"1. Đã đăng nhập nhưng luồng khởi tạo (onboarding) trên {target_url} chưa tự vượt hết bước cuối.\n"
             f"2. Bấm '🤖 Tự đăng nhập Blackbox' để thử hoàn tất lại, hoặc bấm 'Mở Chrome ({chrome_profile})' (port CDP {cdp_port}) hoàn tất màn setup đến Dashboard chính.\n"
             f"3. Giữ cửa sổ Chrome mở rồi bấm '✅ Đã sẵn sàng — Chạy tự động' để REA quét đúng màn hình chính."
+        )
+    if "needs_totp_2fa" in codes or "totp_2fa_failed" in codes:
+        return (
+            f"1. Trang đích yêu cầu mã xác thực hai lớp (2FA / Authenticator app TOTP).\n"
+            f"2. Lưu khóa Base32 hoặc `otpauth://totp/...` của tài khoản test vào vault `0600` qua: "
+            f"`SF_WEBQA_TOTP_SECRET=<secret> sf webqa accounts set-totp {target_url} --email <email>` "
+            f"(hoặc bấm 'Mở Chrome ({chrome_profile})' port CDP {cdp_port} để nhập mã thủ công).\n"
+            f"3. Sau đó bấm '🤖 Tự đăng nhập Blackbox' (hoặc '✅ Đã sẵn sàng — Chạy tự động' nếu đã nhập tay)."
         )
     if "needs_email_verification" in codes or "needs_otp_or_verify" in codes:
         return (
@@ -482,6 +506,8 @@ def run_mission_blackbox_login(
     mail_source: str = "auto",
     email: str | None = None,
     password: str | None = None,
+    totp_secret: str | None = None,
+    totp_trust_device: bool = False,
     auto_register: bool = True,
     auto_onboarding: bool = True,
     onboarding_profile: dict[str, str] | None = None,
@@ -559,6 +585,8 @@ def run_mission_blackbox_login(
             interactive=False,
             email=(email or "").strip() or None,
             password=(password or "").strip() or None,
+            totp_secret=(totp_secret or "").strip() or None,
+            totp_trust_device=bool(totp_trust_device),
             auth_provider=provider,
             gmail_account=(gmail_account or "").strip() or None,
             mail_source=msrc,
@@ -583,7 +611,8 @@ def run_mission_blackbox_login(
         )
         report = flow.execute()
     except Exception as exc:
-        safe_err = wqa.redact_text(str(exc), [password] if password else ())[:300]
+        mask_vals = ([password] if password else []) + list(wqa.redaction_variants(totp_secret))
+        safe_err = wqa.redact_text(str(exc), mask_vals)[:300]
         return {
             "ok": False,
             "authenticated": False,

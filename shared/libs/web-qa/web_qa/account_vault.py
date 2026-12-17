@@ -47,7 +47,8 @@ _SENSITIVE_QUERY_KEYS = frozenset({
 
 _SECRET_PATTERN = re.compile(
     r"(?i)(Bearer\s+[A-Za-z0-9._~+/-]+=*|"
-    r"(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}{]+)"
+    r"otpauth://(?:totp|hotp)/[^\s\"'<>]+|"
+    r"(?:password|passwd|pwd|totp[_-]?secret|totp[_-]?uri|otp[_-]?secret|secret|token|api[_-]?key|authorization)[\"']?\s*[:=]\s*[\"']?[^\s\"',;}{]+)"
 )
 
 
@@ -262,7 +263,23 @@ def redact_secrets_in_obj(obj: Any, secret_values: list[str] | tuple[str, ...] =
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             key_lower = str(k).lower()
-            if key_lower in ("password", "confirm_password", "passwd", "secret", "access_token", "refresh_token", "cookie", "authorization"):
+            if key_lower in (
+                "password",
+                "confirm_password",
+                "passwd",
+                "secret",
+                "totp_secret",
+                "totp_uri",
+                "otp_secret",
+                "otpauth_uri",
+                "manual_secret",
+                "backup_codes",
+                "recovery_codes",
+                "access_token",
+                "refresh_token",
+                "cookie",
+                "authorization",
+            ):
                 cleaned[k] = "<REDACTED>" if v else v
             else:
                 cleaned[k] = redact_secrets_in_obj(v, secret_values)
@@ -315,8 +332,14 @@ class AccountVault:
     @staticmethod
     def _sanitize_record(rec: dict[str, Any], *, include_secrets: bool) -> dict[str, Any]:
         out = dict(rec)
-        if not include_secrets and "password" in out:
-            out["password"] = "<REDACTED>"
+        raw_totp = str(rec.get("totp_secret") or rec.get("totp_uri") or "").strip()
+        out["has_totp"] = bool(raw_totp and raw_totp != "<REDACTED>")
+        if not include_secrets:
+            if "password" in out:
+                out["password"] = "<REDACTED>"
+            for k in ("totp_secret", "totp_uri"):
+                if out.get(k):
+                    out[k] = "<REDACTED>"
         return out
 
     def save_account(self, origin: str, account: dict[str, Any]) -> dict[str, Any]:
@@ -324,7 +347,7 @@ class AccountVault:
         origin_key = origin.rstrip("/").lower()
         entries: list[dict[str, Any]] = list(data["accounts"].get(origin_key) or [])
         now = utc_now_iso()
-        record = {
+        record: dict[str, Any] = {
             "origin": origin_key,
             "email": str(account.get("email") or "").strip(),
             "username": str(account.get("username") or "").strip(),
@@ -339,12 +362,25 @@ class AccountVault:
             "updated_at": now,
             "last_verified_at": str(account.get("last_verified_at") or ""),
         }
+        incoming_totp = account.get("totp_secret") if "totp_secret" in account else None
+        if incoming_totp is not None:
+            totp_str = str(incoming_totp).strip()
+            if totp_str and totp_str != "<REDACTED>":
+                record["totp_secret"] = totp_str
+        for opt_key in ("totp_digits", "totp_period", "totp_algorithm"):
+            if account.get(opt_key) is not None:
+                record[opt_key] = account[opt_key]
         # Upsert by email (case-insensitive)
         email_lower = record["email"].lower()
         replaced = False
         for idx, existing in enumerate(entries):
             if str(existing.get("email") or "").lower() == email_lower and email_lower:
                 record["created_at"] = str(existing.get("created_at") or record["created_at"])
+                # Preserve existing TOTP config unless explicitly supplied or cleared
+                if "totp_secret" not in account or str(account.get("totp_secret") or "").strip() == "<REDACTED>":
+                    for keep_key in ("totp_secret", "totp_digits", "totp_period", "totp_algorithm"):
+                        if existing.get(keep_key) is not None and keep_key not in record:
+                            record[keep_key] = existing[keep_key]
                 entries[idx] = record
                 replaced = True
                 break
@@ -353,6 +389,74 @@ class AccountVault:
         data["accounts"][origin_key] = entries[-20:]  # Keep most recent 20 per origin
         self._save(data)
         return self._sanitize_record(record, include_secrets=False)
+
+    def update_totp(
+        self,
+        origin: str,
+        email: str,
+        totp_secret: str | None,
+        *,
+        totp_digits: int | None = None,
+        totp_period: int | None = None,
+        totp_algorithm: str | None = None,
+        create_if_missing: bool = False,
+    ) -> bool:
+        """Set or clear a saved account's TOTP secret/URI in the 0600 local vault."""
+        data = self._load()
+        origin_key = origin.rstrip("/").lower()
+        entries: list[dict[str, Any]] = list(data["accounts"].get(origin_key) or [])
+        email_clean = email.strip()
+        email_lower = email_clean.lower()
+        if not email_lower:
+            return False
+        now = utc_now_iso()
+        cleaned_secret = str(totp_secret or "").strip()
+        if cleaned_secret == "<REDACTED>":
+            return False
+
+        def _apply(entry: dict[str, Any]) -> None:
+            if cleaned_secret:
+                entry["totp_secret"] = cleaned_secret
+                if totp_digits is not None:
+                    entry["totp_digits"] = int(totp_digits)
+                if totp_period is not None:
+                    entry["totp_period"] = int(totp_period)
+                if totp_algorithm is not None:
+                    entry["totp_algorithm"] = str(totp_algorithm).strip().upper()
+            else:
+                for k in ("totp_secret", "totp_uri", "totp_digits", "totp_period", "totp_algorithm"):
+                    entry.pop(k, None)
+            entry["updated_at"] = now
+
+        changed = False
+        for entry in entries:
+            if str(entry.get("email") or "").lower() == email_lower:
+                _apply(entry)
+                changed = True
+                break
+        if not changed and create_if_missing and cleaned_secret:
+            new_entry: dict[str, Any] = {
+                "origin": origin_key,
+                "email": email_clean,
+                "username": email_clean,
+                "display_name": "",
+                "first_name": "",
+                "last_name": "",
+                "password": "",
+                "synthetic": False,
+                "status": "active",
+                "note": "totp_only",
+                "created_at": now,
+                "updated_at": now,
+                "last_verified_at": "",
+            }
+            _apply(new_entry)
+            entries.append(new_entry)
+            changed = True
+        if changed:
+            data["accounts"][origin_key] = entries[-20:]
+            self._save(data)
+        return changed
 
     def update_status(
         self,

@@ -45,10 +45,30 @@ from .google_oauth import execute_google_oauth_login
 from .mail_verifier import GmailVerificationFetcher, VerificationArtifact
 from .onboarding_handler import complete_onboarding_flow
 from .reporting import prepare_run_dir, save_run_artifacts
+from .totp import (
+    INSPECT_TOTP_SETUP_JS,
+    extract_totp_secret_from_text,
+    is_default_totp_config,
+    parse_totp_config,
+    redaction_variants,
+    wait_and_generate_totp,
+)
 
 _AUTH_COOKIE_RE = re.compile(
     r"(?:session|sess|token|auth|jwt|sid|next-auth|sb-|supabase|clerk|logged|user|refresh|access)",
     flags=re.IGNORECASE,
+)
+_NON_SESSION_COOKIE_RE = re.compile(
+    r"(?:two[_-]?factor|2fa|mfa|csrf|xsrf|pkce|captcha|turnstile)",
+    flags=re.IGNORECASE,
+)
+_SECURITY_FALLBACK_PATHS = (
+    "/settings/security",
+    "/account/security",
+    "/security",
+    "/settings/account",
+    "/settings/two-factor",
+    "/settings",
 )
 _AUTH_PATH_RE = re.compile(r"/(?:login|signin|sign-in|register|signup|sign-up|auth)(?:/|$)", flags=re.IGNORECASE)
 _LOGIN_FALLBACK_PATHS = ("/login", "/signin", "/sign-in", "/auth/login", "/auth")
@@ -59,8 +79,8 @@ _SUCCESS_TOAST_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _ERROR_ALERT_RE = re.compile(
-    r"\b(invalid|incorrect|failed|error|already\s+exists|already\s+registered|taken|required|too\s+short|too\s+weak|unauthorized|forbidden|expired|rate\s+limit|too\s+many)\b"
-    r"|không\s*hợp\s*lệ|sai\s*(mật\s*khẩu|email|tài\s*khoản)|đã\s*tồn\s*tại|thất\s*bại|lỗi|bắt\s*buộc|vui\s*lòng\s*thử\s*lại|k[íý]\s*tự\s*đặc\s*biệt|không\s*khớp",
+    r"\b(invalid|incorrect|failed|error|already\s+exists|already\s+registered|taken|required|too\s+short|too\s+weak|unauthorized|forbidden|expired|rate\s+limit|too\s+many|locked)\b"
+    r"|không\s*(hợp\s*lệ|đúng|khớp)|sai\s*(mật\s*khẩu|email|tài\s*khoản|mã)|hết\s*hạn|quá\s*nhiều\s*lần|đã\s*tồn\s*tại|thất\s*bại|lỗi|bắt\s*buộc|vui\s*lòng\s*thử\s*lại|k[íý]\s*tự\s*đặc\s*biệt",
     flags=re.IGNORECASE,
 )
 _ALREADY_EXISTS_RE = re.compile(
@@ -72,7 +92,7 @@ _ALREADY_EXISTS_RE = re.compile(
 @dataclass
 class FlowConfig:
     target_url: str
-    mode: str = "full"  # discover | signup | login | explore | ensure_auth | full
+    mode: str = "full"  # discover | signup | login | setup_2fa | explore | ensure_auth | full
     profile: str | None = None
     fresh_context: bool = False
     keep_open: bool = False
@@ -80,6 +100,10 @@ class FlowConfig:
     interactive_timeout: float = 180.0
     email: str | None = None
     password: str | None = None
+    totp_secret: str | None = None  # Explicit Base32 secret or otpauth://totp/... URI (never logged)
+    totp_trust_device: bool = False
+    setup_2fa: bool = False
+    setup_2fa_url: str | None = None
     username: str | None = None
     display_name: str | None = None
     email_base: str | None = None
@@ -165,8 +189,16 @@ class BlackBoxWebQAFlow:
             log_fn=self._log,
         )
         self._secrets_to_redact: list[str] = []
+        self._active_totp_secret: str | None = None
+        self._active_account: dict[str, Any] | None = None
+        self._last_totp_counter: int | None = None
+        self._totp_used: bool = False
+        self._totp_enrolled: bool = False
         if config.password:
             self._secrets_to_redact.append(config.password)
+        if config.totp_secret and str(config.totp_secret).strip() and str(config.totp_secret).strip() != "<REDACTED>":
+            self._active_totp_secret = str(config.totp_secret).strip()
+            self._register_totp_secret(self._active_totp_secret)
 
         self.run_id, self.run_dir, self.shots_dir = prepare_run_dir(
             self.site_slug,
@@ -211,6 +243,86 @@ class BlackBoxWebQAFlow:
         if not any(b.get("code") == code and b.get("message") == safe_msg for b in self.blockers):
             self.blockers.append({"code": code, "message": safe_msg})
 
+    def _register_totp_secret(self, secret_or_uri: str | None) -> None:
+        for variant in redaction_variants(secret_or_uri):
+            if variant not in self._secrets_to_redact:
+                self._secrets_to_redact.append(variant)
+
+    def _resolve_totp_secret(self, account: dict[str, Any] | None = None) -> str | None:
+        for cand in (
+            (account or {}).get("totp_secret"),
+            (account or {}).get("totp_uri"),
+            self._active_totp_secret,
+            self.config.totp_secret,
+        ):
+            s = str(cand or "").strip()
+            if s and s != "<REDACTED>":
+                self._register_totp_secret(s)
+                return s
+        email = str((account or {}).get("email") or self.config.email or "").strip().lower()
+        try:
+            if email:
+                for entry in reversed(self.vault.list_accounts(self.origin, include_secrets=True)):
+                    if str(entry.get("email") or "").strip().lower() == email:
+                        s = str(entry.get("totp_secret") or entry.get("totp_uri") or "").strip()
+                        if s and s != "<REDACTED>":
+                            self._register_totp_secret(s)
+                            return s
+            else:
+                latest = self.vault.get_latest_account(self.origin, include_secrets=True)
+                if latest:
+                    s = str(latest.get("totp_secret") or latest.get("totp_uri") or "").strip()
+                    if s and s != "<REDACTED>":
+                        self._register_totp_secret(s)
+                        return s
+        except Exception:
+            pass
+        return None
+
+    def _capture_redacted_shot(
+        self,
+        driver: Any,
+        label: str,
+        selectors: list[str] | tuple[str, ...] = (),
+    ) -> str | None:
+        """Capture a screenshot after temporarily blurring sensitive QR/secret DOM elements."""
+        clean_sels = [str(s) for s in selectors if str(s or "").strip()]
+        can_eval = bool(clean_sels) and callable(getattr(driver, "eval_js", None))
+        if can_eval:
+            try:
+                driver.eval_js(
+                    f"""(() => {{
+                      const sels = {json.dumps(clean_sels)};
+                      for (const s of sels) {{
+                        try {{
+                          for (const el of document.querySelectorAll(s)) {{
+                            if (!el.hasAttribute('data-sf-prev-filter')) {{
+                              el.setAttribute('data-sf-prev-filter', el.style.filter || '');
+                            }}
+                            el.style.filter = 'blur(18px)';
+                          }}
+                        }} catch (_) {{}}
+                      }}
+                    }})()"""
+                )
+            except Exception:
+                can_eval = False
+        try:
+            return self._capture_shot(driver, label)
+        finally:
+            if can_eval:
+                try:
+                    driver.eval_js(
+                        """(() => {
+                          for (const el of document.querySelectorAll('[data-sf-prev-filter]')) {
+                            el.style.filter = el.getAttribute('data-sf-prev-filter') || '';
+                            el.removeAttribute('data-sf-prev-filter');
+                          }
+                        })()"""
+                    )
+                except Exception:
+                    pass
+
     def _capture_shot(self, driver: Any, label: str) -> str | None:
         self._shot_counter += 1
         safe_lbl = re.sub(r"[^a-z0-9_-]+", "-", label.lower()).strip("-") or "shot"
@@ -238,7 +350,10 @@ class BlackBoxWebQAFlow:
             cookie_names = driver.get_cookie_names()
         except Exception:
             cookie_names = []
-        auth_cookies = [c for c in cookie_names if _AUTH_COOKIE_RE.search(c)]
+        auth_cookies = [
+            c for c in cookie_names
+            if _AUTH_COOKIE_RE.search(c) and not _NON_SESSION_COOKIE_RE.search(c)
+        ]
         snap["cookie_names_count"] = len(cookie_names)
         snap["auth_cookie_names"] = auth_cookies[:15]
 
@@ -246,7 +361,9 @@ class BlackBoxWebQAFlow:
         state = str(auth.get("state") or "unknown")
         triggers = snap.get("triggers") or {}
         forms = snap.get("forms") or []
-        visible_auth_forms = [f for f in forms if f.get("form_kind") in ("login", "signup")]
+        gates = snap.get("gates") or {}
+        visible_auth_forms = [f for f in forms if f.get("form_kind") in ("login", "signup", "otp")]
+        has_pending_gate = bool(gates.get("totp_2fa_detected") or gates.get("email_verification_detected"))
 
         if auth_cookies:
             signals = list(auth.get("authenticated_signals") or [])
@@ -255,6 +372,7 @@ class BlackBoxWebQAFlow:
             if (
                 (state == "unknown" or (state == "unauthenticated" and float(auth.get("confidence") or 0.0) <= 0.75))
                 and not visible_auth_forms
+                and not has_pending_gate
                 and not triggers.get("login")
                 and not _AUTH_PATH_RE.search(str(snap.get("pathname") or ""))
             ):
@@ -276,6 +394,8 @@ class BlackBoxWebQAFlow:
                 roles = set(f.get("field_roles") or [])
                 if "password" in roles and ("email" in roles or "username" in roles or "other" in roles):
                     return f
+                if "password" in roles and f.get("in_modal") and "confirm_password" not in roles:
+                    return f
                 if (
                     "email" in roles
                     and "phone" not in roles
@@ -287,6 +407,8 @@ class BlackBoxWebQAFlow:
             for f in forms:
                 roles = set(f.get("field_roles") or [])
                 if "confirm_password" in roles or ("password" in roles and ("display_name" in roles or "terms_checkbox" in roles)):
+                    return f
+                if f.get("is_combined_auth") and "email" in roles and len(f.get("fields") or []) <= 2:
                     return f
         return None
 
@@ -663,6 +785,7 @@ class BlackBoxWebQAFlow:
         before_cookies: set[str],
         net_mark: dict[str, int],
         phase: str,
+        submitting_otp: bool = False,
     ) -> tuple[str, dict[str, Any], str]:
         """
         Evaluate whether signup or login succeeded, hit a gate, or failed.
@@ -675,15 +798,6 @@ class BlackBoxWebQAFlow:
         api_resps = delta.get("api_responses") or []
         post_resps = [r for r in api_resps if r.get("method") in ("POST", "PUT", "PATCH")]
 
-        gates = snap.get("gates") or {}
-        if gates.get("captcha_detected") and not gates.get("captcha_solved"):
-            provs = ", ".join(gates.get("captcha_providers") or [])
-            return "blocked_captcha", snap, f"CAPTCHA/anti-bot gate appeared ({provs})"
-
-        if gates.get("email_verification_detected") or self._find_form(snap, "otp"):
-            hints = "; ".join((gates.get("email_verification_hints") or [])[:2])
-            return "needs_email_verification", snap, hints or "Email verification / OTP required"
-
         alerts = snap.get("alerts") or []
         error_alerts = [a for a in alerts if _ERROR_ALERT_RE.search(a)]
         already_exists = any(_ALREADY_EXISTS_RE.search(a) for a in alerts)
@@ -692,6 +806,31 @@ class BlackBoxWebQAFlow:
         # Check explicit HTTP 4xx/5xx on auth POST requests
         failed_posts = [r for r in post_resps if int(r.get("status") or 0) >= 400]
         succeeded_posts = [r for r in post_resps if 200 <= int(r.get("status") or 0) < 300]
+
+        gates = snap.get("gates") or {}
+        if gates.get("captcha_detected") and not gates.get("captcha_solved"):
+            provs = ", ".join(gates.get("captcha_providers") or [])
+            return "blocked_captcha", snap, f"CAPTCHA/anti-bot gate appeared ({provs})"
+
+        # When submitting an OTP/TOTP code itself, report explicit HTTP/alert rejection as failed
+        # instead of mistaking the still-open OTP modal for a fresh verification gate.
+        if submitting_otp and (snap.get("auth_state") or {}).get("state") != "authenticated":
+            if failed_posts:
+                first = failed_posts[0]
+                msg = f"HTTP {first.get('status')} on {first.get('method')} {first.get('url')}"
+                if error_alerts:
+                    msg += f" | alerts={error_alerts[:2]}"
+                return "failed", snap, msg
+            if error_alerts and not success_toasts:
+                return "failed", snap, f"Form error: {'; '.join(error_alerts[:2])}"
+
+        if gates.get("totp_2fa_detected") and not (submitting_otp and (snap.get("auth_state") or {}).get("state") == "authenticated"):
+            hints = "; ".join((gates.get("totp_2fa_hints") or [])[:2])
+            return "needs_totp_2fa", snap, hints or "Authenticator 2FA (TOTP) required"
+
+        if gates.get("email_verification_detected") or self._find_form(snap, "otp"):
+            hints = "; ".join((gates.get("email_verification_hints") or [])[:2])
+            return "needs_email_verification", snap, hints or "Email verification / OTP required"
 
         if already_exists or any(int(r.get("status") or 0) == 409 for r in failed_posts):
             msg = "; ".join(error_alerts[:2]) or "HTTP 409 account already exists"
@@ -710,7 +849,7 @@ class BlackBoxWebQAFlow:
         after_state = (snap.get("auth_state") or {}).get("state", "unknown")
         after_cookies = set(snap.get("auth_cookie_names") or [])
         new_auth_cookies = sorted(after_cookies - before_cookies)
-        visible_auth_forms = [f for f in (snap.get("forms") or []) if f.get("form_kind") in ("login", "signup")]
+        visible_auth_forms = [f for f in (snap.get("forms") or []) if f.get("form_kind") in ("login", "signup", "otp")]
 
         if after_state == "authenticated":
             return "authenticated", snap, f"Authenticated at {snap.get('url')} (new_auth_cookies={new_auth_cookies})"
@@ -781,8 +920,16 @@ class BlackBoxWebQAFlow:
         otp_code: str,
         *,
         phase: str,
+        action_name: str = "fill_otp_from_mail",
+        source_label: str = "Gmail",
+        record_detail: str | None = None,
+        trust_device: bool = False,
+        capture_label: str | None = None,
+        redact_selectors: list[str] | tuple[str, ...] = (),
+        submit: bool = True,
+        check_auth_transition: bool = True,
     ) -> tuple[str, dict[str, Any], str]:
-        """Fill single or split-box OTP inputs and verify post-submit auth transition."""
+        """Fill single or split-box OTP/TOTP inputs and optionally submit + verify outcome."""
         before_url = str(snap.get("url") or "")
         before_cookies = set(snap.get("auth_cookie_names") or [])
         otp_form = self._find_form(snap, "otp")
@@ -831,26 +978,61 @@ class BlackBoxWebQAFlow:
         if not filled_ok:
             return "otp_input_not_found", snap, "Could not locate OTP input field on verification page"
 
-        self._capture_shot(driver, f"{phase}_otp_filled")
+        if trust_device and otp_form:
+            td_sel = otp_form.get("trust_device_selector")
+            if not td_sel:
+                td_fld = next(
+                    (f for f in (otp_form.get("fields") or []) if f.get("role") == "trust_device_checkbox" and f.get("selector")),
+                    None,
+                )
+                td_sel = td_fld.get("selector") if td_fld else None
+            if td_sel:
+                try:
+                    driver.set_checkbox(str(td_sel), True)
+                except Exception:
+                    pass
+
+        shot_lbl = capture_label or f"{phase}_otp_filled"
+        if redact_selectors:
+            self._capture_redacted_shot(driver, shot_lbl, redact_selectors)
+        else:
+            self._capture_shot(driver, shot_lbl)
+        detail_txt = record_detail or f"Filled {len(otp_code)}-char verification code fetched from {source_label}"
         self._record_step(
             phase,
-            "fill_otp_from_mail",
+            action_name,
             "ok",
-            f"Filled {len(otp_code)}-char verification code fetched from Gmail",
+            detail_txt,
             url=before_url,
         )
 
-        # Wait briefly in case split-OTP auto-submits on the final digit
-        self._pace(1.0)
-        driver.wait_settled(idle_ms=700, max_wait=4.0)
-        mid_snap = self._inspect(driver)
-        if (mid_snap.get("auth_state") or {}).get("state") == "authenticated":
-            return "authenticated", mid_snap, f"OTP auto-submitted and authenticated at {mid_snap.get('url')}"
+        if not submit:
+            return "filled", self._inspect(driver), detail_txt
 
-        if otp_form:
-            self._submit_form(driver, otp_form)
+        # Wait briefly in case split-OTP auto-submits on the final digit (only when checking auth transition)
+        self._pace(0.8)
+        driver.wait_settled(idle_ms=600, max_wait=3.5)
+        mid_snap = self._inspect(driver)
+        if check_auth_transition:
+            mid_gates = mid_snap.get("gates") or {}
+            if (
+                (mid_snap.get("auth_state") or {}).get("state") == "authenticated"
+                and not self._find_form(mid_snap, "otp")
+                and not mid_gates.get("totp_2fa_detected")
+            ):
+                return "authenticated", mid_snap, f"OTP auto-submitted and authenticated at {mid_snap.get('url')}"
+
+        # Re-read the OTP form in mid_snap so a submit button that was disabled until 6 digits were typed is now enabled
+        fresh_otp_form = self._find_form(mid_snap, "otp") or otp_form
+        if fresh_otp_form:
+            self._submit_form(driver, fresh_otp_form)
         else:
             driver.press_key("Enter")
+
+        if not check_auth_transition:
+            self._pace(1.0)
+            driver.wait_settled(idle_ms=900, max_wait=7.0)
+            return "submitted", self._inspect(driver), f"Submitted {len(otp_code)}-char code ({source_label})"
 
         return self._check_post_submit_outcome(
             driver,
@@ -858,7 +1040,454 @@ class BlackBoxWebQAFlow:
             before_cookies=before_cookies,
             net_mark=net_mark,
             phase=phase,
+            submitting_otp=True,
         )
+
+    def _complete_totp_2fa(
+        self,
+        driver: Any,
+        *,
+        account: dict[str, Any] | None,
+        snap: dict[str, Any],
+        phase: str,
+    ) -> tuple[str, dict[str, Any], str]:
+        """Complete an authenticator-app TOTP 2FA gate using an explicitly supplied/vaulted secret.
+
+        Never sends secrets to external services and never bypasses 2FA without a secret.
+        Retries at most once on the next TOTP window if a code is rejected (handles clock-boundary
+        drift without triggering lockout limits).
+        """
+        secret_or_uri = self._resolve_totp_secret(account)
+        if not secret_or_uri:
+            if self.config.interactive:
+                resolved, post_snap = self._wait_interactive_gate(
+                    driver,
+                    gate_name="TOTP_2FA",
+                    prompt=(
+                        f"Authenticator 2FA (TOTP) required for {(account or {}).get('email') or self.origin}. "
+                        "Enter the 6-digit code in Chrome to continue."
+                    ),
+                    resolved_predicate=lambda s: (
+                        (s.get("auth_state") or {}).get("state") == "authenticated"
+                        and not self._find_form(s, "otp")
+                        and not (s.get("gates") or {}).get("totp_2fa_detected")
+                    ),
+                )
+                if resolved:
+                    self._record_step(phase, "interactive_totp_2fa", "ok", "2FA completed interactively in Chrome", url=str(post_snap.get("url") or ""))
+                    return "authenticated", post_snap, "Authenticated after interactive 2FA verification"
+                return "interactive_timeout", post_snap, "Timed out waiting for manual 2FA completion in Chrome."
+            return (
+                "missing_secret",
+                snap,
+                "No TOTP secret configured for this account (pass --totp-secret / SF_WEBQA_TOTP_SECRET, save via `sf webqa accounts set-totp`, or pass --interactive).",
+            )
+
+        try:
+            cfg = parse_totp_config(secret_or_uri)
+        except ValueError as exc:
+            return "invalid_secret", snap, str(exc)
+
+        cur_snap = snap
+        exclude_counter = self._last_totp_counter
+        last_detail = ""
+        for attempt in (1, 2):
+            totp = wait_and_generate_totp(
+                cfg,
+                min_remaining_seconds=6.0,
+                exclude_counter=exclude_counter,
+                sleep_fn=self._sleep,
+            )
+            detail_msg = (
+                f"Filled {totp.digits}-digit offline TOTP code ({totp.algorithm}/{totp.period}s, "
+                f"remaining={totp.remaining_seconds:.1f}s, attempt={attempt})"
+            )
+            st, post_snap, detail = self._fill_otp_and_submit(
+                driver,
+                cur_snap,
+                totp.code,
+                phase=phase,
+                action_name="fill_totp_2fa",
+                source_label="offline TOTP authenticator",
+                record_detail=detail_msg,
+                trust_device=bool(self.config.totp_trust_device),
+                capture_label=f"{phase}_totp_filled" if attempt == 1 else f"{phase}_totp_retry",
+            )
+            last_detail = detail
+            if st == "authenticated":
+                self._last_totp_counter = totp.counter
+                self._totp_used = True
+                self._active_totp_secret = secret_or_uri
+                if account is not None:
+                    account["totp_secret"] = secret_or_uri
+                email = str((account or {}).get("email") or "").strip()
+                if email:
+                    try:
+                        self.vault.update_totp(
+                            self.origin,
+                            email,
+                            cfg.secret if is_default_totp_config(cfg) else secret_or_uri,
+                            totp_digits=None if is_default_totp_config(cfg) else cfg.digits,
+                            totp_period=None if is_default_totp_config(cfg) else cfg.period,
+                            totp_algorithm=None if is_default_totp_config(cfg) else cfg.algorithm,
+                            create_if_missing=False,
+                        )
+                    except Exception:
+                        pass
+                return "authenticated", post_snap, f"Authenticated via TOTP 2FA ({totp.algorithm}/{totp.period}s) at {post_snap.get('url')}"
+
+            # Stop immediately on lockout, rate limit, CAPTCHA, or missing OTP input
+            alerts_blob = " ".join(str(a) for a in (post_snap.get("alerts") or [])).lower()
+            if (
+                st in ("blocked_captcha", "otp_input_not_found")
+                or "429" in detail
+                or any(k in alerts_blob for k in ("too many", "locked", "rate limit", "quá nhiều", "tạm khóa"))
+                or not self._find_form(post_snap, "otp")
+            ):
+                return ("blocked_captcha" if st == "blocked_captcha" else "totp_rejected"), post_snap, detail
+
+            # One guarded retry on the next TOTP window (handles clock-boundary drift / replay window)
+            if attempt == 1:
+                self._record_step(
+                    phase,
+                    "retry_totp_next_window",
+                    "warn",
+                    f"TOTP attempt 1 rejected ({detail}); waiting for next {totp.period}s window for one guarded retry.",
+                    url=str(post_snap.get("url") or ""),
+                )
+                exclude_counter = totp.counter
+                cur_snap = post_snap
+
+        return "totp_rejected", cur_snap, last_detail or "TOTP verification failed after 2 attempts."
+
+    def _inspect_totp_setup(self, driver: Any) -> dict[str, Any]:
+        """Run the read-only 2FA setup DOM inspector (returns {} if driver lacks eval_js)."""
+        eval_fn = getattr(driver, "eval_js", None)
+        if not callable(eval_fn):
+            return {}
+        try:
+            res = eval_fn(INSPECT_TOTP_SETUP_JS)
+        except Exception:
+            return {}
+        if not isinstance(res, dict):
+            return {}
+        # Immediately register any discovered secret/URI for redaction so it never reaches logs
+        for raw_key in ("otpauth_uri", "manual_secret"):
+            if res.get(raw_key):
+                self._register_totp_secret(str(res[raw_key]))
+        return res
+
+    def _capture_totp_secret_from_dom(
+        self,
+        driver: Any,
+        *,
+        account: dict[str, Any] | None = None,
+        save_to_vault: bool = True,
+        setup_info: dict[str, Any] | None = None,
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Extract an `otpauth://totp/...` URI or manual Base32 secret from the active 2FA setup DOM."""
+        info = setup_info if isinstance(setup_info, dict) else self._inspect_totp_setup(driver)
+        raw_uri = str(info.get("otpauth_uri") or "").strip()
+        raw_manual = str(info.get("manual_secret") or "").strip()
+        chosen: str | None = None
+
+        for cand in (raw_uri, raw_manual):
+            if not cand:
+                continue
+            try:
+                cfg = parse_totp_config(cand)
+                chosen = cfg.secret if is_default_totp_config(cfg) else cand
+                self._register_totp_secret(cand)
+                self._register_totp_secret(chosen)
+                break
+            except ValueError:
+                extracted = extract_totp_secret_from_text(cand)
+                if extracted:
+                    chosen = extracted
+                    self._register_totp_secret(extracted)
+                    break
+
+        if not chosen:
+            return None, info
+
+        self._active_totp_secret = chosen
+        if account is not None:
+            account["totp_secret"] = chosen
+        if save_to_vault:
+            self._persist_totp_to_vault(account, chosen)
+        return chosen, info
+
+    def _persist_totp_to_vault(self, account: dict[str, Any] | None, secret_or_uri: str) -> bool:
+        email = str((account or {}).get("email") or self.config.email or "").strip()
+        if not email or not secret_or_uri:
+            return False
+        try:
+            cfg = parse_totp_config(secret_or_uri)
+        except ValueError:
+            return False
+        stored = cfg.secret if is_default_totp_config(cfg) else secret_or_uri
+        try:
+            updated = self.vault.update_totp(
+                self.origin,
+                email,
+                stored,
+                totp_digits=None if is_default_totp_config(cfg) else cfg.digits,
+                totp_period=None if is_default_totp_config(cfg) else cfg.period,
+                totp_algorithm=None if is_default_totp_config(cfg) else cfg.algorithm,
+                create_if_missing=False,
+            )
+            if updated:
+                return True
+            pwd = str((account or {}).get("password") or self.config.password or "").strip()
+            if pwd and pwd != "<REDACTED>":
+                rec = dict(account or {})
+                rec.update({
+                    "origin": self.origin,
+                    "email": email,
+                    "password": pwd,
+                    "totp_secret": stored,
+                    "status": str(rec.get("status") or "active"),
+                })
+                if not is_default_totp_config(cfg):
+                    rec["totp_digits"] = cfg.digits
+                    rec["totp_period"] = cfg.period
+                    rec["totp_algorithm"] = cfg.algorithm
+                self.vault.save_account(self.origin, rec)
+                return True
+            return self.vault.update_totp(self.origin, email, stored, create_if_missing=True)
+        except Exception:
+            return False
+
+    def _setup_2fa_phase(
+        self,
+        driver: Any,
+        account: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Generic URL-only 2FA (TOTP authenticator) enrollment on the authenticated target site."""
+        if self.config.setup_2fa_url:
+            raw_u = str(self.config.setup_2fa_url).strip()
+            target_u = raw_u if raw_u.startswith(("http://", "https://")) else urljoin(self.origin + "/", raw_u.lstrip("/"))
+            validate_target_url(target_u)
+            if urlparse(target_u).netloc.lower() != urlparse(self.origin).netloc.lower():
+                raise BlackBoxBoundaryError(f"--setup-2fa-url must stay on the same origin ({self.origin}).")
+            driver.goto(target_u)
+            self._pace(0.8)
+            driver.wait_settled(idle_ms=800, max_wait=6.0)
+            self._record_step("setup_2fa", "navigate_security", "ok", f"Navigated to {target_u}", url=target_u)
+
+        info = self._inspect_totp_setup(driver)
+
+        # Auto-discover security / 2FA page if current page has no 2FA surface
+        def _has_2fa_surface(d: dict[str, Any]) -> bool:
+            return bool(
+                d.get("setup_triggers")
+                or d.get("disable_triggers")
+                or d.get("has_qr")
+                or d.get("otpauth_uri")
+                or d.get("manual_secret")
+                or (d.get("has_open_modal") and (d.get("has_password_prompt") or d.get("has_otp_input")))
+            )
+
+        if not _has_2fa_surface(info) and not self.config.setup_2fa_url:
+            visited: set[str] = {str(info.get("url") or driver.get_current_url()).rstrip("/")}
+            for _hop in range(2):
+                links = info.get("security_links") or []
+                moved = False
+                for lnk in links[:3]:
+                    href = str(lnk.get("href") or "")
+                    full = href if href.startswith(("http://", "https://")) else urljoin(self.origin + "/", href.lstrip("/"))
+                    if urlparse(full).netloc.lower() != urlparse(self.origin).netloc.lower():
+                        continue
+                    if full.rstrip("/") in visited:
+                        continue
+                    visited.add(full.rstrip("/"))
+                    try:
+                        driver.goto(full)
+                        self._pace(0.7)
+                        driver.wait_settled(idle_ms=800, max_wait=6.0)
+                        info = self._inspect_totp_setup(driver)
+                        moved = True
+                        if _has_2fa_surface(info):
+                            self._record_step("setup_2fa", "discover_security_page", "ok", f"Found 2FA surface at {full}", url=full)
+                            break
+                    except Exception:
+                        continue
+                if _has_2fa_surface(info) or not moved:
+                    break
+
+            if not _has_2fa_surface(info):
+                fallback_paths = list(_SECURITY_FALLBACK_PATHS)
+                target_path = urlparse(self.normalized_url).path or "/"
+                if target_path not in ("", "/") and target_path not in fallback_paths:
+                    fallback_paths.insert(0, target_path)
+                for path in fallback_paths:
+                    cand = f"{self.origin}{path}"
+                    if cand.rstrip("/") in visited:
+                        continue
+                    visited.add(cand.rstrip("/"))
+                    try:
+                        driver.goto(cand)
+                        self._pace(0.6)
+                        driver.wait_settled(idle_ms=700, max_wait=5.0)
+                        snap_chk = self._inspect(driver)
+                        if (snap_chk.get("error_overlay") or {}).get("detected"):
+                            continue
+                        info = self._inspect_totp_setup(driver)
+                        if _has_2fa_surface(info):
+                            self._record_step("setup_2fa", "discover_security_page", "ok", f"Found 2FA surface at {cand}", url=cand)
+                            break
+                    except Exception:
+                        continue
+
+        if not _has_2fa_surface(info):
+            self._record_step("setup_2fa", "locate_2fa_surface", "fail", "Could not locate 2FA setup controls; pass --setup-2fa-url.", url=str(info.get("url") or ""))
+            return {"status": "not_found"}
+
+        if info.get("status") == "enabled" and not info.get("setup_triggers") and not info.get("has_qr"):
+            self._record_step("setup_2fa", "check_status", "ok", "2FA appears to be already enabled on this account.", url=str(info.get("url") or ""))
+            return {"status": "already_enabled"}
+
+        # Step 1: Click enable/setup 2FA trigger if not already in the enrollment modal/view
+        if not (info.get("has_qr") or info.get("otpauth_uri") or info.get("manual_secret") or (info.get("has_open_modal") and (info.get("has_password_prompt") or info.get("has_otp_input")))):
+            trig = (info.get("setup_triggers") or [None])[0]
+            if not trig or not trig.get("selector"):
+                self._record_step("setup_2fa", "open_setup", "fail", "No clickable 2FA setup button found.", url=str(info.get("url") or ""))
+                return {"status": "no_trigger"}
+            driver.click_selector(str(trig["selector"]))
+            self._pace(0.9)
+            driver.wait_settled(idle_ms=800, max_wait=6.0)
+            self._record_step("setup_2fa", "open_setup", "ok", f"Clicked {trig.get('text')!r}", url=str(driver.get_current_url()))
+            info = self._inspect_totp_setup(driver)
+
+        # Step 2: Handle password re-confirmation prompt if present
+        if info.get("has_password_prompt") and not (info.get("has_qr") or info.get("otpauth_uri") or info.get("manual_secret")):
+            pwd = str((account or {}).get("password") or self.config.password or "").strip()
+            if not pwd or pwd == "<REDACTED>":
+                latest = self.vault.get_latest_account(self.origin, include_secrets=True)
+                pwd = str((latest or {}).get("password") or "").strip()
+            if not pwd or pwd == "<REDACTED>":
+                self._add_blocker("needs_password_for_2fa_setup", "Current password is required to start 2FA setup (pass --password / SF_WEBQA_PASSWORD).")
+                self._record_step("setup_2fa", "confirm_password", "blocked", "Missing password for 2FA setup re-authentication.")
+                return {"status": "blocked_missing_password"}
+            self._secrets_to_redact.append(pwd)
+            snap_pwd = self._inspect(driver)
+            pwd_sel = str(info.get("password_selector") or "")
+            pwd_form = next((f for f in (snap_pwd.get("forms") or []) if "password" in (f.get("field_roles") or [])), None)
+            if not pwd_sel and pwd_form:
+                pf = next((f for f in (pwd_form.get("fields") or []) if f.get("role") == "password"), None)
+                pwd_sel = str((pf or {}).get("selector") or "")
+            if not pwd_sel or not driver.fill_selector(pwd_sel, pwd).get("ok"):
+                self._record_step("setup_2fa", "confirm_password", "fail", "Could not fill password confirmation input.")
+                return {"status": "failed_password_fill"}
+            self._pace(0.25)
+            snap_pwd_after = self._inspect(driver)
+            pwd_form = next((f for f in (snap_pwd_after.get("forms") or []) if "password" in (f.get("field_roles") or [])), pwd_form)
+            if pwd_form:
+                self._submit_form(driver, pwd_form)
+            else:
+                driver.press_key("Enter")
+            self._pace(1.2)
+            driver.wait_settled(idle_ms=900, max_wait=7.0)
+            self._record_step("setup_2fa", "confirm_password", "ok", "Submitted password re-confirmation for 2FA setup.", url=str(driver.get_current_url()))
+            info = self._inspect_totp_setup(driver)
+            if not (info.get("has_qr") or info.get("otpauth_uri") or info.get("manual_secret") or info.get("reveal_secret_triggers")):
+                alerts = (self._inspect(driver).get("alerts") or [])[:2]
+                if alerts:
+                    self._record_step("setup_2fa", "confirm_password", "fail", f"Password confirmation rejected: {'; '.join(alerts)}")
+                    return {"status": "failed_password"}
+
+        # Step 3: Click "Can't scan? Enter manually" if secret isn't exposed yet
+        secret, info = self._capture_totp_secret_from_dom(driver, account=None, save_to_vault=False, setup_info=info)
+        if not secret and (info.get("reveal_secret_triggers") or []):
+            rtrig = info["reveal_secret_triggers"][0]
+            driver.click_selector(str(rtrig["selector"]))
+            self._pace(0.7)
+            driver.wait_settled(idle_ms=600, max_wait=4.0)
+            self._record_step("setup_2fa", "reveal_manual_secret", "ok", f"Clicked {rtrig.get('text')!r}")
+            secret, info = self._capture_totp_secret_from_dom(driver, account=None, save_to_vault=False)
+
+        redact_sels = list(info.get("redact_selectors") or [])
+        self._capture_redacted_shot(driver, "setup_2fa_qr_redacted", redact_sels)
+
+        if not secret:
+            if self.config.interactive:
+                resolved, post_snap = self._wait_interactive_gate(
+                    driver,
+                    gate_name="SETUP_2FA_MANUAL",
+                    prompt="Could not read a manual Base32/otpauth secret from DOM (QR-only). Complete 2FA setup in Chrome.",
+                    resolved_predicate=lambda _s: self._inspect_totp_setup(driver).get("status") == "enabled",
+                )
+                if resolved:
+                    self._totp_enrolled = True
+                    self._record_step("setup_2fa", "interactive_setup", "ok", "2FA setup completed interactively (secret not captured).")
+                    return {"status": "enabled_no_secret"}
+            self._add_blocker("totp_secret_not_exposed", "Could not extract a manual Base32 key or otpauth:// URI from the 2FA setup page.")
+            self._record_step("setup_2fa", "capture_secret", "blocked", f"No extractable TOTP secret found (has_qr={info.get('has_qr')}).")
+            return {"status": "secret_not_found"}
+
+        cfg = parse_totp_config(secret)
+        self._record_step(
+            "setup_2fa",
+            "capture_secret",
+            "ok",
+            f"Captured TOTP secret from DOM (len={len(cfg.secret)}, {cfg.algorithm}/{cfg.period}s, digits={cfg.digits}, qr={info.get('qr_kind') or 'none'})",
+            url=str(driver.get_current_url()),
+        )
+
+        # Step 4: Generate TOTP code and submit enrollment verification
+        totp = wait_and_generate_totp(cfg, min_remaining_seconds=6.0, sleep_fn=self._sleep)
+        snap_otp = self._inspect(driver)
+        st, post_snap, detail = self._fill_otp_and_submit(
+            driver,
+            snap_otp,
+            totp.code,
+            phase="setup_2fa",
+            action_name="verify_totp_setup",
+            source_label="offline TOTP authenticator",
+            record_detail=f"Filled {totp.digits}-digit setup verification code (remaining={totp.remaining_seconds:.1f}s)",
+            capture_label="setup_2fa_otp_filled_redacted",
+            redact_selectors=redact_sels,
+            check_auth_transition=False,
+        )
+        if st == "otp_input_not_found":
+            self._record_step("setup_2fa", "verify_totp_setup", "fail", detail)
+            return {"status": "otp_input_not_found"}
+
+        # Wait briefly and verify enrollment succeeded (dialog closed or status == enabled, no error alerts)
+        post_info = self._inspect_totp_setup(driver)
+        post_alerts = [a for a in (post_snap.get("alerts") or []) if _ERROR_ALERT_RE.search(a)]
+        enabled_now = (
+            post_info.get("status") == "enabled"
+            or (bool(post_info.get("disable_triggers")) and not post_alerts)
+            or (info.get("has_open_modal") and not post_info.get("has_open_modal") and not post_alerts)
+            or (not self._find_form(post_snap, "otp") and not post_info.get("has_qr") and not post_alerts)
+        )
+        if not enabled_now:
+            self._capture_redacted_shot(driver, "setup_2fa_failed_redacted", list(post_info.get("redact_selectors") or redact_sels))
+            self._record_step(
+                "setup_2fa",
+                "confirm_enabled",
+                "fail",
+                f"2FA enrollment did not confirm enabled (status={post_info.get('status')}, alerts={post_alerts[:2]})",
+            )
+            return {"status": "failed_verify"}
+
+        # Persist verified secret in memory & 0600 vault
+        self._active_totp_secret = secret
+        self._last_totp_counter = totp.counter
+        self._totp_enrolled = True
+        if account is not None:
+            account["totp_secret"] = secret
+        saved = self._persist_totp_to_vault(account, secret)
+        self._capture_shot(driver, "setup_2fa_enabled")
+        self._record_step(
+            "setup_2fa",
+            "confirm_enabled",
+            "ok",
+            f"2FA (TOTP) enabled and verified (saved_to_vault={saved}).",
+            url=str(driver.get_current_url()),
+        )
+        return {"status": "enabled", "saved_to_vault": saved}
 
     def _complete_email_verification(
         self,
@@ -1396,6 +2025,10 @@ class BlackBoxWebQAFlow:
 
         if creds.get("password"):
             self._secrets_to_redact.append(str(creds["password"]))
+        resolved_totp = self._resolve_totp_secret(creds)
+        if resolved_totp and not creds.get("totp_secret"):
+            creds["totp_secret"] = resolved_totp
+        self._active_account = creds
 
         form, snap, entry_method = self._open_auth_surface(driver, "login")
         if not form:
@@ -1501,6 +2134,27 @@ class BlackBoxWebQAFlow:
             self._record_step("login", "verify_login", "ok", detail, url=str(post_snap.get("url") or ""))
             return {"status": "authenticated", "account": creds, "snapshot": post_snap}
 
+        if outcome == "needs_totp_2fa":
+            t_status, t_snap, t_detail = self._complete_totp_2fa(
+                driver,
+                account=creds,
+                snap=post_snap,
+                phase="login",
+            )
+            if t_status == "authenticated":
+                if creds.get("email"):
+                    self.vault.update_status(self.origin, str(creds["email"]), "active", verified=True)
+                self._record_step("login", "verify_login", "ok", t_detail, url=str(t_snap.get("url") or ""))
+                return {"status": "authenticated", "account": creds, "snapshot": t_snap}
+            if t_status == "blocked_captcha":
+                self._add_blocker("captcha_post_login", f"CAPTCHA triggered during 2FA: {t_detail}")
+                self._record_step("login", "verify_login", "blocked", t_detail, url=str(t_snap.get("url") or ""))
+                return {"status": "blocked_captcha", "account": creds, "snapshot": t_snap}
+            blocker_code = "needs_totp_2fa" if t_status in ("missing_secret", "interactive_timeout") else "totp_2fa_failed"
+            self._add_blocker(blocker_code, f"Authenticator 2FA (TOTP) required/failed: {t_detail}")
+            self._record_step("login", "verify_login", "blocked" if blocker_code == "needs_totp_2fa" else "fail", f"{detail} | totp={t_detail}", url=str(t_snap.get("url") or ""))
+            return {"status": "needs_totp_2fa", "account": creds, "snapshot": t_snap}
+
         if outcome == "needs_email_verification":
             v_status, v_snap, v_detail = self._complete_email_verification(
                 driver,
@@ -1514,6 +2168,23 @@ class BlackBoxWebQAFlow:
                     self.vault.update_status(self.origin, str(creds["email"]), "active", verified=True)
                 self._record_step("login", "verify_login", "ok", v_detail, url=str(v_snap.get("url") or ""))
                 return {"status": "authenticated", "account": creds, "snapshot": v_snap}
+            # Fallback for generic/ambiguous "Enter 6-digit code" prompts when a TOTP secret is configured
+            fallback_snap = v_snap or post_snap
+            if self._resolve_totp_secret(creds) and self._find_form(fallback_snap, "otp"):
+                t_status, t_snap, t_detail = self._complete_totp_2fa(
+                    driver,
+                    account=creds,
+                    snap=fallback_snap,
+                    phase="login",
+                )
+                if t_status == "authenticated":
+                    if creds.get("email"):
+                        self.vault.update_status(self.origin, str(creds["email"]), "active", verified=True)
+                    self._record_step("login", "verify_login", "ok", t_detail, url=str(t_snap.get("url") or ""))
+                    return {"status": "authenticated", "account": creds, "snapshot": t_snap}
+                self._add_blocker("totp_2fa_failed", f"OTP/TOTP verification failed: {t_detail}")
+                self._record_step("login", "verify_login", "fail", f"{detail} | totp_fallback={t_detail}", url=str(t_snap.get("url") or ""))
+                return {"status": "needs_totp_2fa", "account": creds, "snapshot": t_snap}
             self._add_blocker("needs_otp_or_verify", f"Login requires OTP / email verification ({v_detail}).")
             self._record_step("login", "verify_login", "blocked", f"{detail} | auto_mail={v_detail}", url=str(v_snap.get("url") or ""))
             return {"status": "needs_email_verification", "account": creds, "snapshot": v_snap}
@@ -1706,8 +2377,69 @@ class BlackBoxWebQAFlow:
                 self._record_step("scenario", f"step_{idx}_reload", "ok", "Reloaded page")
             elif op == "screenshot":
                 lbl = str(step.get("label") or f"scenario_{idx}")
-                rel = self._capture_shot(driver, lbl)
+                sels = list(step.get("redact_selectors") or [])
+                if step.get("redact_2fa"):
+                    sels.extend(self._inspect_totp_setup(driver).get("redact_selectors") or [])
+                rel = self._capture_redacted_shot(driver, lbl, sels) if sels else self._capture_shot(driver, lbl)
                 self._record_step("scenario", f"step_{idx}_screenshot", "ok" if rel else "warn", f"Saved {rel}")
+            elif op == "capture_totp_secret":
+                save_v = bool(step.get("save_to_vault", True))
+                sec, _info = self._capture_totp_secret_from_dom(driver, account=self._active_account, save_to_vault=save_v)
+                self._record_step(
+                    "scenario",
+                    f"step_{idx}_capture_totp_secret",
+                    "ok" if sec else "fail",
+                    f"Captured TOTP secret (found={bool(sec)}, saved_to_vault={save_v and bool(sec)})",
+                )
+            elif op == "fill_totp":
+                raw_sec = str(step.get("secret") or "").strip() or self._resolve_totp_secret(self._active_account)
+                if not raw_sec:
+                    self._record_step("scenario", f"step_{idx}_fill_totp", "fail", "No TOTP secret available for fill_totp.")
+                else:
+                    try:
+                        excl = self._last_totp_counter if step.get("fresh_step") else None
+                        min_rem = float(step.get("min_remaining", 6.0))
+                        totp = wait_and_generate_totp(raw_sec, min_remaining_seconds=min_rem, exclude_counter=excl, sleep_fn=self._sleep)
+                        sel = str(step.get("selector") or "").strip()
+                        if sel:
+                            ok_f = bool(driver.fill_selector(sel, totp.code).get("ok"))
+                            if ok_f and step.get("submit"):
+                                driver.press_key("Enter")
+                            self._last_totp_counter = totp.counter
+                            self._record_step(
+                                "scenario",
+                                f"step_{idx}_fill_totp",
+                                "ok" if ok_f else "fail",
+                                f"Filled {totp.digits}-digit TOTP into {sel!r} (ok={ok_f})",
+                            )
+                        else:
+                            snap_f = self._inspect(driver)
+                            st_f, _ps, _dt = self._fill_otp_and_submit(
+                                driver,
+                                snap_f,
+                                totp.code,
+                                phase="scenario",
+                                action_name=f"step_{idx}_fill_totp",
+                                source_label="offline TOTP authenticator",
+                                trust_device=bool(step.get("trust_device", self.config.totp_trust_device)),
+                                submit=bool(step.get("submit", False)),
+                                check_auth_transition=bool(step.get("check_auth", False)),
+                            )
+                            self._last_totp_counter = totp.counter
+                            if st_f == "otp_input_not_found":
+                                self._record_step("scenario", f"step_{idx}_fill_totp", "fail", "Could not locate OTP input field.")
+                    except ValueError as exc:
+                        self._record_step("scenario", f"step_{idx}_fill_totp", "fail", str(exc))
+            elif op == "setup_2fa":
+                prev_url = self.config.setup_2fa_url
+                if step.get("url"):
+                    self.config.setup_2fa_url = str(step.get("url"))
+                try:
+                    sres = self._setup_2fa_phase(driver, self._active_account)
+                finally:
+                    self.config.setup_2fa_url = prev_url
+                ok_s = sres.get("status") in ("enabled", "already_enabled")
+                self._record_step("scenario", f"step_{idx}_setup_2fa", "ok" if ok_s else "fail", f"setup_2fa -> {sres.get('status')}")
             elif op == "assert_text":
                 expected = str(step.get("text") or "")
                 snap = self._inspect(driver)
@@ -1867,6 +2599,9 @@ class BlackBoxWebQAFlow:
                 self._record_step("roundtrip", "logout_relogin", "skipped", "No full credentials available for re-login roundtrip.")
                 return False
             self._secrets_to_redact.append(str(creds["password"]))
+            rt_totp = self._resolve_totp_secret(creds)
+            if rt_totp:
+                creds["totp_secret"] = rt_totp
 
         logged_out = self._try_logout(driver, phase="roundtrip")
         self._capture_shot(driver, "after_logout")
@@ -1917,6 +2652,7 @@ class BlackBoxWebQAFlow:
         live_tab_ready = False
         final_url = ""
         onboarding_res: dict[str, Any] = {"detected": False, "status": "not_needed", "steps_completed": 0, "fields_filled": []}
+        totp_setup_res: dict[str, Any] = {"status": "not_requested"}
 
         try:
             with self._driver_factory(
@@ -1955,11 +2691,30 @@ class BlackBoxWebQAFlow:
                 elif mode == "login":
                     lres = self._login_phase(driver, allow_auto_register=self.config.auto_register)
                     active_account = lres.get("account")
+                    self._active_account = active_account
                     auth_outcome = str(lres.get("status") or "")
                     if lres.get("status") in ("authenticated", "reused_session"):
                         onboarding_res = self._onboarding_phase(driver, active_account)
                         reload_persisted = self._reload_persistence_check(driver)
+                        if self.config.setup_2fa and not self.blockers:
+                            totp_setup_res = self._setup_2fa_phase(driver, active_account)
                         live_tab_ready = True
+                    final_auth_state = str((self._inspect(driver).get("auth_state") or {}).get("state", "unknown"))
+
+                elif mode == "setup_2fa":
+                    lres = self._login_phase(driver, allow_auto_register=self.config.auto_register)
+                    active_account = lres.get("account")
+                    self._active_account = active_account
+                    auth_outcome = str(lres.get("status") or "")
+                    if lres.get("status") in ("authenticated", "reused_session"):
+                        onboarding_res = self._onboarding_phase(driver, active_account)
+                        if not self.blockers:
+                            totp_setup_res = self._setup_2fa_phase(driver, active_account)
+                            if totp_setup_res.get("status") in ("enabled", "already_enabled") and not self.blockers:
+                                reload_persisted = self._reload_persistence_check(driver)
+                                if self.config.verify_roundtrip:
+                                    roundtrip_ok = self._logout_and_relogin_roundtrip(driver, active_account)
+                            live_tab_ready = True
                     final_auth_state = str((self._inspect(driver).get("auth_state") or {}).get("state", "unknown"))
 
                 elif mode == "ensure_auth":
@@ -2098,10 +2853,13 @@ class BlackBoxWebQAFlow:
                                 active_account = auth_res.get("account")
 
                             auth_outcome = str(auth_res.get("status") or "")
+                            self._active_account = active_account
                             if auth_res.get("status") in ("authenticated", "reused_session"):
                                 onboarding_res = self._onboarding_phase(driver, active_account)
                                 if not self.blockers:
                                     reload_persisted = self._reload_persistence_check(driver)
+                                    if self.config.setup_2fa:
+                                        totp_setup_res = self._setup_2fa_phase(driver, active_account)
                                     final_url = self._refresh_post_auth_blueprint(driver, blueprint)
                                     live_tab_ready = True
                                     explore_stats = self._explore_phase(driver)
@@ -2168,6 +2926,9 @@ class BlackBoxWebQAFlow:
                 "pages_explored": explore_stats.get("pages_explored", 0),
                 "actions_executed": explore_stats.get("actions_executed", 0),
                 "roundtrip_verified": roundtrip_ok,
+                "totp_2fa_used": self._totp_used,
+                "totp_2fa_enrolled": self._totp_enrolled,
+                "totp_setup_status": str(totp_setup_res.get("status") or "not_requested"),
                 "console_errors": console_err_count,
                 "page_exceptions": page_exc_count,
                 "network_errors": net_err_count,

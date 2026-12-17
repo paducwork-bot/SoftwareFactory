@@ -57,6 +57,9 @@ from web_qa import (  # noqa: E402
     GmailVerificationFetcher,
     inspect_chrome_profile_gmail_session,
     interactive_setup_chrome_gmail_session,
+    parse_totp_config,
+    redact_text,
+    redaction_variants,
     resolve_default_qa_profile,
     validate_target_url,
 )
@@ -138,6 +141,16 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--email", default=os.environ.get("SF_WEBQA_EMAIL"), help="Explicit account email (or SF_WEBQA_EMAIL env)")
     parser.add_argument("--password", default=os.environ.get("SF_WEBQA_PASSWORD"), help="Explicit account password (or SF_WEBQA_PASSWORD env)")
+    parser.add_argument(
+        "--totp-secret",
+        default=os.environ.get("SF_WEBQA_TOTP_SECRET"),
+        help="Optional Base32 secret or otpauth://totp/... URI for offline 2FA code generation (or SF_WEBQA_TOTP_SECRET env; never logged)",
+    )
+    parser.add_argument(
+        "--totp-trust-device",
+        action="store_true",
+        help="Check 'Trust this device' checkbox when submitting a TOTP 2FA code (default: unchecked)",
+    )
     parser.add_argument("--username", default=None, help="Optional username override for signup/login")
     parser.add_argument("--display-name", default=None, help="Optional display name override for signup")
     parser.add_argument(
@@ -180,10 +193,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_run_args(p_sign)
 
     # 3. login
-    p_login = sub.add_parser("login", help="Reuse Chrome session or auto-login (Email/Password or --via-google) + F5 reload check")
+    p_login = sub.add_parser("login", help="Reuse Chrome session or auto-login (Email/Password + TOTP 2FA or --via-google) + F5 reload check")
     _add_common_run_args(p_login)
     p_login.add_argument("--auto-register", action="store_true", help="Automatically sign up a new test account if none saved")
     p_login.add_argument("--force-login", action="store_true", help="Force fresh login flow even if profile looks logged in")
+    p_login.add_argument("--setup-2fa", action="store_true", help="After logging in, automatically enroll TOTP 2FA and save secret into the 0600 vault")
+    p_login.add_argument("--setup-2fa-url", default=None, help="Optional same-origin security/2FA page path or URL (e.g. /settings/security)")
+
+    # 3b. setup-2fa
+    p_2fa = sub.add_parser("setup-2fa", help="Log in (or reuse session), enroll TOTP 2FA via live UI, and save secret into 0600 vault")
+    _add_common_run_args(p_2fa)
+    p_2fa.add_argument("--auto-register", action="store_true", help="Automatically sign up a new test account if none saved")
+    p_2fa.add_argument("--force-login", action="store_true", help="Force fresh login flow even if profile looks logged in")
+    p_2fa.add_argument("--setup-2fa-url", default=None, help="Optional same-origin security/2FA page path or URL (e.g. /settings/security)")
+    p_2fa.add_argument("--verify-roundtrip", action="store_true", help="After enabling 2FA, logout and verify re-login using email + password + TOTP")
 
     # 4. explore
     p_exp = sub.add_parser("explore", help="Run safe autonomous UI exploration and/or declarative black-box scenario steps")
@@ -199,6 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--signup-new", action="store_true", help="Always register a brand-new test account first (with Gmail OTP auto-fetch)")
     p_run.add_argument("--no-auto-register", action="store_true", help="Do not auto-register if no saved account exists")
     p_run.add_argument("--force-login", action="store_true", help="Force login even if Chrome profile appears logged in")
+    p_run.add_argument("--setup-2fa", action="store_true", help="Enroll TOTP 2FA after login and save secret into 0600 vault")
+    p_run.add_argument("--setup-2fa-url", default=None, help="Optional same-origin security/2FA page path or URL (e.g. /settings/security)")
     p_run.add_argument("--verify-roundtrip", action="store_true", help="Verify logout -> unauthenticated -> re-login roundtrip")
     p_run.add_argument("--max-pages", type=int, default=6, help="Max same-origin pages to explore (default: 6)")
     p_run.add_argument("--max-actions", type=int, default=3, help="Max safe UI actions per page (default: 3)")
@@ -237,6 +262,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc_clear = acc_sub.add_parser("clear", help="Clear saved QA accounts for an origin")
     p_acc_clear.add_argument("url", help="Target website URL/origin to clear")
 
+    p_acc_totp = acc_sub.add_parser("set-totp", help="Save or clear a TOTP secret/URI for a QA account in the 0600 vault")
+    p_acc_totp.add_argument("url", help="Target website URL/origin")
+    p_acc_totp.add_argument("--email", required=True, help="Account email address")
+    p_acc_totp.add_argument(
+        "--totp-secret",
+        default=os.environ.get("SF_WEBQA_TOTP_SECRET"),
+        help="Base32 secret or otpauth://totp/... URI (or SF_WEBQA_TOTP_SECRET env)",
+    )
+    p_acc_totp.add_argument("--clear", action="store_true", help="Remove the stored TOTP secret for this account")
+
     # 8. init-profile helper
     p_init = sub.add_parser("init-profile", help="Create dedicated 'web-qa' Chrome profile on WD_BLACK (recommended)")
     p_init.add_argument("--name", default="web-qa", help="Profile name (default: web-qa)")
@@ -259,6 +294,16 @@ def _print_human_summary(report: dict[str, Any]) -> None:
         print(f"  Test Account    : {summary.get('account_email')} (saved in shared/credentials/web-qa-accounts.json)")
     if summary.get("reload_persisted") is not None:
         print(f"  Reload Persisted: {summary.get('reload_persisted')}")
+    if (
+        summary.get("totp_2fa_used")
+        or summary.get("totp_2fa_enrolled")
+        or summary.get("totp_setup_status") not in (None, "", "not_requested")
+    ):
+        print(
+            f"  2FA (TOTP)      : used={summary.get('totp_2fa_used', False)}, "
+            f"enrolled={summary.get('totp_2fa_enrolled', False)}, "
+            f"setup={summary.get('totp_setup_status', 'not_requested')}"
+        )
     if summary.get("pages_explored") or summary.get("actions_executed"):
         print(f"  Explored        : {summary.get('pages_explored', 0)} pages, {summary.get('actions_executed', 0)} actions")
     print(
@@ -292,8 +337,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not rows:
                     print("No synthetic QA accounts saved yet.")
                 for r in rows:
+                    totp_tag = " | totp=yes" if r.get("has_totp") else ""
                     print(
-                        f"- {r.get('origin')} | {r.get('email')} | status={r.get('status')} "
+                        f"- {r.get('origin')} | {r.get('email')} | status={r.get('status')}{totp_tag} "
                         f"| created={r.get('created_at')} | verified={r.get('last_verified_at') or '-'}"
                     )
             return 0
@@ -301,6 +347,33 @@ def main(argv: list[str] | None = None) -> int:
             _, origin, _ = validate_target_url(args.url)
             removed = vault.clear_origin(origin)
             print(f"Cleared {removed} saved QA account(s) for {origin}.")
+            return 0
+        if args.acc_cmd == "set-totp":
+            _, origin, _ = validate_target_url(args.url)
+            if args.clear:
+                changed = vault.update_totp(origin, args.email, None)
+                print(f"{'Cleared' if changed else 'No matching account found to clear'} TOTP secret for {args.email} on {origin}.")
+                return 0 if changed else 1
+            raw_sec = str(args.totp_secret or "").strip()
+            if not raw_sec:
+                print("ERROR: Pass --totp-secret or set SF_WEBQA_TOTP_SECRET (or pass --clear).", file=sys.stderr)
+                return 2
+            try:
+                cfg_t = parse_totp_config(raw_sec)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            stored = cfg_t.secret if (cfg_t.digits == 6 and cfg_t.period == 30 and cfg_t.algorithm == "SHA1") else raw_sec
+            vault.update_totp(
+                origin,
+                args.email,
+                stored,
+                totp_digits=cfg_t.digits,
+                totp_period=cfg_t.period,
+                totp_algorithm=cfg_t.algorithm,
+                create_if_missing=True,
+            )
+            print(f"Saved TOTP secret for {args.email} on {origin} ({cfg_t.algorithm}/{cfg_t.period}s, digits={cfg_t.digits}; value redacted).")
             return 0
 
     if args.command == "init-profile":
@@ -424,8 +497,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"No verification email found: {art.error}")
         return 0 if art.found else 1
 
-    # Flow commands: discover | signup | login | explore | run
-    mode = "full" if args.command == "run" else args.command
+    # Flow commands: discover | signup | login | setup-2fa | explore | run
+    mode = {"run": "full", "setup-2fa": "setup_2fa"}.get(args.command, args.command)
     auth_provider = "google" if getattr(args, "via_google", False) else getattr(args, "auth_provider", "auto")
     try:
         viewport = _parse_viewport(getattr(args, "viewport", None))
@@ -439,6 +512,10 @@ def main(argv: list[str] | None = None) -> int:
             interactive_timeout=float(args.interactive_timeout),
             email=args.email,
             password=args.password,
+            totp_secret=getattr(args, "totp_secret", None),
+            totp_trust_device=bool(getattr(args, "totp_trust_device", False)),
+            setup_2fa=bool(getattr(args, "setup_2fa", False) or mode == "setup_2fa"),
+            setup_2fa_url=getattr(args, "setup_2fa_url", None),
             username=args.username,
             display_name=args.display_name,
             email_base=args.email_base,
@@ -450,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             use_gmail_alias=not bool(getattr(args, "no_gmail_alias", False)),
             auto_register=(
                 bool(getattr(args, "auto_register", False))
-                if mode == "login"
+                if mode in ("login", "setup_2fa")
                 else (not bool(getattr(args, "no_auto_register", False)))
             ),
             auto_onboarding=not bool(getattr(args, "no_auto_onboarding", False)),
@@ -479,11 +556,13 @@ def main(argv: list[str] | None = None) -> int:
         flow = BlackBoxWebQAFlow(cfg, log_fn=log_fn)
         report = flow.execute()
     except (BlackBoxBoundaryError, ValueError) as exc:
-        err_payload = {"verdict": "FAIL", "error": str(exc)}
+        secrets_mask = [s for s in (getattr(args, "password", None),) if s] + redaction_variants(getattr(args, "totp_secret", None))
+        safe_err = redact_text(str(exc), secrets_mask)
+        err_payload = {"verdict": "FAIL", "error": safe_err}
         if getattr(args, "as_json", False):
             print(json.dumps(err_payload, indent=2, ensure_ascii=False))
         else:
-            print(f"ERROR: {exc}", file=sys.stderr)
+            print(f"ERROR: {safe_err}", file=sys.stderr)
         return 2
 
     if args.as_json:

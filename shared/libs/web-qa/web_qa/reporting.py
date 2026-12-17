@@ -78,6 +78,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- **Final Auth State**: `{summary.get('final_auth_state', 'unknown')}`",
             f"- **Account Used**: `{summary.get('account_email') or '(none)'}`",
             f"- **Reload Persistence**: `{summary.get('reload_persisted')}`",
+            *(
+                [
+                    f"- **2FA (TOTP)**: `used={summary.get('totp_2fa_used', False)}`, "
+                    f"`enrolled={summary.get('totp_2fa_enrolled', False)}`, "
+                    f"`setup_status={summary.get('totp_setup_status', 'not_requested')}`"
+                ]
+                if (
+                    summary.get("totp_2fa_used")
+                    or summary.get("totp_2fa_enrolled")
+                    or summary.get("totp_setup_status") not in (None, "", "not_requested")
+                )
+                else []
+            ),
             f"- **Pages Explored**: `{summary.get('pages_explored', 0)}`",
             f"- **Actions Executed**: `{summary.get('actions_executed', 0)}`",
             f"- **Console Errors**: `{summary.get('console_errors', 0)}` | **JS Exceptions**: `{summary.get('page_exceptions', 0)}` | **HTTP >=400**: `{summary.get('network_errors', 0)}`",
