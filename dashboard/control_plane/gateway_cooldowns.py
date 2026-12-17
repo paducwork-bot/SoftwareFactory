@@ -65,6 +65,16 @@ class GatewayCooldown(NamedTuple):
 
 CooldownKey = tuple[str, str, str]  # scope, adapter, model
 _COLUMNS = "reason, expires_at, updated_at, trip_count, failure_kind, revision"
+_QUOTA_FAILURE_KIND = "quota_exhausted"
+_WALL_CAP_FAILURE_KINDS = frozenset({"wall_cap", "slow_wall_cap"})
+_MODEL_TRANSIENT_FAILURE_KINDS = _WALL_CAP_FAILURE_KINDS | frozenset({"timeout"})
+
+
+def _is_quota_row(row: GatewayCooldown | None) -> bool:
+    """Recognize active quota rows, including legacy rows written before migration 025."""
+    if row is None:
+        return False
+    return row.failure_kind == _QUOTA_FAILURE_KIND or (not row.failure_kind and is_quota_error(row.reason))
 
 
 def _get(conn: sqlite3.Connection, key: CooldownKey) -> GatewayCooldown | None:
@@ -103,20 +113,35 @@ def write_cooldown(
     conn: sqlite3.Connection, key: CooldownKey, *, reason: str, failure_kind: str,
     expires_at: str, trips: int = 1,
 ) -> GatewayCooldown:
-    """Read and merge inside the caller's BEGIN IMMEDIATE transaction."""
+    """Read and merge inside the caller's BEGIN IMMEDIATE transaction.
+
+    Precedence within the single-row-per-key schema: an active `quota_exhausted`
+    row (including legacy pre-migration-025 rows) is preserved intact against
+    transient execution failures (`wall_cap`, `slow_wall_cap`, and model-scoped
+    `timeout`), keeping its original quota expiry and trip count so transient
+    bursts neither shorten the quota window nor fabricate an extended quota lock,
+    while preserving the gateway-scope contract for non-quota gateway failures.
+    """
     if not conn.in_transaction:
         raise RuntimeError("Cooldown updates require a write transaction")
-    if failure_kind == "quota_exhausted":
+    is_transient_preserve = (
+        failure_kind in _WALL_CAP_FAILURE_KINDS
+        or (key[0] == "model" and failure_kind in _MODEL_TRANSIENT_FAILURE_KINDS)
+    )
+    if failure_kind == _QUOTA_FAILURE_KIND or is_transient_preserve:
         old = _get(conn, key)
         # Rows written before migration 025 only have a human-readable reason.
         now = datetime.now(timezone.utc)
         remaining = iso_seconds_remaining(old.expires_at, now=now) if old else 0.0
-        if old and remaining > 1 and (
-            old.failure_kind == failure_kind or (not old.failure_kind and is_quota_error(old.reason))
-        ):
-            trips = max(old.trip_count, trips)
-            if remaining > iso_seconds_remaining(expires_at, now=now):
+        if old and remaining > 1 and _is_quota_row(old):
+            if failure_kind == _QUOTA_FAILURE_KIND:
+                trips = max(old.trip_count, trips)
+                if remaining > iso_seconds_remaining(expires_at, now=now):
+                    expires_at, reason = old.expires_at, old.reason
+            else:
+                failure_kind = _QUOTA_FAILURE_KIND
                 expires_at, reason = old.expires_at, old.reason
+                trips = old.trip_count
     row = GatewayCooldown(reason, expires_at, utc_now_iso(), max(1, trips), failure_kind, uuid4().hex)
     conn.execute(
         f"""INSERT INTO gateway_cooldowns (scope, adapter_id, model_id, {_COLUMNS})
