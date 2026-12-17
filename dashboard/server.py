@@ -3571,6 +3571,7 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Login — SoftwareFactory Dashboard</title>
+<link rel="icon" href="data:,">
 <script>try{const t=localStorage.getItem('sf_theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;else if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)document.documentElement.dataset.theme='light';else document.documentElement.dataset.theme='dark';}catch(_){document.documentElement.dataset.theme='dark';}</script>
 <style>
   :root{color-scheme:dark;--bg:#0d1117;--bg2:#161b22;--bg3:#1c2129;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--red:#f85149;--shadow:0 16px 48px rgba(0,0,0,.45)}
@@ -3593,11 +3594,11 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <button type="button" class="theme-fab" id="login-theme-btn" aria-label="Chuyển chế độ sáng / tối"></button>
-  <form class="card" id="login-form" autocomplete="off">
+  <form class="card" id="login-form">
     <div class="brand"><span>🏭</span><span>SoftwareFactory</span></div>
     <div class="sub">Nhập mật khẩu để truy cập Dashboard</div>
     <label for="pw">Password</label>
-    <input id="pw" name="password" type="password" placeholder="••••••••" autofocus required>
+    <input id="pw" name="password" type="password" autocomplete="current-password" placeholder="••••••••" autofocus required>
     <button type="submit" class="submit-btn" id="submit-btn">Đăng nhập</button>
     <div class="err" id="err"></div>
   </form>
@@ -3618,20 +3619,28 @@ const form=document.getElementById('login-form');
 const pw=document.getElementById('pw');
 const err=document.getElementById('err');
 const btn=document.getElementById('submit-btn');
+const defaultBtnText=btn.textContent;
 form.addEventListener('submit',async(e)=>{
   e.preventDefault();
+  if(btn.disabled)return;
   err.textContent='';
   btn.disabled=true;
+  btn.textContent='Đang đăng nhập...';
+  let navigating=false;
+  let timer=null;
+  const ctrl=typeof AbortController==='function'?new AbortController():null;
+  if(ctrl)timer=setTimeout(()=>ctrl.abort(),15000);
   try{
-    const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw.value})});
+    const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw.value}),signal:ctrl?ctrl.signal:undefined});
     const d=await r.json().catch(()=>({ok:false,error:'Login failed'}));
-    if(r.ok&&d.ok){window.location.href='/';return;}
+    if(r.ok&&d.ok){navigating=true;btn.textContent='Đang chuyển hướng...';window.location.href='/';return;}
     err.textContent=d.error||'Mật khẩu không đúng';
     pw.select();
-  }catch(_){
-    err.textContent='Không kết nối được server';
+  }catch(ex){
+    err.textContent=(ex&&ex.name==='AbortError')?'Hết thời gian chờ phản hồi từ server':'Không kết nối được server';
   }finally{
-    btn.disabled=false;
+    if(timer!==null)clearTimeout(timer);
+    if(!navigating){btn.disabled=false;btn.textContent=defaultBtnText;}
   }
 });
 </script>
@@ -3858,12 +3867,14 @@ _FACTORY_HEALTH_CACHE: dict[str, Any] = {
 _FACTORY_HEALTH_TTL = 15.0
 
 _GUARD_CACHE_LOCK = threading.Lock()
-_GUARD_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "exc_mtime_ns": -1}
+_GUARD_CACHE_COND = threading.Condition(_GUARD_CACHE_LOCK)
+_GUARD_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "exc_mtime_ns": -1, "refreshing": False}
 _GUARD_CACHE_TTL = 120.0
 
 _STORAGE_SUMMARY_LOCK = threading.Lock()
-_STORAGE_SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0}
-_STORAGE_SUMMARY_TTL = 10.0
+_STORAGE_SUMMARY_COND = threading.Condition(_STORAGE_SUMMARY_LOCK)
+_STORAGE_SUMMARY_CACHE: dict[str, Any] = {"data": None, "ts": 0.0, "refreshing": False}
+_STORAGE_SUMMARY_TTL = 30.0
 
 _SYS_DIR_KB_LOCK = threading.Lock()
 _SYS_DIR_KB_CACHE: dict[str, Any] = {"kb": 0, "ts": 0.0}
@@ -7203,62 +7214,93 @@ def _build_guard_payload(*, force: bool = False) -> dict:
     now = time.monotonic()
     exc_mtime = _storage_exceptions_mtime_ns()
     fn_sig = (id(_load_storage_exceptions), id(_check_storage_tools), id(_check_guarded_symlinks))
-    if not force:
-        with _GUARD_CACHE_LOCK:
-            cached = _GUARD_CACHE.get("data")
+
+    def _compute_and_store() -> dict:
+        try:
+            exceptions = _load_storage_exceptions()
+            tools = _apply_storage_exceptions(_check_storage_tools(), "tool", exceptions)
+            symlinks = _apply_storage_exceptions(_check_guarded_symlinks(), "symlink", exceptions)
+            all_checks = tools + symlinks
+            passed = sum(1 for x in all_checks if x["status"] == "ok")
+            unverified = sum(1 for x in all_checks if x["status"] == "unverified")
+            accepted = sum(1 for x in all_checks if x["status"] == "accepted")
+            warnings = sum(1 for x in all_checks if x["status"] in ("warn", "missing"))
+            leaks = [x for x in all_checks if x["status"] == "leak"]
+            non_passing_checks = [
+                {
+                    "id": x["id"],
+                    "name": x["name"],
+                    "status": x["status"],
+                    "verified": bool(x.get("verified", x["status"] != "unverified")),
+                    "note": str(x.get("note") or x.get("value") or ""),
+                }
+                for x in all_checks
+                if x["status"] not in ("ok", "accepted")
+            ]
+            overall = (
+                "leak_detected"
+                if leaks
+                else ("warning" if (warnings or unverified) else "protected")
+            )
+            payload = {
+                "tools": tools,
+                "symlinks": symlinks,
+                "exceptions": exceptions,
+                "summary": {
+                    "passed": passed,
+                    "unverified": unverified,
+                    "accepted": accepted,
+                    "warnings": warnings,
+                    "leaks_count": len(leaks),
+                    "total": len(all_checks),
+                    "overall_status": overall,
+                    "non_passing_checks": non_passing_checks,
+                },
+            }
+            with _GUARD_CACHE_COND:
+                _GUARD_CACHE["data"] = payload
+                _GUARD_CACHE["ts"] = time.monotonic()
+                _GUARD_CACHE["exc_mtime_ns"] = _storage_exceptions_mtime_ns()
+                _GUARD_CACHE["fn_sig"] = fn_sig
+            return payload
+        finally:
+            with _GUARD_CACHE_COND:
+                _GUARD_CACHE["refreshing"] = False
+                _GUARD_CACHE_COND.notify_all()
+
+    spawn_bg = False
+    with _GUARD_CACHE_COND:
+        cached = _GUARD_CACHE.get("data")
+        same_entry = (
+            cached is not None
+            and _GUARD_CACHE.get("exc_mtime_ns") == exc_mtime
+            and _GUARD_CACHE.get("fn_sig") == fn_sig
+        )
+        if not force and same_entry:
+            if (now - _GUARD_CACHE.get("ts", 0.0)) < _GUARD_CACHE_TTL:
+                return cached
+            # Stale-while-revalidate: avoid blocking interactive login/dashboard on npm/pnpm/pip3 probes
+            if not _GUARD_CACHE.get("refreshing"):
+                _GUARD_CACHE["refreshing"] = True
+                spawn_bg = True
+        elif not force and _GUARD_CACHE.get("refreshing"):
+            while _GUARD_CACHE.get("refreshing"):
+                _GUARD_CACHE_COND.wait(timeout=0.5)
+            refreshed = _GUARD_CACHE.get("data")
             if (
-                cached is not None
+                refreshed is not None
                 and _GUARD_CACHE.get("exc_mtime_ns") == exc_mtime
                 and _GUARD_CACHE.get("fn_sig") == fn_sig
-                and (now - _GUARD_CACHE.get("ts", 0.0)) < _GUARD_CACHE_TTL
             ):
-                return cached
-    exceptions = _load_storage_exceptions()
-    tools = _apply_storage_exceptions(_check_storage_tools(), "tool", exceptions)
-    symlinks = _apply_storage_exceptions(_check_guarded_symlinks(), "symlink", exceptions)
-    all_checks = tools + symlinks
-    passed = sum(1 for x in all_checks if x["status"] == "ok")
-    unverified = sum(1 for x in all_checks if x["status"] == "unverified")
-    accepted = sum(1 for x in all_checks if x["status"] == "accepted")
-    warnings = sum(1 for x in all_checks if x["status"] in ("warn", "missing"))
-    leaks = [x for x in all_checks if x["status"] == "leak"]
-    non_passing_checks = [
-        {
-            "id": x["id"],
-            "name": x["name"],
-            "status": x["status"],
-            "verified": bool(x.get("verified", x["status"] != "unverified")),
-            "note": str(x.get("note") or x.get("value") or ""),
-        }
-        for x in all_checks
-        if x["status"] not in ("ok", "accepted")
-    ]
-    overall = (
-        "leak_detected"
-        if leaks
-        else ("warning" if (warnings or unverified) else "protected")
-    )
-    payload = {
-        "tools": tools,
-        "symlinks": symlinks,
-        "exceptions": exceptions,
-        "summary": {
-            "passed": passed,
-            "unverified": unverified,
-            "accepted": accepted,
-            "warnings": warnings,
-            "leaks_count": len(leaks),
-            "total": len(all_checks),
-            "overall_status": overall,
-            "non_passing_checks": non_passing_checks,
-        },
-    }
-    with _GUARD_CACHE_LOCK:
-        _GUARD_CACHE["data"] = payload
-        _GUARD_CACHE["ts"] = time.monotonic()
-        _GUARD_CACHE["exc_mtime_ns"] = _storage_exceptions_mtime_ns()
-        _GUARD_CACHE["fn_sig"] = fn_sig
-    return payload
+                return refreshed
+            _GUARD_CACHE["refreshing"] = True
+        else:
+            _GUARD_CACHE["refreshing"] = True
+
+    if spawn_bg:
+        threading.Thread(target=_compute_and_store, daemon=True, name="GuardCacheRefresh").start()
+        return cached
+    return _compute_and_store()
 
 
 def api_storage_exception(body: dict) -> dict:
@@ -7315,7 +7357,7 @@ def _cached_sys_dir_kb(sys_dir: Path) -> int:
 
 
 def api_storage_summary(*, force: bool = False) -> dict:
-    """Fast (<5ms warm, parallel cold) storage status for Dashboard home strip, health check, and sidebar badge."""
+    """Fast (<5ms warm, single-flight + SWR) storage status for Dashboard home strip, health check, and sidebar badge."""
     now = time.monotonic()
     fn_sig = (
         id(_df_volume),
@@ -7324,38 +7366,61 @@ def api_storage_summary(*, force: bool = False) -> dict:
         id(_check_storage_tools),
         id(_check_guarded_symlinks),
     )
-    if not force:
-        with _STORAGE_SUMMARY_LOCK:
-            cached = _STORAGE_SUMMARY_CACHE.get("data")
-            if (
-                cached is not None
-                and _STORAGE_SUMMARY_CACHE.get("fn_sig") == fn_sig
-                and (now - _STORAGE_SUMMARY_CACHE.get("ts", 0.0)) < _STORAGE_SUMMARY_TTL
-            ):
+
+    def _compute_and_store() -> dict:
+        try:
+            volumes = {
+                "internal": _df_volume("/", 20),
+                "wd_black": _df_volume("/Volumes/WD_BLACK", 200),
+            }
+            guard = _build_guard_payload(force=force)
+            sys_dir = HOME_DIR / "System"
+            sys_kb = _cached_sys_dir_kb(sys_dir)
+            out = {
+                "volumes": volumes,
+                "guard": guard,
+                "internal_exception": {
+                    "path": str(sys_dir),
+                    "size_kb": max(0, sys_kb),
+                    "size_human": _fmt_kb(sys_kb),
+                    "reason": "macOS launchd control-plane (SystemSync)",
+                },
+                "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            with _STORAGE_SUMMARY_COND:
+                _STORAGE_SUMMARY_CACHE["data"] = out
+                _STORAGE_SUMMARY_CACHE["ts"] = time.monotonic()
+                _STORAGE_SUMMARY_CACHE["fn_sig"] = fn_sig
+            return out
+        finally:
+            with _STORAGE_SUMMARY_COND:
+                _STORAGE_SUMMARY_CACHE["refreshing"] = False
+                _STORAGE_SUMMARY_COND.notify_all()
+
+    spawn_bg = False
+    with _STORAGE_SUMMARY_COND:
+        cached = _STORAGE_SUMMARY_CACHE.get("data")
+        same_entry = cached is not None and _STORAGE_SUMMARY_CACHE.get("fn_sig") == fn_sig
+        if not force and same_entry:
+            if (now - _STORAGE_SUMMARY_CACHE.get("ts", 0.0)) < _STORAGE_SUMMARY_TTL:
                 return cached
-    volumes = {
-        "internal": _df_volume("/", 20),
-        "wd_black": _df_volume("/Volumes/WD_BLACK", 200),
-    }
-    guard = _build_guard_payload(force=force)
-    sys_dir = HOME_DIR / "System"
-    sys_kb = _cached_sys_dir_kb(sys_dir)
-    out = {
-        "volumes": volumes,
-        "guard": guard,
-        "internal_exception": {
-            "path": str(sys_dir),
-            "size_kb": max(0, sys_kb),
-            "size_human": _fmt_kb(sys_kb),
-            "reason": "macOS launchd control-plane (SystemSync)",
-        },
-        "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    with _STORAGE_SUMMARY_LOCK:
-        _STORAGE_SUMMARY_CACHE["data"] = out
-        _STORAGE_SUMMARY_CACHE["ts"] = time.monotonic()
-        _STORAGE_SUMMARY_CACHE["fn_sig"] = fn_sig
-    return out
+            if not _STORAGE_SUMMARY_CACHE.get("refreshing"):
+                _STORAGE_SUMMARY_CACHE["refreshing"] = True
+                spawn_bg = True
+        elif not force and _STORAGE_SUMMARY_CACHE.get("refreshing"):
+            while _STORAGE_SUMMARY_CACHE.get("refreshing"):
+                _STORAGE_SUMMARY_COND.wait(timeout=0.5)
+            refreshed = _STORAGE_SUMMARY_CACHE.get("data")
+            if refreshed is not None and _STORAGE_SUMMARY_CACHE.get("fn_sig") == fn_sig:
+                return refreshed
+            _STORAGE_SUMMARY_CACHE["refreshing"] = True
+        else:
+            _STORAGE_SUMMARY_CACHE["refreshing"] = True
+
+    if spawn_bg:
+        threading.Thread(target=_compute_and_store, daemon=True, name="StorageSummaryRefresh").start()
+        return cached
+    return _compute_and_store()
 
 
 def api_storage(force_refresh: bool = False) -> dict:
@@ -8325,6 +8390,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(SF_ROOT / "dashboard"), **kwargs)
 
+    def handle_one_request(self):
+        # HTTP/1.1 keep-alive reuses the same handler instance across requests; never leak auth state.
+        self._auth_ctx_cache = None
+        try:
+            super().handle_one_request()
+        finally:
+            self._auth_ctx_cache = None
+
     def finish(self):
         try:
             super().finish()
@@ -8961,6 +9034,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         return f"ip_{self._client_ip()}"
 
     def do_HEAD(self):
+        self._auth_ctx_cache = None
         if not self._validate_host_header():
             return
         parsed = urlparse(self.path)
@@ -9025,6 +9099,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self._json_response({"ok": False, "error": "Method not allowed"}, status=405)
 
     def do_GET(self):
+        self._auth_ctx_cache = None
         if not self._validate_host_header():
             return
         parsed = urlparse(self.path)
@@ -9413,6 +9488,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        self._auth_ctx_cache = None
         if not self._validate_host_header():
             return
         parsed = urlparse(self.path)
@@ -10513,7 +10589,13 @@ class IsolatedPreviewProxyHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     _redirect_legacy_launchd_logs()
     start_auto_watcher()
-    threading.Thread(target=lambda: api_storage(force_refresh=True), daemon=True, name="StoragePrewarm").start()
+    def _prewarm_boot_caches() -> None:
+        for _fn in (api_storage_summary, _get_factory_health_cached, lambda: api_storage(force_refresh=False)):
+            try:
+                _fn()
+            except Exception:
+                pass
+    threading.Thread(target=_prewarm_boot_caches, daemon=True, name="BootCachePrewarm").start()
     try:
         cp_rt = get_control_plane()
         cp_init = cp_rt.ensure_initialized()

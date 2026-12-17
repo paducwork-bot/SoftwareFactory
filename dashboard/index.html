@@ -1608,7 +1608,7 @@ function verdictBadgeClass(v){
 }
 
 // ── Dashboard & Global Sidebar Hydration ──────────────────
-async function loadDashboard(){
+async function loadDashboard({ initial = false } = {}){
   const [projList, resResp, stSummary, aiCliResp, toolsResp]=await Promise.all([
     api('/api/projects'),
     api('/api/resources?significant=all'),
@@ -1633,10 +1633,12 @@ async function loadDashboard(){
   if(stSummary) renderStorageBadgeAndStrip(stSummary);
 
   renderProjectsTable();
-  if(window.sfControlPlanePages) window.sfControlPlanePages.renderDashboardControlPlaneStrip();
-  const chatHost=document.getElementById('cp-agent-chat-body');
-  if(chatHost?._agApi?.refreshDashboard){
-    chatHost._agApi.refreshDashboard({ silent: true });
+  if(!initial){
+    if(window.sfControlPlanePages) window.sfControlPlanePages.renderDashboardControlPlaneStrip();
+    const chatHost=document.getElementById('cp-agent-chat-body');
+    if(chatHost?._agApi?.refreshDashboard){
+      chatHost._agApi.refreshDashboard({ silent: true });
+    }
   }
 }
 
@@ -7387,7 +7389,7 @@ document.addEventListener('keydown',e=>{
 (async function initApp(){
   const initial=parseLocationRoute(window.location.pathname);
   navigateTo(initial.page,{project:initial.project,tab:initial.tab,featureId:initial.featureId,convId:initial.convId,skipUrl:true});
-  await loadDashboard();
+  await loadDashboard({ initial: true });
 })();
 </script>
 <script type="module" src="/static/control-plane.js?v=6"></script>

@@ -1062,7 +1062,7 @@ export async function renderAntigravityChat(
   const [projRes, capsRes, aiCliRes, convRes, dashData] = await Promise.all([
     apiJson('/api/projects'),
     apiJson('/api/adapters/capabilities'),
-    apiJson('/api/ai-cli').catch(() => ({ status: 0, data: null })),
+    apiJson('/api/ai-cli?include_runs=0').catch(() => ({ status: 0, data: null })),
     fixedProjectSlug
       ? apiJson(`/api/projects/${encodeURIComponent(fixedProjectSlug)}/conversations?limit=100`)
       : apiJson('/api/conversations?limit=250'),

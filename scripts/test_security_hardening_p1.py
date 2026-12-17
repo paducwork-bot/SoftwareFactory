@@ -563,6 +563,149 @@ class TestP14DashboardAuthAndHeaders(unittest.TestCase):
         )
         self.assertEqual(st_lim, 429)
 
+    def test_http11_keepalive_never_leaks_auth_ctx_and_login_ux(self) -> None:
+        pw = "KeepAl1ve!Factory#Pass2026"
+        auth_store.bootstrap_dashboard_auth(
+            password=pw,
+            auth_config_path=self.cfg_path,
+            state_dir=self.auth_dir,
+        )
+
+        # Login HTML guards against double-submit/re-enable during redirect and includes timeout + inline favicon
+        html = dash_server.LOGIN_PAGE_HTML
+        for token in ('rel="icon"', 'autocomplete="current-password"', 'Đang đăng nhập...', 'Đang chuyển hướng...', 'AbortController', 'if(!navigating)'):
+            self.assertIn(token, html)
+
+        # Same DashboardHandler instance across 6 sequential HTTP/1.1 keep-alive requests via handle_one_request():
+        # unauth -> invalid bearer -> login -> auth -> unauth -> logout -> revoked
+        h = dash_server.DashboardHandler.__new__(dash_server.DashboardHandler)
+        h._control_plane_override = None
+        h._auth_ctx_cache = {"authenticated": True, "method": "cookie"}
+        h.client_address = ("127.0.0.1", 55555)
+        h.server = None
+        h.log_message = lambda *a, **kw: None
+        host_val = f"127.0.0.1:{dash_server.PORT}"
+
+        def send_ka(method: str, path: str, headers: dict[str, str] | None = None, body: bytes = b"") -> tuple[int, dict[str, str], dict]:
+            hdr_map = {"Host": host_val, **(headers or {})}
+            if body:
+                hdr_map["Content-Length"] = str(len(body))
+            head = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdr_map.items()) + "\r\n"
+            h.rfile = io.BytesIO(head.encode("latin-1") + body)
+            h.wfile = io.BytesIO()
+            h.close_connection = True
+            h.handle_one_request()
+            self.assertFalse(h.close_connection, f"Expected HTTP/1.1 keep-alive on {method} {path}")
+            self.assertIsNone(getattr(h, "_auth_ctx_cache", None))
+            raw_head, raw_body = h.wfile.getvalue().split(b"\r\n\r\n", 1)
+            lines = raw_head.decode("latin-1").split("\r\n")
+            status = int(lines[0].split(" ", 2)[1])
+            resp_hdrs: dict[str, str] = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    resp_hdrs[k.strip().lower()] = v.strip()
+            return status, resp_hdrs, json.loads(raw_body.decode("utf-8"))
+
+        st1, _, d1 = send_ka("GET", "/api/auth/status")
+        self.assertEqual(st1, 200)
+        self.assertFalse(d1["authenticated"])
+
+        st1b, _, d1b = send_ka("GET", "/api/auth/status", {"Authorization": "Bearer sf_tok_invalid_0000000000000000000000"})
+        self.assertEqual(st1b, 200)
+        self.assertEqual(d1b["auth_method"], "bearer_invalid")
+
+        st2, h2, d2 = send_ka(
+            "POST",
+            "/api/auth/login",
+            {"Content-Type": "application/json", "Origin": f"http://{host_val}"},
+            json.dumps({"password": pw}).encode("utf-8"),
+        )
+        self.assertEqual(st2, 200, d2)
+        self.assertTrue(d2["ok"])
+        cookie_pair = (h2.get("set-cookie") or "").split(";", 1)[0]
+        self.assertTrue(cookie_pair.startswith(f"{dash_server.SESSION_COOKIE_NAME}="))
+
+        # Same handler with new cookie MUST immediately see authenticated=True (previously returned stale False -> 302 loop)
+        st3, _, d3 = send_ka("GET", "/api/auth/status", {"Cookie": cookie_pair})
+        self.assertEqual(st3, 200)
+        self.assertTrue(d3["authenticated"])
+
+        # Same handler WITHOUT cookie MUST NOT inherit authenticated=True
+        st4, _, d4 = send_ka("GET", "/api/auth/status")
+        self.assertEqual(st4, 200)
+        self.assertFalse(d4["authenticated"])
+
+        # Logout on same handler, then reuse revoked cookie on same handler -> False
+        st5, _, _ = send_ka(
+            "POST",
+            "/api/auth/logout",
+            {"Cookie": cookie_pair, "Origin": f"http://{host_val}", "X-SF-Requested-With": "SoftwareFactory"},
+        )
+        self.assertEqual(st5, 200)
+
+        st6, _, d6 = send_ka("GET", "/api/auth/status", {"Cookie": cookie_pair})
+        self.assertEqual(st6, 200)
+        self.assertFalse(d6["authenticated"])
+
+    def test_storage_summary_single_flight_and_stale_while_revalidate(self) -> None:
+        import threading
+        import time
+
+        calls = 0
+        calls_lock = threading.Lock()
+        release = threading.Event()
+        entered = threading.Event()
+
+        def fake_guard(*, force: bool = False):
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                n = calls
+            entered.set()
+            release.wait(timeout=2.0)
+            return {"tools": [], "symlinks": [], "exceptions": {}, "summary": {"gen": n, "overall_status": "protected"}}
+
+        with mock.patch.object(dash_server, "_build_guard_payload", side_effect=fake_guard), \
+             mock.patch.object(dash_server, "_cached_sys_dir_kb", return_value=128):
+            with dash_server._STORAGE_SUMMARY_COND:
+                dash_server._STORAGE_SUMMARY_CACHE.update({"data": None, "ts": 0.0, "refreshing": False, "fn_sig": None})
+            results = []
+            def worker():
+                results.append(dash_server.api_storage_summary())
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            t2.start()
+            time.sleep(0.05)
+            release.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+            self.assertEqual(len(results), 2)
+            self.assertEqual(calls, 1)
+            self.assertEqual(results[0]["guard"]["summary"]["gen"], 1)
+
+            # Force cache expiry; caller returns stale gen=1 immediately without blocking on slow background refresh
+            release.clear()
+            entered.clear()
+            with dash_server._STORAGE_SUMMARY_COND:
+                dash_server._STORAGE_SUMMARY_CACHE["ts"] = 0.0
+            t0 = time.monotonic()
+            stale = dash_server.api_storage_summary()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.3)
+            self.assertEqual(stale["guard"]["summary"]["gen"], 1)
+            self.assertTrue(entered.wait(timeout=1.0))
+            release.set()
+            for _ in range(40):
+                with dash_server._STORAGE_SUMMARY_COND:
+                    if not dash_server._STORAGE_SUMMARY_CACHE.get("refreshing"):
+                        break
+                time.sleep(0.02)
+            fresh = dash_server.api_storage_summary()
+            self.assertEqual(fresh["guard"]["summary"]["gen"], 2)
+
 
 class TestP15CredentialsMcpChromeAndRoutes(unittest.TestCase):
     def test_executable_allowlist_blocks_shells_and_inline_eval(self) -> None:
