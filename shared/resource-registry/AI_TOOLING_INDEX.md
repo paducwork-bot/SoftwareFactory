@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-16T08:56:05.986054Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-17T07:22:07.446776Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 ## 1. Active Capability Slot Champions (Ưu tiên dùng trước)
 
@@ -30,10 +30,10 @@
 | `decolua-9router` · **decolua/9router** | `tool` | `effective` | Unlimited FREE AI coding. Connect Claude Code, Codex, Cursor, Cline, Copilot, Antigravity to FREE Claude/ (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/decolua/9router` |
 | `ref-douyin-tiktok-download-api` · **Evil0ctal/Douyin_TikTok_Download_API** | `reference` | `effective` | 🚀 A self-hosted data API for Douyin and TikTok. One docker compose up, an identity pool that maintains it (`github-ref, auto-discovered`) | `https://github.com/Evil0ctal/Douyin_TikTok_Download_API` |
 | `ref-youtube-dl` · **ytdl-org/youtube-dl** | `reference` | `effective` | Command-line program to download videos from YouTube.com and other video sites. youtube-dl - download vid (`github-ref, auto-discovered`) | `https://github.com/ytdl-org/youtube-dl` |
-| `ref-ext-saladict` · **crimx/ext-saladict** | `reference` | `effective` | Chrome/Firefox WebExtension. Feature-rich inline translator with PDF support. Saladict 7 is a complete re (`github-ref, auto-discovered`) | `https://github.com/crimx/ext-saladict` |
 | `ref-shadcn-admin` · **satnaing/shadcn-admin** | `reference` | `effective` | Admin Dashboard UI crafted with Shadcn and Vite. Built with responsiveness and accessibility in mind. I'v (`github-ref, auto-discovered`) | `https://github.com/satnaing/shadcn-admin` |
-| `manish-tamang-dittu` · **Manish-Tamang/dittu** | `tool` | `effective` | Clone any website's frontend into Next.js or Astro with ≥95% pixel match. CLI, MCP server and agent skill (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/Manish-Tamang/dittu` |
+| `ref-ext-saladict` · **crimx/ext-saladict** | `reference` | `effective` | Chrome/Firefox WebExtension. Feature-rich inline translator with PDF support. Saladict 7 is a complete re (`github-ref, auto-discovered`) | `https://github.com/crimx/ext-saladict` |
 | `eshaangulati123-perfectclone` · **eshaangulati123/perfectclone** | `tool` | `effective` | yoink any website without AI. get its real frontend files, not an AI-regenerated clone. Pull the real fro (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/eshaangulati123/perfectclone` |
+| `manish-tamang-dittu` · **Manish-Tamang/dittu** | `tool` | `effective` | Clone any website's frontend into Next.js or Astro with ≥95% pixel match. CLI, MCP server and agent skill (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/Manish-Tamang/dittu` |
 | `ref-ecdict` · **skywind3000/ECDICT** | `reference` | `effective` | Free English to Chinese Dictionary Database. 这是一份英文->中文字典的双解词典数据库，根据各类考试大纲和语料库词频收录数十万条各类单词的英文和中文释义，并按照各类考 (`github-ref, auto-discovered`) | `https://github.com/skywind3000/ECDICT` |
 | `ref-easysubs` · **Nitrino/easysubs** | `reference` | `effective` | Browser extension for learning languages with watching movies and TV shows. Browser extension to learn la (`github-ref, auto-discovered`) | `https://github.com/Nitrino/easysubs` |
 
