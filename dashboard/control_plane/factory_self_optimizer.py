@@ -22,11 +22,15 @@ SoftwareFactory (`factory`) BEFORE optimizing downstream projects:
 
 from __future__ import annotations
 
+import errno
 import json
+import keyword
 import math
 import os
 import re
+import stat
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
@@ -38,6 +42,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .contracts import utc_now_iso
 from .gateway_cooldowns import read_gateway_cooldown, save_gateway
 from .kaizen_benchmark import _fingerprint
+from .kaizen_proposals import EVIDENCE_FIELDS, evidence_error
 from .mission_engine import _classify_gateway_failure
 from .mission_playbooks import (
     MAJOR_CRITIC_DEFAULT_GATEWAY,
@@ -278,6 +283,23 @@ _NON_ACTIONABLE_KAIZEN_FAILURE_REASONS: frozenset[str] = frozenset({
     "operator_cancelled",
 })
 _SELF_AUDIT_DIGEST_MAX_CHARS = 9500
+_SELF_AUDIT_SIGNAL_SOURCE = "multi_agent_self_audit"
+_SELF_AUDIT_EVIDENCE_FIELDS: tuple[str, ...] = (
+    "source_path",
+    "symbol",
+    "rationale",
+    "acceptance_check",
+)
+_SELF_AUDIT_EVIDENCE_MAX_BYTES = 1024 * 1024
+_SELF_AUDIT_EVIDENCE_MODE_OBSERVE_ONLY = "observe_only"
+_FACTORY_CHECKOUT_MANIFEST_MARKERS: tuple[str, ...] = (
+    "factory.example.yaml",
+    "factory.yaml",
+)
+_FACTORY_CHECKOUT_REQUIRED_DIRS: tuple[tuple[str, ...], ...] = (
+    ("dashboard",),
+    ("dashboard", "control_plane"),
+)
 _DIGEST_TOKEN_PROJECTION_KEY = "top_failure_reasons_by_tokens"
 _DIGEST_TOKEN_PROJECTION_MAX_ITEMS = 3
 _USER_CANCELLED_REASONS: frozenset[str] = frozenset({"cancelled_by_user"})
@@ -937,12 +959,12 @@ def filter_existing_factory_paths(
             continue
         if rel.startswith("scripts/test_") and rel.endswith(".py"):
             continue
-        full = (root / rel).resolve()
         try:
+            full = (root / rel).resolve()
             full.relative_to(root)
-        except ValueError:
+        except (OSError, ValueError):
             continue
-        if not full.is_file() or full.is_symlink():
+        if not full.is_file():
             continue
         seen.add(rel)
         out.append(rel)
@@ -2288,6 +2310,353 @@ def synthesize_factory_opportunities(
     return opportunities
 
 
+def is_multi_agent_self_audit_proposal(opp: dict[str, Any] | None) -> bool:
+    """Return True ONLY for factory proposals carrying producer-verified multi_agent_self_audit provenance.
+
+    Never infers provenance from title prefixes and never alters critic_suggestion or telemetry buckets.
+    """
+    if not isinstance(opp, dict):
+        return False
+    if str(opp.get("project_slug") or "").strip() != "factory":
+        return False
+    ev = opp.get("evidence")
+    if not isinstance(ev, dict):
+        return False
+    return str(ev.get("signal_source") or "").strip() == _SELF_AUDIT_SIGNAL_SOURCE
+
+
+def _inspect_self_audit_repo_path(
+    resolved_root: Path,
+    raw_rel: Any,
+) -> tuple[str, str, str, int]:
+    """Validate a single repository-relative production path without reading file contents.
+
+    Returns `(status, code, reason, size_bytes)` where `status` is one of:
+    `"ok"`, `"evidence_invalid"`, `"evidence_unverifiable"`.
+    """
+    if not isinstance(raw_rel, str):
+        return ("evidence_invalid", "invalid_path", "Expected a string path", 0)
+    rel = raw_rel.strip()
+    if not rel or raw_rel != rel or "\x00" in rel:
+        return ("evidence_invalid", "invalid_path", "Expected a non-empty canonical path", 0)
+    if "\\" in rel or rel.startswith("/") or Path(rel).is_absolute():
+        return ("evidence_invalid", "non_relative_path", f"Expected a repository-relative path: {rel}", 0)
+    parts = rel.split("/")
+    if ".." in parts:
+        return ("evidence_invalid", "path_traversal", f"Path traversal rejected: {rel}", 0)
+    if any(part in ("", ".") for part in parts):
+        return ("evidence_invalid", "non_canonical_path", f"Expected canonical relative path: {rel}", 0)
+    if is_sensitive_path(rel):
+        return ("evidence_invalid", "sensitive_path", f"Sensitive path not allowed: {rel}", 0)
+    if is_test_or_verification_path(rel) or (rel.startswith("scripts/test_") and rel.endswith(".py")):
+        return ("evidence_invalid", "test_or_verification_path", f"Test/verification path not allowed: {rel}", 0)
+    if rel.startswith(_NON_FACTORY_PREFIXES) or rel.startswith("standards/"):
+        return ("evidence_invalid", "non_factory_path", f"Non-production Factory path not allowed: {rel}", 0)
+
+    cur = resolved_root
+    last_stat: os.stat_result | None = None
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            lst = cur.lstat()
+        except PermissionError as exc:
+            return ("evidence_unverifiable", "path_unreadable", f"Unreadable path {rel}: {exc}", 0)
+        except (FileNotFoundError, NotADirectoryError):
+            return ("evidence_invalid", "path_not_found", f"Path not found in checkout: {rel}", 0)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return ("evidence_invalid", "symlink_path", f"Symlink loop rejected: {rel}", 0)
+            return ("evidence_unverifiable", "path_unreadable", f"Unable to stat {rel}: {exc}", 0)
+        if stat.S_ISLNK(lst.st_mode):
+            return ("evidence_invalid", "symlink_path", f"Symlink path not allowed: {rel}", 0)
+        is_last = idx == len(parts) - 1
+        if not is_last and not stat.S_ISDIR(lst.st_mode):
+            return ("evidence_invalid", "path_not_found", f"Parent path is not a directory: {rel}", 0)
+        if is_last and not stat.S_ISREG(lst.st_mode):
+            return ("evidence_invalid", "not_regular_file", f"Not a regular source file: {rel}", 0)
+        last_stat = lst
+
+    try:
+        resolved = cur.resolve(strict=True)
+    except PermissionError as exc:
+        return ("evidence_unverifiable", "path_unreadable", f"Unreadable path {rel}: {exc}", 0)
+    except OSError as exc:
+        return ("evidence_unverifiable", "path_unreadable", f"Unable to resolve {rel}: {exc}", 0)
+    if resolved != cur or not resolved.is_relative_to(resolved_root):
+        return ("evidence_invalid", "symlink_path", f"Resolved path escapes or aliases checkout: {rel}", 0)
+    return ("ok", "ok", "", int(last_stat.st_size) if last_stat is not None else 0)
+
+
+def _filter_self_audit_factory_paths(
+    sf_root: Path,
+    candidates: Iterable[str] | None,
+    *,
+    limit: int | None = None,
+) -> list[str]:
+    """Strictly filter target_paths for multi_agent_self_audit proposals without altering shared telemetry filtering."""
+    if limit is not None and limit <= 0:
+        return []
+    try:
+        resolved_root = Path(sf_root).resolve(strict=True)
+    except OSError:
+        return []
+    if not resolved_root.is_dir():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates or ():
+        if not isinstance(raw, str):
+            continue
+        raw_s = raw.strip()
+        if not raw_s or "\x00" in raw_s or "\\" in raw_s or raw_s.startswith("/"):
+            continue
+        rel = raw_s
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if not rel or rel in seen:
+            continue
+        p_status, _p_code, _p_reason, _p_size = _inspect_self_audit_repo_path(resolved_root, rel)
+        if p_status != "ok":
+            continue
+        seen.add(rel)
+        out.append(rel)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def _verify_factory_checkout_root(resolved_root: Path) -> tuple[str, str, str]:
+    """Verify `resolved_root` is a readable, non-empty SoftwareFactory checkout in O(1) stat calls.
+
+    Never spawns subprocesses or walks the repository tree.
+    Returns `("ok", "ok", "")` or `("evidence_unverifiable", code, reason)`.
+    """
+    try:
+        with os.scandir(resolved_root) as entries:
+            first_entry = next(entries, None)
+    except PermissionError as exc:
+        return ("evidence_unverifiable", "checkout_unreadable", f"Checkout root unreadable: {exc}")
+    except OSError as exc:
+        return ("evidence_unverifiable", "checkout_unreadable", f"Checkout root error: {exc}")
+    if first_entry is None:
+        return ("evidence_unverifiable", "checkout_empty", "Checkout root is empty")
+
+    has_manifest = False
+    for name in _FACTORY_CHECKOUT_MANIFEST_MARKERS:
+        marker = resolved_root / name
+        try:
+            st = marker.lstat()
+        except PermissionError as exc:
+            return ("evidence_unverifiable", "checkout_unreadable", f"Checkout marker unreadable ({name}): {exc}")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            return ("evidence_unverifiable", "checkout_unreadable", f"Checkout marker error ({name}): {exc}")
+        if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+            has_manifest = True
+            break
+    if not has_manifest:
+        return (
+            "evidence_unverifiable",
+            "checkout_not_factory",
+            "Checkout root is not a SoftwareFactory checkout (missing factory manifest marker)",
+        )
+
+    for parts in _FACTORY_CHECKOUT_REQUIRED_DIRS:
+        dpath = resolved_root.joinpath(*parts)
+        try:
+            st = dpath.lstat()
+        except PermissionError as exc:
+            return (
+                "evidence_unverifiable",
+                "checkout_unreadable",
+                f"Checkout core directory unreadable ({'/'.join(parts)}): {exc}",
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            return (
+                "evidence_unverifiable",
+                "checkout_not_factory",
+                f"Checkout root is not a SoftwareFactory checkout (missing {'/'.join(parts)})",
+            )
+        except OSError as exc:
+            return (
+                "evidence_unverifiable",
+                "checkout_unreadable",
+                f"Checkout core directory error ({'/'.join(parts)}): {exc}",
+            )
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return (
+                "evidence_unverifiable",
+                "checkout_not_factory",
+                f"Checkout root is not a SoftwareFactory checkout (invalid {'/'.join(parts)})",
+            )
+        if not os.access(dpath, os.R_OK | os.X_OK):
+            return (
+                "evidence_unverifiable",
+                "checkout_unreadable",
+                f"Checkout core directory lacks read/traverse permissions ({'/'.join(parts)})",
+            )
+
+    return ("ok", "ok", "")
+
+
+def validate_self_audit_proposal_evidence(
+    opp: dict[str, Any] | None,
+    sf_root: Path | str | None,
+    *,
+    max_read_bytes: int = _SELF_AUDIT_EVIDENCE_MAX_BYTES,
+) -> dict[str, Any]:
+    """Validate symbol/source evidence at 0 tokens for multi_agent_self_audit factory proposals.
+
+    Observation-only in Phase 1 (`blocked=False`). Distinguishes:
+    - `valid`: full EVIDENCE_FIELDS contract verified against the readable checkout via `evidence_error`
+    - `evidence_missing`: one or more required evidence fields absent or blank (never fabricated)
+    - `evidence_invalid`: semantic or path-policy violation on a readable checkout
+    - `evidence_unverifiable`: checkout/file unavailable, unreadable, oversized, or unparseable
+    - `not_applicable`: non-factory or non-multi_agent_self_audit provenance
+    """
+    t0 = time.perf_counter()
+
+    def _result(
+        status: str,
+        code: str,
+        reason: str = "",
+        *,
+        missing_fields: list[str] | None = None,
+        files_read: int = 0,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "code": code,
+            "reason": _redact_sensitive_text(reason, max_len=160) if reason else "",
+            "missing_fields": list(missing_fields or ()),
+            "mode": _SELF_AUDIT_EVIDENCE_MODE_OBSERVE_ONLY,
+            "blocked": False,
+            "files_read": int(files_read),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    if not is_multi_agent_self_audit_proposal(opp):
+        return _result("not_applicable", "non_self_audit_provenance")
+    assert isinstance(opp, dict)
+
+    if sf_root is None or not str(sf_root).strip():
+        return _result("evidence_unverifiable", "checkout_unavailable", "Checkout root is missing")
+    try:
+        resolved_root = Path(sf_root).resolve(strict=True)
+    except PermissionError as exc:
+        return _result("evidence_unverifiable", "checkout_unreadable", f"Checkout root unreadable: {exc}")
+    except OSError as exc:
+        return _result("evidence_unverifiable", "checkout_unavailable", f"Checkout root unavailable: {exc}")
+    if not resolved_root.is_dir():
+        return _result("evidence_unverifiable", "checkout_unavailable", "Checkout root is not a directory")
+    if not os.access(resolved_root, os.R_OK | os.X_OK):
+        return _result("evidence_unverifiable", "checkout_unreadable", "Checkout root lacks read/traverse permissions")
+    chk_status, chk_code, chk_reason = _verify_factory_checkout_root(resolved_root)
+    if chk_status != "ok":
+        return _result(chk_status, chk_code, chk_reason)
+
+    raw_targets = opp.get("target_paths")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        return _result("evidence_invalid", "empty_target_paths", "Missing non-empty target_paths list")
+
+    target_sizes: dict[str, int] = {}
+    for rel in raw_targets:
+        p_status, p_code, p_reason, p_size = _inspect_self_audit_repo_path(resolved_root, rel)
+        if p_status != "ok":
+            return _result(p_status, p_code, p_reason)
+        target_sizes[rel] = p_size
+
+    ev = opp.get("evidence")
+    raw_sug = ev.get("raw_suggestion") if isinstance(ev, dict) else None
+    if raw_sug is not None and not isinstance(raw_sug, dict):
+        return _result("evidence_invalid", "invalid_field_type", "evidence.raw_suggestion must be a dict")
+    item = raw_sug if isinstance(raw_sug, dict) else {}
+
+    missing_fields: list[str] = []
+    for field in _SELF_AUDIT_EVIDENCE_FIELDS:
+        val = item.get(field)
+        if val is None:
+            missing_fields.append(field)
+        elif not isinstance(val, str):
+            return _result("evidence_invalid", "invalid_field_type", f"Field {field} must be a string")
+        elif not val.strip():
+            missing_fields.append(field)
+
+    supplied_source = item.get("source_path")
+    if isinstance(supplied_source, str) and supplied_source.strip():
+        s_status, s_code, s_reason, s_size = _inspect_self_audit_repo_path(resolved_root, supplied_source)
+        if s_status != "ok":
+            return _result(s_status, s_code, s_reason)
+    else:
+        s_size = 0
+
+    if missing_fields:
+        return _result(
+            "evidence_missing",
+            "missing_evidence_fields",
+            f"Missing required evidence fields: {', '.join(missing_fields)}",
+            missing_fields=missing_fields,
+        )
+
+    source_path = str(item["source_path"])
+    symbol = str(item["symbol"])
+    rationale = str(item["rationale"])
+    acceptance_check = str(item["acceptance_check"])
+
+    if source_path not in target_sizes:
+        return _result(
+            "evidence_invalid",
+            "source_path_out_of_scope",
+            f"source_path not in target_paths: {source_path}",
+        )
+    if not symbol.isidentifier() or keyword.iskeyword(symbol):
+        return _result(
+            "evidence_invalid",
+            "invalid_symbol_identifier",
+            f"Expected an existing identifier in symbol, got: {symbol[:60]}",
+        )
+    if rationale.strip() == acceptance_check.strip():
+        return _result(
+            "evidence_invalid",
+            "duplicate_rationale_and_acceptance",
+            "rationale and acceptance_check must be distinct",
+        )
+
+    read_limit = max(1, int(max_read_bytes))
+    if s_size > read_limit:
+        return _result(
+            "evidence_unverifiable",
+            "source_exceeds_read_limit",
+            f"Source file exceeds read limit ({s_size} > {read_limit} bytes): {source_path}",
+        )
+    source_full = resolved_root / source_path
+    if not os.access(source_full, os.R_OK):
+        return _result(
+            "evidence_unverifiable",
+            "source_unreadable",
+            f"Source file lacks read permission: {source_path}",
+        )
+
+    err = evidence_error(
+        {
+            "source_path": source_path,
+            "symbol": symbol,
+            "rationale": rationale,
+            "acceptance_check": acceptance_check,
+        },
+        raw_targets,
+        resolved_root,
+    )
+    if not err:
+        return _result("valid", "ok", files_read=1)
+    if err.startswith("Unable to confirm source:"):
+        return _result("evidence_unverifiable", "source_unreadable_or_unparseable", err, files_read=1)
+    if err.startswith("Missing symbol "):
+        return _result("evidence_invalid", "symbol_not_found", err, files_read=1)
+    return _result("evidence_invalid", "evidence_contract_failed", err, files_read=1)
+
+
 def _append_self_audit_log(
     sf_root: Path,
     *,
@@ -2295,6 +2664,7 @@ def _append_self_audit_log(
     proposals: list[dict[str, Any]],
     models_used: list[str],
     signal_counts: dict[str, Any],
+    evidence_validation: dict[str, Any] | None = None,
 ) -> str:
     kb_dir = Path(sf_root) / "knowledge-base" / "lessons-learned"
     try:
@@ -2316,6 +2686,16 @@ def _append_self_audit_log(
             f"kaizen_discarded={signal_counts.get('kaizen_discarded_count', 0)}",
             f"- **Summary**: {summary or 'Completed Factory self-audit.'}",
         ]
+        if isinstance(evidence_validation, dict) and int(evidence_validation.get("total_checked") or 0) > 0:
+            lines.append(
+                f"- **Evidence Validation ({evidence_validation.get('mode', _SELF_AUDIT_EVIDENCE_MODE_OBSERVE_ONLY)})**: "
+                f"checked={int(evidence_validation.get('total_checked') or 0)}, "
+                f"valid={int(evidence_validation.get('valid') or 0)}, "
+                f"missing={int(evidence_validation.get('evidence_missing') or 0)}, "
+                f"invalid={int(evidence_validation.get('evidence_invalid') or 0)}, "
+                f"unverifiable={int(evidence_validation.get('evidence_unverifiable') or 0)}, "
+                f"files_read={int(evidence_validation.get('files_read') or 0)}"
+            )
         for p in proposals[:6]:
             lines.append(
                 f"  - [{p.get('axis', 'energy').upper()} · {p.get('category', 'factory_director_self_audit')}] "
@@ -2471,6 +2851,7 @@ def run_factory_multi_agent_self_audit(
         '"title": "concrete optimization title", '
         '"description": "root cause + exact surgical change + why it improves Factory flows", '
         '"target_paths": ["dashboard/control_plane/..."], '
+        + EVIDENCE_FIELDS + ", "
         '"expected_gain_pct": 20'
         "}]}"
     )
@@ -2562,7 +2943,8 @@ def run_factory_multi_agent_self_audit(
             f"24/7 Mission Goal: {mission_goal}\n\n"
             "Review the Critic's Factory audit below. Keep ONLY proposals with concrete root-cause evidence, "
             "minimal blast radius, real existing Factory file paths (NEVER projects/*, archive/*, or scripts/test_*.py), "
-            "and clear testability. Refine titles/descriptions into crisp surgical tasks.\n\n"
+            "and clear testability. Refine titles/descriptions into crisp surgical tasks and preserve verified "
+            "source_path, symbol, rationale, and acceptance_check fields without inventing missing evidence.\n\n"
             f"Critic Audit JSON:\n{json.dumps(p1_parsed, ensure_ascii=False)[:6000]}\n\n"
             "Return ONLY a single JSON object with the same schema: "
             '{"summary": "consensus summary", "proposals": [...]}'
@@ -2577,6 +2959,16 @@ def run_factory_multi_agent_self_audit(
     raw_props = final_parsed.get("proposals") if isinstance(final_parsed.get("proposals"), list) else []
     w = {"space": 1.0, "time": 1.1, "energy": 1.2, **(axes_weights or {})}
 
+    validation_summary: dict[str, Any] = {
+        "mode": _SELF_AUDIT_EVIDENCE_MODE_OBSERVE_ONLY,
+        "total_checked": 0,
+        "valid": 0,
+        "evidence_missing": 0,
+        "evidence_invalid": 0,
+        "evidence_unverifiable": 0,
+        "files_read": 0,
+        "elapsed_ms": 0.0,
+    }
     opportunities: list[dict[str, Any]] = []
     for prop in raw_props[:6]:
         if not isinstance(prop, dict):
@@ -2591,7 +2983,7 @@ def run_factory_multi_agent_self_audit(
         if cat not in FACTORY_SELF_OPT_CATEGORIES:
             cat = "factory_director_self_audit"
         raw_tp = prop.get("target_paths")
-        tpaths = filter_existing_factory_paths(
+        tpaths = _filter_self_audit_factory_paths(
             root, raw_tp if isinstance(raw_tp, (list, tuple)) else (), limit=8
         )
         if not tpaths:
@@ -2601,7 +2993,25 @@ def run_factory_multi_agent_self_audit(
         est_tok = 16000
         boost = 2.2 if prio == "P0" else 1.85
         roi = round(((gain * max(0.1, float(w.get(axis, 1.0)))) / (est_tok / 1000.0)) * boost, 3)
-        opportunities.append({
+        raw_suggestion: dict[str, Any] = {}
+        for field in _SELF_AUDIT_EVIDENCE_FIELDS:
+            if field in prop and prop[field] is not None:
+                val = prop[field]
+                if field in ("rationale", "acceptance_check") and isinstance(val, str):
+                    raw_suggestion[field] = val[:800]
+                else:
+                    raw_suggestion[field] = val
+        evidence: dict[str, Any] = {
+            "opportunity_mode": "reliability_upgrade",
+            "signal_source": _SELF_AUDIT_SIGNAL_SOURCE,
+            "priority": prio,
+            "models_used": models_used,
+            "audit_summary": str(final_parsed.get("summary") or "")[:400],
+            "signal_counts": signal_digest.get("summary_counts") or {},
+        }
+        if raw_suggestion:
+            evidence["raw_suggestion"] = raw_suggestion
+        opp: dict[str, Any] = {
             "project_slug": "factory",
             "axis": axis,
             "playbook_key": _PLAYBOOK_BY_AXIS[axis],
@@ -2609,19 +3019,24 @@ def run_factory_multi_agent_self_audit(
             "title": f"[Self-Audit {prio}] {title}"[:180],
             "description": str(prop.get("description") or prop.get("rationale") or "")[:600],
             "target_paths": tpaths,
-            "evidence": {
-                "opportunity_mode": "reliability_upgrade",
-                "signal_source": "multi_agent_self_audit",
-                "priority": prio,
-                "models_used": models_used,
-                "audit_summary": str(final_parsed.get("summary") or "")[:400],
-                "signal_counts": signal_digest.get("summary_counts") or {},
-            },
+            "evidence": evidence,
             "expected_gain_pct": round(gain, 2),
             "estimated_tokens": est_tok,
             "roi_score": roi,
             "fingerprint": _fingerprint("factory", axis, cat, title.lower()),
-        })
+        }
+        ev_result = validate_self_audit_proposal_evidence(opp, root)
+        evidence["evidence_validation"] = ev_result
+        validation_summary["total_checked"] += 1
+        st_key = str(ev_result.get("status") or "")
+        if st_key in ("valid", "evidence_missing", "evidence_invalid", "evidence_unverifiable"):
+            validation_summary[st_key] += 1
+        validation_summary["files_read"] += int(ev_result.get("files_read") or 0)
+        validation_summary["elapsed_ms"] = round(
+            float(validation_summary["elapsed_ms"]) + float(ev_result.get("elapsed_ms") or 0.0),
+            3,
+        )
+        opportunities.append(opp)
 
     audit_summary = str(final_parsed.get("summary") or "").strip()[:500]
     log_rel = ""
@@ -2632,6 +3047,7 @@ def run_factory_multi_agent_self_audit(
             proposals=opportunities,
             models_used=models_used,
             signal_counts=signal_digest.get("summary_counts") or {},
+            evidence_validation=validation_summary,
         )
 
     return {
@@ -2643,6 +3059,7 @@ def run_factory_multi_agent_self_audit(
         "tokens_used": tokens_used,
         "models_used": models_used,
         "log_path": log_rel,
+        "evidence_validation": validation_summary,
     }
 
 
