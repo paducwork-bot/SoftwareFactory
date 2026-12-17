@@ -61,6 +61,7 @@ _SECRET_REDACT_RE = re.compile(
     r"ya29\.[0-9A-Za-z._\-]{20,}|"
     r"1//[0-9A-Za-z._\-]{20,}|"
     r"GOCSPX-[0-9A-Za-z_\-]{12,}|"
+    r"sfmb_[0-9A-Za-z_\-]{16,}|"
     r"gh[pousr]_[A-Za-z0-9]{16,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|"
     r"AKIA[0-9A-Z]{16}|"
@@ -517,11 +518,40 @@ _TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 
-def get_allowed_tool_specs(*, readonly: bool = False, execution_mode: str = "auto") -> list[dict[str, Any]]:
+_BROKER_TOOL_CATALOG: list[dict[str, Any]] = [
+    {
+        "name": "sf_tools_list",
+        "readonly": True,
+        "description": "List external tools currently available via SoftwareFactory's local Tool Broker (Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, Cloudflare status).",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "sf_tool_call",
+        "readonly": True,  # broker token enforces read-only vs write per tool name
+        "description": "Invoke a tool exposed by SoftwareFactory's local Tool Broker (call `sf_tools_list` first to see exact names and input schemas). Never returns raw credentials.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tool_name": {"type": "string", "description": "Exact MCP tool name from `sf_tools_list` (e.g. `sf_broker_status`, `gws_drive_list`, `gmail_search_messages`)."},
+                "arguments": {"type": "object", "description": "JSON object of arguments matching the tool's inputSchema."},
+            },
+            "required": ["tool_name"],
+        },
+    },
+]
+
+
+def get_allowed_tool_specs(
+    *,
+    readonly: bool = False,
+    execution_mode: str = "auto",
+    broker_enabled: bool = False,
+) -> list[dict[str, Any]]:
     is_ro = bool(readonly) or str(execution_mode or "").strip().lower() in ("review", "request_review", "readonly", "read-only")
-    if is_ro:
-        return [t for t in _TOOL_CATALOG if t["readonly"]]
-    return list(_TOOL_CATALOG)
+    base = [t for t in _TOOL_CATALOG if t["readonly"]] if is_ro else list(_TOOL_CATALOG)
+    if broker_enabled:
+        base.extend(_BROKER_TOOL_CATALOG)
+    return base
 
 
 def build_tools_for_protocol(
@@ -529,9 +559,10 @@ def build_tools_for_protocol(
     *,
     readonly: bool = False,
     execution_mode: str = "auto",
+    broker_enabled: bool = False,
 ) -> list[dict[str, Any]]:
     """Serialize allowed workspace tools into OpenAI, Anthropic, or Gemini wire format."""
-    specs = get_allowed_tool_specs(readonly=readonly, execution_mode=execution_mode)
+    specs = get_allowed_tool_specs(readonly=readonly, execution_mode=execution_mode, broker_enabled=broker_enabled)
     proto = str(protocol or "openai").strip().lower()
     if proto == "anthropic":
         return [
@@ -574,6 +605,7 @@ def build_tool_system_instruction(
     *,
     readonly: bool = False,
     execution_mode: str = "auto",
+    broker_enabled: bool = False,
 ) -> str:
     mode_norm = str(execution_mode or ("review" if readonly else "auto")).strip().lower()
     is_ro = bool(readonly) or mode_norm in ("review", "request_review", "readonly", "read-only")
@@ -605,6 +637,11 @@ def build_tool_system_instruction(
         f"and cite real file paths/line numbers/evidence instead of guessing or claiming you lack filesystem access.\n"
         f"- For repository-wide LOC or module audits, start with `workspace_stats` (using `exclude_paths` if the user excludes subprojects like `['projects']`) "
         f"and then drill into key files with `grep_search` and `read_file`."
+        + (
+            "\n- SoftwareFactory Tool Broker is ENABLED: call `sf_tools_list` to discover available Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, and Cloudflare tools, then call `sf_tool_call` (mutating tools are enforced as read-only when in Review mode)."
+            if broker_enabled
+            else ""
+        )
     )
 
 
@@ -1418,6 +1455,8 @@ def execute_workspace_tool(
     tool_env: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
     extra_secrets: tuple[str, ...] = (),
+    broker_url: str = "",
+    broker_token: str = "",
 ) -> tuple[bool, str, dict[str, Any]]:
     """Execute one workspace tool safely. Returns `(ok, result_text, parsed_args)`."""
     tname = str(name or "").strip()
@@ -1475,5 +1514,32 @@ def execute_workspace_tool(
             extra_secrets=extra_secrets,
         )
         return ok, out, args
+
+    if tname in ("sf_tools_list", "sf_tool_call"):
+        if not broker_url or not broker_token:
+            return False, "SoftwareFactory Tool Broker chưa được kích hoạt trong phiên này.", args
+        from control_plane.mcp_broker import call_broker_http  # noqa: PLC0415
+        scrub_secrets = tuple(s for s in (*extra_secrets, broker_token) if s)
+        if tname == "sf_tools_list":
+            ok_b, res_b = call_broker_http(broker_url, broker_token, "tools/list", {})
+            if not ok_b:
+                return False, redact_tool_output(str(res_b), scrub_secrets), args
+            tools = (res_b.get("tools") or []) if isinstance(res_b, dict) else []
+            summary = [
+                {"name": t.get("name"), "description": t.get("description"), "inputSchema": t.get("inputSchema")}
+                for t in tools if isinstance(t, dict)
+            ]
+            return True, _cap_output(redact_tool_output(json.dumps({"ok": True, "count": len(summary), "tools": summary}, ensure_ascii=False, indent=2), scrub_secrets), MAX_TOOL_OUTPUT_CHARS), args
+        target_name = str(args.get("tool_name") or "").strip()
+        target_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+        if not target_name:
+            return False, "Tham số `tool_name` không được để trống.", args
+        ok_b, res_b = call_broker_http(broker_url, broker_token, "tools/call", {"name": target_name, "arguments": target_args})
+        if not ok_b:
+            return False, redact_tool_output(str(res_b), scrub_secrets), args
+        is_err = bool(res_b.get("isError")) if isinstance(res_b, dict) else False
+        content = (res_b.get("content") or []) if isinstance(res_b, dict) else []
+        txt = str(content[0].get("text") or "") if content and isinstance(content[0], dict) else json.dumps(res_b, ensure_ascii=False)
+        return (not is_err), _cap_output(redact_tool_output(txt, scrub_secrets), MAX_TOOL_OUTPUT_CHARS), args
 
     return False, f"Tool không tồn tại: `{tname}`.", args

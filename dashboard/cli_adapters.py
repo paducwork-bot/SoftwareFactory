@@ -3152,11 +3152,22 @@ _AGY_PERSISTENT_IDLE_TTL = 300.0
 
 
 class _WarmAgyWorker:
-    def __init__(self, key: tuple[str, str, str, str], cmd: list[str], cwd: str, env: dict[str, str]) -> None:
+    def __init__(
+        self,
+        key: tuple[str, str, str, str],
+        cmd: list[str],
+        cwd: str,
+        env: dict[str, str],
+        *,
+        broker_token: str = "",
+        broker_revoke: Callable[[str], None] | None = None,
+    ) -> None:
         self.key = key
         self.cmd = cmd
         self.cwd = cwd
         self.env = env
+        self._broker_token = broker_token
+        self._broker_revoke = broker_revoke
         self.lock = threading.Lock()
         self._stderr_lock = threading.Lock()
         self.last_used = time.monotonic()
@@ -3213,6 +3224,12 @@ class _WarmAgyWorker:
         return self.proc.poll() is None and self.proc.stdin is not None and self.proc.stdout is not None
 
     def close(self) -> None:
+        if self._broker_token and self._broker_revoke is not None:
+            try:
+                self._broker_revoke(self._broker_token)
+            except Exception:
+                pass
+            self._broker_token = ""
         if self.proc.stdin is not None:
             try:
                 self.proc.stdin.close()
@@ -3438,6 +3455,8 @@ class PersistentAgySessionPool:
                     busy_fallback = True
                     worker = None
             if not busy_fallback and worker is None:
+                w_broker_tok = ""
+                w_broker_revoke = None
                 try:
                     cmd = self.build_persistent_cmd(
                         binary_path,
@@ -3447,10 +3466,43 @@ class PersistentAgySessionPool:
                         execution_mode=eff_mode,
                         adapter_cfg=adapter_cfg,
                     )
-                    worker = _WarmAgyWorker(key, cmd, cwd, env)
+                    w_env = dict(env)
+                    if not w_env.get("SF_MCP_BROKER_TOKEN"):
+                        try:
+                            from control_plane import mcp_broker as _mb  # noqa: PLC0415
+                            _brk = _mb.get_running_broker()
+                            if _brk is not None:
+                                w_proj = ""
+                                try:
+                                    _rp = Path(cwd).resolve().relative_to((SF_ROOT / "projects").resolve()).parts
+                                    if len(_rp) >= 2:
+                                        w_proj = _rp[1]
+                                except Exception:
+                                    w_proj = ""
+                                w_broker_tok = _brk.issue_token(
+                                    adapter_id="agy_local",
+                                    project_slug=w_proj,
+                                    readonly=(eff_mode == "review"),
+                                    ttl_seconds=3600.0,
+                                )
+                                w_broker_revoke = _brk.revoke_token
+                                w_env["SF_MCP_BROKER_URL"] = _brk.url
+                                w_env["SF_MCP_BROKER_TOKEN"] = w_broker_tok
+                        except Exception:
+                            pass
+                    worker = _WarmAgyWorker(
+                        key, cmd, cwd, w_env,
+                        broker_token=w_broker_tok,
+                        broker_revoke=w_broker_revoke,
+                    )
                     self._workers[key] = worker
                     self._ensure_reaper_started()
                 except Exception:
+                    if w_broker_tok and w_broker_revoke is not None:
+                        try:
+                            w_broker_revoke(w_broker_tok)
+                        except Exception:
+                            pass
                     worker = None
 
         for stale_w in to_close:
@@ -3845,27 +3897,63 @@ def _execute_prompt_core(
         timeout_seconds = max(float(MIN_TIMEOUT_SECONDS), min(float(MAX_TIMEOUT_SECONDS), req_timeout))
 
         http_enable_tools = bool(body.get("enable_tools", False)) and not probe_mode
-        http_res = execute_http_prompt(
-            protocol=proto,
-            base_url=base_url,
-            api_key=api_key,
-            model=chosen_model,
-            prompt=prompt,
-            system_prompt=str(body.get("system_prompt") or acfg.get("system_prompt") or "").strip(),
-            temperature=acfg.get("temperature"),
-            max_tokens=acfg.get("max_tokens"),
-            extra_headers=acfg.get("extra_headers"),
-            timeout_seconds=timeout_seconds,
-            stream=not probe_mode,
-            cancel_event=cancel_event,
-            on_progress=on_progress,
-            cwd=cwd_path if http_enable_tools else None,
-            enable_tools=http_enable_tools,
-            readonly=readonly_mode or (eff_exec_mode == "review"),
-            execution_mode=eff_exec_mode,
-            max_tool_rounds=body.get("max_tool_rounds"),
-            tool_env=env,
-        )
+        http_proj = str(body.get("project_slug") or "").strip()
+        if not http_proj:
+            try:
+                _hp = cwd_path.resolve().relative_to((SF_ROOT / "projects").resolve()).parts
+                if len(_hp) >= 2:
+                    http_proj = _hp[1]
+            except ValueError:
+                http_proj = ""
+        http_broker_url = ""
+        http_broker_tok = ""
+        http_broker_revoke = None
+        if http_enable_tools:
+            try:
+                from control_plane import mcp_broker as _mb  # noqa: PLC0415
+                _brk = _mb.get_running_broker()
+                if _brk is not None:
+                    http_broker_tok = _brk.issue_token(
+                        adapter_id=aid,
+                        project_slug=http_proj,
+                        readonly=readonly_mode or (eff_exec_mode == "review"),
+                        ttl_seconds=max(300.0, timeout_seconds + 180.0),
+                    )
+                    http_broker_url = _brk.url
+                    http_broker_revoke = _brk.revoke_token
+            except Exception:
+                http_broker_url = ""
+                http_broker_tok = ""
+        try:
+            http_res = execute_http_prompt(
+                protocol=proto,
+                base_url=base_url,
+                api_key=api_key,
+                model=chosen_model,
+                prompt=prompt,
+                system_prompt=str(body.get("system_prompt") or acfg.get("system_prompt") or "").strip(),
+                temperature=acfg.get("temperature"),
+                max_tokens=acfg.get("max_tokens"),
+                extra_headers=acfg.get("extra_headers"),
+                timeout_seconds=timeout_seconds,
+                stream=not probe_mode,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                cwd=cwd_path if http_enable_tools else None,
+                enable_tools=http_enable_tools,
+                readonly=readonly_mode or (eff_exec_mode == "review"),
+                execution_mode=eff_exec_mode,
+                max_tool_rounds=body.get("max_tool_rounds"),
+                tool_env=env,
+                broker_url=http_broker_url,
+                broker_token=http_broker_tok,
+            )
+        finally:
+            if http_broker_tok and http_broker_revoke is not None:
+                try:
+                    http_broker_revoke(http_broker_tok)
+                except Exception:
+                    pass
         run_record = {
             "id": f"run-{int(time.time() * 1000)}",
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -4033,6 +4121,28 @@ def _execute_prompt_core(
             "command_preview": cmd_preview,
             "duration_ms": 0,
         }
+    cli_broker_token = ""
+    cli_broker_revoke = None
+    cli_broker_port: int | None = None
+    if not probe_mode and verify_port is None:
+        try:
+            from control_plane import mcp_broker as _mb  # noqa: PLC0415
+            _brk = _mb.get_running_broker()
+            if _brk is not None:
+                cli_broker_token = _brk.issue_token(
+                    adapter_id=aid,
+                    project_slug=project_slug,
+                    readonly=is_effective_readonly,
+                    ttl_seconds=max(300.0, float(max_wall or timeout_seconds) + 180.0),
+                )
+                cli_broker_revoke = _brk.revoke_token
+                cli_broker_port = _brk.port
+                env["SF_MCP_BROKER_URL"] = _brk.url
+                env["SF_MCP_BROKER_TOKEN"] = cli_broker_token
+        except Exception:
+            cli_broker_token = ""
+            cli_broker_port = None
+
     if not probe_mode and not sandbox_disabled:
         try:
             from control_plane.sandbox import SandboxGateError, codex_uses_blocked_local_router, wrap_cmd_in_seatbelt
@@ -4054,6 +4164,8 @@ def _execute_prompt_core(
                 extra_read_dirs.append(str(Path(binary_path).resolve().parent))
             except OSError:
                 pass
+            if cli_broker_port is not None:
+                extra_read_dirs.append(str(SF_ROOT / "dashboard" / "mcp_servers" / "mcp_broker_bridge.py"))
             spawn_cmd, _ = wrap_cmd_in_seatbelt(
                 cmd,
                 execution_cwd=cwd_path,
@@ -4061,10 +4173,17 @@ def _execute_prompt_core(
                 adapter_id=aid,
                 readonly_workspace=is_effective_readonly,
                 verify_port=verify_port,
+                broker_port=cli_broker_port,
                 network_policy="adapter_only",
                 extra_read_paths=extra_read_dirs,
             )
         except SandboxGateError as sb_exc:
+            if cli_broker_token and cli_broker_revoke is not None:
+                try:
+                    cli_broker_revoke(cli_broker_token)
+                except Exception:
+                    pass
+                cli_broker_token = ""
             if sb_scratch_td is not None:
                 sb_scratch_td.cleanup()
             return {
@@ -4243,6 +4362,11 @@ def _execute_prompt_core(
             "duration_ms": duration_ms,
         }
     finally:
+        if cli_broker_token and cli_broker_revoke is not None:
+            try:
+                cli_broker_revoke(cli_broker_token)
+            except Exception:
+                pass
         if sb_scratch_td is not None:
             try:
                 sb_scratch_td.cleanup()

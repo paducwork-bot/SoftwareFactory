@@ -37,6 +37,10 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/workspace_api.py" \
   "$SF_ROOT/dashboard/tool_connectors.py" \
   "$SF_ROOT/dashboard/cli_adapters.py" \
+  "$SF_ROOT/dashboard/mcp_servers/gmail_mcp.py" \
+  "$SF_ROOT/dashboard/mcp_servers/google_workspace_mcp.py" \
+  "$SF_ROOT/dashboard/mcp_servers/mcp_broker_bridge.py" \
+  "$SF_ROOT/dashboard/control_plane/mcp_broker.py" \
   "$SF_ROOT/dashboard/adapters/http_agent_tools.py" \
   "$SF_ROOT/dashboard/adapters/http_provider.py" \
   "$SF_ROOT/dashboard/adapters/parsing.py" \

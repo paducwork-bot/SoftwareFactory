@@ -50,8 +50,9 @@ const state = {
     busy: false,
     savingApp: false,
     editingApp: false,
-    scopesMode: 'full',
+    scopesMode: 'workspace_full',
     allowSend: true,
+    allowWorkspaceWrite: true,
     label: '',
     scope: 'global',
     projects: '',
@@ -627,7 +628,11 @@ function renderDrawerProfiles(c) {
         const typeBadge = isAgyManaged
           ? '<span class="th-profile-pill is-user">Antigravity Plugin</span><span class="th-profile-pill">AGY OAuth</span>'
           : p.account_type === 'gmail_oauth'
-            ? `<span class="th-profile-pill is-user">Google OAuth2 (MCP)</span>${p.allow_send ? '<span class="th-profile-pill is-send">Send/Reply ON</span>' : '<span class="th-profile-pill is-bot">Read-Only</span>'}`
+            ? (() => {
+              const wc = p.workspace_capabilities || {};
+              const hasWs = ['drive', 'docs', 'sheets', 'slides', 'calendar'].some((k) => wc[k] && wc[k] !== 'none');
+              return `<span class="th-profile-pill is-user">Google OAuth2 (MCP)</span>${p.allow_send ? '<span class="th-profile-pill is-send">Mail Send ON</span>' : '<span class="th-profile-pill is-bot">Mail Read-Only</span>'}${hasWs ? (p.allow_workspace_write ? '<span class="th-profile-pill is-send">Workspace R/W</span>' : '<span class="th-profile-pill is-bot">Workspace RO</span>') : ''}`;
+            })()
             : p.account_type === 'user'
               ? '<span class="th-profile-pill is-user">User Account · @BotFather OK</span>'
               : (p.account_type === 'bot_mtproto'
@@ -665,6 +670,11 @@ function renderDrawerProfiles(c) {
                   <button type="button" class="btn btn-xs" data-gm-send-toggle="${esc(p.id)}" data-gm-next-send="${p.allow_send ? '0' : '1'}" ${busySendToggle ? 'disabled' : ''} title="${p.allow_send ? 'Chuyển tài khoản này sang Read-Only' : 'Cho phép MCP tự gửi & trả lời mail bằng tài khoản này'}">
                     ${busySendToggle ? '⏳' : (p.allow_send ? '🔒 Khoá gửi' : '✉ Bật gửi')}
                   </button>
+                  ${['drive', 'docs', 'sheets', 'slides', 'calendar'].some((k) => (p.workspace_capabilities || {})[k] && (p.workspace_capabilities || {})[k] !== 'none') ? `
+                    <button type="button" class="btn btn-xs" data-gws-write-toggle="${esc(p.id)}" data-gws-next-write="${p.allow_workspace_write ? '0' : '1'}" ${busySendToggle ? 'disabled' : ''} title="Bật/tắt quyền ghi Drive/Docs/Sheets/Slides/Calendar">
+                      ${busySendToggle ? '⏳' : (p.allow_workspace_write ? '🔒 Khoá WS' : '✏ Bật WS ghi')}
+                    </button>
+                  ` : ''}
                   <button type="button" class="btn btn-xs" data-gm-reauth="${esc(p.id)}" data-gm-hint="${esc(p.identity || '')}" ${gm.busy ? 'disabled' : ''} title="Đăng nhập OAuth lại cho tài khoản này (làm mới token hoặc nâng quyền)">↻ OAuth lại</button>
                 ` : ''}
                 ${isGmail && isAgyManaged ? `
@@ -734,73 +744,80 @@ function renderDrawerProfiles(c) {
 
         ${showGmailAppForm ? `
           <form id="th-gm-app-form" class="th-section-box" style="margin:0;display:flex;flex-direction:column;gap:9px;background:var(--bg)">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <strong style="font-size:12.5px">Cấu hình Google Cloud OAuth App (1 lần duy nhất cho mọi tài khoản Gmail)</strong>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:12.5px">Thiết lập 1 lần duy nhất (sau đó mọi lần đều 1-click)</strong>
               ${oauthAppReady ? `<button type="button" class="btn btn-xs" id="th-gm-cancel-app-btn">✕ Đóng</button>` : ''}
             </div>
-            <ol style="margin:0;padding-left:18px;font-size:11.5px;color:var(--muted);line-height:1.55">
-              <li>Mở <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Console → Credentials ↗</a>, bật <strong>Gmail API</strong> và tạo <strong>OAuth client ID</strong> (loại <em>Web application</em>).</li>
-              <li>Thêm <strong>Authorized redirect URI</strong> bên dưới vào Google Cloud Console:
-                <div class="ac-cmd-row" style="margin-top:4px;margin-bottom:4px">
-                  <span class="ac-cmd-code">${esc(serverRedirectUri)}</span>
-                  <button type="button" class="btn btn-xs" data-copy-text="${esc(serverRedirectUri)}">Copy</button>
-                </div>
-                ${localRedirectUri && localRedirectUri !== serverRedirectUri ? `
-                  <div class="ac-cmd-row" style="margin-top:2px;margin-bottom:4px">
-                    <span class="ac-cmd-code">${esc(localRedirectUri)}</span>
-                    <button type="button" class="btn btn-xs" data-copy-text="${esc(localRedirectUri)}">Copy Local</button>
+            <div style="font-size:11.5px;color:var(--muted);line-height:1.5">
+              Vì SoftwareFactory tự host, Google bắt buộc 1 file <code>client_secret_*.json</code> duy nhất (bật 6 API: <em>Gmail, Drive, Docs, Sheets, Slides, Calendar</em>, Redirect URI bên dưới). Chọn file xong hệ thống <strong>tự lưu &amp; bật 1-click ngay</strong> — không cần nhập tay.
+            </div>
+            <div class="ac-cmd-row" style="margin:0">
+              <span class="ac-cmd-code">${esc(serverRedirectUri)}</span>
+              <button type="button" class="btn btn-xs" data-copy-text="${esc(serverRedirectUri)}">Copy URI</button>
+              <a class="btn btn-xs" href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Mở Google Console ↗</a>
+            </div>
+            ${localRedirectUri && localRedirectUri !== serverRedirectUri ? `
+              <div class="ac-cmd-row" style="margin:0">
+                <span class="ac-cmd-code">${esc(localRedirectUri)}</span>
+                <button type="button" class="btn btn-xs" data-copy-text="${esc(localRedirectUri)}">Copy Local</button>
+              </div>
+            ` : ''}
+            <label class="btn btn-sm btn-primary" style="cursor:pointer;justify-content:center;width:100%;margin-top:2px">
+              ${gm.savingApp ? '⏳ Đang lưu OAuth App…' : '📂 Chọn file client_secret_*.json (tự lưu ngay)'}
+              <input type="file" id="th-gm-json-file" accept=".json,application/json" style="display:none" ${gm.savingApp ? 'disabled' : ''}>
+            </label>
+            <details>
+              <summary style="font-size:11.5px;color:var(--muted);cursor:pointer">Hoặc dán JSON / nhập thủ công Client ID &amp; Secret</summary>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+                <textarea id="th-gm-json-text" class="th-textarea" style="min-height:60px;font-size:11.5px" placeholder='{"web":{"client_id":"...apps.googleusercontent.com","client_secret":"GOCSPX-..."}}'></textarea>
+                <div class="ac-form-grid">
+                  <div class="ac-field">
+                    <label>Google Client ID</label>
+                    <input type="text" id="th-gm-client-id" value="${esc((c.config && c.config.env_overrides && c.config.env_overrides.GOOGLE_CLIENT_ID) || '')}" placeholder="1234567890-xxx.apps.googleusercontent.com">
                   </div>
-                ` : ''}
-              </li>
-              <li>Tải file <code>client_secret_*.json</code> rồi chọn/dán vào ô bên dưới <strong>hoặc</strong> nhập trực tiếp Client ID &amp; Client Secret:</li>
-            </ol>
-            <div class="ac-field">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                <label style="margin:0">Import nhanh file JSON từ Google Cloud (tuỳ chọn)</label>
-                <label class="btn btn-xs" style="cursor:pointer;margin:0">
-                  📂 Chọn file JSON
-                  <input type="file" id="th-gm-json-file" accept=".json,application/json" style="display:none">
-                </label>
+                  <div class="ac-field">
+                    <label>Google Client Secret</label>
+                    <input type="password" id="th-gm-client-secret" value="${esc((c.config && c.config.env_overrides && c.config.env_overrides.GOOGLE_CLIENT_SECRET) || '')}" placeholder="GOCSPX-...">
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end">
+                  <button type="submit" class="btn btn-xs btn-primary" ${gm.savingApp ? 'disabled' : ''}>
+                    ${gm.savingApp ? '⏳ Đang lưu…' : '💾 Lưu OAuth App'}
+                  </button>
+                </div>
               </div>
-              <textarea id="th-gm-json-text" class="th-textarea" style="min-height:68px;font-size:11.5px" placeholder='{"web":{"client_id":"...apps.googleusercontent.com","client_secret":"GOCSPX-..."}}'></textarea>
-            </div>
-            <div class="ac-form-grid">
-              <div class="ac-field">
-                <label>Google Client ID</label>
-                <input type="text" id="th-gm-client-id" value="${esc((c.config && c.config.env_overrides && c.config.env_overrides.GOOGLE_CLIENT_ID) || '')}" placeholder="1234567890-xxx.apps.googleusercontent.com">
-              </div>
-              <div class="ac-field">
-                <label>Google Client Secret</label>
-                <input type="password" id="th-gm-client-secret" value="${esc((c.config && c.config.env_overrides && c.config.env_overrides.GOOGLE_CLIENT_SECRET) || '')}" placeholder="GOCSPX-...">
-              </div>
-            </div>
-            <div style="display:flex;justify-content:flex-end;gap:8px">
-              <button type="submit" class="btn btn-xs btn-primary" ${gm.savingApp ? 'disabled' : ''}>
-                ${gm.savingApp ? '⏳ Đang lưu…' : '💾 Lưu OAuth App'}
-              </button>
-            </div>
+            </details>
           </form>
         ` : ''}
 
         <form id="th-gm-oauth-start-form" style="display:flex;flex-direction:column;gap:9px">
-          <div style="font-size:12px;color:var(--muted);line-height:1.5">
-            Bấm nút bên dưới để mở trang đăng nhập Google, chọn <strong>bất kỳ tài khoản Gmail nào</strong> bạn muốn gắn. Lặp lại để thêm nhiều Gmail (công việc, cá nhân, support, alert...). Token lưu riêng trên WD_BLACK (<code>chmod 600</code>).
-          </div>
-          <div class="ac-form-grid">
-            <div class="ac-field">
-              <label>Tên gợi nhớ (tuỳ chọn — trống sẽ lấy theo Google)</label>
-              <input type="text" id="th-gm-label" value="${esc(gm.label || '')}" placeholder="vd: Gmail Công việc, Support OnlyDict">
-            </div>
-            <div class="ac-field">
-              <label>Mức quyền Gmail OAuth</label>
-              <select id="th-gm-scopes-mode">
-                <option value="full" ${gm.scopesMode !== 'readonly' ? 'selected' : ''}>Full — Đọc, Soạn nháp, Gửi &amp; Quản lý nhãn</option>
-                <option value="readonly" ${gm.scopesMode === 'readonly' ? 'selected' : ''}>Read-Only — Chỉ đọc &amp; tìm kiếm mail</option>
-              </select>
-            </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <span style="font-size:12px;color:var(--muted);line-height:1.45;flex:1;min-width:190px">
+              ${oauthAppReady
+                ? 'Bấm 1 lần để cấp đủ quyền <strong>Gmail + Drive + Docs + Sheets + Slides + Calendar</strong> và tự tạo <code>rclone.conf</code> trên WD_BLACK.'
+                : 'Chọn file <code>client_secret_*.json</code> ở trên để mở khoá nút đăng nhập 1-click.'}
+            </span>
+            <button type="submit" class="btn btn-sm btn-primary th-btn-google" ${(!oauthAppReady || gm.busy) ? 'disabled' : ''} title="${oauthAppReady ? 'Đăng nhập Google 1-click (Full Google + tự xuất rclone.conf)' : 'Chọn file client_secret_*.json trước'}">
+              ${gm.busy ? '⏳ Đang chờ xác thực Google…' : (profiles.length > 0 ? '🔐 + Kết nối Google (1-click)' : '🔐 Đăng nhập Google (1-click)')}
+            </button>
           </div>
           <details>
-            <summary style="font-size:12px;color:var(--muted);cursor:pointer">Tuỳ chọn phạm vi Project &amp; quyền gửi mail</summary>
+            <summary style="font-size:11.5px;color:var(--muted);cursor:pointer">Tuỳ chọn nâng cao (mức quyền, tên gợi nhớ, phạm vi Project)</summary>
+            <div class="ac-form-grid" style="margin-top:8px">
+              <div class="ac-field">
+                <label>Mức quyền Google OAuth</label>
+                <select id="th-gm-scopes-mode">
+                  <option value="workspace_full" ${(!gm.scopesMode || gm.scopesMode === 'workspace_full') ? 'selected' : ''}>Full Google — Gmail + Drive + Docs + Sheets + Slides + Calendar (Mặc định)</option>
+                  <option value="workspace_readonly" ${gm.scopesMode === 'workspace_readonly' ? 'selected' : ''}>Read-Only Google — Chỉ đọc Gmail + Workspace</option>
+                  <option value="full" ${gm.scopesMode === 'full' ? 'selected' : ''}>Chỉ Gmail (Full)</option>
+                  <option value="readonly" ${gm.scopesMode === 'readonly' ? 'selected' : ''}>Chỉ Gmail (Read-Only)</option>
+                </select>
+              </div>
+              <div class="ac-field">
+                <label>Tên gợi nhớ (tuỳ chọn)</label>
+                <input type="text" id="th-gm-label" value="${esc(gm.label || '')}" placeholder="vd: Google Công việc">
+              </div>
+            </div>
             <div class="ac-form-grid" style="margin-top:8px">
               <div class="ac-field">
                 <label>Phạm vi áp dụng</label>
@@ -820,7 +837,7 @@ function renderDrawerProfiles(c) {
             </label>
             <label style="display:flex;align-items:center;gap:7px;font-size:12px;cursor:pointer;margin-top:6px">
               <input type="checkbox" id="th-gm-default" ${gm.setDefault || profiles.length === 0 ? 'checked' : ''}>
-              <span>Đặt làm tài khoản Gmail mặc định</span>
+              <span>Đặt làm tài khoản mặc định</span>
             </label>
           </details>
           ${gm.lastAuthUrl ? `
@@ -828,14 +845,6 @@ function renderDrawerProfiles(c) {
               Trình duyệt chặn popup? <a href="${esc(gm.lastAuthUrl)}" target="_blank" rel="noopener" style="font-weight:600">Bấm vào đây để mở trang Google OAuth ↗</a>
             </div>
           ` : ''}
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-            <span style="font-size:11.5px;color:var(--muted)">
-              ${profiles.length > 0 ? `Đang gắn <strong>${profiles.length}</strong> tài khoản Gmail · có thể thêm tiếp không giới hạn` : 'Chưa có tài khoản Gmail OAuth nào'}
-            </span>
-            <button type="submit" class="btn btn-sm btn-primary th-btn-google" ${(!oauthAppReady || gm.busy) ? 'disabled' : ''} title="${oauthAppReady ? 'Mở cửa sổ Google OAuth để chọn tài khoản Gmail' : 'Hãy lưu Google OAuth App ở Bước 1 trước'}">
-              ${gm.busy ? '⏳ Đang chờ xác thực Google…' : (profiles.length > 0 ? '🔐 + Thêm tài khoản Gmail khác (OAuth)' : '🔐 Đăng nhập Google OAuth')}
-            </button>
-          </div>
         </form>
       </div>
     ` : ''}
@@ -1074,6 +1083,7 @@ function renderDockerRuntimeSection() {
       </div>
 
       <div style="font-size:11.5px;color:var(--muted);line-height:1.5">
+        Daemon ${dk.daemon_ready ? 'sẵn sàng' : 'chưa sẵn sàng'} · Socket Desktop ${dk.desktop_socket_present == null ? 'chưa kiểm tra' : dk.desktop_socket_present ? 'tồn tại' : 'chưa thấy'} · CLI Mission dùng Docker Manager, không mở socket trực tiếp.<br>
         VM Disk: <code class="mono">${esc(stor.data_folder_setting || stor.docker_data_dir || '/Volumes/WD_BLACK/DockerData')}</code>
         ${stor.docker_raw_size_gb != null ? ` · Docker.raw ${esc(stor.docker_raw_size_gb)} GB` : ''}
         ${dk.uptime_seconds > 0 ? ` · Uptime ${esc(dk.uptime_human)}` : ''}
@@ -1103,7 +1113,7 @@ function renderDockerRuntimeSection() {
             <div style="font-size:11px;color:var(--muted);margin-top:2px">
               Mọi dự án &amp; Mission (trừ dự án chọn riêng <code>verify_only</code>) được tự bật Docker on-demand và chạy Verify/Backend Docker.
               Vẫn giữ khóa <code>WD_BLACK/DockerData</code> và chặn <code>~/.ssh</code>, <code>~/.aws</code>, secrets trong Seatbelt.
-              ${!dk.sandbox_socket_env_unlocked ? '<br><span style="color:var(--yellow)">ℹ Lưu ý P1.3: Raw Docker socket bên trong agent Seatbelt đang khoá mặc định (chỉ mở khi host đặt <code>SF_ALLOW_SANDBOX_DOCKER_SOCKET=1</code>).</span>' : '<br><span style="color:var(--green)">✓ SF_ALLOW_SANDBOX_DOCKER_SOCKET=1 đã mở cho agent Seatbelt.</span>'}
+              ${!dk.sandbox_socket_env_unlocked ? '<br><span style="color:var(--yellow)">ℹ Lưu ý P1.3: Socket trực tiếp cho agent Verifier đang khoá mặc định (chỉ mở khi host đặt <code>SF_ALLOW_SANDBOX_DOCKER_SOCKET=1</code>).</span>' : '<br><span style="color:var(--green)">✓ SF_ALLOW_SANDBOX_DOCKER_SOCKET=1 đã bật cho Verifier có quyền agent_allowed.</span>'}
             </div>
           </span>
         </label>
@@ -1267,6 +1277,17 @@ function renderDrawerOverview(c, isTesting) {
           <div class="ac-cmd-row" style="margin-top:0;margin-bottom:8px">
             <span class="ac-cmd-code">${esc(c.login_cmd)}</span>
             <button type="button" class="btn btn-xs" data-copy-text="${esc(c.login_cmd)}">Copy</button>
+          </div>
+        ` : ''}
+        ${c.id === 'google_workspace' ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <button type="button" class="btn btn-xs btn-primary" id="th-open-shared-google-oauth">🔐 Kết nối Google (1-click)</button>
+          </div>
+        ` : ''}
+        ${c.id === 'google_drive' ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <button type="button" class="btn btn-xs btn-primary" id="th-open-shared-google-oauth">🔐 Kết nối Google (1-click)</button>
+            <button type="button" class="btn btn-xs" id="th-export-rclone-btn" title="Thường đã tự xuất ngay sau khi đăng nhập Google OAuth">↻ Xuất lại rclone.conf</button>
           </div>
         ` : ''}
         ${c.docs_url ? `<a href="${esc(c.docs_url)}" target="_blank" rel="noopener" style="font-size:12px">📖 Xem tài liệu chính thức ↗</a>` : ''}
@@ -1901,19 +1922,31 @@ function bindMainEvents(root) {
     if (!file) return;
     try {
       const txt = await file.text();
-      const ta = root.querySelector('#th-gm-json-text');
-      if (ta) ta.value = txt;
       const parsed = JSON.parse(txt);
       const inner = parsed.web || parsed.installed || parsed;
-      if (inner && inner.client_id && root.querySelector('#th-gm-client-id')) {
-        root.querySelector('#th-gm-client-id').value = inner.client_id;
+      if (!inner || !inner.client_id || !inner.client_secret) {
+        showToast('File JSON thiếu client_id hoặc client_secret', 'var(--red)');
+        return;
       }
-      if (inner && inner.client_secret && root.querySelector('#th-gm-client-secret')) {
-        root.querySelector('#th-gm-client-secret').value = inner.client_secret;
+      state.gmailAuth.savingApp = true;
+      renderToolsHub();
+      const res = await apiJson('/api/tools/gmail/oauth/app', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credentials_json: txt }),
+      });
+      if (res.ok) {
+        state.gmailAuth.editingApp = false;
+        showToast(`✓ Đã tự lưu ${file.name} — bấm Đăng nhập Google (1-click) để kết nối`, 'var(--green)');
+        await loadToolsPage(false);
+      } else {
+        showToast(res.error || 'Lỗi lưu Google OAuth App', 'var(--red)');
       }
-      showToast(`Đã đọc ${file.name} — bấm Lưu OAuth App để hoàn tất`);
     } catch (_) {
       showToast('File JSON không hợp lệ', 'var(--red)');
+    } finally {
+      state.gmailAuth.savingApp = false;
+      renderToolsHub();
     }
   });
   root.querySelector('#th-gm-app-form')?.addEventListener('submit', async (e) => {
@@ -1950,10 +1983,12 @@ function bindMainEvents(root) {
   root.querySelector('#th-gm-oauth-start-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const label = root.querySelector('#th-gm-label')?.value.trim() || '';
-    const scopesMode = root.querySelector('#th-gm-scopes-mode')?.value || 'full';
+    const scopesMode = root.querySelector('#th-gm-scopes-mode')?.value || 'workspace_full';
     const scope = root.querySelector('#th-gm-scope')?.value || 'global';
     const projects = root.querySelector('#th-gm-projects')?.value.trim() || '';
-    const allowSend = scopesMode === 'readonly' ? false : Boolean(root.querySelector('#th-gm-allow-send')?.checked);
+    const isRoMode = scopesMode === 'readonly' || scopesMode === 'workspace_readonly';
+    const allowSend = isRoMode ? false : Boolean(root.querySelector('#th-gm-allow-send')?.checked);
+    const allowWorkspaceWrite = scopesMode === 'workspace_full';
     const setDefault = Boolean(root.querySelector('#th-gm-default')?.checked);
     state.gmailAuth = {
       ...state.gmailAuth,
@@ -1962,6 +1997,7 @@ function bindMainEvents(root) {
       scope,
       projects,
       allowSend,
+      allowWorkspaceWrite,
       setDefault,
     };
     await launchGmailOAuthPopup({
@@ -1970,18 +2006,60 @@ function bindMainEvents(root) {
       scope,
       projects,
       allow_send: allowSend,
+      allow_workspace_write: allowWorkspaceWrite,
       set_default: setDefault,
     });
+  });
+  root.querySelector('#th-open-shared-google-oauth')?.addEventListener('click', async () => {
+    const all = (state.data && state.data.connectors) || [];
+    const gmConn = all.find((x) => x.id === 'gmail_mcp');
+    state.selectedId = 'gmail_mcp';
+    state.drawerTab = 'profiles';
+    state.gmailAuth.scopesMode = 'workspace_full';
+    if (gmConn && gmConn.oauth_app_configured) {
+      await launchGmailOAuthPopup({
+        scopes_mode: 'workspace_full',
+        allow_send: true,
+        allow_workspace_write: true,
+        set_default: !(gmConn.profiles || []).some((p) => p.account_type === 'gmail_oauth'),
+      });
+    } else {
+      renderToolsHub();
+    }
+  });
+  root.querySelector('#th-export-rclone-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson('/api/tools/google/export-rclone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remote_name: 'gdrive' }),
+      });
+      if (res.ok) {
+        showToast(`✓ Đã xuất remote [${res.remote_name}] (${res.email}) sang ${res.config_path}`, 'var(--green)');
+        await loadToolsPage(false);
+      } else {
+        showToast(res.error || 'Chưa thể xuất rclone.conf', 'var(--red)');
+      }
+    } catch (err) {
+      showToast(err?.message || 'Lỗi xuất rclone.conf', 'var(--red)');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
   root.querySelectorAll('[data-gm-reauth]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const pid = btn.dataset.gmReauth || '';
       const hint = btn.dataset.gmHint || '';
+      const chosenMode = root.querySelector('#th-gm-scopes-mode')?.value || state.gmailAuth.scopesMode || 'workspace_full';
+      const isRo = chosenMode === 'readonly' || chosenMode === 'workspace_readonly';
       await launchGmailOAuthPopup({
         target_profile_id: pid,
         login_hint: hint,
-        scopes_mode: 'full',
-        allow_send: true,
+        scopes_mode: chosenMode,
+        allow_send: !isRo,
+        allow_workspace_write: chosenMode === 'workspace_full',
       });
     });
   });
@@ -2005,6 +2083,32 @@ function bindMainEvents(root) {
         }
       } catch (err) {
         showToast(err?.message || 'Không đổi được quyền gửi mail', 'var(--red)');
+      } finally {
+        state.gmailAuth.togglingProfileId = '';
+        renderToolsHub();
+      }
+    });
+  });
+  root.querySelectorAll('[data-gws-write-toggle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pid = btn.dataset.gwsWriteToggle || '';
+      const allowWrite = btn.dataset.gwsNextWrite === '1';
+      state.gmailAuth.togglingProfileId = pid;
+      renderToolsHub();
+      try {
+        const res = await apiJson('/api/tools/google/workspace-write-toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ profile_id: pid, allow_write: allowWrite }),
+        });
+        if (res.ok) {
+          showToast(allowWrite ? '✓ Đã bật quyền ghi Google Workspace' : '🔒 Đã khoá quyền ghi Google Workspace', 'var(--green)');
+          await loadToolsPage(false);
+        } else {
+          showToast(res.error || 'Không đổi được quyền Google Workspace', 'var(--red)');
+        }
+      } catch (err) {
+        showToast(err?.message || 'Không đổi được quyền Google Workspace', 'var(--red)');
       } finally {
         state.gmailAuth.togglingProfileId = '';
         renderToolsHub();

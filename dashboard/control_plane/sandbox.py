@@ -28,6 +28,8 @@ from .contracts import SandboxGateError, get_host_boot_id, utc_now_iso
 
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
 MISSION_VERIFY_PORTS = range(3310, 3370)
+MCP_BROKER_DEFAULT_PORT = 3459
+MCP_BROKER_PORTS = range(3459, 3469)
 SANDBOX_POLICY_VERSION = "v4.1-seatbelt-8checks"
 HOME_DIR = Path.home().resolve()
 
@@ -141,6 +143,7 @@ def build_sbpl_profile(
     extra_deny_paths: list[str] | None = None,
     allow_docker_socket: bool = False,
     verify_port: int | None = None,
+    broker_port: int | None = None,
 ) -> str:
     """Build an enforceable macOS Seatbelt SBPL profile for read-only or writable worktree runs."""
     if verify_port is not None and (
@@ -148,6 +151,13 @@ def build_sbpl_profile(
         or not readonly_workspace or network_policy != "adapter_only"
     ):
         raise SandboxGateError("Invalid mission verification port or sandbox policy")
+    if broker_port is not None and (
+        type(broker_port) is not int or broker_port not in MCP_BROKER_PORTS
+        or network_policy != "adapter_only"
+    ):
+        raise SandboxGateError("Invalid MCP broker port or sandbox policy")
+    if verify_port is not None and broker_port is not None:
+        raise SandboxGateError("Cannot combine mission verification port with MCP broker port")
     home = Path.home().resolve()
     vol = Path(volume_root).resolve()
     cwd_path = Path(execution_cwd).resolve()
@@ -347,12 +357,14 @@ def build_sbpl_profile(
         lines.append(";; 6. Enforce adapter_only network policy (deny outbound localhost & internal LAN/Tailscale service ports)")
         lines.append('(deny network-outbound (remote ip "localhost:*"))')
         lines.append("(deny network-outbound")
-        for blocked_port in (22, 88, 445, 3283, 3456, 3457, 3458, 4200, 5432, 5900, 9220, 9222, 9224, 9226, 20128, 59672):
+        for blocked_port in (22, 88, 445, 3283, 3456, 3457, 3458, 3459, 4200, 5432, 5900, 9220, 9222, 9224, 9226, 20128, 59672):
             lines.append(f'    (remote tcp "*:{blocked_port}")')
         lines.append(")")
         # Seatbelt requires specific localhost grants after the wildcard TCP denies.
         if verify_port is not None:
             lines.append(f'(allow network-outbound (remote tcp "localhost:{verify_port}"))')
+        if broker_port is not None:
+            lines.append(f'(allow network-outbound (remote tcp "localhost:{broker_port}"))')
         if adapter_id == "ollama_local":
             lines.append('(allow network-outbound (remote tcp "localhost:11434"))')
     if docker_socket_literals:
@@ -395,6 +407,7 @@ class MacOSSeatbeltSandbox:
         extra_deny_paths: list[str] | None = None,
         allow_docker_socket: bool = False,
         verify_port: int | None = None,
+        broker_port: int | None = None,
     ) -> Path:
         sbpl = build_sbpl_profile(
             adapter_id=adapter_id,
@@ -409,6 +422,7 @@ class MacOSSeatbeltSandbox:
             extra_deny_paths=extra_deny_paths,
             allow_docker_socket=allow_docker_socket,
             verify_port=verify_port,
+            broker_port=broker_port,
         )
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = profile_path.with_suffix(".sb.tmp")
@@ -508,6 +522,7 @@ def wrap_cmd_in_seatbelt(
     extra_write_paths: list[str] | None = None,
     extra_deny_paths: list[str] | None = None,
     verify_port: int | None = None,
+    broker_port: int | None = None,
 ) -> tuple[list[str], Path]:
     """Build a per-invocation Seatbelt profile and wrap `cmd`. Fails closed if sandbox-exec is unavailable."""
     if not MacOSSeatbeltSandbox.is_available():
@@ -531,6 +546,7 @@ def wrap_cmd_in_seatbelt(
         extra_deny_paths=extra_deny_paths,
         allow_docker_socket=False,
         verify_port=verify_port,
+        broker_port=broker_port,
     )
     return sb.wrap_command(cmd, profile_path=prof_path), prof_path
 

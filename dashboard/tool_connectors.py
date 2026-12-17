@@ -59,12 +59,17 @@ from connectors.mcp_probe import (  # noqa: E402, F401
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
 WD_BLACK_SYSTEM = Path(os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK")) / "System"
 HOME_DIR = Path.home()
+_INITIAL_HOME_DIR = HOME_DIR
+_INITIAL_WD_BLACK_SYSTEM = WD_BLACK_SYSTEM
 
 DATA_DIR = SF_ROOT / "dashboard" / "data"
 CONFIG_PATH = DATA_DIR / "tool-connectors-config.json"
 TG_MCP_SCRIPT = SF_ROOT / "dashboard" / "mcp_servers" / "telegram_mtproto_mcp.py"
 TG_AUTH_HELPER_SCRIPT = SF_ROOT / "dashboard" / "mcp_servers" / "telegram_auth_helper.py"
 GMAIL_MCP_SCRIPT = SF_ROOT / "dashboard" / "mcp_servers" / "gmail_mcp.py"
+GWS_MCP_SCRIPT = SF_ROOT / "dashboard" / "mcp_servers" / "google_workspace_mcp.py"
+MCP_BROKER_BRIDGE_SCRIPT = SF_ROOT / "dashboard" / "mcp_servers" / "mcp_broker_bridge.py"
+MCP_BROKER_DEFAULT_PORT = 3459
 
 _TG_AUTH_FLOWS_LOCK = threading.Lock()
 _TG_AUTH_FLOWS: dict[str, dict[str, Any]] = {}
@@ -91,6 +96,22 @@ GMAIL_OAUTH_SCOPES_READONLY: list[str] = [
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
 ]
+GOOGLE_WORKSPACE_OAUTH_SCOPES_FULL: list[str] = [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/presentations",
+    "https://www.googleapis.com/auth/calendar",
+]
+GOOGLE_WORKSPACE_OAUTH_SCOPES_READONLY: list[str] = [
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/documents.readonly",
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/presentations.readonly",
+    "https://www.googleapis.com/auth/calendar.readonly",
+]
+GOOGLE_ALL_OAUTH_SCOPES_FULL: list[str] = list(dict.fromkeys(GMAIL_OAUTH_SCOPES_FULL + GOOGLE_WORKSPACE_OAUTH_SCOPES_FULL))
+GOOGLE_ALL_OAUTH_SCOPES_READONLY: list[str] = list(dict.fromkeys(GMAIL_OAUTH_SCOPES_READONLY + GOOGLE_WORKSPACE_OAUTH_SCOPES_READONLY))
 
 
 def _resolve_gmail_python() -> str:
@@ -139,8 +160,13 @@ EXTRA_BIN_DIRS = [
     str(WD_BLACK_SYSTEM / "Environments/pipx/bin"),
     str(WD_BLACK_SYSTEM / "Environments/cargo/bin"),
     str(WD_BLACK_SYSTEM / "Environments/go/bin"),
+    str(WD_BLACK_SYSTEM / "Environments/rclone"),
     str(HOME_DIR / ".local/bin"),
     str(HOME_DIR / ".gemini/antigravity/bin"),
+    str(HOME_DIR / ".gemini/antigravity/plugin_bin/gdrive"),
+    str(HOME_DIR / ".gemini/antigravity/plugin_bin/gmail"),
+    str(HOME_DIR / ".gemini/antigravity/plugin_bin/gdocs"),
+    str(HOME_DIR / ".gemini/antigravity/plugin_bin/gsheets"),
     str(HOME_DIR / ".gemini/config/plugins/gdrive/bin"),
     "/opt/homebrew/bin",
     "/opt/homebrew/sbin",
@@ -203,6 +229,36 @@ CATEGORIES: list[dict[str, str]] = [
 
 CONNECTOR_CATALOG: list[dict[str, Any]] = [
     {
+        "id": "sf_tool_broker",
+        "name": "SoftwareFactory Tool Broker (MCP)",
+        "kind": "mcp",
+        "category": "plugins",
+        "icon_key": "plugin",
+        "provider": "SoftwareFactory · Loopback Vault",
+        "short_desc": "Local MCP broker (127.0.0.1:3459) giữ secret ngoài Seatbelt cho mọi agent",
+        "description": "Chạy trực tiếp trong tiến trình Dashboard/Control Plane (ngoài Seatbelt) tại `http://127.0.0.1:3459/mcp`. Cấp bearer token tạm theo từng phiên (`SF_MCP_BROKER_TOKEN`) để Codex, Antigravity và 9Router gọi Gmail, Google Workspace (Drive/Docs/Sheets/Slides/Calendar), Telegram và Cloudflare status mà không bao giờ đọc được file secret thô.",
+        "binaries": ["python3"],
+        "mcp_server_key": "sf-tool-broker",
+        "mcp_match_names": ["sf-tool-broker", "sf_tool_broker"],
+        "plugin_match_names": [],
+        "mcp": {
+            "transport": "streamable-http",
+            "url": f"http://127.0.0.1:{MCP_BROKER_DEFAULT_PORT}/mcp",
+            "bearer_token_env_var": "SF_MCP_BROKER_TOKEN",
+            "command": "",
+            "args": [],
+            "headers": {},
+        },
+        "env_keys": [],
+        "auth_paths": [],
+        "login_cmd": "",
+        "auth_note": "Tự khởi động cùng SoftwareFactory Dashboard. Token theo phiên được `cli_adapters.py` tự cấp và thu hồi khi run kết thúc; không cần lưu secret vào config của agent.",
+        "install_cmd": "",
+        "probe_cmd": None,
+        "capabilities": ["Zero-Secret Agent Access", "Shared Gmail + Workspace", "Seatbelt Single-Port Grant", "Read-Only Run Enforcement"],
+        "docs_url": "",
+    },
+    {
         "id": "cloudflare",
         "name": "Cloudflare",
         "kind": "hybrid",
@@ -224,6 +280,7 @@ CONNECTOR_CATALOG: list[dict[str, Any]] = [
         },
         "env_keys": ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
         "auth_paths": [
+            str(HOME_DIR / "Library/Preferences/.wrangler/config/default.toml"),
             str(HOME_DIR / ".wrangler/config/default.toml"),
             str(HOME_DIR / ".config/.wrangler/config/default.toml"),
             str(HOME_DIR / ".cf"),
@@ -254,13 +311,14 @@ CONNECTOR_CATALOG: list[dict[str, Any]] = [
             "args": ["-y", "@modelcontextprotocol/server-gdrive"],
             "headers": {},
         },
-        "env_keys": ["SF_RCLONE_REMOTE", "SF_BACKUP_DIR", "GDRIVE_CREDENTIALS_PATH"],
+        "env_keys": ["SF_RCLONE_REMOTE", "SF_BACKUP_DIR", "RCLONE_CONFIG", "GDRIVE_CREDENTIALS_PATH"],
         "auth_paths": [
+            str(WD_BLACK_SYSTEM / "Environments/rclone/rclone.conf"),
             str(HOME_DIR / ".config/rclone/rclone.conf"),
             str(HOME_DIR / ".gemini/config/plugins/gdrive"),
         ],
-        "login_cmd": "rclone config",
-        "auth_note": "Dùng trực tiếp qua Google OAuth trong Antigravity Plugins (`gdrive`), hoặc chạy `rclone config` trên Terminal nếu cần backup tự động.",
+        "login_cmd": "RCLONE_CONFIG=/Volumes/WD_BLACK/System/Environments/rclone/rclone.conf rclone config",
+        "auth_note": "Để bản thân SoftwareFactory tự có quyền (backup DB mã hoá & agent Codex/9Router): kết nối Google OAuth chung (mức `Full Google`) ở thẻ Gmail/Google rồi bấm Xuất `rclone.conf` sang `WD_BLACK`, hoặc chạy `RCLONE_CONFIG=/Volumes/WD_BLACK/System/Environments/rclone/rclone.conf rclone config`.",
         "install_cmd": "brew install rclone",
         "probe_cmd": ["rclone", "listremotes"],
         "capabilities": ["Search & List Drive", "Upload / Export PDF & MD", "Permissions & Comments", "Encrypted Offsite Backup"],
@@ -310,27 +368,35 @@ CONNECTOR_CATALOG: list[dict[str, Any]] = [
     {
         "id": "google_workspace",
         "name": "Google Workspace",
-        "kind": "plugin",
+        "kind": "hybrid",
         "category": "storage",
         "icon_key": "gworkspace",
-        "provider": "Google",
-        "short_desc": "Google Docs, Sheets, Slides & Calendar connectors",
-        "description": "Bộ công cụ văn phòng Google (Docs, Sheets, Slides, Calendar) cho phép agent đọc/ghi tài liệu, bảng tính và lịch làm việc. Riêng Gmail nhiều tài khoản (OAuth + MCP) được quản lý ở thẻ Gmail (Multi-Account OAuth).",
-        "binaries": ["gdocs", "gsheets", "gslides", "gcal"],
+        "provider": "Google OAuth2 · Local MCP",
+        "short_desc": "Google Drive, Docs, Sheets, Slides & Calendar via shared Local OAuth MCP",
+        "description": "Bộ công cụ văn phòng Google (Drive, Docs, Sheets, Slides, Calendar) chạy qua Local MCP Server `google_workspace_mcp.py` (dùng chung 1 Google OAuth App & `refresh_token` với thẻ Gmail trong vault `chmod 600` trên WD_BLACK, phục vụ cả Antigravity, Codex, 9Router và script nền qua Tool Broker).",
+        "binaries": ["gdocs", "gsheets", "gslides", "gcalendar", "gcal"],
         "mcp_server_key": "google-workspace",
-        "mcp_match_names": ["google-workspace", "gdocs", "gsheets", "gcal"],
-        "plugin_match_names": ["gdocs", "gsheets", "gslides", "gcal"],
-        "mcp": None,
-        "env_keys": ["GOOGLE_APPLICATION_CREDENTIALS"],
+        "mcp_match_names": ["google-workspace", "google_workspace", "gdocs", "gsheets", "gslides", "gcalendar", "gcal"],
+        "plugin_match_names": ["gdocs", "gsheets", "gslides", "gcalendar", "gcal"],
+        "mcp": {
+            "transport": "stdio",
+            "url": "",
+            "command": "",  # resolved dynamically via _resolve_gmail_python()
+            "args": [str(GWS_MCP_SCRIPT)],
+            "headers": {},
+        },
+        "env_keys": ["GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_ALLOW_WORKSPACE_WRITE"],
         "auth_paths": [
             str(HOME_DIR / ".gemini/config/plugins/gdocs"),
             str(HOME_DIR / ".gemini/config/plugins/gsheets"),
+            str(HOME_DIR / ".gemini/config/plugins/gslides"),
+            str(HOME_DIR / ".gemini/config/plugins/gcalendar"),
         ],
         "login_cmd": "",
-        "auth_note": "Cài plugin Google Docs / Sheets / Slides trong Antigravity Plugins Manager rồi bấm Sign in (1-click Google OAuth), hoặc điền đường dẫn Service Account JSON vào biến `GOOGLE_APPLICATION_CREDENTIALS` ở tab Cấu hình.",
+        "auth_note": "Dùng chung 1 Google OAuth App: mở thẻ Gmail (Multi-Account OAuth) → tab Tài khoản → lưu `client_secret_*.json` → đăng nhập với mức `Full Google (Gmail + Drive + Docs + Sheets + Slides + Calendar)`. Hoặc cài plugin riêng trong Antigravity (chỉ dùng được trong Antigravity).",
         "install_cmd": "",
         "probe_cmd": None,
-        "capabilities": ["Google Docs Read/Draft", "Google Sheets Read/Write", "Google Slides Export", "Google Calendar"],
+        "capabilities": ["Google Drive List/Export", "Google Docs Read/Edit", "Google Sheets Read/Write", "Google Slides Read/Edit", "Google Calendar Read/Write"],
         "docs_url": "https://developers.google.com/workspace",
     },
     {
@@ -374,7 +440,7 @@ CONNECTOR_CATALOG: list[dict[str, Any]] = [
         "description": "Cho phép agent điều khiển và debug trình duyệt Chrome thật qua Chrome DevTools Protocol — dùng chung với `shared/chrome-profiles/` trên WD_BLACK.",
         "binaries": ["npx"],
         "mcp_server_key": "chrome-devtools",
-        "mcp_match_names": ["chrome-devtools", "chrome_devtools", "devtools"],
+        "mcp_match_names": ["chrome-devtools", "chrome_devtools", "chrome-devtools-shared", "devtools"],
         "plugin_match_names": ["chrome-devtools-plugin", "chrome-devtools"],
         "mcp": {
             "transport": "stdio",
@@ -480,7 +546,8 @@ CONNECTOR_CATALOG: list[dict[str, Any]] = [
         "category": "database",
         "icon_key": "supabase",
         "provider": "Supabase",
-        "short_desc": "Postgres DB, Auth, RLS policies, Storage & Edge Functions",
+        "anti_list": True,
+        "short_desc": "[Anti-List] Đã thay bằng Better Auth + PostgreSQL — không tự bật",
         "description": "Kết nối Supabase CLI và Supabase MCP để agent quản lý migration, kiểm tra RLS policy, đọc logs và gọi Management API.",
         "binaries": ["supabase"],
         "mcp_server_key": "supabase",
@@ -803,9 +870,22 @@ CATALOG_MAP: dict[str, dict[str, Any]] = {c["id"]: c for c in CONNECTOR_CATALOG}
 
 # ── Helpers: Env, Masking, Persistence ───────────────────────────────────
 
+def _remap_runtime_path(raw: str) -> str:
+    s = str(raw or "")
+    if HOME_DIR != _INITIAL_HOME_DIR:
+        pref = str(_INITIAL_HOME_DIR)
+        if s == pref or s.startswith(pref + "/"):
+            return str(HOME_DIR) + s[len(pref):]
+    if WD_BLACK_SYSTEM != _INITIAL_WD_BLACK_SYSTEM:
+        pref_w = str(_INITIAL_WD_BLACK_SYSTEM)
+        if s == pref_w or s.startswith(pref_w + "/"):
+            return str(WD_BLACK_SYSTEM) + s[len(pref_w):]
+    return s
+
+
 def _build_search_path() -> str:
     existing = os.environ.get("PATH", "")
-    parts = [p for p in EXTRA_BIN_DIRS if p] + [p for p in existing.split(":") if p]
+    parts = [_remap_runtime_path(p) for p in EXTRA_BIN_DIRS if p] + [p for p in existing.split(":") if p]
     seen: set[str] = set()
     out: list[str] = []
     for p in parts:
@@ -821,10 +901,14 @@ def _build_probe_env(env_overrides: dict[str, str] | None = None) -> dict[str, s
         env.pop(_secret_var, None)
     env["PATH"] = _build_search_path()
     env["NO_BROWSER"] = "1"
+    env.setdefault("WRANGLER_HIDE_BANNER", "true")
     if WD_BLACK_SYSTEM.is_dir():
         env.setdefault("NPM_CONFIG_PREFIX", str(WD_BLACK_SYSTEM / "Environments/npm-global"))
         env.setdefault("NPM_CONFIG_CACHE", str(WD_BLACK_SYSTEM / "Caches/npm_cache"))
         env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(WD_BLACK_SYSTEM / "Caches/playwright"))
+        rclone_wd = WD_BLACK_SYSTEM / "Environments/rclone/rclone.conf"
+        if rclone_wd.is_file():
+            env.setdefault("RCLONE_CONFIG", str(rclone_wd))
         tmp_dir = WD_BLACK_SYSTEM / "Temp"
         if tmp_dir.is_dir():
             env.setdefault("TMPDIR", str(tmp_dir))
@@ -844,7 +928,7 @@ def _mask_text_secrets(text: str) -> str:
         return s
     s = _URL_CRED_RE.sub(r"\1" + MASK_SENTINEL + r"\3", s)
     s = re.sub(r"/bot[^/\s]+/", "/bot" + MASK_SENTINEL + "/", s)
-    s = re.sub(r"\b(?:ya29|1//|GOCSPX-)[A-Za-z0-9._\-]{10,}\b", MASK_SENTINEL, s)
+    s = re.sub(r"\b(?:ya29|1//|GOCSPX-|sfmb_)[A-Za-z0-9._\-]{10,}\b", MASK_SENTINEL, s)
     return s
 
 
@@ -1348,7 +1432,7 @@ def _effective_mcp(
         cmd_val = base.get("command", "")
         if spec.get("id") == "telegram_mtproto" and not cmd_val:
             cmd_val = _resolve_pyrogram_python()
-        elif spec.get("id") == "gmail_mcp" and not cmd_val:
+        elif spec.get("id") in ("gmail_mcp", "google_workspace") and not cmd_val:
             cmd_val = _resolve_gmail_python()
         merged = {
             "transport": base.get("transport", "stdio"),
@@ -1357,6 +1441,8 @@ def _effective_mcp(
             "args": list(base.get("args") or []),
             "headers": _mask_map(base.get("headers")) if mask_secrets else dict(base.get("headers") or {}),
         }
+        if base.get("bearer_token_env_var"):
+            merged["bearer_token_env_var"] = str(base["bearer_token_env_var"])
     elif matched_mcps:
         dm = matched_mcps[0].get("mcp") or {}
         if dm.get("url") or dm.get("command"):
@@ -1421,7 +1507,7 @@ def _evaluate_connector_item(
     auth_files_found: list[str] = []
     for ap in spec.get("auth_paths") or []:
         try:
-            p = Path(ap).expanduser()
+            p = Path(_remap_runtime_path(ap)).expanduser()
             if p.exists():
                 auth_files_found.append(p.name)
         except OSError:
@@ -1469,7 +1555,9 @@ def _evaluate_connector_item(
             "has_refresh_token": bool(pe.get("GMAIL_REFRESH_TOKEN") and pe.get("GMAIL_REFRESH_TOKEN") != MASK_SENTINEL),
             "allow_write": str(pe.get("TELEGRAM_ALLOW_WRITE") or "").strip().lower() in ("1", "true", "yes", "on"),
             "allow_send": str(pe.get("GMAIL_ALLOW_SEND") or pe.get("GMAIL_ALLOW_WRITE") or "").strip().lower() in ("1", "true", "yes", "on"),
+            "allow_workspace_write": str(pe.get("GOOGLE_ALLOW_WORKSPACE_WRITE") or "").strip().lower() in ("1", "true", "yes", "on"),
             "scopes": str(pe.get("GMAIL_SCOPES") or ""),
+            "workspace_capabilities": _summarize_google_scopes(str(pe.get("GMAIL_SCOPES") or "")) if cid == "gmail_mcp" else {},
             "last_test": p.get("last_test") if isinstance(p.get("last_test"), dict) else None,
         })
 
@@ -1548,7 +1636,7 @@ def _evaluate_connector_item(
     )
     if "enabled" in ccfg:
         enabled = bool(ccfg["enabled"])
-    elif all_host_disabled:
+    elif spec.get("anti_list") or all_host_disabled:
         enabled = False
     else:
         enabled = bool(has_host_agent or matched_plugins or is_custom or bool(profiles_out) or (has_dedicated_binary and has_auth))
@@ -1695,6 +1783,7 @@ def _evaluate_connector_item(
         "description": _mask_text_secrets(spec.get("description") or spec.get("short_desc") or ""),
         "is_custom": is_custom,
         "is_discovered": is_discovered,
+        "anti_list": bool(spec.get("anti_list", False)),
         "discovered_source": discovered_source,
         "supports_telegram_otp": bool(spec.get("supports_telegram_otp", False)),
         "supports_gmail_oauth": bool(spec.get("supports_gmail_oauth", False)),
@@ -1742,7 +1831,7 @@ def _evaluate_connector_item(
         "snippets": generate_all_snippets(
             server_key=spec.get("mcp_server_key") or _slugify_id(cid),
             mcp=mcp_cfg,
-            env_keys=[] if cid in ("telegram_mtproto", "gmail_mcp") else list(spec.get("env_keys") or []),
+            env_keys=[] if cid in ("telegram_mtproto", "gmail_mcp", "google_workspace", "sf_tool_broker") else list(spec.get("env_keys") or []),
         ) if mcp_cfg else {},
     }
 
@@ -2435,6 +2524,128 @@ def test_connector(body: dict[str, Any]) -> dict[str, Any]:
                         "info",
                         f"Gmail account `{p.get('identity') or p.get('label') or pid_g}` đã cấu hình Local OAuth token",
                     )
+    elif cid == "sf_tool_broker":
+        broker_port = MCP_BROKER_DEFAULT_PORT
+        try:
+            broker_port = int(os.environ.get("SF_MCP_BROKER_PORT") or MCP_BROKER_DEFAULT_PORT)
+        except ValueError:
+            broker_port = MCP_BROKER_DEFAULT_PORT
+        if MCP_BROKER_BRIDGE_SCRIPT.is_file():
+            add_check("broker_bridge", "info", f"Stdio bridge sẵn sàng: {MCP_BROKER_BRIDGE_SCRIPT.name}")
+        else:
+            add_check("broker_bridge_missing", "error", "Không tìm thấy mcp_broker_bridge.py")
+        if live_probe:
+            health_url = f"http://127.0.0.1:{broker_port}/health"
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req = urllib.request.Request(health_url, headers={"Accept": "application/json"}, method="GET")
+                with opener.open(req, timeout=2.5) as resp:
+                    hdata = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+                if hdata.get("ok"):
+                    add_check(
+                        "broker_live",
+                        "info",
+                        f"Loopback MCP Broker đang chạy tại http://127.0.0.1:{broker_port}/mcp (active tokens: {int(hdata.get('active_tokens') or 0)})",
+                    )
+                else:
+                    add_check("broker_unhealthy", "warn", f"Broker trả trạng thái không hợp lệ tại {health_url}")
+            except Exception as exc:
+                add_check(
+                    "broker_offline",
+                    "warn",
+                    f"Loopback MCP Broker chưa lắng nghe tại http://127.0.0.1:{broker_port} ({_mask_text_secrets(str(exc)[:120])})",
+                    "Reload Dashboard (`bash scripts/safe-reload-dashboard.sh`) để khởi động MCP Broker.",
+                )
+        else:
+            add_check("broker_url", "info", f"Broker endpoint: http://127.0.0.1:{broker_port}/mcp")
+    elif cid == "google_workspace":
+        gm_profs = _get_local_google_oauth_profiles(cfg)
+        ws_profs = [p for p in gm_profs if any(p["capabilities"][k] != "none" for k in ("drive", "docs", "sheets", "slides", "calendar"))]
+        if GWS_MCP_SCRIPT.is_file():
+            add_check("gws_mcp_script", "info", f"Local MCP script sẵn sàng: {GWS_MCP_SCRIPT.name}")
+        else:
+            add_check("gws_mcp_missing", "error", "Không tìm thấy google_workspace_mcp.py")
+        sa_path = str(raw_env.get("GOOGLE_APPLICATION_CREDENTIALS") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+        has_valid_sa = bool(sa_path and sa_path != MASK_SENTINEL and Path(sa_path).expanduser().is_file())
+        if sa_path and sa_path != MASK_SENTINEL:
+            if has_valid_sa:
+                add_check("gws_sa_file", "info", f"Service Account JSON tồn tại: {Path(sa_path).name}")
+            else:
+                add_check("gws_sa_missing", "warn", f"GOOGLE_APPLICATION_CREDENTIALS trỏ tới file không tồn tại: {sa_path}")
+        if ws_profs:
+            for wp in ws_profs[:4]:
+                caps_txt = ", ".join(f"{k}:{v}" for k, v in wp["capabilities"].items() if v != "none")
+                add_check(
+                    f"gws_oauth_{_slugify_id(wp['profile_id'])}",
+                    "info",
+                    f"Local Google OAuth: {wp['email']} ({caps_txt} · write={'ON' if wp['allow_workspace_write'] else 'OFF'})",
+                )
+            if live_probe and GWS_MCP_SCRIPT.is_file():
+                py_bin = _resolve_gmail_python()
+                gws_env = {**env, "SF_TOOL_CONNECTORS_CONFIG": str(CONFIG_PATH)}
+                rc_w, out_w, err_w = _run_quick_cmd([py_bin, str(GWS_MCP_SCRIPT), "--whoami"], env=gws_env, timeout=8.0)
+                if rc_w == 0 and out_w.strip():
+                    try:
+                        wj = json.loads(out_w.splitlines()[-1])
+                        if wj.get("ok"):
+                            cli_probe_passed = True
+                            add_check("gws_whoami_ok", "info", f"Live Google Workspace verified: {wj.get('email') or 'ok'} via {wj.get('verified_via') or 'oauth'}")
+                        else:
+                            add_check("gws_whoami_warn", "warn", f"Google Workspace probe chưa đạt: {wj.get('error') or 'unknown'}")
+                    except Exception:
+                        add_check("gws_whoami_warn", "warn", f"Google Workspace probe trả dữ liệu không đọc được: {out_w[:120]}")
+                else:
+                    add_check("gws_whoami_warn", "warn", f"Google Workspace probe thất bại: {(out_w or err_w).strip()[:160]}")
+        elif not has_valid_sa:
+            add_check(
+                "gws_no_factory_oauth",
+                "warn",
+                "Bản thân SoftwareFactory chưa có Google Workspace OAuth token (plugin Antigravity chỉ chạy trong Antigravity).",
+                "Mở thẻ Gmail (Multi-Account OAuth) → tab Tài khoản → lưu Google OAuth App → đăng nhập với mức `Full Google` (Gmail + Drive + Docs + Sheets + Slides + Calendar).",
+            )
+    elif cid == "google_drive":
+        rclone_bin = shutil.which("rclone", path=env.get("PATH", "")) or ""
+        gdrive_bin = shutil.which("gdrive", path=env.get("PATH", "")) or ""
+        if gdrive_bin:
+            add_check("binary_gdrive", "info", f"Antigravity CLI: {gdrive_bin} (chỉ chạy OAuth bên trong Antigravity)")
+        rclone_ready = False
+        if rclone_bin:
+            rver = _detect_binary_version(rclone_bin, env)
+            add_check("binary_rclone", "info", f"CLI rclone: {rclone_bin}" + (f" (v{rver})" if rver else ""))
+            rc_lr, out_lr, err_lr = _run_quick_cmd([rclone_bin, "listremotes"], env=env, timeout=6.0)
+            remotes = [ln.strip() for ln in (out_lr or "").splitlines() if ln.strip().endswith(":")]
+            if rc_lr == 0 and remotes:
+                add_check("rclone_remotes", "info", f"rclone remotes ({env.get('RCLONE_CONFIG') or 'default'}): {', '.join(remotes[:6])}")
+                if live_probe:
+                    target_rem = str(raw_env.get("SF_RCLONE_REMOTE") or os.environ.get("SF_RCLONE_REMOTE") or remotes[0]).split(":")[0] + ":"
+                    rc_ls, _out_ls, err_ls = _run_quick_cmd([rclone_bin, "lsd", target_rem, "--max-depth", "1"], env=env, timeout=8.0)
+                    if rc_ls == 0:
+                        rclone_ready = True
+                        cli_probe_passed = True
+                        add_check("rclone_live_ok", "info", f"Live rclone probe OK (`rclone lsd {target_rem}`)")
+                    else:
+                        add_check("rclone_live_warn", "warn", f"rclone chưa xác thực được remote `{target_rem}`: {(err_ls or _out_ls).strip()[:160]}", item.get("login_cmd") or "")
+                else:
+                    rclone_ready = True
+            else:
+                add_check(
+                    "rclone_no_remote",
+                    "warn",
+                    "rclone đã cài nhưng chưa có remote nào (thiếu `/Volumes/WD_BLACK/System/Environments/rclone/rclone.conf`).",
+                    "Kết nối Google OAuth (mức `Full Google`) rồi bấm 'Xuất rclone.conf' hoặc chạy `RCLONE_CONFIG=/Volumes/WD_BLACK/System/Environments/rclone/rclone.conf rclone config`.",
+                )
+        else:
+            add_check("rclone_missing", "warn", "Chưa cài CLI `rclone` (cần cho backup DB mã hoá & xác minh Google Drive từ host).", "source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && brew install rclone")
+        drive_profs = [p for p in _get_local_google_oauth_profiles(cfg) if p["capabilities"]["drive"] != "none"]
+        if drive_profs:
+            add_check("gdrive_local_oauth", "info", "Local Google OAuth Drive scope sẵn sàng: " + ", ".join(f"{p['email']} ({p['capabilities']['drive']})" for p in drive_profs[:4]))
+        elif not rclone_ready:
+            add_check(
+                "gdrive_no_factory_auth",
+                "warn",
+                "Bản thân SoftwareFactory chưa có quyền Google Drive độc lập (chỉ thấy plugin Antigravity).",
+                "Kết nối Google OAuth chung (mức `Full Google`) ở thẻ Gmail hoặc cấu hình remote `rclone` trên `WD_BLACK`.",
+            )
     elif item["binary_path"]:
         ver = _detect_binary_version(item["binary_path"], env)
         add_check("binary_ok", "info", f"Binary: {item['binary_path']}" + (f" (v{ver})" if ver else ""))
@@ -2443,14 +2654,16 @@ def test_connector(body: dict[str, Any]) -> dict[str, Any]:
             resolved_probe_bin = shutil.which(probe_cmd[0], path=env.get("PATH", ""))
             if resolved_probe_bin:
                 code, out, err = _run_quick_cmd([resolved_probe_bin, *probe_cmd[1:]], env=env, timeout=6.0)
-                first_line = (out or err).splitlines()[0].strip()[:140] if (out or err).strip() else ""
-                if code == 0:
+                combined_probe = (out or "") + "\n" + (err or "")
+                first_line = combined_probe.splitlines()[0].strip()[:140] if combined_probe.strip() else ""
+                not_auth_wrangler = cid == "cloudflare" and "not authenticated" in combined_probe.lower()
+                if code == 0 and not not_auth_wrangler:
                     cli_probe_passed = True
-                    # For multi-line auth outputs (like gh auth status), include account line if present
+                    # For multi-line auth outputs (like gh auth status / wrangler whoami), include account line if present
                     summary_line = first_line or "OK"
-                    for ln in (out or err).splitlines():
-                        if "Logged in to" in ln:
-                            summary_line = ln.strip().lstrip("✓").strip()[:140]
+                    for ln in combined_probe.splitlines():
+                        if "Logged in to" in ln or "You are logged in" in ln:
+                            summary_line = ln.strip().lstrip("✓👋").strip()[:140]
                             break
                     add_check("cli_probe_ok", "info", f"CLI Probe (`{' '.join(probe_cmd)}`): {summary_line}")
                 else:
@@ -2467,6 +2680,44 @@ def test_connector(body: dict[str, Any]) -> dict[str, Any]:
             f"Không tìm thấy CLI binary ({', '.join(item['binaries']) or 'custom'}) trên PATH",
             item.get("install_cmd") or "Cài CLI vào WD_BLACK hoặc chỉ định Binary Override.",
         )
+    elif cid == "cloudflare":
+        add_check(
+            "cf_cli_missing",
+            "warn",
+            "Chưa tìm thấy CLI Cloudflare (`wrangler` / `cf`) trên PATH — không thể xác minh quyền thực tế.",
+            item.get("install_cmd") or "source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && npm install -g wrangler",
+        )
+
+    if cid == "cloudflare":
+        cf_tok = str(raw_env.get("CLOUDFLARE_API_TOKEN") or raw_env.get("CF_API_TOKEN") or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+        if cf_tok and cf_tok != MASK_SENTINEL:
+            cf_scope = str(ccfg.get("scope") or "global")
+            cf_projs = ccfg.get("projects") or []
+            if cf_scope != "projects" or not cf_projs:
+                add_check(
+                    "cf_scope_warn",
+                    "warn",
+                    "CLOUDFLARE_API_TOKEN đang để scope `global` — SoftwareFactory sẽ KHÔNG inject vào CLI agent (fail-closed).",
+                    "Mở tab Cấu hình → đổi Phạm vi sang `Riêng theo Project` (vd: feedcontrolbot, tg-bots, system-sync) và chọn `bound_adapters`.",
+                )
+            if live_probe and not cli_probe_passed:
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    req = urllib.request.Request(
+                        "https://api.cloudflare.com/client/v4/user/tokens/verify",
+                        headers={"Authorization": f"Bearer {cf_tok}", "Accept": "application/json"},
+                        method="GET",
+                    )
+                    with opener.open(req, timeout=8.0) as resp:
+                        vdata = json.loads(resp.read(16_384).decode("utf-8", errors="replace"))
+                    if vdata.get("success"):
+                        cli_probe_passed = True
+                        st_tok = str(((vdata.get("result") or {}).get("status")) or "active")
+                        add_check("cf_token_verify_ok", "info", f"Cloudflare API Token verified (status: {st_tok})")
+                    else:
+                        add_check("cf_token_verify_warn", "warn", "Cloudflare API Token verify trả `success=false`")
+                except Exception as exc:
+                    add_check("cf_token_verify_warn", "warn", f"Cloudflare API Token verify thất bại: {_mask_text_secrets(str(exc)[:140])}")
 
     # 2. Host agent & plugin bindings
     bound_agents = [TARGET_AGENT_MAP[a]["label"] for a, b in item["agent_bindings"].items() if b["installed"] and not b["disabled"]]
@@ -2490,7 +2741,7 @@ def test_connector(body: dict[str, Any]) -> dict[str, Any]:
         )
 
     # 4. MCP check (stdio or remote HTTP/SSE)
-    mcp = _resolve_raw_mcp(cid, cfg, item)
+    mcp = None if cid in ("sf_tool_broker", "google_workspace") else _resolve_raw_mcp(cid, cfg, item)
     if mcp:
         url = str(mcp.get("url") or "").strip()
         cmd = str(mcp.get("command") or "").strip()
@@ -2500,7 +2751,14 @@ def test_connector(body: dict[str, Any]) -> dict[str, Any]:
                 st, msg, hint = _probe_http_mcp(url, raw_headers)
                 # Remote OAuth MCPs already bound to an AI CLI (AGY/Codex/Claude) or backed by an authenticated CLI
                 # naturally return HTTP 401 to unauthenticated raw probes because the host CLI manages OAuth tokens.
-                if st == "warn" and (bound_agents or (cli_probe_passed and bool(item["auth_files_found"]))):
+                if st == "warn" and cid == "cloudflare" and not cli_probe_passed:
+                    add_check(
+                        "mcp_http_unverified",
+                        "warn",
+                        f"Remote MCP endpoint reachable ({url}, yêu cầu OAuth/401) — nhưng chưa có `wrangler whoami` hoặc CLOUDFLARE_API_TOKEN hợp lệ cho bản thân SoftwareFactory.",
+                        "Chạy `wrangler login` hoặc lưu Scoped `CLOUDFLARE_API_TOKEN` + đặt `scope=projects` ở tab Cấu hình.",
+                    )
+                elif st == "warn" and (bound_agents or (cli_probe_passed and bool(item["auth_files_found"]))):
                     oauth_owner = ", ".join(bound_agents) if bound_agents else "Host CLI"
                     add_check(
                         "mcp_http_oauth",
@@ -2613,6 +2871,8 @@ def _upsert_codex_toml_mcp(toml_text: str, server_key: str, entry: dict[str, Any
         block = ["", f"[mcp_servers.{safe_key}]"]
         if entry.get("url"):
             block.append(f'url = {json.dumps(entry["url"])}')
+            if entry.get("bearer_token_env_var"):
+                block.append(f'bearer_token_env_var = {json.dumps(str(entry["bearer_token_env_var"]))}')
         elif entry.get("command"):
             block.append(f'command = {json.dumps(entry["command"])}')
             args = entry.get("args") or []
@@ -2659,10 +2919,28 @@ def sync_connector_to_agent(body: dict[str, Any]) -> dict[str, Any]:
     server_key = item.get("mcp_server_key") or _slugify_id(cid)
 
     entry: dict[str, Any] | None = None
-    if action == "add" and mcp:
+    if action == "add" and cid == "sf_tool_broker":
+        broker_port = MCP_BROKER_DEFAULT_PORT
+        try:
+            broker_port = int(os.environ.get("SF_MCP_BROKER_PORT") or MCP_BROKER_DEFAULT_PORT)
+        except ValueError:
+            broker_port = MCP_BROKER_DEFAULT_PORT
+        if agent_spec["format"] == "toml_codex":
+            entry = {
+                "url": f"http://127.0.0.1:{broker_port}/mcp",
+                "bearer_token_env_var": "SF_MCP_BROKER_TOKEN",
+            }
+        else:
+            entry = {
+                "command": _resolve_gmail_python(),
+                "args": [str(MCP_BROKER_BRIDGE_SCRIPT)],
+            }
+    elif action == "add" and mcp:
         entry = {}
         if mcp.get("url"):
             entry["url"] = mcp["url"]
+            if mcp.get("bearer_token_env_var"):
+                entry["bearer_token_env_var"] = str(mcp["bearer_token_env_var"])
             if agent_spec["format"] == "json_mcpServers":
                 entry["type"] = "sse" if mcp.get("transport") == "sse" else "http"
                 clean_h = {k: v for k, v in raw_headers.items() if k and v and v != MASK_SENTINEL}
@@ -2671,8 +2949,8 @@ def sync_connector_to_agent(body: dict[str, Any]) -> dict[str, Any]:
         elif mcp.get("command"):
             entry["command"] = mcp["command"]
             entry["args"] = list(mcp.get("args") or [])
-            # telegram_mtproto & gmail_mcp read credentials directly from SoftwareFactory's chmod-600 vault on WD_BLACK
-            if cid not in ("telegram_mtproto", "gmail_mcp"):
+            # telegram_mtproto, gmail_mcp & google_workspace read credentials directly from SoftwareFactory's chmod-600 vault on WD_BLACK
+            if cid not in ("telegram_mtproto", "gmail_mcp", "google_workspace"):
                 clean_e = {k: v for k, v in raw_env.items() if k and v and v != MASK_SENTINEL}
                 if clean_e:
                     entry["env"] = clean_e
@@ -3841,10 +4119,23 @@ def start_gmail_oauth(
         }
 
     scopes_mode = str(body.get("scopes_mode") or "full").strip().lower()
-    if scopes_mode not in ("full", "readonly"):
+    if scopes_mode not in ("full", "readonly", "workspace_full", "workspace_readonly"):
         scopes_mode = "full"
-    scopes = list(GMAIL_OAUTH_SCOPES_READONLY if scopes_mode == "readonly" else GMAIL_OAUTH_SCOPES_FULL)
-    allow_send = False if scopes_mode == "readonly" else bool(body.get("allow_send", True))
+    if scopes_mode == "readonly":
+        scopes = list(GMAIL_OAUTH_SCOPES_READONLY)
+    elif scopes_mode == "workspace_readonly":
+        scopes = list(GOOGLE_ALL_OAUTH_SCOPES_READONLY)
+    elif scopes_mode == "workspace_full":
+        scopes = list(GOOGLE_ALL_OAUTH_SCOPES_FULL)
+    else:
+        scopes = list(GMAIL_OAUTH_SCOPES_FULL)
+    is_ro_mode = scopes_mode in ("readonly", "workspace_readonly")
+    allow_send = False if is_ro_mode else bool(body.get("allow_send", True))
+    allow_workspace_write = (
+        False
+        if scopes_mode in ("readonly", "workspace_readonly", "full")
+        else bool(body.get("allow_workspace_write", True))
+    )
 
     target_profile_id = str(body.get("target_profile_id") or body.get("profile_id") or "").strip()
     label = str(body.get("label") or "").strip()[:120]
@@ -3883,6 +4174,7 @@ def start_gmail_oauth(
             "scopes": scopes,
             "scopes_mode": scopes_mode,
             "allow_send": allow_send,
+            "allow_workspace_write": allow_workspace_write,
             "target_profile_id": target_profile_id,
             "label": label,
             "scope": scope,
@@ -4066,6 +4358,10 @@ def complete_gmail_oauth_callback(
         )
     )
     allow_send = bool(flow.get("allow_send")) and has_send_scope
+    ws_caps = _summarize_google_scopes(granted_scopes)
+    has_ws_any = any(ws_caps[k] != "none" for k in ("drive", "docs", "sheets", "slides", "calendar"))
+    has_ws_write = any(ws_caps[k] == "write" for k in ("drive", "docs", "sheets", "slides", "calendar"))
+    allow_workspace_write = bool(flow.get("allow_workspace_write")) and has_ws_write
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     is_new = True
@@ -4112,6 +4408,8 @@ def complete_gmail_oauth_callback(
         new_env["GMAIL_TOKEN_EXPIRES_AT"] = str(expires_at)
         new_env["GMAIL_SCOPES"] = granted_scopes
         new_env["GMAIL_ALLOW_SEND"] = "true" if allow_send else "false"
+        if has_ws_any:
+            new_env["GOOGLE_ALLOW_WORKSPACE_WRITE"] = "true" if allow_workspace_write else "false"
         if final_refresh:
             new_env["GMAIL_REFRESH_TOKEN"] = final_refresh
 
@@ -4175,9 +4473,50 @@ def complete_gmail_oauth_callback(
                 }],
             }
         cfg["connectors"]["gmail_mcp"] = ccfg
+        if has_ws_any:
+            ws_ccfg = dict(cfg["connectors"].get("google_workspace") or {})
+            ws_ccfg["enabled"] = True
+            caps_txt = ", ".join(f"{k}:{v}" for k, v in ws_caps.items() if v != "none")
+            ws_ccfg["last_test"] = {
+                "status": "pass",
+                "tested_at": now_str,
+                "duration_ms": 0,
+                "checks": [{
+                    "code": "gws_oauth_ok",
+                    "level": "info",
+                    "message": f"Google Workspace Connected via shared OAuth: {email_addr} ({caps_txt} · write={'ON' if allow_workspace_write else 'OFF'})",
+                    "hint": "Dùng chung refresh_token trong SoftwareFactory Vault (qua Tool Broker MCP cho mọi agent).",
+                }],
+            }
+            cfg["connectors"]["google_workspace"] = ws_ccfg
         commit(cfg)
         saved_pid = pid
         saved_label = label
+
+    rclone_exported = False
+    if ws_caps.get("drive", "none") != "none" and final_refresh and WD_BLACK_SYSTEM.is_dir():
+        try:
+            rc_exp = export_rclone_google_oauth_config({"profile_id": saved_pid, "remote_name": "gdrive"})
+            rclone_exported = bool(rc_exp.get("ok"))
+            if rclone_exported:
+                with _locked_config_tx() as (cfg_gd, commit_gd):
+                    gd_ccfg = dict(cfg_gd.setdefault("connectors", {}).get("google_drive") or {})
+                    gd_ccfg["enabled"] = True
+                    gd_ccfg["last_test"] = {
+                        "status": "pass",
+                        "tested_at": now_str,
+                        "duration_ms": 0,
+                        "checks": [{
+                            "code": "rclone_auto_exported",
+                            "level": "info",
+                            "message": f"Đã tự xuất remote `gdrive:` ({email_addr}) sang {rc_exp.get('config_path')}",
+                            "hint": "Sẵn sàng cho backup DB mã hoá (`scripts/backup-to-google-drive.sh`) và agent qua Tool Broker.",
+                        }],
+                    }
+                    cfg_gd["connectors"]["google_drive"] = gd_ccfg
+                    commit_gd(cfg_gd)
+        except Exception:
+            rclone_exported = False
 
     return {
         "ok": True,
@@ -4185,6 +4524,10 @@ def complete_gmail_oauth_callback(
         "email": email_addr,
         "label": saved_label,
         "allow_send": allow_send,
+        "allow_workspace_write": allow_workspace_write,
+        "workspace_scopes_granted": has_ws_any,
+        "workspace_capabilities": ws_caps,
+        "rclone_exported": rclone_exported,
         "is_new": is_new,
         "has_refresh_token": bool(final_refresh),
         "gmail_api_ok": ok_gp,
@@ -4238,6 +4581,192 @@ def toggle_gmail_profile_send(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summarize_google_scopes(scopes_raw: str) -> dict[str, str]:
+    tokens = {s.strip() for s in str(scopes_raw or "").split() if s.strip()}
+
+    def _lvl(w: set[str], r: set[str]) -> str:
+        if tokens & w:
+            return "write"
+        if tokens & r:
+            return "readonly"
+        return "none"
+
+    return {
+        "gmail": _lvl(
+            {
+                "https://www.googleapis.com/auth/gmail.modify",
+                "https://www.googleapis.com/auth/gmail.send",
+                "https://www.googleapis.com/auth/gmail.compose",
+                "https://mail.google.com/",
+            },
+            {"https://www.googleapis.com/auth/gmail.readonly"},
+        ),
+        "drive": _lvl(
+            {"https://www.googleapis.com/auth/drive", "https://www.googleapis.com/auth/drive.file"},
+            {"https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/drive.metadata.readonly"},
+        ),
+        "docs": _lvl(
+            {"https://www.googleapis.com/auth/documents"},
+            {"https://www.googleapis.com/auth/documents.readonly"},
+        ),
+        "sheets": _lvl(
+            {"https://www.googleapis.com/auth/spreadsheets"},
+            {"https://www.googleapis.com/auth/spreadsheets.readonly"},
+        ),
+        "slides": _lvl(
+            {"https://www.googleapis.com/auth/presentations"},
+            {"https://www.googleapis.com/auth/presentations.readonly"},
+        ),
+        "calendar": _lvl(
+            {"https://www.googleapis.com/auth/calendar", "https://www.googleapis.com/auth/calendar.events"},
+            {"https://www.googleapis.com/auth/calendar.readonly", "https://www.googleapis.com/auth/calendar.events.readonly"},
+        ),
+    }
+
+
+def _get_local_google_oauth_profiles(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    ccfg = (cfg.get("connectors") or {}).get("gmail_mcp") or {}
+    out: list[dict[str, Any]] = []
+    for p in (ccfg.get("profiles") or []):
+        if not isinstance(p, dict) or not p.get("id") or not p.get("enabled", True):
+            continue
+        pe = p.get("env_overrides") if isinstance(p.get("env_overrides"), dict) else {}
+        rt = str(pe.get("GMAIL_REFRESH_TOKEN") or "").strip()
+        at = str(pe.get("GMAIL_ACCESS_TOKEN") or "").strip()
+        if rt in ("", MASK_SENTINEL) and at in ("", MASK_SENTINEL):
+            continue
+        scopes = str(pe.get("GMAIL_SCOPES") or "").strip()
+        out.append({
+            "profile_id": str(p["id"]),
+            "email": str(p.get("identity") or pe.get("GMAIL_EMAIL") or p["id"]),
+            "has_refresh_token": rt not in ("", MASK_SENTINEL),
+            "allow_send": str(pe.get("GMAIL_ALLOW_SEND") or "").strip().lower() in ("1", "true", "yes", "on"),
+            "allow_workspace_write": str(pe.get("GOOGLE_ALLOW_WORKSPACE_WRITE") or "").strip().lower() in ("1", "true", "yes", "on"),
+            "capabilities": _summarize_google_scopes(scopes),
+            "env_overrides": pe,
+        })
+    return out
+
+
+def toggle_google_workspace_write(body: dict[str, Any]) -> dict[str, Any]:
+    """Toggle GOOGLE_ALLOW_WORKSPACE_WRITE on a Google OAuth profile without re-authorizing."""
+    pid = str(body.get("profile_id") or "").strip()
+    if not pid:
+        return {"ok": False, "error": "profile_id is required"}
+    allow_write = bool(body.get("allow_write", False))
+    with _locked_config_tx() as (cfg, commit):
+        ccfg = dict((cfg.get("connectors") or {}).get("gmail_mcp") or {})
+        profiles = [dict(p) for p in (ccfg.get("profiles") or []) if isinstance(p, dict)]
+        target = next((p for p in profiles if str(p.get("id") or "") == pid), None)
+        if not target:
+            return {"ok": False, "error": f"Google profile not found: {pid}"}
+        pe = dict(target.get("env_overrides") or {})
+        caps = _summarize_google_scopes(str(pe.get("GMAIL_SCOPES") or ""))
+        if allow_write and not any(caps[k] == "write" for k in ("drive", "docs", "sheets", "slides", "calendar")):
+            return {"ok": False, "error": "Tài khoản này chưa được cấp quyền ghi Google Workspace. Hãy bấm '↻ OAuth lại' với mức `workspace_full`."}
+        pe["GOOGLE_ALLOW_WORKSPACE_WRITE"] = "true" if allow_write else "false"
+        target["env_overrides"] = pe
+        ccfg["profiles"] = profiles
+        cfg.setdefault("connectors", {})["gmail_mcp"] = ccfg
+        commit(cfg)
+    return {"ok": True, "profile_id": pid, "allow_workspace_write": allow_write, "connector": _find_connector("gmail_mcp")}
+
+
+def export_rclone_google_oauth_config(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write a chmod-0600 rclone.conf on WD_BLACK from a shared Google OAuth profile with Drive scope."""
+    body = body if isinstance(body, dict) else {}
+    remote_name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("remote_name") or "gdrive").strip()) or "gdrive"
+    pid = str(body.get("profile_id") or "").strip()
+    if not WD_BLACK_SYSTEM.is_dir():
+        return {"ok": False, "error": f"WD_BLACK không được mount ({WD_BLACK_SYSTEM}); từ chối ghi rclone.conf lên SSD nội bộ."}
+
+    with _LOCK:
+        cfg = _load_config()
+    client_id, client_secret = _resolve_gmail_oauth_client(cfg)
+    if not client_id or not client_secret:
+        return {"ok": False, "error": "Chưa cấu hình Google OAuth Client ID / Secret trong SoftwareFactory."}
+    local_profs = _get_local_google_oauth_profiles(cfg)
+    chosen = next((p for p in local_profs if pid and p["profile_id"] == pid), None)
+    if chosen is None:
+        chosen = next((p for p in local_profs if p["has_refresh_token"] and p["capabilities"]["drive"] != "none"), None)
+    if chosen is None:
+        return {"ok": False, "error": "Chưa có tài khoản Google OAuth cục bộ nào có `refresh_token` và scope Google Drive. Hãy đăng nhập với mức `Full Google` trước."}
+    drive_lvl = chosen["capabilities"]["drive"]
+    if drive_lvl == "none":
+        return {"ok": False, "error": f"Tài khoản `{chosen['email']}` chưa có scope Google Drive."}
+    pe = chosen["env_overrides"]
+    refresh_token = str(pe.get("GMAIL_REFRESH_TOKEN") or "").strip()
+    access_token = str(pe.get("GMAIL_ACCESS_TOKEN") or "").strip()
+    if not refresh_token or refresh_token == MASK_SENTINEL:
+        return {"ok": False, "error": f"Tài khoản `{chosen['email']}` thiếu `refresh_token`."}
+    try:
+        exp_ts = int(float(pe.get("GMAIL_TOKEN_EXPIRES_AT") or 0))
+    except (TypeError, ValueError):
+        exp_ts = 0
+    if exp_ts <= 0:
+        exp_ts = int(time.time()) + 300
+    from datetime import timezone as _tz  # noqa: PLC0415
+    expiry_iso = datetime.fromtimestamp(exp_ts, tz=_tz.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    rclone_scope = "drive" if drive_lvl == "write" else "drive.readonly"
+    tok_json = json.dumps({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "refresh_token": refresh_token,
+        "expiry": expiry_iso,
+    }, separators=(",", ":"))
+
+    target_path = WD_BLACK_SYSTEM / "Environments/rclone/rclone.conf"
+    target_dir = target_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target_dir, 0o700)
+    except OSError:
+        pass
+
+    # Preserve other remotes if rclone.conf already exists
+    kept_lines: list[str] = []
+    if target_path.is_file():
+        skipping = False
+        for ln in target_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            st = ln.strip()
+            if st.startswith("[") and st.endswith("]"):
+                skipping = (st[1:-1].strip() == remote_name)
+                if skipping:
+                    continue
+            if not skipping:
+                kept_lines.append(ln)
+    while kept_lines and not kept_lines[-1].strip():
+        kept_lines.pop()
+    if kept_lines:
+        kept_lines.append("")
+    kept_lines.extend([
+        f"[{remote_name}]",
+        "type = drive",
+        f"client_id = {client_id}",
+        f"client_secret = {client_secret}",
+        f"scope = {rclone_scope}",
+        f"token = {tok_json}",
+        "team_drive = ",
+        "",
+    ])
+    tmp = target_path.with_name(f"rclone.conf.tmp.{os.getpid()}.{threading.get_ident()}")
+    _write_file_0600(tmp, "\n".join(kept_lines))
+    os.replace(tmp, target_path)
+    try:
+        os.chmod(target_path, 0o600)
+    except OSError:
+        pass
+
+    invalidate_connectors_cache()
+    return {
+        "ok": True,
+        "remote_name": remote_name,
+        "config_path": str(target_path),
+        "email": chosen["email"],
+        "scope": rclone_scope,
+    }
+
+
 # ── Runtime Integration Helpers for AI CLI & ContextCompiler ─────────────
 
 _BLOCKED_AI_CLI_TOOL_ENV_KEYS = frozenset({
@@ -4255,6 +4784,7 @@ _BLOCKED_AI_CLI_TOOL_ENV_KEYS = frozenset({
     "GMAIL_ACCESS_TOKEN",
     "GMAIL_TOKEN_EXPIRES_AT",
     "GMAIL_ALLOW_SEND",
+    "GOOGLE_ALLOW_WORKSPACE_WRITE",
 })
 # Cloudflare tokens may ONLY be injected when the connector is explicitly scoped to BOTH a bound adapter AND specific project(s)
 _STRICT_SCOPED_CLI_SECRET_KEYS = frozenset({"CLOUDFLARE_API_TOKEN", "CF_API_TOKEN"})

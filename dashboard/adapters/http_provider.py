@@ -1073,6 +1073,8 @@ def execute_http_prompt(
     execution_mode: str = "auto",
     max_tool_rounds: int | None = None,
     tool_env: dict[str, str] | None = None,
+    broker_url: str = "",
+    broker_token: str = "",
 ) -> dict[str, Any]:
     """Execute a chat completion request (or full multi-turn agentic tool loop) against an HTTP AI provider.
 
@@ -1168,12 +1170,19 @@ def execute_http_prompt(
 
     eff_system_prompt = str(system_prompt or "").strip()
     tools_payload: list[dict[str, Any]] | None = None
+    broker_enabled = bool(broker_url and broker_token)
     if tools_active and workspace_cwd is not None:
-        tools_payload = build_tools_for_protocol(proto, readonly=readonly, execution_mode=execution_mode)
+        tools_payload = build_tools_for_protocol(
+            proto,
+            readonly=readonly,
+            execution_mode=execution_mode,
+            broker_enabled=broker_enabled,
+        )
         tool_guidance = build_tool_system_instruction(
             workspace_cwd,
             readonly=readonly,
             execution_mode=execution_mode,
+            broker_enabled=broker_enabled,
         )
         eff_system_prompt = f"{eff_system_prompt}\n\n{tool_guidance}" if eff_system_prompt else tool_guidance
 
@@ -1256,7 +1265,7 @@ def execute_http_prompt(
     http_status = 0
     rounds_used = 0
     tool_step_seq = 0
-    extra_secrets = (api_key,) if api_key else ()
+    extra_secrets = tuple(s for s in (api_key, broker_token) if s)
 
     for round_idx in range(max_rounds + 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -1416,6 +1425,8 @@ def execute_http_prompt(
                 tool_env=tool_env,
                 cancel_event=cancel_event,
                 extra_secrets=extra_secrets,
+                broker_url=broker_url,
+                broker_token=broker_token,
             )
             fin_state = "done" if t_ok else "error"
             fin_lbl, fin_det = format_tool_progress_labels(tname, parsed_args or preview_args, state=fin_state)

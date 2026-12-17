@@ -84,7 +84,7 @@ from control_plane.gateway_cooldowns import (  # noqa: E402
 from control_plane.planning_chat import normalize_planning_config  # noqa: E402
 from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
 from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
-from control_plane import resource_feedback, finding_bridge
+from control_plane import resource_feedback, finding_bridge, mcp_broker
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 from control_plane.telegram_agent import SoftwareFactoryTelegramAgent  # noqa: E402
 from routes import chat as chat_routes  # noqa: E402
@@ -8735,6 +8735,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         email_addr = str(res.get("email") or "")
         label = str(res.get("label") or email_addr or "Gmail")
         allow_send = bool(res.get("allow_send"))
+        ws_granted = bool(res.get("workspace_scopes_granted"))
+        allow_ws_write = bool(res.get("allow_workspace_write"))
         err = str(res.get("error") or "")
         warn = str(res.get("gmail_api_warning") or "")
         event_payload = {
@@ -8744,6 +8746,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             "profile_id": str(res.get("profile_id") or ""),
             "label": label,
             "allow_send": allow_send,
+            "workspace_scopes_granted": ws_granted,
+            "allow_workspace_write": allow_ws_write,
             "is_new": bool(res.get("is_new", False)),
             "error": err,
             "ts": int(time.time() * 1000),
@@ -8754,12 +8758,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             .replace(">", "\\u003e")
             .replace("&", "\\u0026")
         )
-        title = "Đã kết nối Gmail!" if ok else "Kết nối Gmail thất bại"
+        title = ("Đã kết nối Google (Gmail + Workspace)!" if ws_granted else "Đã kết nối Gmail!") if ok else "Kết nối Google OAuth thất bại"
         accent = "#3fb950" if ok else "#f85149"
         icon = "✓" if ok else "✕"
+        ws_bit = (
+            f" · Google Workspace (Drive/Docs/Sheets/Slides/Calendar): {'Đọc &amp; Ghi' if allow_ws_write else 'Chỉ đọc'}"
+            if ws_granted
+            else ""
+        )
         body_msg = (
             f"Tài khoản <strong>{html_lib.escape(email_addr)}</strong> đã được lưu an toàn vào SoftwareFactory Vault "
-            f"({'Cho phép đọc &amp; gửi mail' if allow_send else 'Chế độ Chỉ đọc + Soạn nháp'})."
+            f"({'Cho phép đọc &amp; gửi mail' if allow_send else 'Chế độ Chỉ đọc + Soạn nháp'}{ws_bit})."
             if ok
             else html_lib.escape(err or "Không thể hoàn tất Google OAuth.")
         )
@@ -9150,7 +9159,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 cb_uri, _ = self._resolve_gmail_oauth_redirect_uri("")
                 payload["gmail_oauth_redirect_uri"] = cb_uri
                 payload["gmail_oauth_local_redirect_uri"] = f"http://localhost:{PORT}/api/tools/gmail/oauth/callback"
+                payload["broker"] = mcp_broker.get_broker_status()
             self._json_response(payload)
+        elif path == "/api/tools/broker/status":
+            self._json_response({"ok": True, **mcp_broker.get_broker_status()})
         elif path == "/api/docker/status":
             force_refresh = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
             self._json_response(api_docker_status(force_refresh=force_refresh))
@@ -9974,6 +9986,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/api/tools/gmail/profile/send-toggle":
             res = tool_connectors.toggle_gmail_profile_send(body)
             self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/google/workspace-write-toggle":
+            res = tool_connectors.toggle_google_workspace_write(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
+        elif parsed.path == "/api/tools/google/export-rclone":
+            res = tool_connectors.export_rclone_google_oauth_config(body)
+            self._json_response(res, status=200 if res.get("ok") else 400)
         elif parsed.path == "/api/docker/start":
             res = api_docker_start(body)
             status_code = 200 if res.get("ok") else (409 if res.get("code") in ("ram_pressure_critical", "wd_black_not_mounted", "docker_data_not_on_wd_black") else 400)
@@ -10542,6 +10560,11 @@ if __name__ == "__main__":
         print(f"   Isolated Preview Proxy: http://preview-<port>.localhost:{PREVIEW_PORT}")
     except OSError as prev_exc:
         print(f"   ⚠️ Isolated Preview Proxy port {PREVIEW_PORT} unavailable (CDP stream remains available): {prev_exc}")
+    try:
+        brk = mcp_broker.start_broker()
+        print(f"   Local MCP Tool Broker: {brk.url} (loopback, per-run bearer token)")
+    except Exception as brk_exc:
+        print(f"   ⚠️ Local MCP Tool Broker unavailable: {brk_exc}")
     _shutdown_started = threading.Event()
 
     def _handle_sigterm(_signum, _frame):
@@ -10564,6 +10587,10 @@ if __name__ == "__main__":
                 preview_server.server_close()
             except Exception:
                 pass
+        try:
+            mcp_broker.stop_broker()
+        except Exception:
+            pass
         _graceful_shutdown_active_jobs(timeout=2.0)
         preview_browser.get_cdp_manager().stop_session()
         cli_adapters.shutdown_persistent_sessions()
