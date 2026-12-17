@@ -130,7 +130,7 @@ def _detect_candidate_infra_errors(candidate: dict[str, Any]) -> list[str]:
                 detail_infra = True
 
     if (top_infra or detail_infra) and not reasons:
-        reasons.append("Infrastructure error reported by benchmark (exit code 124/127)")
+        reasons.append("Infrastructure error reported by benchmark")
     return reasons
 
 
