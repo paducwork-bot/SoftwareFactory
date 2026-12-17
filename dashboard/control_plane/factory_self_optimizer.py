@@ -268,7 +268,18 @@ _KNOWN_KAIZEN_FAILURE_REASONS: frozenset[str] = frozenset({
     "verify_infra_error",
     "worktree_infra_error",
 })
+_NON_ACTIONABLE_KAIZEN_FAILURE_REASONS: frozenset[str] = frozenset({
+    "not_applicable",
+    "unknown",
+    "other_failure_reasons",
+    "dry_run_passed",
+    "baseline_already_healthy",
+    "empty_diff_already_resolved",
+    "operator_cancelled",
+})
 _SELF_AUDIT_DIGEST_MAX_CHARS = 9500
+_DIGEST_TOKEN_PROJECTION_KEY = "top_failure_reasons_by_tokens"
+_DIGEST_TOKEN_PROJECTION_MAX_ITEMS = 3
 _USER_CANCELLED_REASONS: frozenset[str] = frozenset({"cancelled_by_user"})
 _DIGEST_TOP_SOURCES: tuple[str, ...] = ("sessions", "human_feedback", "errors", "kaizen_health", "website_missions")
 _DIGEST_EXCLUDED_FIELDS: dict[str, frozenset[str]] = {
@@ -521,10 +532,122 @@ def _bound_digest_value(value: Any, *, max_str: int = 180, depth: int = 0) -> An
     return (s[: max(1, max_str - 1)] + "…") if len(s) > max_str else s
 
 
+def _is_strict_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _project_kaizen_token_attribution_top_failures(
+    raw_ta: Any,
+    *,
+    max_items: int = _DIGEST_TOKEN_PROJECTION_MAX_ITEMS,
+) -> list[dict[str, Any]]:
+    """Project reconciled kaizen_health.token_attribution.by_failure_reason into <=max_items actionable causes.
+
+    Returns [] on missing, malformed, or unreconciled telemetry so callers fall back cleanly to baseline.
+    Never mixes by_outcome and by_failure_reason totals, never exposes raw/unnormalized reasons, and
+    excludes aggregate, unknown, success, already-resolved, and operator-cancelled buckets.
+    """
+    if not isinstance(raw_ta, dict) or max_items <= 0:
+        return []
+    recon = raw_ta.get("reconciliation")
+    if not isinstance(recon, dict) or recon.get("matches_total_valid_tokens") is not True:
+        return []
+    total_valid = raw_ta.get("total_valid_tokens")
+    outcome_total = recon.get("outcome_tokens_total")
+    failure_total = recon.get("failure_reason_tokens_total")
+    if not (
+        _is_strict_non_negative_int(total_valid)
+        and _is_strict_non_negative_int(outcome_total)
+        and _is_strict_non_negative_int(failure_total)
+    ):
+        return []
+    if outcome_total != total_valid or failure_total != total_valid:
+        return []
+
+    by_outcome = raw_ta.get("by_outcome")
+    by_failure = raw_ta.get("by_failure_reason")
+    if not isinstance(by_outcome, dict) or not isinstance(by_failure, dict):
+        return []
+
+    # Independently reconcile both dimensions against total_valid_tokens (never summing across dimensions).
+    sum_outcome = 0
+    for entry in by_outcome.values():
+        if not isinstance(entry, dict):
+            return []
+        toks = entry.get("tokens")
+        if not _is_strict_non_negative_int(toks):
+            return []
+        if "valid_cycles" in entry:
+            vc = entry["valid_cycles"]
+            if not _is_strict_non_negative_int(vc) or (vc == 0 and toks > 0):
+                return []
+        sum_outcome += toks
+    if sum_outcome != total_valid:
+        return []
+
+    sum_failure = 0
+    candidates: list[tuple[str, int]] = []
+    for reason, entry in by_failure.items():
+        if not isinstance(reason, str) or not isinstance(entry, dict):
+            return []
+        toks = entry.get("tokens")
+        if not _is_strict_non_negative_int(toks):
+            return []
+        if "valid_cycles" in entry:
+            vc = entry["valid_cycles"]
+            if not _is_strict_non_negative_int(vc) or (vc == 0 and toks > 0):
+                return []
+        sum_failure += toks
+        if (
+            toks > 0
+            and reason in _KNOWN_KAIZEN_FAILURE_REASONS
+            and reason not in _NON_ACTIONABLE_KAIZEN_FAILURE_REASONS
+        ):
+            candidates.append((reason, toks))
+    if sum_failure != total_valid or not candidates:
+        return []
+
+    candidates.sort(key=lambda item: (-item[1], item[0]))
+    return [{"reason": reason, "tokens": toks} for reason, toks in candidates[:max_items]]
+
+
+def _append_digest_token_projection(
+    packed: dict[str, Any],
+    raw_digest: dict[str, Any],
+    current_json: str,
+    limit: int,
+) -> str:
+    """Append bounded top_failure_reasons_by_tokens into packed['kaizen_health'] using only surplus budget."""
+    kh_out = packed.get("kaizen_health")
+    if not isinstance(kh_out, dict) or _DIGEST_TOKEN_PROJECTION_KEY in kh_out or len(current_json) >= limit:
+        return current_json
+    raw_kh = raw_digest.get("kaizen_health")
+    if not isinstance(raw_kh, dict):
+        return current_json
+    projected = _project_kaizen_token_attribution_top_failures(
+        raw_kh.get("token_attribution"),
+        max_items=_DIGEST_TOKEN_PROJECTION_MAX_ITEMS,
+    )
+    if not projected:
+        return current_json
+    rem = limit - len(current_json)
+    prefix = f',"{_DIGEST_TOKEN_PROJECTION_KEY}":' if kh_out else f'"{_DIGEST_TOKEN_PROJECTION_KEY}":'
+    for k in range(len(projected), 0, -1):
+        sub = projected[:k]
+        if len(prefix) + len(_dumps_compact(sub)) <= rem:
+            kh_out[_DIGEST_TOKEN_PROJECTION_KEY] = sub
+            cand = _dumps_compact(packed)
+            if len(cand) <= limit:
+                return cand
+            kh_out.pop(_DIGEST_TOKEN_PROJECTION_KEY, None)
+    return current_json
+
+
 def _pack_self_audit_digest_json(
     signal_digest: dict[str, Any] | None,
     *,
     max_chars: int = _SELF_AUDIT_DIGEST_MAX_CHARS,
+    include_token_attribution_projection: bool = False,
 ) -> str:
     """Pack a non-mutating, valid JSON copy of signal_digest strictly within max_chars.
 
@@ -621,7 +744,9 @@ def _pack_self_audit_digest_json(
                 if not items:
                     out_src.pop(fname, None)
         base_json = _dumps_compact(packed)
+    baseline_degraded = False
     if len(base_json) > limit:
+        baseline_degraded = True
         for src_name in _DIGEST_TOP_SOURCES:
             ordered_fields[src_name] = []
             packed[src_name] = {
@@ -630,6 +755,7 @@ def _pack_self_audit_digest_json(
             }
         base_json = _dumps_compact(packed)
     if len(base_json) > limit:
+        baseline_degraded = True
         for src_name in _DIGEST_TOP_SOURCES:
             packed[src_name] = {"omitted_count": packed[src_name]["omitted_count"]}
         packed["summary_counts"] = {
@@ -643,6 +769,8 @@ def _pack_self_audit_digest_json(
 
     available = limit - len(base_json)
     if available <= 0 or not any(ordered_fields.values()):
+        if include_token_attribution_projection and not baseline_degraded:
+            return _append_digest_token_projection(packed, raw_digest, base_json, limit)
         return base_json
 
     pending_cache: dict[tuple[str, str], tuple[Any, int]] = {}
@@ -724,6 +852,8 @@ def _pack_self_audit_digest_json(
         raise ValueError(
             f"max_chars={limit} exceeded after pruning all optional items ({len(result)} chars)"
         )
+    if include_token_attribution_projection and not baseline_degraded:
+        return _append_digest_token_projection(packed, raw_digest, result, limit)
     return result
 
 
@@ -2255,7 +2385,11 @@ def run_factory_multi_agent_self_audit(
     synth_model = choose_diverse_model_for_role(synth_gw, "backend_architect", "engineering") if synth_gw else ""
 
     core_modules = _list_core_factory_modules(root)
-    digest_compact = _pack_self_audit_digest_json(signal_digest, max_chars=_SELF_AUDIT_DIGEST_MAX_CHARS)
+    digest_compact = _pack_self_audit_digest_json(
+        signal_digest,
+        max_chars=_SELF_AUDIT_DIGEST_MAX_CHARS,
+        include_token_attribution_projection=True,
+    )
     tokens_used = 0
     models_used: list[str] = []
 
