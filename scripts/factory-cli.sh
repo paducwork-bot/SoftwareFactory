@@ -57,6 +57,9 @@ sf() {
 
         # Shared Resources
         chrome)     _sf_chrome "$@" ;;
+        ai)         python3 -B "$SF_ROOT/scripts/sf_project_ai.py" "$@" ;;
+        repos)      python3 -B "$SF_ROOT/scripts/sf_mission_replay.py" "$@" ;;
+        resources)  python3 -B "$SF_ROOT/scripts/sf_resources.py" "$@" ;;
         docker)     _sf_docker "$@" ;;
         webqa)      _sf_webqa "$@" ;;
         config)     _sf_config "$@" ;;
@@ -117,6 +120,9 @@ _sf_help() {
     echo "  sf chrome create <name> [--project <p>] [--port <n>] Create & register dedicated profile with unique port"
     echo "  sf chrome routes / route <project> / route-set <p> <pr> View or save Project -> Chrome profile routes"
     echo "  sf chrome doctor [--json]                            Run session-hygiene & stray-profile verification"
+    echo "  sf ai test <project> | run <project> -- <command>    Private AI session for a local backend"
+    echo "  sf repos <project> [--ai] [--save]                  Replay GitHub selection from a saved Mission scan"
+    echo "  sf resources [--project SLUG] [--probe] [--json]    Audit grants, runtime evidence and redistribution"
     echo "  sf docker status|start|stop [--json]                 Manage Docker Desktop lifecycle (WD_BLACK + RAM guarded)"
     echo "  sf webqa discover|signup|login|explore|run <url>     URL-only black-box Chrome QA flow (zero project access)"
     echo "  sf webqa gmail-status|gmail-setup|mail-check         Gmail OAuth setup & automatic OTP/verification-link reader"
@@ -889,13 +895,13 @@ _sf_tree() {
 
 # ── Tab Completion ─────────────────────────────────────────
 _sf_completions() {
-    local cmds="new list ls status st activate pause deactivate archive find templates chrome docker webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help"
+    local cmds="new list ls status st activate pause deactivate archive find templates chrome docker ai resources repos webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help"
     COMPREPLY=($(compgen -W "$cmds" -- "${COMP_WORDS[1]}"))
 }
 
 if [[ -n "$ZSH_VERSION" ]]; then
     # zsh completion
-    compctl -k "(new list ls status st activate pause deactivate archive find templates chrome docker webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help)" sf
+    compctl -k "(new list ls status st activate pause deactivate archive find templates chrome docker ai resources repos webqa config lint check health security sec storage backup scan assess dashboard dash auth kaizen reload metrics learn pattern cleanup tree cd help)" sf
 elif [[ -n "$BASH_VERSION" ]]; then
     complete -F _sf_completions sf
 fi

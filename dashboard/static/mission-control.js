@@ -126,6 +126,7 @@ async function refreshMissionData({ quiet = false, forcePlaybooks = false } = {}
       state.playbooks = pbR.data.playbooks || [];
       state.toolchain = pbR.data.toolchain || null;
       state.verifiedGateways = pbR.data.verified_gateways || [];
+      state.supportsProjectAI = pbR.data.supports_project_ai === true;
       _mcPlaybooksLoaded = true;
     }
     if (listR.data?.ok) {
@@ -250,6 +251,10 @@ function renderLauncherHtml() {
                 <input id="mc-docker-trials" type="checkbox" checked />
                 <span>Thử API trong Docker</span>
               </label>
+              ${state.supportsProjectAI ? `<label class="mc-opt-group">
+                <input id="mc-project-ai" type="checkbox" />
+                <span>Kiểm thử AI qua Factory (tối đa 4 yêu cầu mỗi phiên, có thể tính phí)</span>
+              </label>` : ''}
               <label class="mc-opt-group">
                 <input id="mc-evaluate-updates" type="checkbox" />
                 <span>Thử commit mới do Kaizen phát hiện</span>
@@ -393,16 +398,26 @@ function renderBackendDecision(plan) {
   const roles = {champion:'Được chọn',fallback:'Dự phòng'};
   const candidates = plan.candidates || [];
   const selected = plan.selected || [];
+  const topics = {ai_turn:'Chat AI', site_audit:'Đo website', tracking:'Tracking', social_oauth:'OAuth mạng xã hội', automation_effect:'Worker tự động hóa'};
+  const refs = candidates.filter(r => r.reference_for && r.decision === 'reference');
+  const repoLink = r => /^[\w.-]+\/[\w.-]+$/.test(r.repo) && /^[a-f0-9]{40}$/.test(r.sha)
+    ? `<a href="https://github.com/${esc(r.repo)}/tree/${r.sha}" target="_blank" rel="noopener noreferrer">${esc(r.repo)}@${r.sha.slice(0,8)}</a>`
+    : esc(r.repo);
   const label = selected.length ? 'Đã chọn ' + selected.length + ' repo' : 'Tự xây · ' + (reasons[plan.reason] || plan.reason);
   return `<div style="margin-top:8px;font-size:12px;line-height:1.6;overflow-wrap:anywhere">
+    ${plan.mode === 'isolated_replay' ? '<strong>Chạy thử trên bản khảo sát đã lưu · chưa áp dụng vào dự án</strong><br>' : ''}
     <strong>Backend</strong> · ${esc(label)}
+    ${plan.terms?.length ? '<div>GitHub · ' + esc(plan.terms.join(', ')) + '</div>' : ''}
+    ${refs.length ? '<div><strong>Tham khảo kiến trúc · chưa duyệt nhập mã</strong></div>' : ''}
+    ${refs.map(r => `<div>${esc(topics[r.reference_for] || r.reference_for)} · ${repoLink(r)} · ${esc(r.license)}</div>`).join('')}
+    ${plan.fixture?.http ? '<div>API mẫu trong sandbox · ' + (plan.fixture.http.passed ? Number(plan.fixture.http.cases) + ' ca đạt' : 'chưa đạt') + '</div>' : ''}
     ${plan.estimate ? `<div>Điểm công sức ước tính · Tự xây ${Number(plan.estimate.build)} · Tích hợp ${Number(plan.estimate.reuse)} · Đã thử ${Number(plan.covered_count)}/${Number(plan.required_count)} yêu cầu</div>` : ''}
     ${plan.planning_ms != null ? `<div>Khảo sát ${(Number(plan.planning_ms)/1000).toFixed(1)} giây · ${plan.contract_tokens ? Number(plan.contract_tokens) + ' token thiết kế ca thử' : 'Chưa có số token'}${plan.verify_rounds ? ' · Đã tích hợp ' + Number(plan.integrated_count) + '/' + Number(plan.required_count) + ' yêu cầu · ' + Number(plan.failed_rounds) + ' lượt kiểm tra lỗi' : ''}</div>` : ''}
     ${plan.strategies ? `<details><summary>${esc(strategies[plan.strategy] || 'Tự xây')} · ${Number(plan.trials)} lượt thử · ${Number(plan.skipped)} lượt bỏ qua · ${Number(plan.cache_hits || 0)} lượt dùng lại kết quả</summary>
       <table style="width:100%;text-align:left"><thead><tr><th>Phương án</th><th>Đáp ứng</th><th>Điểm công sức</th></tr></thead>
       <tbody>${Object.entries(plan.strategies).map(([key,s]) => `<tr><td>${esc(strategies[key] || key)}</td><td>${Number(s.covered)}/${Number(plan.required_count)}</td><td>${Number(s.effort)}</td></tr>`).join('')}</tbody></table>
       ${Object.entries(plan.capabilities || {}).map(([key,source]) => `<div>${esc(key)} · ${esc(source === 'custom' ? 'Tự xây' : source)}</div>`).join('')}</details>` : ''}
-    ${selected.map(item => `<div><code>${esc(item.repo)}@${esc(item.sha.slice(0, 8))}</code>
+    ${selected.map(item => `<div><code>${esc(item.repo)}@${esc(item.sha.slice(0, 8))}</code> · ${esc((item.benchmarks || []).map(b => b.obligation).join(', '))}
       · ${esc(item.license)} · ${Number(item.score)}/100 · ${item.integrated ? 'Đã tích hợp' : item.fallback ? 'Đã chuyển sang tự xây' : 'Chờ tích hợp'}</div>`).join('')}
     ${selected.filter(item => item.service).map(item => `<details><summary>Docker · ${esc(item.repo)} · ${esc(runtimes[item.service.runtime] || 'Node')}${item.service.postgres ? ' + PostgreSQL' : ''}${item.service.redis ? ' + Redis' : ''} · ${Number(item.benchmarks[0].cases)} ca đạt</summary>
       ${item.benchmarks[0].browser_verified ? '<div>Playwright đã kiểm thử trình duyệt mẫu và API</div>' : ''}
@@ -535,6 +550,8 @@ function renderTabOverviewHtml(detail) {
   return `
     ${renderDeploymentBarHtml(detail)}
     ${raBanner}
+    ${sum.docker_probe ? '<p>Kiểm thử Docker · ' + (sum.docker_probe.passed ? 'API và PostgreSQL đã qua' : 'Chưa đạt · ' + esc(sum.docker_probe.reason)) + '</p>' : ''}
+    ${m.config?.project_ai ? '<p>AI ứng dụng · ' + Number(last?.artifacts?.checks?.ai_calls || 0) + ' phản hồi qua Factory trong vòng gần nhất · ' + esc(String(last?.artifacts?.checks?.ai_provider_tokens ?? 'chưa rõ')) + ' token</p>' : ''}
     ${unconfirmed ? `<p style="color:var(--yellow)">Vòng #${Number(last.iteration_number)} · ${last.artifacts?.fast_gate_failed ? 'Kiểm thử thất bại' : 'E2E 0/' + Number(last.e2e_total)}. Điểm hiển thị chưa được xác nhận lại.</p>` : ''}
     <div class="mc-parity-strip">
       <div class="mc-parity-cell">
@@ -572,7 +589,9 @@ function renderTabOverviewHtml(detail) {
         <div style="font-size:12px;line-height:1.5;color:var(--text)">
           ${esc(sum.ceo_brief || 'CEO sẽ tạo bản kế hoạch tổng thể sau pha Discovery REA.')}
         </div>
-        ${renderBackendDecision(sum.backend_reuse)}
+        ${renderBackendDecision(sum.backend_reuse || detail.backend_replay)}
+        ${last?.artifacts?.checks?.flow_focus ? '<div>Ưu tiên backend · ' + esc(last.artifacts.checks.flow_focus) + ' · ' + esc(last.artifacts.checks.flow_strategy) + '</div>' : ''}
+        ${sum.backend_flows?.length ? '<div>Đọc lại DB thử nghiệm · ' + sum.backend_flows.filter(k => k !== 'duration').map(k => esc(k) + (last?.artifacts?.checks?.backend_flows?.[k] === true ? ' đạt' : ' chưa xác minh')).join(' · ') + '</div>' : ''}
         ${sum.architecture_summary ? `
           <details class="mc-arch-fold" id="mc-arch-fold" ${state.archOpen ? 'open' : ''}>
             <summary>Chi tiết kiến trúc ▾</summary>
@@ -952,6 +971,7 @@ function bindEvents() {
       btn.textContent = 'Đang quét...';
     }
     const authConfig = {
+      project_ai: root.querySelector('#mc-project-ai')?.checked === true,
       repository_discovery: {
         docker_trials: root.querySelector('#mc-docker-trials')?.checked ?? true,
         evaluate_updates: root.querySelector('#mc-evaluate-updates')?.checked ?? false,

@@ -12,8 +12,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.error import HTTPError
 
-from . import backend_adapter, backend_competition as competition, backend_docker, backend_service
+from . import backend_adapter, backend_competition as competition, backend_docker, backend_service, mission_flows
 from .backend_sandbox import TEMP, run_contract
 from .github_scout import GitHubScoutEngine, analyze_blueprint_from_tree, run_remote_pre_audit, run_static_safety_audit
 from .mission_playbooks import scan_clean_room_compliance
@@ -44,6 +45,29 @@ DEFAULTS = {"enabled": True, "docker_trials": True, "prefer_internal_registry": 
             "require_functional_benchmark": True, "fallback_to_custom_build": True}
 
 
+def replay_path(root, mission_id):
+    if not re.fullmatch(r"mis_[a-zA-Z0-9_]{1,96}", mission_id):
+        raise ValueError("invalid_mission")
+    path = Path(root) / "assessments/mission-replays" / (mission_id + ".json")
+    if path.resolve() != path.absolute():
+        raise ValueError("invalid_report_path")
+    return path
+
+
+def saved_replay(root, mission_id):
+    try:
+        path = replay_path(root, mission_id)
+        if not path.is_file() or path.stat().st_size > 128000:
+            return None
+        data = json.loads(path.read_text())
+        if (isinstance(data, dict) and data.get("mission_id") == mission_id
+                and data.get("mode") == "isolated_replay" and isinstance(data.get("candidates"), list)):
+            return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 def configure(config: dict) -> None:
     strategy = config.setdefault("backend_strategy", "auto")
     raw = config.get("repository_discovery", {})
@@ -71,6 +95,10 @@ def goals(mission: dict, obligations: list[dict]) -> tuple[list[str], str]:
         return [], "no_backend"
     kind = mission.get("preflight", {}).get("archetype")
     terms = [t for t in mission.get("summary", {}).get("backend_terms", []) if t in TERMS]
+    flows = mission_flows.keys(mission)
+    if flows:
+        public = [mission_flows.FLOWS[k][0] for k in flows]
+        return list(dict.fromkeys(public + terms + DOMAINS.get(kind, [])))[:7], ""
     caps = sum(o["obligation_key"].startswith("cap:") for o in obligations)
     if kind not in DOMAINS and caps < 2 and cfg["backend_strategy"] == "auto" and not terms:
         return [], "simple_site"
@@ -83,7 +111,7 @@ def _matches(item: dict, terms: list[str]) -> int:
     return sum(term in text for term in terms)
 
 
-def discover(scout: GitHubScoutEngine, terms: list[str], kind: str, opts: dict, check: Callable, project_slug="") -> tuple[list, list]:
+def discover(scout: GitHubScoutEngine, terms: list[str], kind: str, opts: dict, check: Callable, project_slug="", flows=()) -> tuple[list, list]:
     local, blocked = scout.mission_registry(kind)
     rows, errors = {}, []
     limit = opts["max_candidates"]
@@ -126,10 +154,22 @@ def discover(scout: GitHubScoutEngine, terms: list[str], kind: str, opts: dict, 
                              "resource_id": item["id"], "description": item.get("tldr")})
             except (ValueError, LookupError, TypeError, OSError) as exc:
                 errors.append(type(exc).__name__)
+    # A separate, non-executable advisory for each product capability. Metadata is
+    # rechecked at a pinned revision. A large SDK never consumes a sandbox slot.
+    if opts["search_github"]:
+        for key in flows:
+            if key in mission_flows.FLOWS:
+                term, name, _ = mission_flows.FLOWS[key]
+                add({"full_name": name, "source": "guide", "topics": [term]})
+                if name.lower() in rows and rows[name.lower()]["source"] != "mission":
+                    rows[name.lower()]["reference_for"] = key
+        if "duration" in flows:
+            for name in mission_flows.MODULES:
+                add({"full_name": name, "source": "module", "topics": ["job-queue"]})
     license_query = " ".join("license:" + name.lower() for name in sorted(LICENSES))
     proven = any(r.get("history", {}).get("successes", 0) >= 3 and not r["history"]["fallbacks"]
                  and r["matches"] == len(terms) and r["history"].get("upstream") == "current" for r in rows.values())
-    if len(rows) < limit and opts["search_github"] and not (proven and opts.get("early_stop")):
+    if (flows or len(rows) < limit) and opts["search_github"] and not (proven and opts.get("early_stop")):
         for term in terms:
             check()
             try:
@@ -141,10 +181,33 @@ def discover(scout: GitHubScoutEngine, terms: list[str], kind: str, opts: dict, 
                     key = (item.get("full_name") or "").lower()
                     if key in rows:
                         rows[key]["rank"] = min(rank, rows[key].get("rank", rank))
+                        rows[key].setdefault("queries", []).append(term)
+                        if rows[key]["source"] == "github" and not item.get("fork"):
+                            # Topics alone often match unrelated projects, e.g. a badge for Lighthouse.
+                            text = key + " " + str(item.get("description") or "")[:512].lower()
+                            kind_hint = mission_flows.integration_type(term, text)
+                            if kind_hint:
+                                rows[key].setdefault("integrations", {})[term] = kind_hint
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                errors.append(type(exc).__name__)
+                errors.append(term + ": " + _reason(exc))
+    # Reserve a bounded number of advisory slots for alternatives found by the live search.
+    # Never use repository text in prompts. The normal pin/license path still applies.
+    remaining = min(3, limit - sum(bool(r.get("reference_for") or r["source"] in ("module", "mission"))
+                                   for r in rows.values()))
+    for key in mission_flows.PRIORITY:
+        if remaining <= 0 or key not in flows:
+            continue
+        term = mission_flows.FLOWS[key][0]
+        eligible = [r for r in rows.values() if r["source"] == "github" and not r.get("reference_for")
+                    and term in r.get("integrations", {})]
+        if eligible:
+            alt = min(eligible, key=lambda r: (r["rank"], r["repo"]))
+            alt.update(reference_for=key, alternative=True, integration_type=alt["integrations"][term])
+            remaining -= 1
     def priority(row):
-        bonus = {"mission": 3, "auto_select": 2, "registry": 1}.get(row["source"], 0)
+        bonus = {"mission": 8, "auto_select": 2, "registry": 1, "module": 4}.get(row["source"], 0)
+        if row.get("reference_for"):
+            bonus = 3 if row.get("alternative") else 5
         return (bonus + row.get("history", {}).get("weight", 0), bool(row.get("resource_id")),
                 row["matches"], -row.get("rank", 0))
     ranked = sorted(rows.values(), key=priority, reverse=True)
@@ -161,8 +224,8 @@ def _blob(reply: dict, limit: int = 131072) -> bytes:
     return data
 
 
-def inspect_candidate(scout, row: dict, terms: list[str], target: str, check: Callable, *, docker_trials=False) -> dict:
-    """Download only bounded blobs from a pinned public tree. Never install a project."""
+def _pin(scout, row, check):
+    """Require a public repository and a license file matching the immutable revision."""
     def fetch(path="", **params):
         check()
         return scout.mission_repo_json("repos/" + row["repo"] + path, **params)
@@ -182,6 +245,13 @@ def inspect_candidate(scout, row: dict, terms: list[str], target: str, check: Ca
     if license_doc["license"]["spdx_id"] != license_id:
         raise ValueError("license_mismatch")
     license_bytes = _blob(license_doc)
+    row["license_sha"] = license_doc["sha"]
+    return fetch, meta, sha, license_id, license_doc, license_bytes
+
+
+def inspect_candidate(scout, row: dict, terms: list[str], target: str, check: Callable, *, docker_trials=False) -> dict:
+    """Download only bounded blobs from a pinned public tree. Never install a project."""
+    fetch, meta, sha, license_id, license_doc, license_bytes = _pin(scout, row, check)
     tree = fetch("/git/trees/" + sha, recursive=1)
     if tree.get("truncated"):
         raise ValueError("incomplete_tree")
@@ -389,7 +459,18 @@ def provision(workspace: Path, reuse: dict) -> list[str]:
     return errors
 
 
+def retry_discovery(plan):
+    if plan.get("selected") or plan.get("trials") or not plan.get("terms"):
+        return False
+    failures = list(plan.get("errors") or []) + [r.get("reason", "") for r in plan.get("candidates", [])]
+    return any(reason.split(": ")[-1] in ("URLError", "TimeoutError", "ConnectionResetError",
+                                         "ConnectionRefusedError", "RemoteDisconnected", "HTTP_429",
+                                         "HTTP_502", "HTTP_503", "HTTP_504") for reason in failures)
+
+
 def _reason(exc: Exception) -> str:
+    if isinstance(exc, HTTPError):
+        return f"HTTP_{exc.code}"
     if type(exc) is ValueError and re.fullmatch("[a-z_]+", str(exc)):
         return str(exc)
     return type(exc).__name__
@@ -467,7 +548,7 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
          cancelled: Callable, report: Callable, *, service_runner=None) -> dict:
     terms, reason = goals(mission, obligations)
     kind = mission.get("preflight", {}).get("archetype", "content_web_app")
-    result = {"archetype": kind, "terms": terms, "decision": "custom", "reason": reason,
+    result = {"archetype": kind, "terms": terms, "flows": mission_flows.keys(mission), "decision": "custom", "reason": reason,
               "selected": [], "candidates": [], "errors": []}
     if not terms:
         return result
@@ -487,7 +568,10 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
         if time.monotonic() >= deadline:
             raise TimeoutError("discovery_timeout")
 
-    rows, errors = discover(scout, terms, kind, opts, check, mission.get("project_slug", ""))
+    flows = result["flows"]
+    if mission_flows.DURATION in required and "automation_effect" in flows:
+        flows = flows + ["duration"]
+    rows, errors = discover(scout, terms, kind, opts, check, mission.get("project_slug", ""), flows)
     # Keep the last proven pin in the same comparison. It wins ties.
     variants = []
     for row in rows:
@@ -507,6 +591,15 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
             row["reason"] = "budget_exhausted"
             continue
         check()
+        if row.get("reference_for"):
+            try:
+                _pin(scout, row, check)
+                row["decision"] = "reference"
+                row["adapter"] = mission_flows.ADAPTERS[row["reference_for"]]
+                report("backend_reference", f"{row['reference_for']} · {row['repo']} @{row['sha'][:10]} · {row['license']} · chỉ tham khảo")
+            except (OSError, ValueError, LookupError, TypeError, AttributeError) as exc:
+                row["reason"] = _reason(exc)
+            continue
         if len(prepared) >= opts["sandbox_top_candidates"]:
             row["reason"] = "trial_limit"
             continue
@@ -536,7 +629,19 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
     holdouts = spec.get("backend_cases", {}) if isinstance(spec, dict) else {}
     if not isinstance(holdouts, dict):
         raise ValueError("invalid_acceptance_cases")
-    contracts = competition.common_contracts(propose(catalog, required), catalog, required, holdouts)
+    proposals = propose(catalog, required)
+    # Keep independent synthetic challenge cases outside of the architect prompt.
+    if mission_flows.DURATION in required:
+        holdouts = dict(holdouts)
+        extra = holdouts.get(mission_flows.DURATION, [])
+        if extra == []:
+            holdouts[mission_flows.DURATION] = extra + [{"args": ["31m"], "expected": 1860000}]
+            if isinstance(proposals, list):
+                proposals = [dict(p, cases=p["cases"][:5]) if isinstance(p, dict)
+                             and p.get("obligation") == mission_flows.DURATION
+                             and isinstance(p.get("cases"), list) and len(p["cases"]) == 6 else p
+                             for p in proposals]
+    contracts = competition.common_contracts(proposals, catalog, required, holdouts)
     if cancelled():
         raise InterruptedError("cancelled")
     verified = set()
@@ -595,6 +700,8 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
             if spec.get("kind") == "docker":
                 continue
             key, path, symbol = (str(spec.get(k, "")) for k in ("obligation", "path", "symbol"))
+            if repo.lower() in mission_flows.MODULES and key != mission_flows.DURATION:
+                continue
             if (key not in required or path not in item["modules"] or symbol not in item["modules"][path]["symbols"]
                     or any(b["obligation"] == key or b["symbol"] == symbol for b in benchmarks)
                     or benchmarks and path != row["path"]):
@@ -687,6 +794,16 @@ def plan(mission: dict, obligations: list[dict], scout: GitHubScoutEngine, propo
 def brief(reuse: dict) -> str:
     if not reuse:
         return ""
+    context = mission_flows.brief(reuse.get("flows"))
+    refs = [r for r in reuse["candidates"] if r.get("reference_for") and r.get("decision") == "reference"]
+    if refs:
+        context += "Đối chiếu kiến trúc, chưa duyệt nhập mã hoặc cài đặt:\n" + "\n".join(
+            f"{r['reference_for']} · {r['repo']}@{r['sha'][:12]} · {r['license']} · "
+            f"{r.get('integration_type', 'reference')} · {r.get('adapter','')}" for r in refs) + "\n"
+    return context + _reuse_brief(reuse)
+
+
+def _reuse_brief(reuse):
     if not reuse["selected"]:
         layers = sorted({layer for r in reuse["candidates"] for layer in r.get("layers", [])})
         patterns = " Gợi ý kiến trúc: " + ", ".join(layers[:5]) if layers else ""
@@ -866,4 +983,14 @@ def verify_integration(workspace: Path, reuse: dict, *, service_runner=None, cac
                 break
         if missing:
             problems.append(f"Backend {item['repo']}: thiếu import và gọi {sorted(missing)} trong src/ hoặc lý do tự xây.")
+        elif item["repo"].lower() in mission_flows.MODULES:
+            suffix = Path(item["path"]).suffix
+            trial = run_contract((root / ("index" + suffix)).read_bytes(), suffix, item["benchmarks"][0]["symbol"],
+                                 [{"args": ["17m"], "expected": 1020000},
+                                  {"args": ["3h"], "expected": 10800000},
+                                  {"args": ["2d"], "expected": 172800000}])
+            item["replay"] = trial
+            if not trial["passed"]:
+                item["integrated"] = False
+                problems.append(f"Backend {item['repo']}: không tái hiện được phép tính thời lượng.")
     return problems

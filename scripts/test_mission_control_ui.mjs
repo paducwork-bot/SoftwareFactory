@@ -64,6 +64,19 @@ test('controls match mission state', t => {
   }
 });
 
+test('project AI is opt-in and displays measured responses with escaped Docker errors', t => {
+  const panel = missionPanel(t);
+  assert.doesNotMatch(panel.renderLauncherHtml(), /id="mc-project-ai"/);
+  panel.state.supportsProjectAI = true;
+  assert.match(panel.renderLauncherHtml(), /id="mc-project-ai" type="checkbox" \/>/);
+  const html = panel.renderTabOverviewHtml({
+    mission: { config: { project_ai: true }, summary: { docker_probe: { passed: false, reason: '<img>' } } },
+    iterations: [{ status: 'rejected', artifacts: { checks: { ai_calls: 2 } } }]
+  });
+  assert.match(html, /2 phản hồi qua Factory/);
+  assert.doesNotMatch(html, /<img>/);
+});
+
 test('resume offers 100 more rounds only after exhausting a batch', t => {
   const panel = missionPanel(t);
   const mission = { status: 'paused', current_phase: 'build_loop', iteration_count: 199, max_iterations: 200 };
@@ -118,6 +131,17 @@ test('hides all-clear preflight banner and deduplicates blackbox login button', 
   const html = panel.renderSelectedMissionHtml();
   assert.match(html, /data-mc-blackbox-login=/);
   assert.doesNotMatch(html, /id="mc-act-blackbox-login"/);
+});
+
+test('a saved rehearsal has a distinct label and pinned references', t => {
+  const panel = missionPanel(t);
+  const plan = { mode:'isolated_replay', candidates:[{repo:'org/tool', sha:'a'.repeat(40),
+    license:'MIT', reference_for:'tracking', decision:'reference'}], fixture:{http:{passed:true,cases:4}} };
+  const html = panel.renderTabOverviewHtml({mission:{status:'completed'},backend_replay:plan});
+  assert.match(html,/chưa áp dụng vào dự án/);
+  assert.match(html,/github.com\/org\/tool\/tree\/a{40}/);
+  assert.match(html,/4 ca đạt/);
+  assert.doesNotMatch(html,/Đã tích hợp/);
 });
 
 test('backend strategy and escaped repository evidence appear on Mission Control', t => {

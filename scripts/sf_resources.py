@@ -1,0 +1,297 @@
+"""Read-only permission inventory. Never export keys, headers, cookies or profile identities."""
+import argparse
+import collections
+import contextlib
+import datetime
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "dashboard"))
+import tool_connectors
+from control_plane import docker_manager, github_scout, mission_backend, project_ai
+
+
+def classify(item, blocked, watched):
+    repo = github_scout._repo_key(item.get("url"))
+    meta = (item.get("auto_metrics") or {}).get("data") or {}
+    license_id = meta.get("license") or "unknown"
+    names = {repo, item["id"].lower(), item["name"].lower()} - {""}
+    if (names.intersection(blocked) or item.get("verdict") in ("replaced", "ineffective")
+            or meta.get("archived") or item.get("archived") or (item.get("blueprint") or {}).get("safety_ok") is False):
+        usage, share = "blocked", "blocked"
+    elif repo in watched:
+        usage, share = "watchlist", "blocked"
+    else:
+        usage = "candidate" if github_scout._auto_pickable(item, blocked, named=True) else "review"
+        if item["type"] == "service":
+            share = "service_terms"
+        elif item["type"] in ("reference", "blueprint"):
+            share = "reference_review"
+        elif license_id in mission_backend.LICENSES:
+            share = "verify_revision_and_notices"
+        else:
+            share = "license_review"
+    return dict(id=item["id"], category=item["type"], usage=usage, license=license_id, redistribution=share)
+
+
+def probe_connector(cid, cfg):
+    """Only fixed identity commands. Never return provider responses or profile identifiers."""
+    commands = {"github": ["gh", "auth", "status", "--hostname", "github.com"],
+                "cloudflare": ["wrangler", "whoami"], "google_drive": ["rclone", "listremotes"]}
+    if cid in commands:
+        env = tool_connectors._build_probe_env()
+        if not shutil.which(commands[cid][0], path=env["PATH"]):
+            return "cli_missing"
+        env.update(GH_NO_UPDATE_NOTIFIER="1", WRANGLER_SEND_METRICS="false", NO_COLOR="1")
+        code, out, _ = tool_connectors._run_quick_cmd(commands[cid], env=env, timeout=15)
+        if code:
+            return "probe_failed"
+        if cid == "google_drive":
+            return "remote_config_only" if out else "no_remotes"
+        if cid == "cloudflare" and not re.search(r"logged in with|authenticated with", out, re.I):
+            return "identity_unconfirmed"
+        return "identity_verified"
+    statuses = []
+    for profile in cfg.get("profiles") or []:
+        if not profile.get("enabled", True) or not profile.get("id") or profile.get("account_type") == "agy_plugin":
+            continue
+        if cid == "telegram_bot":
+            token = (profile.get("env_overrides") or {}).get("TELEGRAM_BOT_TOKEN")
+            if token and token != tool_connectors.MASK_SENTINEL:
+                statuses.append(tool_connectors._probe_telegram_bot_token(token)[0])
+            else:
+                statuses.append("missing")
+        elif cid == "telegram_mtproto":
+            settings = profile.get("env_overrides") or {}
+            if settings.get("TELEGRAM_SESSION_FILE") or settings.get("TELEGRAM_SESSION_STRING"):
+                statuses.append(tool_connectors._probe_telegram_mtproto_profile(profile_id=profile["id"])[0])
+            else:
+                statuses.append("missing")
+        elif cid == "gmail_mcp":
+            statuses.append(tool_connectors._probe_gmail_profile(profile_id=profile["id"])[0])
+    if statuses:
+        if all(s == "pass" for s in statuses):
+            return "identity_verified"
+        return "partial" if "pass" in statuses else "probe_failed"
+    return "unverified"
+
+
+def ownership_enforced():
+    try:
+        result = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=4, check=True)
+        for line in result.stdout.splitlines():
+            if " on /Volumes/WD_BLACK (" in line:
+                return "noowners" not in line
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def private_path(path):
+    try:
+        stat = path.stat()
+        return path.resolve() == path and stat.st_uid == os.getuid() and not stat.st_mode & 0o077
+    except OSError:
+        return False
+
+
+def direct_dependencies(root):
+    """Inspect installed package metadata only. No builds, package imports or network resolution."""
+    records = []
+
+    def add(folder, ecosystem, name, license_id, version):
+        license_id = str(license_id or "unknown")
+        if "https://gsap.com/standard-license" in license_id:
+            license_id = "GSAP Standard"
+        elif not re.fullmatch(r"[a-zA-Z0-9 .()+-]{1,72}", license_id):
+            license_id = "unknown"
+        version = str(version or "")
+        records.append(dict(folder=str(folder.relative_to(root)), ecosystem=ecosystem, package=name,
+                            version=version if re.fullmatch(r"[a-zA-Z0-9.+_-]{1,80}", version) else None,
+                            license=license_id, review="verify_notices" if license_id in mission_backend.LICENSES
+                            else "manual_review"))
+
+    for pattern in ("", "app", "app/*", "app/apps/*", "app/packages/*", "apps/*", "packages/*"):
+        for folder in (root.glob(pattern) if pattern else [root]):
+            if not folder.is_dir() or folder.resolve() != folder or folder.name.startswith(".") or folder.name == "node_modules":
+                continue
+            manifest = folder / "package.json"
+            if manifest.is_file() and not manifest.is_symlink():
+                data = json.loads(manifest.read_text())
+                for name in sorted(set(data.get("dependencies", {})) | set(data.get("optionalDependencies", {}))):
+                    if not re.fullmatch(r"(@[\w.-]+/)?[\w.-]+", name) or ".." in name:
+                        continue
+                    meta = {}
+                    for parent in (folder, *folder.parents):
+                        package = parent / "node_modules" / name / "package.json"
+                        if package.is_file() and package.resolve().is_relative_to(root):
+                            meta = json.loads(package.read_text())
+                            break
+                        if parent == root:
+                            break
+                    add(folder, "npm", name, meta.get("license"), meta.get("version"))
+            req = folder / "requirements.txt"
+            if req.is_file() and not req.is_symlink():
+                paths = [str(p) for p in folder.glob(".venv/lib/python*/site-packages") if p.resolve().is_relative_to(root)]
+                installed = {re.sub(r"[-_.]+", "-", d.name.lower()): d for d in importlib.metadata.distributions(path=paths)
+                             if d.name and Path(d.locate_file("")).resolve().is_relative_to(root)}
+                for line in req.read_text().splitlines():
+                    match = re.match(r"^([a-zA-Z0-9_][\w.-]*)(?:[<>=!~\[;\s]|$)", line.strip())
+                    if match:
+                        name = match[1]
+                        dist = installed.get(re.sub(r"[-_.]+", "-", name.lower()))
+                        meta = dist.metadata if dist else {}
+                        add(folder, "pip", name, meta.get("License-Expression") or meta.get("License"), meta.get("Version"))
+    return records
+
+
+def project_scope(project, connector, cfg, profiles, adapters):
+    """A scoped inventory, not a permission grant. Never copy connector env or tokens."""
+    if not project["ai_session_eligible"]:
+        return "inactive_or_non_product"
+    state = connector["runtime"]
+    if state == "blocked" or not connector["enabled"]:
+        return "blocked" if state == "blocked" else "disabled"
+    if connector["id"] == "docker" and project["docker_policy"] == "disabled":
+        return "denied"
+    def applies(item):
+        scope = item.get("scope") or "global"
+        return scope == "global" or (scope == "projects" and project["slug"] in (item.get("projects") or []))
+    if not applies(cfg) or (profiles and not any(applies(p) for p in profiles)):
+        return "outside_project_scope"
+    if isinstance(cfg.get("bound_adapters"), list) and not adapters.intersection(cfg["bound_adapters"]):
+        return "no_verified_adapter"
+    if state == "daemon_ready":
+        return "managed_verify"
+    if state == "identity_verified":
+        return "identity_only"
+    return state
+
+
+def inventory(probe=False):
+    directory = ROOT / "shared/resource-registry"
+    index = (directory / "AI_TOOLING_INDEX.md").read_text().split("## 4. Anti-List", 1)[1].split("## 5.", 1)[0]
+    blocked = {name.lower() for name in re.findall(r"^- `([^`]+)`", index, re.M)}
+    if not blocked:
+        raise ValueError("missing Anti-List")
+    mgr = docker_manager.DockerEngineManager(sf_root=ROOT)
+    current = mgr.status(force=True)
+    with contextlib.closing(sqlite3.connect(project_ai.DB.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        def rows(query):
+            return [dict(r) for r in db.execute(query)]
+        reviews = rows("SELECT repo,decision,sha FROM resource_reviews ORDER BY repo")
+        candidates = rows("SELECT repo_full_name AS repo,track,status,archived FROM github_candidates ORDER BY repo")
+        blocked.update(r["repo"].lower() for r in reviews if r["decision"] != "screened")
+        blocked.update(r["repo"].lower() for r in candidates if r["archived"] or r["status"] in ("safety_failed", "rejected"))
+        watched = {r["repo"].lower() for r in candidates if r["track"] == "idea_watchlist"}
+        slots = rows("SELECT slot_key,role,resource_id,runnable_verified,install_path FROM capability_slot_entries ORDER BY slot_key")
+        for s in slots:
+            path = s.pop("install_path")
+            s["path_present"] = bool(path and (ROOT / path).exists())
+            s["blocked"] = s["resource_id"].lower() in blocked
+        adapters = rows("SELECT adapter_id,verification_status,production_enabled FROM adapter_capabilities ORDER BY adapter_id")
+        projects = rows("""SELECT slug,status,canonical_path,json_extract(env_network_policy_json,'$.docker') AS policy
+                           FROM projects_ref LEFT JOIN project_policies USING(project_id) ORDER BY slug""")
+        for p in projects:
+            raw = json.loads(p.pop("policy") or "{}")
+            policy = mgr.effective_project_policy(raw)
+            p["docker_policy"] = policy["access"]
+            p["docker_inherited"] = policy["inherited_global"]
+            p["auto_start"] = policy["auto_start"]
+            path = ROOT / p.pop("canonical_path")
+            p["ai_session_eligible"] = (p["status"] == "active" and path.is_dir() and path == path.resolve()
+                                        and path.is_relative_to(ROOT / "projects"))
+            if p["ai_session_eligible"]:
+                p["direct_dependencies"] = direct_dependencies(path)
+    registry = [classify(r, blocked, watched) for r in json.loads((directory / "registry.json").read_text())["resources"]]
+    catalog = tool_connectors.list_connectors()
+    connectors = []
+    config = tool_connectors._load_config().get("connectors", {})
+    verified = {a["adapter_id"] for a in adapters if a["verification_status"] == "verified" and a["production_enabled"]}
+    for c in catalog["connectors"]:
+        profiles = [p for p in c.get("profiles", []) if p["enabled"]]
+        state = "unverified" if c["enabled"] else "disabled"
+        if c["status"] in ("needs_auth", "error"):
+            state = c["status"]
+        if c["id"] == "docker":
+            state = "daemon_ready" if current["daemon_ready"] else "daemon_unavailable"
+        if c["id"].lower() in blocked:
+            state = "blocked"
+        if probe and state == "unverified":
+            state = probe_connector(c["id"], config.get(c["id"], {}))
+        connectors.append(dict(id=c["id"], catalog=c["status"], enabled=c["enabled"], installed=c["installed"],
+                               runtime=state, saved_test=(c.get("last_test") or {}).get("status", "none"),
+                               profiles=[{"scope": p["scope"], "project_count": len(p["projects"])} for p in profiles]))
+        for project in projects:
+            if project["ai_session_eligible"]:
+                project.setdefault("connector_scope", {})[c["id"]] = project_scope(
+                    project, connectors[-1], config.get(c["id"], {}), profiles, verified)
+    try:
+        project_ai.provider()
+        ai_configured = True
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
+        ai_configured = False
+    creds = ROOT / "shared/credentials"
+    files = list(creds.glob("*.json"))
+    private = {"ownership_enforced": ownership_enforced(), "factory_database": private_path(project_ai.DB),
+               "credentials_directory": private_path(creds),
+               "credential_files": bool(files) and all(private_path(p) for p in files),
+               "chrome_profiles_directory": private_path(ROOT / "shared/chrome-profiles"),
+               "connector_config": private_path(tool_connectors.CONFIG_PATH),
+               "ai_config": private_path(ROOT / "dashboard/data/ai-cli-config.json")}
+    return dict(time=datetime.datetime.now().astimezone().isoformat(), registry=registry, connectors=connectors,
+                identity_checks_requested=probe, storage_checks=private,
+                projects=projects, adapters=adapters, slots=slots, reviews=reviews, candidates=candidates,
+                ai_configured=ai_configured, docker={k:current[k] for k in ("state","daemon_ready","desktop_socket_present")},
+                templates=sorted(p.parent.name for p in (ROOT/"shared/templates").glob("*/template.json")),
+                shared_libs={p.name: any(f.name not in (".gitkeep", ".DS_Store") for f in p.iterdir())
+                             for p in (ROOT/"shared/libs").iterdir() if p.is_dir()})
+
+
+def summary(report):
+    for field, key in [("registry", "usage"), ("registry","redistribution"), ("connectors", "runtime"),
+                       ("adapters","verification_status"), ("projects","status"), ("slots","role"),
+                       ("reviews","decision"), ("candidates","status")]:
+        print(field, key, len(report[field]), dict(collections.Counter(r[key] for r in report[field])))
+    print("Docker", report["docker"], "AI configured", report["ai_configured"])
+    print("Eligible for local AI sessions", ", ".join(p["slug"] for p in report["projects"] if p["ai_session_eligible"]))
+    print("Enabled connectors requiring attention", ", ".join(c["id"] for c in report["connectors"]
+          if c["enabled"] and c["runtime"] not in ("daemon_ready", "identity_verified")))
+    print("Storage checks", report["storage_checks"])
+    for p in report["projects"]:
+        if "direct_dependencies" in p:
+            print(p["slug"], "direct dependencies", dict(collections.Counter(d["review"] for d in p["direct_dependencies"])))
+    print("No redistribution approvals or credentials issued.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--project", help="Show the effective inventory for one active app")
+    parser.add_argument("--probe", action="store_true", help="Check enabled CLI and local profile identities without sending messages")
+    args = parser.parse_args()
+    data = inventory(probe=args.probe)
+    if args.project:
+        match = next((p for p in data["projects"] if p["slug"] == args.project and p["ai_session_eligible"]), None)
+        if match is None:
+            parser.error("Expected an active app under projects/")
+        if args.json:
+            print(json.dumps({**match, "ai_configured": data["ai_configured"]}, ensure_ascii=False, indent=2))
+        else:
+            print(args.project, "AI configured", data["ai_configured"], "Docker", match["docker_policy"])
+            for name, scope in match["connector_scope"].items():
+                print(name, scope)
+        sys.exit(0)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        summary(data)

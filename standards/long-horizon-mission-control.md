@@ -147,7 +147,7 @@ Only the winning code is staged. The best qualified substitute for the same scop
 
 ### Docker service trials
 
-**Mission Control → Tùy chọn nâng cao → Thử API trong Docker** enables service trials. Existing project governance takes precedence. A new Mission without a registered project uses verification-only access and never starts Docker Desktop itself. The runtime holds a Docker lease during execution and releases it on success, mismatch, timeout and cancellation. Disabling service trials leaves the module runner available.
+**Mission Control → Tùy chọn nâng cao → Thử API trong Docker** enables service trials. Existing project governance takes precedence. A new Mission without a registered project gets verification-only access. Docker Manager can start Desktop for it when factory_full_access is enabled. With backend discovery and Docker trials enabled, applicable Missions first exercise a local FastAPI service with PostgreSQL write and readback. The result in `summary.docker_probe` describes infrastructure only. The agent CLI receives no raw socket. See [project resources](project-resources.md) for opt-in AI verification and resource audits. The runtime holds a Docker lease during execution and releases it on success, mismatch, timeout and cancellation. Disabling service trials leaves the module runner available.
 
 The Factory generates Compose configuration on stdin. It uses local image IDs, a unique project and an isolated loopback network with no published ports. PostgreSQL 17 and Redis 7 start only when detected. The probe runs independently. Each trial has CPU, memory, PID and time limits. Cleanup removes only the current trial's containers and volumes. Compose files, Dockerfiles and install scripts from upstream are never run.
 
@@ -191,3 +191,39 @@ python3 scripts/benchmark_mission_backend.py --compare
 ```
 
 The comparison command runs six synthetic domains in three modes. It grades a prewritten correct function, an intentionally flawed single incumbent tested on public cases, and two candidates tested with an additional boundary case. The fixture measures selection and verification time and process CPU time. It does not measure application authoring, power consumption, model usage, or production success rates. The live Docker matrix is a separate test.
+
+### Backend discovery and evidence after a website scan
+
+New website Missions merge the authenticated navigation with the recorded REA routes. The engine checks for conversational AI, site audits, analytics ingestion, social OAuth and automation. It reads bounded script samples for supporting signals and stores only fixed identifiers in `summary.backend_flows`. Scheduling can introduce a smaller duration parsing requirement. Explicit `acceptance_spec.requires_backend=false` disables this detection. A completed Mission with an old scan and no plan returns to architecture review on explicit reopen when it has matching signals and agents.
+
+At architecture review the search uses up to seven public terms from the detected flows, CEO suggestions and domain defaults. The planner combines internal history, fixed public references and GitHub results. A transient search failure without any trial or selected module may defer once for 60 seconds. These queries omit the source site's name, URL, cookies, API paths and captured payloads. A reference is checked for public status, revision and matching license metadata. It supplies a design suggestion only. Code candidates still require all existing checks, trial, council review and packaging with notices. The engine verifies the approved integration in subsequent rounds. A small module can satisfy its own task only.
+
+#### Backend priority and repeated failures
+
+When there are open backend flows the engine assigns the backend architect first. It uses the latest round's combined smoke, database and critic evidence in `checks.flow_passed`. The initial order is chat, website audit, analytics, automation and social OAuth. After two measured failures on a flow, the planner gives another pending flow priority, then proposes an alternative integration. Up to three additional SDK or service references can come from GitHub search within the existing candidate limit. Topic matches alone are insufficient. The planner checks the revision and license before surfacing each suggestion. Importing code still requires the separate safety and contract checks.
+
+After four measured attempts on each remaining flow, the engine pauses before spending another builder turn. Check integration permissions and provider configuration before resuming. Loopback errors and infrastructure faults use the existing verification recovery path. The timeline shows the selected flow, strategy, successful AI calls and provider usage when available.
+
+#### Testing a backend flow
+
+For the current Next.js and SQLite test runtime, add a `missionSmoke` definition to `project-os/verification/feature-index.json`. Pick the application's actual table and column. Here is a tracking example.
+
+```json
+{
+  "missionSmoke": {
+    "script": "verify.py",
+    "sqliteEnv": "APP_DB_PATH",
+    "flowReadback": {"tracking": "analytics_events.campaign"}
+  }
+}
+```
+
+The smoke script receives the port as its first argument. Read `json.loads(os.environ["SF_MISSION_CHALLENGES"])` for fresh markers keyed by flow. Send each marker as ordinary synthetic data through the corresponding local API, then test success, failure, tenant isolation and readback. For scheduling, use the completed worker's result. Do not write markers directly to the database or to a special table. Avoid recording tokens, customer data or prompt text in evidence.
+
+The engine reads the designated column of a real table from its temporary SQLite database after smoke success. Only booleans are saved in `checks.backend_flows`. Missing mappings, stale markers, views and symlinks fail the check. The independent critic must also record a passing `interaction_results` entry for each identifier. Chat requires at least two successful Factory responses. Enable `project_ai` for projects that require chat. Without an authorized session a chat flow cannot pass. Only the app server receives session credentials. The smoke script sees `SF_MISSION_CHAT=1` when a grant is present. For site audits and automation, `SF_MISSION_AUDIT_ORIGIN` provides a temporary local HTTP fixture with `/complete/<marker>` and `/minimal` paths. The fixture never contacts the captured website. A failed flow returns to the ledger as a gap. G5 checks these measurements again at consensus.
+
+A persisted marker shows that a write occurred. It does not establish the accuracy of an audit, authenticity of a provider callback, or the business result of an external action. Test those separately with accounts approved for the purpose. PostgreSQL service trials are separate from this application's SQLite readback. An app exclusively using another store needs a trusted readback adapter before it can pass these flow checks.
+
+#### Replay a saved scan
+
+After loading the environment and Factory CLI, run `sf repos app-clone --ai --save`. This command uses the latest saved website scan, GitHub Scout and temporary storage. It runs no Docker services from third-party repositories. With `--ai`, supported duration modules receive one AI-generated synthetic contract using only public symbols. The sandbox runs that contract, a withheld input and the isolated schedule handler. With `--save`, the separate report under `assessments/mission-replays/` appears for completed Missions without a plan. It is never used as architecture approval, product integration evidence, or shared ranking history.

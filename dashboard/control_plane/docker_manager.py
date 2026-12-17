@@ -442,11 +442,15 @@ def _default_probe_storage(volume_root: Path, home_dir: Path) -> dict[str, Any]:
 
 
 def _default_launch_docker(app_path: Path) -> tuple[bool, str]:
+    # Avoid forwarding developer tokens and large shell environments to Desktop's supervisor.
+    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG") if k in os.environ}
+    env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR="/Volumes/WD_BLACK/System/Temp")
     errors: list[str] = []
     if app_path.exists():
         try:
             r = subprocess.run(
                 ["open", "-g", "-a", str(app_path)],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -461,6 +465,7 @@ def _default_launch_docker(app_path: Path) -> tuple[bool, str]:
         try:
             r2 = subprocess.run(
                 [str(DOCKER_DESKTOP_PLUGIN), "start"],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -782,6 +787,7 @@ class DockerEngineManager:
             "docker_bin": docker_bin or "",
             "app_running": app_running,
             "daemon_ready": daemon_ready,
+            "desktop_socket_present": (self.home_dir / ".docker/run/docker.sock").is_socket(),
             "server_version": str(daemon.get("server_version") or ""),
             "daemon_error": str(daemon.get("error") or "") if not daemon_ready and app_running else "",
             "procs_count": len(procs),

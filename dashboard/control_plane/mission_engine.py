@@ -12,7 +12,7 @@ Orchestrates multi-day autonomous engineering missions stored in SQLite WAL on W
 
 from __future__ import annotations
 
-from . import resource_feedback
+from . import project_ai, resource_feedback
 
 import errno
 import inspect
@@ -58,7 +58,7 @@ from .gateway_cooldowns import (
     CooldownKey, GatewayCooldown, clear_observed, is_quota_error,
     iso_seconds_remaining as _iso_seconds_remaining, read_cooldowns, write_cooldown,
 )
-from . import mission_backend, mission_checks, mission_pacing
+from . import mission_backend, mission_checks, mission_flows, mission_pacing
 from .github_scout import GitHubScoutEngine
 from .mission_blackbox_auth import (
     build_mission_auth_instructions,
@@ -1055,7 +1055,7 @@ def _start_ephemeral_verify_server(workspace_path: Path, *, demo_db: dict | None
     else:
         return None, ""
 
-    env = dict(os.environ)
+    env = project_ai.backend_env()
     env.setdefault("TMPDIR", "/Volumes/WD_BLACK/System/Temp")
     env.setdefault("NPM_CONFIG_CACHE", "/Volumes/WD_BLACK/System/Caches/npm_cache")
     env["PORT"] = str(port)
@@ -1096,18 +1096,32 @@ def _start_ephemeral_verify_server(workspace_path: Path, *, demo_db: dict | None
 
 
 @contextmanager
-def _checked_verify_server(root: Path, smoke):
+def _checked_verify_server(root: Path, smoke, *, ai_env=None, flows=(), checks=None):
     """Keep the local smoke and independent review on the same isolated server."""
     with ExitStack() as stack:
         demo = None
         if smoke:
             temp = stack.enter_context(tempfile.TemporaryDirectory(prefix="mission-check-", dir=wd_temp_root()))
-            demo = {smoke[1]: str(Path(temp) / "demo.sqlite")}
+            demo = {smoke[1]: str(Path(temp) / "demo.sqlite"), "SF_MISSION_ISOLATED": "1"}
+        if ai_env:
+            demo = {**(demo or {}), **ai_env}
+        audit_origin = ""
+        if smoke and ("site_audit" in flows or "automation_effect" in flows):
+            audit_origin = stack.enter_context(mission_checks.audit_fixture())
+            demo["SF_MISSION_AUDIT_ORIGIN"] = audit_origin
         proc, url = _start_ephemeral_verify_server(root, demo_db=demo)
         stack.callback(_stop_ephemeral_verify_server, proc)
         if smoke and not url:
             raise OSError("Không mở được máy chủ kiểm thử cục bộ")
-        yield url, mission_checks.smoke_test(smoke[0], url) if smoke else ""
+        if smoke and flows and checks is not None:
+            challenges = mission_flows.challenges(flows)
+            failure = mission_checks.smoke_test(smoke[0], url, challenges=challenges,
+                                                 audit_origin=audit_origin, ai_enabled=bool(ai_env))
+            if not failure:
+                checks["backend_flows"] = mission_flows.readback(root, Path(demo[smoke[1]]), challenges)
+            yield url, failure
+        else:
+            yield url, mission_checks.smoke_test(smoke[0], url) if smoke else ""
 
 
 def _stop_ephemeral_verify_server(proc: subprocess.Popen[str] | None) -> None:
@@ -1987,6 +2001,7 @@ class MissionEngine:
             ],
             "toolchain": toolchain,
             "verified_gateways": gateways,
+            "supports_project_ai": True,
         }
 
     def _list_verified_gateways(self) -> list[dict[str, Any]]:
@@ -2124,6 +2139,9 @@ class MissionEngine:
 
         return {
             "mission": mission,
+            "backend_replay": (mission_backend.saved_replay(self.sf_root, mission_id)
+                               if mission["status"] == "completed" and not mission["summary"].get("backend_reuse")
+                               else None),
             "resource_requests": requests,
             "agents": agents,
             "iterations": iterations,
@@ -2803,6 +2821,8 @@ class MissionEngine:
         )
         cfg["preview_subdomain"] = reserved_preview_sub
         cfg["preview_url"] = f"https://{reserved_preview_sub}.{preview_domain}"
+        if type(cfg.get("project_ai", False)) is not bool:
+            raise ValueError("project_ai must be boolean")
         mission_backend.configure(cfg)
 
         # Strictly verify destination resides on WD_BLACK before creating workspace on disk
@@ -3770,8 +3790,26 @@ class MissionEngine:
         cfg["directives"] = directives[-20:]
         now = utc_now_iso()
 
+        # Older releases can predate backend planning. Reuse the saved scan only
+        # on an explicit reopen; never rewrite an existing approved vendor plan.
+        summary = dict(m.get("summary") or {})
+        routes = list((summary.get("discovery") or {}).get("discovered_routes") or [])
+        routes.extend(o["obligation_key"][6:] for o in detail["obligations"]
+                      if o["obligation_key"].startswith("route:"))
+        update_flows = (m["playbook_key"] == "website-reverse-engineer" and routes
+                        and not cfg.get("skip_url_crawl") and "backend_flows" not in summary)
+        flows = mission_flows.detect(routes, cfg, ws_path / ".mission-artifacts") if update_flows else []
+        if flows:
+            summary["backend_flows"] = flows
+        replan = bool(flows and not summary.get("backend_reuse") and detail["agents"])
         # Sync real missing/stubbed capabilities directly into SQLite obligations so the ledger reflects reality
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
+            for ob in mission_flows.obligations(flows):
+                conn.execute("""INSERT OR IGNORE INTO mission_obligations(
+                    id,mission_id,obligation_key,category,title,source_evidence,status,parity_score_pct,updated_at
+                    ) VALUES (?,?,?,?,?,?,'gap',0,?)""",
+                    (new_id("mobl"), mission_id, ob["obligation_key"], ob["category"],
+                     ob["title"], ob["source_evidence"], now))
             conn.execute(
                 """
                 UPDATE mission_obligations
@@ -3803,7 +3841,6 @@ class MissionEngine:
                 )
 
         ob_stats = self._compute_obligation_stats(mission_id)
-        summary = dict(m.get("summary") or {})
         summary["reality_audit"] = reality
         if reality.get("findings"):
             summary["top_gaps"] = list(reality["findings"])[:10]
@@ -3814,7 +3851,7 @@ class MissionEngine:
         self._update_mission(
             mission_id,
             status="running",
-            current_phase="build_loop",
+            current_phase="architecture_spec" if replan else "build_loop",
             **self._resume_schedule(m),
             max_iterations=new_max,
             completed_at=None,
@@ -5739,6 +5776,10 @@ class MissionEngine:
                     surface_data = json.loads(surf_file.read_text(encoding="utf-8"))
                 except Exception:
                     surface_data = {}
+        backend_flows = mission_flows.detect(merged_routes, cfg, artifacts_dir)
+        if backend_flows:
+            obligations.extend(mission_flows.obligations(backend_flows))
+            self._log_event(mission_id, "backend_flows", "Luồng backend từ khảo sát · " + ", ".join(backend_flows))
         detected_caps = surface_data.get("detected_capabilities") or []
         seen_ob_keys = {o["obligation_key"] for o in obligations}
         for cap in detected_caps:
@@ -5827,6 +5868,10 @@ class MissionEngine:
 
         summary = dict(m.get("summary") or {})
         summary["discovery"] = disc
+        summary["backend_flows"] = backend_flows
+        summary.pop("backend_reuse", None)
+        summary.pop("backend_search_retries", None)
+        summary.pop("docker_probe", None)
         if isinstance(bb_auth, dict):
             summary["blackbox_auth"] = bb_auth
         self._update_mission(
@@ -5938,7 +5983,8 @@ class MissionEngine:
                 f"Cổng model khả dụng: {[g['adapter_id'] for g in gateways]}.\n"
                 + (f"\n=== BẰNG CHỨNG KHẢO SÁT WEB THẬT (REA RECON) ===\n{recon_excerpt}\n" if recon_excerpt else "")
                 + (f"\n=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n" if directives_txt else "")
-                + f"Chọn tối đa hai backend_terms cho nghiệp vụ phức tạp đã thấy trong REA từ {mission_backend.TERMS}, trang đơn giản trả [].\n"
+                + f"Các luồng sẽ được tự tìm repo và kiểm thử: {mission_flows.keys(m)}. "
+                + f"Chọn thêm tối đa hai backend_terms cho nghiệp vụ phức tạp đã thấy trong REA từ {mission_backend.TERMS}, trang đơn giản trả [].\n"
                 + "Hãy trả về 1 JSON block ngắn với cấu trúc:\n"
                 "```json\n"
                 '{"backend_terms": [], "ceo_brief": "Chiến lược tổng thể 2-3 câu", "custom_roles": [{"role_key": "...", "display_name": "...", "department": "engineering", "system_charter": "..."}]}\n'
@@ -5985,6 +6031,7 @@ class MissionEngine:
         terms = parsed.get("backend_terms")
         summary["backend_terms"] = [t for t in terms if t in mission_backend.TERMS][:2] if isinstance(terms, list) else []
         summary.pop("backend_reuse", None)
+        summary.pop("docker_probe", None)
         self._update_mission(
             mission_id,
             status="running",
@@ -6138,6 +6185,20 @@ class MissionEngine:
         terms, _ = mission_backend.goals(m, detail["obligations"])
         if terms:
             self.guard.assert_disk_headroom(DiskHeadroomMode.NEW_RUN)
+            opts = (m.get("config") or {}).get("repository_discovery", {})
+            if (self.docker_manager and opts.get("docker_trials", True)
+                    and not (summary.get("docker_probe") or {}).get("passed")):
+                from .backend_docker import probe_project
+                try:
+                    check = probe_project(self.docker_manager, m["project_slug"], self._backend_policy(m), cancel_ev.is_set)
+                    summary["docker_probe"] = {"passed": True, "elapsed_ms": check["elapsed_ms"]}
+                    report("docker_probe", "Docker Manager đã ghi và đọc lại PostgreSQL qua API thử.")
+                except InterruptedError:
+                    return {"ok": True, "deferred": True, "reason": "mission_cancelled"}
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    reason = str(exc) if re.fullmatch(r"[a-z_]{1,70}", str(exc)) else type(exc).__name__
+                    summary["docker_probe"] = {"passed": False, "reason": reason}
+                    report("docker_probe", f"Docker chưa xác minh được API và PostgreSQL ({reason}).")
             report("backend_discovery", "Tìm repo cho " + ", ".join(terms))
         try:
             reuse = mission_backend.plan(m, detail["obligations"], self.scout, propose, cancel_ev.is_set, report,
@@ -6147,8 +6208,19 @@ class MissionEngine:
                      "reason": "discovery_failed", "errors": [type(exc).__name__]}
         if deferred or cancel_ev.is_set():
             return deferred or {"ok": True, "phase": "architecture_spec", "deferred": True, "reason": "mission_cancelled"}
+        reuse["flows"] = mission_flows.keys(m)
         reuse["planning_ms"] = round((time.monotonic() - discovery_started) * 1000)
         reuse["contract_tokens"] = contract_tokens
+        retries = int(summary.get("backend_search_retries") or 0)
+        if retries < 1 and mission_backend.retry_discovery(reuse):
+            summary["backend_search_retries"] = retries + 1
+            self._update_mission(mid, summary_json=summary)
+            return self._defer_for_resource_busy(
+                mission_id=mid, mission=m, agent_role="backend_architect", phase_to_keep="architecture_spec",
+                retry_in_seconds=60, transient_failure=True,
+                err_msg="GitHub tạm thời không phản hồi. Thử tìm backend lại một lần trước khi tự xây.",
+            )
+        reuse["search_retries"] = retries
         summary["backend_reuse"] = reuse
         self._update_mission(mid, summary_json=summary)
         report("backend_decision", f"Backend {reuse['decision']} · {len(reuse['selected'])} repo đạt yêu cầu. {reuse['reason']}")
@@ -6213,6 +6285,7 @@ class MissionEngine:
         spec_prompt = (
             f"Thiết kế và hoàn thiện tài liệu kiến trúc Clean-Room Multi-User Full-Stack cho `{spec_target}` tại `{m['workspace_path']}`.\n"
             + spec_internal_ctx
+            + (project_ai.BRIEF if spec_cfg.get("project_ai") is True else "")
             + f"Danh sách nghĩa vụ REA ({len(detail['obligations'])} mục):\n{ob_lines}\n\n"
             + (f"=== BẰNG CHỨNG KHẢO SÁT WEB THẬT & API BÊN THỨ 3 ===\n{recon_excerpt}\n\n" if recon_excerpt else "")
             + (f"=== CHỈ THỊ TỪ NGƯỜI VẬN HÀNH ===\n{directives_txt}\n\n" if directives_txt else "")
@@ -6749,7 +6822,8 @@ class MissionEngine:
         directives = (m.get("config") or {}).get("directives") or []
         residual = (m.get("summary") or {}).get("residual_notes") or []
         prev_gaps = [g for g in prev_gaps if g not in residual]
-        default_role = "frontend_builder" if next_iter % 2 == 0 else "backend_architect"
+        backend_focus = mission_flows.focus(m, detail["iterations"])
+        default_role = "frontend_builder" if not backend_focus and next_iter % 2 == 0 else "backend_architect"
         focus_obs, prioritized_gaps = _iteration_focus(
             unverified_obs, prev_gaps, default_role,
             recurring_mobile=mission_pacing.mobile_stalled(detail["iterations"]),
@@ -6759,13 +6833,27 @@ class MissionEngine:
         strategy = mission_pacing.repair_strategy(detail["iterations"], prioritized_gaps)
         if resume:
             strategy = resume.get("strategy", "repair")
+        if backend_focus and not resume and strategy != "verify_only":
+            flow_key = backend_focus["key"]
+            if (backend_focus["strategy"] == "blocked" and self._run_external_tools
+                    and m["summary"].get("backend_pause_round") != next_iter):
+                m["summary"]["backend_pause_round"] = next_iter
+                self._update_mission(mission_id, summary_json=m["summary"])
+                reason = ("Cần bật project_ai để kiểm chứng qua Factory." if flow_key == "ai_turn"
+                          and m["config"].get("project_ai") is not True else
+                          "Xác minh quyền, dịch vụ và dữ liệu thử trước khi tiếp tục.")
+                return pause_checks(f"API {flow_key} vẫn thiếu bằng chứng sau hai cách tích hợp. {reason}")
+            strategy = "repair"
+            focus_obs = [o for o in unverified_obs if o["obligation_key"] == "api:" + flow_key]
+            prioritized_gaps = [f"API {flow_key} · {backend_focus['hint']}"]
+            self._log_event(mission_id, "backend_focus", prioritized_gaps[0], iteration_number=next_iter)
         if strategy == "verify_only":
             prev_gaps = prioritized_gaps = []
         elif strategy == "diagnose":
             prioritized_gaps = prioritized_gaps[:1]
             focus_obs = []
         # On first use or repeated defects, provide a concrete reproduction before spending a builder turn.
-        if (smoke and not resume and strategy != "verify_only"
+        if (smoke and not mission_flows.keys(m) and not m["config"].get("project_ai") and not resume and strategy != "verify_only"
                 and (strategy == "diagnose" or not previous_checks.get("smoke"))):
             try:
                 with _checked_verify_server(ws_path, smoke) as (_, failure):
@@ -6775,7 +6863,7 @@ class MissionEngine:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return pause_checks(f"Không thể chạy smoke test trước vòng #{next_iter}: {str(exc)[:180]}")
         role = default_role
-        if not focus_obs and prioritized_gaps:
+        if not backend_focus and not focus_obs and prioritized_gaps:
             role = mission_pacing.repair_role(prioritized_gaps[0]) or default_role
         builder = (agents_by_role.get(role) or agents_by_role.get(default_role)
                    or agents_by_role.get("team_lead") or agents[0])
@@ -6958,6 +7046,7 @@ class MissionEngine:
                 + reality_gaps_txt
                 + regression_txt
                 + bootstrap_guidance
+                + (project_ai.BRIEF if m["config"].get("project_ai") is True else "")
                 + mission_backend.brief(m["summary"].get("backend_reuse", {}))
                 + (f"\n\n=== TÀI NGUYÊN & TOOLING TỰ CHỌN (SOFTWAREFACTORY) ===\n{iter_tooling_brief}" if iter_tooling_brief else "")
                 + (f"\n\n=== TÀI LIỆU KHẢO SÁT WEB THẬT & API BÊN THỨ 3 (`.mission-artifacts/site-recon-summary.md`) ===\n{recon_excerpt}" if recon_excerpt else "")
@@ -7058,6 +7147,8 @@ class MissionEngine:
                                                   sqlite_env=smoke[1] if smoke else "")
         checks = {"strategy": strategy, "growth": mission_checks.growth(baseline, mission_checks.code_size(ws_path))
                   if baseline else {}}
+        if backend_focus:
+            checks.update(flow_focus=backend_focus["key"], flow_strategy=backend_focus["strategy"])
         checks.update({k: ws_evidence[k] for k in ("unit_test_scope", "unit_test_status", "selected_test_files")})
         ws_evidence["checks"] = checks
         ws_evidence["reality_audit"] = {
@@ -7225,6 +7316,8 @@ class MissionEngine:
             return issues
 
         integration_errors = verify_backend()
+        ai_required = m["config"].get("project_ai") is True
+        ai_server = None
         open_obs_preview = ", ".join(o["obligation_key"] for o in unverified_obs[:8]) or "none"
         # Mission Engine v3.5: Boot a shared ephemeral verify server so Critic runs Playwright directly (0 workspace copy, 0 duplicate next build!)
         with ExitStack() as server:
@@ -7234,7 +7327,12 @@ class MissionEngine:
                     if mission_checks.registered_smoke(ws_path) != smoke:
                         return pause_checks("Cấu hình smoke test đã thay đổi. Kiểm tra lại trước khi tiếp tục.")
                     if smoke or (ws_evidence.get("has_package_json") and ws_evidence.get("has_node_modules")):
-                        live_verify_url, failure = server.enter_context(_checked_verify_server(ws_path, smoke))
+                        ai_env = None
+                        if ai_required:
+                            ai_env, ai_server = server.enter_context(project_ai.session(m["project_slug"]))
+                        live_verify_url, failure = server.enter_context(
+                            _checked_verify_server(ws_path, smoke, ai_env=ai_env,
+                                                   flows=mission_flows.keys(m), checks=checks))
                         if smoke:
                             checks["smoke"] = "fail" if failure else "pass"
                             if failure:
@@ -7251,6 +7349,11 @@ class MissionEngine:
                 if live_verify_url
                 else "- TUYỆT ĐỐI KHÔNG copy cả workspace hay `node_modules`/`.next` sang `.mission-artifacts/`. Nếu cần mở dev server kiểm thử, dùng cổng tạm độc lập (vd `PORT=3315`) rồi tắt gọn.\n"
             )
+            if ai_required and live_verify_url:
+                verify_url_guidance += (
+                    "Kiểm tra chat qua giao diện bằng dữ liệu tổng hợp, đối chiếu câu trả lời và lịch sử. "
+                    "Chỉ backend kiểm thử được cấp phiên AI. Không đọc biến môi trường hoặc gọi trực tiếp gateway.\n"
+                )
             if live_verify_url and smoke:
                 verify_url_guidance += (
                     f"Engine đã chạy `project-os/verification/{smoke[0].name}` trên server này trong vòng hiện tại, kết quả PASS. "
@@ -7270,7 +7373,7 @@ class MissionEngine:
                 + f"Điểm vòng trước: functional={m['current_functional_parity']}%, ux={m['current_ux_parity']}%, overall={m['current_overall_parity']}%.\n"
                 + verify_url_guidance
                 + (f"Kiểm chứng adapter backend qua API thật và test ca biên. Đưa lỗi vào blocking_defects. {mission_backend.brief(reuse)}"
-                   if reuse.get("selected") else "")
+                   if reuse.get("selected") else mission_flows.brief(mission_flows.keys(m)))
                 + "YÊU CẦU CHẤM ĐIỂM NGHIÊM NGẶT & KỶ LUẬT THỜI GIAN (XONG TRONG <=5 PHÚT, TRẦN CỨNG 540s):\n"
                 "1. Ưu tiên kiểm tra sâu các tệp vừa thay đổi (`git_changed_files`) + các nghĩa vụ chưa verified + 1 kịch bản smoke regression gộp cho các luồng cũ.\n"
                 "2. TÁI SỬ DỤNG bộ test sẵn có trong `tests/` hoặc `project-os/verification/` thay vì viết lại script Playwright từ đầu mỗi vòng. TUYỆT ĐỐI KHÔNG chạy nối tiếp >4 lô/script Playwright lẻ trong 1 lượt; nếu đã dùng ~300 giây hãy DỪNG mở thêm test mới và xuất NGAY JSON tổng hợp kết quả thực tế (tránh chạm trần 540s mất trắng báo cáo).\n"
@@ -7284,7 +7387,7 @@ class MissionEngine:
                 "```json\n"
                 '{"functional_parity_pct": 0.0, "ux_parity_pct": 0.0, "rea_coverage_pct": 0.0, '
                 '"visual_parity_desktop": 0.0, "visual_parity_mobile": 0.0, "e2e_passed": 0, "e2e_total": 0, '
-                '"verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
+                '"interaction_results": {}, "verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
                 "```"
             )
             critic_needs_local_tools = bool(self._run_external_tools)
@@ -7347,7 +7450,7 @@ class MissionEngine:
                             "```json\n"
                             '{"functional_parity_pct": 0.0, "ux_parity_pct": 0.0, "rea_coverage_pct": 0.0, '
                             '"visual_parity_desktop": 0.0, "visual_parity_mobile": 0.0, "e2e_passed": 0, "e2e_total": 0, '
-                            '"verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
+                            '"interaction_results": {}, "verified_obligations": ["..."], "blocking_defects": ["..."], "residual_notes": ["..."], "gaps": ["..."]}\n'
                             "```"
                         )
                         ext_res = self._invoke_agent_role(
@@ -7412,6 +7515,13 @@ class MissionEngine:
                     deferred = _turn_deferral(ver_res, critic["role_key"], "Critic retry", verifying=True)
                     if deferred is not None:
                         return deferred
+        if ai_required:
+            checks["ai_calls"] = ai_server.successes if ai_server else 0
+            counts = getattr(ai_server, "token_counts", ())
+            checks["ai_provider_tokens"] = sum(counts) if counts and all(counts) else None
+            if not checks["ai_calls"]:
+                integration_errors.append("Chưa có phản hồi AI thật qua backend ứng dụng trong lượt kiểm thử. "
+                                          "Thêm smoke test gọi chat qua ứng dụng với dữ liệu tổng hợp.")
         if ver_res.get("ok") and not mission_pacing.valid_scores(ver_res.get("parsed")):
             ver_res = {"ok": False, "error": "Critic did not provide valid functional and UX scores"}
         if not ver_res.get("ok"):
@@ -7447,6 +7557,13 @@ class MissionEngine:
         e2e_passed = max(0, _safe_int(vp.get("e2e_passed"), 0))
         e2e_total = max(e2e_passed, _safe_int(vp.get("e2e_total"), 0))
         verified_keys = [str(k) for k in (vp.get("verified_obligations") or [])]
+        results = vp.get("interaction_results") if isinstance(vp.get("interaction_results"), dict) else {}
+        failed_flows = mission_flows.missing(m, checks, results)
+        if mission_flows.keys(m):
+            checks["flow_passed"] = {key: key not in failed_flows for key in mission_flows.keys(m)}
+        for key in failed_flows:
+            integration_errors.append(f"API {key} chưa đạt. Cần smoke đọc lại dữ liệu và critic xác nhận từng luồng.")
+        verified_keys = [key for key in verified_keys if key not in {"api:" + f for f in failed_flows}]
         raw_gaps = [str(g) for g in (vp.get("gaps") or [])][:20]
         raw_blocking = [str(g) for g in (vp.get("blocking_defects") or [])][:20] if isinstance(vp.get("blocking_defects"), list) else None
         raw_residual = [str(g) for g in (vp.get("residual_notes") or [])][:15] if isinstance(vp.get("residual_notes"), list) else None
@@ -7481,6 +7598,7 @@ class MissionEngine:
             iteration_number=next_iter,
             implemented_keys=impl_keys,
             verified_keys=verified_keys,
+            failed_flows=failed_flows,
             clean_room_ok=clean_ok,
             desktop_score=desktop,
             mobile_score=mobile,
@@ -9104,6 +9222,7 @@ class MissionEngine:
         desktop_score: float | None,
         mobile_score: float | None,
         visual_threshold: float = 95.0,
+        failed_flows: tuple = (),
     ) -> None:
         now = utc_now_iso()
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
@@ -9138,6 +9257,9 @@ class MissionEngine:
                     ("gap" if regressed else "verified", score, desktop_score, mobile_score,
                      iteration_number, now, mission_id, k, k in verified_keys),
                 )
+            for key in failed_flows:
+                conn.execute("UPDATE mission_obligations SET status='gap', parity_score_pct=0, verified_by_iteration=0, "
+                             "updated_at=? WHERE mission_id=? AND obligation_key=?", (now, mission_id, "api:" + key))
             # Clean-room obligation always reflects ground-truth scanner
             conn.execute(
                 """

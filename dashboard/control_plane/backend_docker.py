@@ -369,3 +369,29 @@ def run_service(service, cases, cancelled, manager=None, slug="", policy=None):
         _SLOT.release()
         if manager:
             manager.release_lease(trial.prefix)
+
+
+def probe_project(manager, slug, policy, cancelled):
+    """Offline verification of the managed Docker path, including persistent readback."""
+    source = b"""import os, psycopg
+from fastapi import FastAPI
+app = FastAPI()
+@app.post('/probe', status_code=201)
+def write():
+    with psycopg.connect(os.environ['DATABASE_URL']) as db:
+        db.execute('CREATE TABLE probe (value integer)')
+        db.execute('INSERT INTO probe VALUES (73)')
+    return {'written': True}
+@app.get('/probe')
+def read():
+    with psycopg.connect(os.environ['DATABASE_URL']) as db:
+        return {'value': db.execute('SELECT value FROM probe').fetchone()[0]}
+"""
+    if manager is None:
+        raise ValueError("docker_manager_unavailable")
+    return run_service(
+        {"runtime": "fastapi", "entry": "main.py", "files": {"main.py": source}, "postgres": True},
+        [{"method": "POST", "path": "/probe", "body": {}, "expected": {"status": 201, "body": {"written": True}}},
+         {"method": "GET", "path": "/probe", "expected": {"status": 200, "body": {"value": 73}}}],
+        cancelled, manager, slug, policy,
+    )

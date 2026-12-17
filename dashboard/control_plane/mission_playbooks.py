@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from . import mission_flows
 from .contracts import MISSION_ITERATION_BATCH
 from .mission_blackbox_auth import (
     build_mission_auth_instructions,
@@ -2459,6 +2460,9 @@ def build_website_acceptance_spec(
     required_interactions: list[str] = [
         str(i).strip() for i in (raw_spec.get("required_interactions") or []) if str(i).strip()
     ]
+    for key in mission_flows.keys(mission):
+        if key not in required_interactions:
+            required_interactions.append(key)
     required_modals: list[str] = [
         str(m).strip() for m in (raw_spec.get("required_modals") or []) if str(m).strip()
     ]
@@ -2813,6 +2817,18 @@ def evaluate_website_acceptance_gates(
     g5_reason = ""
     inter_results = ce.get("interaction_results") if isinstance(ce.get("interaction_results"), dict) else {}
     has_required_interactions = bool(spec["required_interactions"] or spec["required_modals"] or inter_results)
+    for key in mission_flows.missing(mission, wsev.get("checks"), inter_results):
+        g5_issues.append(f"Backend flow {key} requires smoke readback and independent verification")
+    if (mission.get("config") or {}).get("project_ai") is True:
+        has_required_interactions = True
+        checks = wsev.get("checks")
+        count = checks.get("ai_calls") if isinstance(checks, dict) else None
+        observed = type(count) is int and count > 0
+        criteria_results.append({"id": "factory:project_ai", "category": "interaction", "required": True,
+                                 "status": "passed" if observed else "failed",
+                                 "evidence": f"ai_calls={count}" if observed else "no_verified_response"})
+        if not observed:
+            g5_issues.append("No successful Factory AI response recorded by the verification server")
 
     for inter_name in spec["required_interactions"]:
         raw_i = inter_results.get(inter_name)
