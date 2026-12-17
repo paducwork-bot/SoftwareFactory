@@ -106,6 +106,17 @@ DEFAULT_ROLE_ORDER = ("architect", "critic", "pragmatist")
 _DEFAULT_MODEL_PLACEHOLDER = "(default)"
 _READONLY_RECOVERABLE_PHASES = frozenset({"debate", "clarification", "synthesis"})
 
+
+def _readonly_tool_instruction(adapter_id: str) -> str:
+    if str(adapter_id or "").strip() == "codex_local":
+        return "Tool policy: Read-only sandbox inspection is allowed, but NEVER run mutating, build, or test-runner commands."
+    return (
+        "Tool policy: DO NOT invoke shell/terminal command tools (`run_command`, `bash`, terminal execution — "
+        "auto-denied in headless read-only mode). Use ONLY read-only file/search tools "
+        "(`read_file`, `view_file`, `grep_search`, `list_dir`) or the provided context."
+    )
+
+
 _SESSION_RESUME_NOT_FOUND_RE = re.compile(
     r"(?:session_resume_not_found"
     r"|conversation\s+[\"']?[^\s\"']+[\"']?\s+not\s+found"
@@ -592,6 +603,7 @@ def build_opening_prompt(
                 f"Your perspective: {participant['persona'] or 'Provide a rigorous engineering plan.'}",
                 f"Teammates who will read your message and respond next: {teammates}.",
                 "Mode: STRICTLY READ-ONLY planning & codebase inspection. You MAY inspect at most 3–5 targeted source files in the workspace to ground your plan in real code (avoid scanning the entire repo), and DO NOT edit, create, or delete any repository files.",
+                _readonly_tool_instruction(participant.get("adapter_id", "")),
                 "Reply in the SAME language as the user using concise, high-signal Markdown.",
             ]
         ),
@@ -643,6 +655,7 @@ def build_sequential_turn_prompt(
                 f"Your perspective: {participant['persona'] or 'Provide rigorous engineering critique and synthesis.'}",
                 f"Other agents in the room: {teammates}.",
                 "Mode: STRICTLY READ-ONLY debate & codebase inspection. Verify specific claims in at most 1–2 specific files if needed (do NOT re-scan the whole repo), and NEVER edit or create files.",
+                _readonly_tool_instruction(participant.get("adapter_id", "")),
                 "Reply in the SAME language as the user using concise, direct Markdown.",
             ]
         ),
@@ -695,6 +708,7 @@ def build_synthesis_prompt(
                 f"You are **{lead['name']}** acting as the **Lead Synthesizer** of this Multi-Agent Planning Group Chat for {scope}.",
                 consensus_note,
                 "Mode: STRICTLY READ-ONLY. Synthesize strictly from the discussion above and avoid extra codebase scans. DO NOT edit or create repository files.",
+                _readonly_tool_instruction(lead.get("adapter_id", "")),
                 "Reply in the SAME language as the user using clean, execution-ready Markdown.",
             ]
         ),
@@ -737,6 +751,7 @@ def build_clarification_prompt(
                 f"You are **{lead['name']}** summarizing a pause-for-clarification point in this Multi-Agent Planning Group Chat for {scope}.",
                 "The group found 2+ logically sound approaches whose choice depends on the user's real needs/preferences (Principle 1 vs Principle 2 tie-breaker).",
                 "Mode: STRICTLY READ-ONLY. Reply in the SAME language as the user using concise Markdown.",
+                _readonly_tool_instruction(lead.get("adapter_id", "")),
             ]
         ),
     ]
@@ -1059,6 +1074,7 @@ def build_exec_review_prompt(
                 f"Your perspective: {reviewer.get('persona') or 'Verify implementation completeness, correctness, edge cases, and real test evidence.'}",
                 f"Execution Agent whose work you are auditing: **{_participant_tag(executor)}**.",
                 "Mode: STRICTLY READ-ONLY verification. Inspect the actual modified files in the workspace to verify claims against real code. DO NOT edit, create, or delete any files.",
+                _readonly_tool_instruction(reviewer.get("adapter_id", "")),
                 "Reply in the SAME language as the user using concise, high-signal Markdown.",
             ]
         ),
@@ -1085,7 +1101,7 @@ def build_exec_review_prompt(
                 "Audit the ACTUAL implementation on disk against the Final Consensus Plan:",
                 "1. **Đầy đủ phạm vi Plan**: Were all agreed requirements & steps genuinely implemented (no missing steps, no stubs)?",
                 "2. **Đúng kỹ thuật & An toàn**: Inspect key changed files directly. Check for bugs, edge cases, regressions, broken contracts, syntax errors, or storage/security policy violations.",
-                "3. **Kiểm chứng thực tế**: Verify that tests/checks actually passed and match the code changes.",
+                "3. **Kiểm chứng thực tế**: Verify from the execution report and code changes that tests/checks actually passed and match the implementation (do NOT execute shell test commands in read-only review).",
                 "4. **Công tâm & Thực tế**: Ignore unrelated pre-existing uncommitted files and minor style preferences. Return `NEEDS_FIX` ONLY for real defects, missing plan items, failing/missing verification, or genuine risks.",
                 "",
                 "End your message on the FINAL line with EXACTLY ONE review verdict tag:",
@@ -1361,6 +1377,10 @@ def run_planning_discussion(
     participants: list[dict[str, Any]] = config["participants"]
     max_rounds: int = int(config["max_rounds"])
     eff_feature_id = feature_id if feature_id is not None else conv.get("feature_id")
+    resume_supported_adapters = {
+        str(a["adapter_id"]) for a in verified
+        if int(1 if a.get("supports_native_resume") is None else a.get("supports_native_resume")) != 0
+    }
 
     turn_id = new_id("plan")
     lead = next((p for p in participants if p.get("is_lead")), participants[0])
@@ -1489,13 +1509,15 @@ def run_planning_discussion(
                 return
             recorded_adapters.add(adapter_id)
         try:
-            chat_service._upsert_adapter_session(
-                conversation_id=conversation_id,
-                adapter_id=adapter_id,
-                native_session_id=new_id(f"plan_{adapter_id}"),
-                context_digest=compiled["context_digest"],
-                preserve_existing_session=True,
-            )
+            ins = getattr(chat_service, "_insert_adapter_session_if_absent", None)
+            if callable(ins):
+                ins(conversation_id=conversation_id, adapter_id=adapter_id, native_session_id="", context_digest=compiled["context_digest"])
+            else:
+                get_s = getattr(chat_service, "_get_adapter_session", None)
+                if not (callable(get_s) and get_s(conversation_id=conversation_id, adapter_id=adapter_id)):
+                    chat_service._upsert_adapter_session(
+                        conversation_id=conversation_id, adapter_id=adapter_id, native_session_id="", context_digest=compiled["context_digest"],
+                    )
         except Exception:
             pass
 
@@ -1526,6 +1548,24 @@ def run_planning_discussion(
     ) -> dict[str, Any]:
         nonlocal executor_session_id
         pid = participant["id"]
+        aid = str(participant["adapter_id"])
+        raw_resume_sid = str(resume_session_id or "").strip()
+        can_native_resume = aid in resume_supported_adapters
+        resume_session_id = (
+            raw_resume_sid if (can_native_resume and is_real_cli_session_id(raw_resume_sid)) else ""
+        )
+        if raw_resume_sid and not resume_session_id:
+            if store_session_kind == "participant":
+                with state_lock:
+                    if participant_sessions.get(pid) == raw_resume_sid:
+                        participant_sessions.pop(pid, None)
+            elif store_session_kind == "executor":
+                with state_lock:
+                    if executor_session_id == raw_resume_sid:
+                        executor_session_id = ""
+            if fresh_prompt_builder is not None:
+                prompt_text = fresh_prompt_builder()
+        configured_model = normalize_model_name(participant.get("model"), max_len=120)
         eff_total_rounds = total_rounds_hint if total_rounds_hint is not None else max_rounds
         phase_label = (
             "đề xuất mở đầu" if phase == "opening"
@@ -1608,7 +1648,6 @@ def run_planning_discussion(
             if not readonly
             else (f"review:{pid}" if phase == "exec_review" else pid)
         )
-        configured_model = normalize_model_name(participant.get("model"), max_len=120)
         turn_ctx = {
             "conversation_id": conversation_id,
             "planning_turn_id": turn_id,
@@ -1635,16 +1674,11 @@ def run_planning_discussion(
 
         chosen_responder = responder_override if responder_override is not None else agent_responder
         try:
-            if chosen_responder is not None:
-                resp = chosen_responder(turn_ctx)
-            else:
-                resp = _default_stub_response(turn_ctx)
+            resp = chosen_responder(turn_ctx) if chosen_responder is not None else _default_stub_response(turn_ctx)
         except Exception as exc:
             resp = {
-                "ok": False,
-                "error": str(exc),
+                "ok": False, "error": str(exc), "model": configured_model,
                 "reply": f"**⚠️ Lỗi từ {participant['name']} (`{participant['adapter_id']}`)**: `{exc}`",
-                "model": configured_model,
             }
 
         is_readonly_participant_turn = (
@@ -1686,10 +1720,8 @@ def run_planning_discussion(
                         resp = chosen_responder(retry_turn_ctx)
                     except Exception as exc:
                         resp = {
-                            "ok": False,
-                            "error": str(exc),
+                            "ok": False, "error": str(exc), "model": configured_model,
                             "reply": f"**⚠️ Lỗi từ {participant['name']} (`{participant['adapter_id']}`)**: `{exc}`",
-                            "model": configured_model,
                         }
         elif is_stale_resume_err and store_session_kind == "participant":
             with state_lock:
@@ -1701,7 +1733,13 @@ def run_planning_discussion(
         is_ok = bool(resp.get("ok", True)) and not was_cancelled
         used_model = resolve_effective_model(resp.get("model"), configured_model, max_len=120)
         returned_sid = str(resp.get("session_id") or "").strip()
-        if is_ok and is_real_cli_session_id(returned_sid):
+        resp_meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+        if (
+            is_ok
+            and not resp_meta.get("failover_from")
+            and can_native_resume
+            and is_real_cli_session_id(returned_sid)
+        ):
             with state_lock:
                 if store_session_kind == "executor":
                     executor_session_id = returned_sid
@@ -1854,17 +1892,6 @@ def run_planning_discussion(
             from concurrent.futures import ThreadPoolExecutor
             from .contracts import ConcurrencyLimitError
 
-            r1_prompts = {
-                p["id"]: build_opening_prompt(
-                    project_slug=proj["slug"],
-                    feature_id=eff_feature_id,
-                    participant=p,
-                    all_participants=active_this_round,
-                    compiled_prompt_context=prompt_ctx,
-                    user_goal=content,
-                )
-                for p in active_this_round
-            }
             eff_governor = governor if governor is not None else getattr(chat_service, "governor", None)
             if eff_governor is not None:
                 try:
@@ -1883,8 +1910,19 @@ def run_planning_discussion(
             def _invoke_governed(idx_in_round: int, participant_obj: dict[str, Any]) -> dict[str, Any]:
                 def _open() -> dict[str, Any]:
                     return _invoke_one(
-                        participant_obj, phase="opening", round_num=1, turn_index=global_turn_index + idx_in_round,
-                        prompt_text=r1_prompts[participant_obj["id"]], is_opening_turn=True,
+                        participant_obj,
+                        phase="opening",
+                        round_num=1,
+                        turn_index=global_turn_index + idx_in_round,
+                        prompt_text=build_opening_prompt(
+                            project_slug=proj["slug"],
+                            feature_id=eff_feature_id,
+                            participant=participant_obj,
+                            all_participants=active_this_round,
+                            compiled_prompt_context=prompt_ctx,
+                            user_goal=content,
+                        ),
+                        is_opening_turn=True,
                     )
 
                 if eff_governor is None or max_workers <= 1:
@@ -1970,23 +2008,8 @@ def run_planning_discussion(
                     compiled_prompt_context=prompt_ctx,
                     user_goal=content,
                 )
-                turn_phase = "opening"
-                resume_sid_for_turn = ""
-            elif existing_p_sid and pid in participant_seen_indices:
-                # Token-efficient delta turn: agent already has full context in its warm CLI session!
-                seen_set = participant_seen_indices[pid]
-                new_peer_entries = [
-                    entry for idx, entry in enumerate(debate_entries) if idx not in seen_set
-                ]
-                delta_transcript = _format_transcript(new_peer_entries, max_total_chars=7000)
-                prompt_text = "\n\n".join([
-                    f"[SoftwareFactory Planning · Vòng {rnd}/{max_rounds} · Tiếp tục phiên của {_participant_tag(p)}]",
-                    f"## Ý kiến mới từ đồng đội kể từ lượt trước của bạn\n{delta_transcript}",
-                    "Hãy đối chiếu bằng 2 nguyên tắc (Nhu cầu người dùng + Logic kỹ thuật), không đọc lại toàn bộ repo nếu không cần thiết, "
-                    "và kết thúc bằng ĐÚNG 1 dòng cuối: `[VERDICT: AGREE]`, `[VERDICT: REVISE]`, hoặc `[VERDICT: NEED_USER_INPUT]`.",
-                ])
-                turn_phase = "debate"
-                resume_sid_for_turn = existing_p_sid
+                turn_phase, resume_sid_for_turn = "opening", ""
+            else:
                 fresh_builder = lambda _p=p, _active=list(active_this_round), _rnd=rnd, _entries=list(debate_entries): build_sequential_turn_prompt(
                     project_slug=proj["slug"],
                     feature_id=eff_feature_id,
@@ -1998,20 +2021,22 @@ def run_planning_discussion(
                     user_goal=content,
                     prior_entries=_entries,
                 )
-            else:
-                prompt_text = build_sequential_turn_prompt(
-                    project_slug=proj["slug"],
-                    feature_id=eff_feature_id,
-                    participant=p,
-                    all_participants=active_this_round,
-                    round_num=rnd,
-                    max_rounds=max_rounds,
-                    compiled_prompt_context=prompt_ctx,
-                    user_goal=content,
-                    prior_entries=debate_entries,
-                )
                 turn_phase = "debate"
-                resume_sid_for_turn = ""
+                if existing_p_sid and pid in participant_seen_indices:
+                    seen_set = participant_seen_indices[pid]
+                    delta_transcript = _format_transcript(
+                        [entry for idx, entry in enumerate(debate_entries) if idx not in seen_set], max_total_chars=7000,
+                    )
+                    prompt_text = "\n\n".join([
+                        f"[SoftwareFactory Planning · Vòng {rnd}/{max_rounds} · Tiếp tục phiên của {_participant_tag(p)}]",
+                        f"## Ý kiến mới từ đồng đội kể từ lượt trước của bạn\n{delta_transcript}",
+                        _readonly_tool_instruction(p.get("adapter_id", "")),
+                        "Hãy đối chiếu bằng 2 nguyên tắc (Nhu cầu người dùng + Logic kỹ thuật), không đọc lại toàn bộ repo nếu không cần thiết, "
+                        "và kết thúc bằng ĐÚNG 1 dòng cuối: `[VERDICT: AGREE]`, `[VERDICT: REVISE]`, hoặc `[VERDICT: NEED_USER_INPUT]`.",
+                    ])
+                    resume_sid_for_turn = existing_p_sid
+                else:
+                    prompt_text, resume_sid_for_turn = fresh_builder(), ""
 
             res = _invoke_one(
                 p,
@@ -2143,7 +2168,7 @@ def run_planning_discussion(
 
         return _result(
             "need_user_input", ok=bool(clar_res["ok"]),
-            adapter_id=synthesizer["adapter_id"],
+            adapter_id=clar_res["participant"]["adapter_id"],
             model=resolve_effective_model(clar_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
             agent_message=clar_res["message"], clarification_message=clar_res["message"] if clar_res["ok"] else None,
             work_item=None, run=None,
@@ -2194,7 +2219,7 @@ def run_planning_discussion(
     def _plan_result(**fields: Any) -> dict[str, Any]:
         return _result(
             outcome, ok=bool(synth_res["ok"]), reached_consensus=reached_consensus,
-            adapter_id=synthesizer["adapter_id"],
+            adapter_id=synth_res["participant"]["adapter_id"],
             model=resolve_effective_model(synth_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
             agent_message=synth_res["message"], final_plan_message=synth_res["message"] if synth_res["ok"] else None,
             work_item=None, run=None, **fields,
@@ -2471,10 +2496,7 @@ def run_planning_discussion(
                 turn_execution_mode="review",
                 total_rounds_hint=max_review_cycles,
                 store_session_kind="none",
-                extra_metadata={
-                    "exec_cycle": cycle,
-                    "max_review_cycles": max_review_cycles,
-                },
+                extra_metadata={"exec_cycle": cycle, "max_review_cycles": max_review_cycles},
             )
             global_turn_index += 1
             if rev_res["cancelled"] or _is_cancelled():
