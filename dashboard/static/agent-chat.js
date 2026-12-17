@@ -977,6 +977,7 @@ export async function renderAntigravityChat(
   {
     fixedProjectSlug = null,
     initialConvId = null,
+    initialDraft = '',
     initialAdapterId = '',
     workspaceDock = false,
     showDashboardOverview = false,
@@ -1209,6 +1210,7 @@ export async function renderAntigravityChat(
     isRefreshingDashboard: false,
     optimisticHumanText: '',
     draftText: '',
+    autoDraftConvId: null,
   };
 
   function formatElapsed(ms) {
@@ -2269,6 +2271,10 @@ export async function renderAntigravityChat(
 
   async function loadDetail(convId, { keepPolling = false } = {}) {
     const detailSeq = ++state.detailSeq;
+    if (!keepPolling && state.autoDraftConvId && state.autoDraftConvId !== convId) {
+      state.draftText = '';
+      state.autoDraftConvId = null;
+    }
     if (!convId) {
       stopJobPolling();
       state.activeDetail = null;
@@ -2290,15 +2296,53 @@ export async function renderAntigravityChat(
       if (!keepPolling) {
         state.optimisticHumanText = '';
         const conv = data.conversation || {};
-        if (conv.session_mode === 'planning') {
+        const msgs = Array.isArray(data.messages) ? data.messages : [];
+        const hasTurns = msgs.some((m) => m?.sender === 'human' || m?.sender === 'agent');
+        const hasActiveJob = Boolean(data.active_job && (data.active_job.status === 'running' || data.active_job.status === 'cancelling'));
+        const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+        const lastKind = lastMsg?.metadata?.kind || '';
+        const isPendingLegacyKickoff = Boolean(
+          !hasActiveJob
+          && lastMsg?.sender === 'human'
+          && (lastKind === 'resource_drift_kickoff' || lastKind === 'resource_apply_kickoff')
+          && !msgs.some((m) => m?.sender === 'agent')
+        );
+        const activeJobIsStandard = Boolean(hasActiveJob && data.active_job.mode !== 'planning');
+        const lastTurnMsg = [...msgs].reverse().find((m) => m?.sender === 'human' || m?.sender === 'agent');
+        const lastTurnKind = lastTurnMsg?.metadata?.kind || '';
+        const lastTurnIsStandard = Boolean(
+          lastTurnMsg
+          && lastTurnKind !== 'resource_drift_kickoff'
+          && lastTurnKind !== 'resource_apply_kickoff'
+          && lastTurnMsg?.metadata?.mode !== 'planning'
+          && !lastTurnMsg?.metadata?.phase
+          && Boolean(lastTurnMsg?.metadata?.execution_mode)
+        );
+        if (activeJobIsStandard) {
+          state.selectedMode = normalizeChatMode(data.active_job.execution_mode || 'auto');
+          state.planningPanelOpen = false;
+        } else if (conv.session_mode === 'planning' && !lastTurnIsStandard) {
           state.selectedMode = 'planning';
           if (conv.planning_config && Array.isArray(conv.planning_config.participants) && conv.planning_config.participants.length >= 2) {
             state.planningConfig = ensureValidPlanningConfig(conv.planning_config);
           }
-          state.planningPanelOpen = !(data.messages && data.messages.length);
-        } else if (state.selectedMode === 'planning' && (data.messages || []).length > 0) {
+          state.planningPanelOpen = !hasTurns || isPendingLegacyKickoff;
+        } else if (lastTurnIsStandard) {
+          state.selectedMode = normalizeChatMode(lastTurnMsg.metadata.execution_mode || 'auto');
+          state.planningPanelOpen = false;
+        } else if (state.selectedMode === 'planning' && hasTurns) {
           state.selectedMode = 'auto';
           state.planningPanelOpen = false;
+        }
+        if (!hasTurns && !state.draftText.trim()) {
+          const pbMsg = [...msgs].reverse().find(
+            (m) => m?.sender === 'system' && (m?.metadata?.kind === 'resource_drift_playbook' || m?.metadata?.kind === 'resource_apply_playbook')
+          );
+          const pendingKickoff = String(pbMsg?.metadata?.kickoff_prompt || '').trim();
+          if (pendingKickoff) {
+            state.draftText = pendingKickoff;
+            state.autoDraftConvId = convId;
+          }
         }
       }
       if (!keepPolling) {
@@ -2341,6 +2385,10 @@ export async function renderAntigravityChat(
       state.activeJob = null;
       state.isSending = false;
       state.isCancelling = false;
+      if (state.autoDraftConvId) {
+        state.draftText = '';
+        state.autoDraftConvId = null;
+      }
     }
   }
 
@@ -3000,6 +3048,34 @@ export async function renderAntigravityChat(
             </div>
           `;
         }
+        if (md.kind === 'resource_drift_playbook' || md.kind === 'resource_apply_playbook') {
+          const isDrift = md.kind === 'resource_drift_playbook';
+          const pbTitle = md.resource_name
+            ? `${isDrift ? (md.kind_label || 'Drift Remediation Playbook') : 'Resource Apply Playbook'}: ${md.resource_name}${md.target_project ? ` → ${md.target_project}` : ''}`
+            : (isDrift ? 'Drift Remediation Playbook' : 'Resource Apply Playbook');
+          const verBadge = (md.current_version || md.target_version)
+            ? `<span class="ag-meta-pill">${esc(md.current_version || '?')} → ${esc(md.target_version || 'latest')}</span>`
+            : '';
+          const pathLine = md.playbook_path
+            ? `<div class="ag-playbook-path">Playbook: <code>${esc(md.playbook_path)}</code></div>`
+            : '';
+          const hasTurnsInConv = msgs.some((other) => other?.sender === 'human' || other?.sender === 'agent');
+          return `
+            <details class="ag-playbook-card"${hasTurnsInConv ? '' : ' open'}>
+              <summary class="ag-playbook-head">
+                <span class="ag-playbook-title">📄 <span>${esc(pbTitle)}</span></span>
+                <span class="ag-playbook-meta">
+                  ${verBadge}
+                  <span class="ag-msg-time">${esc(formatClock(m.created_at))}</span>
+                </span>
+              </summary>
+              <div class="ag-playbook-body">
+                ${pathLine}
+                <div class="ag-md">${renderMarkdown(m.content || '')}</div>
+              </div>
+            </details>
+          `;
+        }
         return `
           <div class="ag-msg-system">
             <span class="ag-msg-system-pill">⇄ ${esc(m.content)}</span>
@@ -3184,14 +3260,46 @@ export async function renderAntigravityChat(
       }
     } else {
       const lastInt = state.activeDetail?.last_interrupted_job;
+      let showedInterrupted = false;
       if (lastInt && lastInt.status === 'interrupted') {
         const lastAgentMsg = [...msgs].reverse().find((m) => m.sender === 'agent');
         const intTs = String(lastInt.finished_at || lastInt.started_at || '');
         const agentTs = String(lastAgentMsg?.created_at || '');
         if (!agentTs || (intTs && intTs > agentTs)) {
+          showedInterrupted = true;
           rendered.push(`
             <div class="ag-interrupted-banner" role="status">
               <span>⚡ <strong>Phiên xử lý trước bị gián đoạn</strong>: ${esc(lastInt.interrupted_reason || 'Server khởi động lại khi đang xử lý — không tự chạy lại để tránh tác dụng phụ.')}</span>
+            </div>
+          `);
+        }
+      }
+      if (!showedInterrupted && !state.activeJob) {
+        const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+        const lastKind = lastMsg?.metadata?.kind || '';
+        const hasTurns = msgs.some((m) => m?.sender === 'human' || m?.sender === 'agent');
+        const hasPlaybook = msgs.some(
+          (m) => m?.sender === 'system' && (m?.metadata?.kind === 'resource_drift_playbook' || m?.metadata?.kind === 'resource_apply_playbook')
+        );
+        if (
+          lastMsg?.sender === 'human'
+          && (lastKind === 'resource_drift_kickoff' || lastKind === 'resource_apply_kickoff')
+          && !msgs.some((m) => m?.sender === 'agent')
+        ) {
+          const lastIdx = msgs.length - 1;
+          rendered.push(`
+            <div class="ag-kickoff-banner" role="status">
+              <span>⏳ <strong>Yêu cầu chưa được gửi tới agent</strong>: tin nhắn này chỉ mới được lưu vào hội thoại.</span>
+              <div class="ag-kickoff-actions">
+                <button type="button" class="ag-plan-cta" data-kickoff-run="${lastIdx}">▶ Bắt đầu chạy ngay</button>
+                <button type="button" class="ag-ghost-btn" data-kickoff-edit="${lastIdx}">Sửa / chọn agent trước</button>
+              </div>
+            </div>
+          `);
+        } else if (!hasTurns && hasPlaybook) {
+          rendered.push(`
+            <div class="ag-kickoff-ready-hint" role="status">
+              ✨ Prompt xử lý đã được điền sẵn bên dưới — kiểm tra lại nhóm agent / chế độ rồi bấm <strong>Enter</strong> để bắt đầu.
             </div>
           `);
         }
@@ -3986,7 +4094,9 @@ export async function renderAntigravityChat(
     const wis = state.activeDetail?.work_items || [];
     const isEmptyCanvas = !state.activeConvId || (!msgs.length && !state.isSending);
     const isPlanning = state.selectedMode === 'planning';
-    const convIsPlanning = conv?.session_mode === 'planning';
+    const convIsPlanning = conv?.session_mode === 'planning'
+      && state.selectedMode === 'planning'
+      && (!state.activeJob || state.activeJob.mode === 'planning');
     const planCount = (state.planningConfig?.participants || []).length || 3;
     const isFactorySelected = state.selectedProject === FACTORY_PROJECT_SLUG;
     const watcherRunning = Boolean(dashboardSummary?.watcher?.running);
@@ -4254,6 +4364,7 @@ export async function renderAntigravityChat(
     state.queuedCount = 0;
     state.pendingAttachments = [];
     state.draftText = '';
+    state.autoDraftConvId = null;
     if (planning) {
       state.selectedMode = 'planning';
       state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
@@ -4465,6 +4576,7 @@ export async function renderAntigravityChat(
     state.queuedCount = 0;
     state.optimisticHumanText = text;
     state.draftText = '';
+    state.autoDraftConvId = null;
 
     const wasNewConversation = !state.activeConvId;
     const savedAttachments = state.pendingAttachments.map((a) => ({ ...a }));
@@ -5551,6 +5663,7 @@ export async function renderAntigravityChat(
     const ta = container.querySelector('#ag-textarea');
     ta?.addEventListener('input', () => {
       state.draftText = ta.value;
+      state.autoDraftConvId = null;
       autoResizeTextarea(ta);
       updateAutocompleteFromTextarea(ta);
       if (workspaceDock) {
@@ -5647,6 +5760,34 @@ export async function renderAntigravityChat(
 
     // Clarification & Final Plan CTA buttons
     const msgs = state.activeDetail?.messages || [];
+    container.querySelectorAll('[data-kickoff-run]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.isSending) return;
+        const msg = msgs[Number(btn.dataset.kickoffRun)];
+        const prompt = String(msg?.content || '').trim();
+        if (!prompt) return;
+        state.autoDraftConvId = null;
+        handleSend(prompt);
+      });
+    });
+
+    container.querySelectorAll('[data-kickoff-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const msg = msgs[Number(btn.dataset.kickoffEdit)];
+        const prompt = String(msg?.content || '').trim();
+        if (!prompt) return;
+        state.draftText = prompt;
+        state.autoDraftConvId = state.activeConvId;
+        if (state.selectedMode === 'planning') state.planningPanelOpen = true;
+        render();
+        const input = container.querySelector('#ag-textarea');
+        if (input) {
+          autoResizeTextarea(input);
+          input.focus();
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+      });
+    });
     container.querySelectorAll('[data-plan-answer]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.selectedMode = 'planning';
@@ -5977,11 +6118,30 @@ export async function renderAntigravityChat(
   };
 
   // Initial load of active conversation detail (if any)
+  const normalizedInitialDraft = String(initialDraft || '').trim();
+  let shouldFocusDraft = false;
   if (state.activeConvId) {
     await loadDetail(state.activeConvId);
     if (isStaleMount()) return;
+    const loadedMsgs = state.activeDetail?.messages || [];
+    const loadedHasTurns = loadedMsgs.some((m) => m?.sender === 'human' || m?.sender === 'agent');
+    if (normalizedInitialDraft && state.activeConvId === requestedConvId && !loadedHasTurns) {
+      state.draftText = normalizedInitialDraft;
+      state.autoDraftConvId = state.activeConvId;
+      shouldFocusDraft = true;
+    } else if (state.autoDraftConvId === state.activeConvId && state.draftText.trim()) {
+      shouldFocusDraft = true;
+    }
   }
   render();
+  if (shouldFocusDraft) {
+    const ta = container.querySelector('#ag-textarea');
+    if (ta) {
+      autoResizeTextarea(ta);
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+  }
 }
 
 if (typeof window !== 'undefined') {

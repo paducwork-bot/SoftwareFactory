@@ -6,6 +6,7 @@ const state = {
   intel: null,
   driftCtx: null,
   driftExpanded: false,
+  driftSubmitting: false,
   intakeBanner: null, // { tone, text, repoUrl, targetTab }
   busy: false,
 };
@@ -45,17 +46,33 @@ function showToast(msg, color) {
 }
 
 async function riApi(url, opts = {}) {
+  const { timeoutMs = 0, ...fetchOpts } = opts || {};
   const headers = {
     'X-SF-Requested-With': 'SoftwareFactory',
-    ...(opts.headers || {}),
+    ...(fetchOpts.headers || {}),
   };
-  const resp = await fetch(url, { ...opts, headers });
-  const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
-  if (resp.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
+  let timer = null;
+  if (timeoutMs > 0 && !fetchOpts.signal && typeof AbortController === 'function' && typeof setTimeout === 'function') {
+    const controller = new AbortController();
+    fetchOpts.signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), timeoutMs);
   }
-  return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  try {
+    const resp = await fetch(url, { ...fetchOpts, headers });
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (resp.status === 401) {
+      window.location.href = '/login';
+      throw new Error('Unauthorized');
+    }
+    return { ok: resp.ok && data.ok !== false, status: resp.status, data };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Hết thời gian chờ phản hồi từ server');
+    }
+    throw err;
+  } finally {
+    if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+  }
 }
 
 function kzPill(label, tone = '', title = '') {
@@ -777,7 +794,7 @@ export function switchTab(tabId, opts = {}) {
 
 export async function refresh() {
   try {
-    const { ok, data } = await riApi('/api/resources/intelligence');
+    const { ok, data } = await riApi('/api/resources/intelligence', { timeoutMs: 30000 });
     if (ok) {
       state.intel = data;
       renderTabsBar();
@@ -1018,7 +1035,7 @@ export async function openDriftFixModal({ resourceId = '', kind = '', targetProj
   let res = ((window.resData && window.resData.resources) || []).find((r) => r.id === resourceId) || null;
   if (!res) {
     try {
-      const r = await riApi('/api/resources?id=' + encodeURIComponent(resourceId));
+      const r = await riApi('/api/resources?id=' + encodeURIComponent(resourceId), { timeoutMs: 20000 });
       res = (r.data && (r.data.resource || (Array.isArray(r.data.resources) && r.data.resources[0]))) || null;
     } catch (_) {}
   }
@@ -1039,7 +1056,7 @@ export async function openDriftFixModal({ resourceId = '', kind = '', targetProj
   let projList = Array.isArray(window.projects) && window.projects.length ? window.projects : [];
   if (!projList.length) {
     try {
-      const r = await riApi('/api/projects');
+      const r = await riApi('/api/projects', { timeoutMs: 20000 });
       if (Array.isArray(r.data)) projList = r.data;
     } catch (_) {}
   }
@@ -1090,8 +1107,9 @@ export async function openDriftFixModal({ resourceId = '', kind = '', targetProj
     if (affProjs.length) {
       opts.push('<optgroup label="Dự án đang bị drift / ảnh hưởng">');
       affProjs.forEach((p) => {
-        const targetHint = p.patched || p.latest || latestVer;
-        opts.push(`<option value="${esc(p.project)}">${esc(p.project)} (${esc(p.version || '?')} → ${esc(targetHint)})</option>`);
+        const targetHint = (latestVer && latestVer !== 'latest') ? latestVer : (p.patched || p.latest || 'latest');
+        const patchNote = (p.patched && p.patched !== targetHint) ? ` · vá từ ${p.patched}` : '';
+        opts.push(`<option value="${esc(p.project)}">${esc(p.project)} (${esc(p.version || '?')} → ${esc(targetHint)}${esc(patchNote)})</option>`);
       });
       opts.push('</optgroup>');
     }
@@ -1125,13 +1143,14 @@ export async function openDriftFixModal({ resourceId = '', kind = '', targetProj
   modal.classList.add('show');
 }
 
-export function hideDriftFixModal() {
+export function hideDriftFixModal({ force = false } = {}) {
+  if (state.driftSubmitting && !force) return;
   document.getElementById('drift-remediate-modal')?.classList.remove('show');
 }
 
 export async function submitDriftRemediation(action = 'open_agent_chat') {
   const ctx = state.driftCtx;
-  if (!ctx) return;
+  if (!ctx || state.driftSubmitting) return;
   const targetProject = document.getElementById('dr-project')?.value || '';
   const customGoal = document.getElementById('dr-goal')?.value?.trim() || '';
   if (!targetProject) {
@@ -1139,16 +1158,35 @@ export async function submitDriftRemediation(action = 'open_agent_chat') {
     return;
   }
 
-  const btnId = action === 'open_agent_chat' ? 'dr-open-chat-btn' : 'dr-save-pb-btn';
-  const btn = document.getElementById(btnId);
-  const orig = btn ? btn.textContent : '';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Đang tạo Playbook Fix...';
+  const openBtn = document.getElementById('dr-open-chat-btn');
+  const saveBtn = document.getElementById('dr-save-pb-btn');
+  const origOpen = openBtn ? openBtn.textContent : '';
+  const origSave = saveBtn ? saveBtn.textContent : '';
+  state.driftSubmitting = true;
+  if (openBtn) openBtn.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
+  if (action === 'open_agent_chat' && openBtn) {
+    openBtn.textContent = 'Đang tạo & mở Planning Chat...';
+  } else if (action !== 'open_agent_chat' && saveBtn) {
+    saveBtn.textContent = 'Đang lưu Playbook...';
   }
+
+  const resEl = document.getElementById('dr-result');
+  const bindCopyBtn = (promptText) => {
+    resEl?.querySelector('#dr-copy-prompt-btn')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(promptText || '');
+        showToast('Đã copy prompt xử lý drift vào clipboard');
+      } catch (_) {
+        showToast('Không thể copy tự động — xem trong Playbook', 'var(--yellow)');
+      }
+    });
+  };
+
   try {
     const { ok, data } = await riApi('/api/resources/drift/remediate', {
       method: 'POST',
+      timeoutMs: 30000,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         resource_id: ctx.resourceId,
@@ -1158,45 +1196,87 @@ export async function submitDriftRemediation(action = 'open_agent_chat') {
         custom_goal: customGoal,
       }),
     });
-    const resEl = document.getElementById('dr-result');
     if (!ok) {
-      showToast('Tạo Fix Playbook lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      const errMsg = data?.error || 'Unknown';
+      showToast('Tạo Fix Playbook lỗi: ' + errMsg, 'var(--red)');
+      if (resEl) {
+        resEl.style.display = 'block';
+        resEl.style.borderLeftColor = 'var(--red)';
+        resEl.innerHTML = `<div style="color:var(--red);font-weight:600">Không tạo được Playbook: ${esc(errMsg)}</div>`;
+      }
       return;
     }
+
+    if (typeof window.loadResources === 'function') {
+      Promise.resolve(window.loadResources()).catch(() => {});
+    }
+
+    if (action === 'open_agent_chat') {
+      if (data.conversation_id) {
+        showToast(
+          data.reused_conversation
+            ? `Đang mở lại Planning Chat chưa chạy cho ${targetProject}`
+            : `Đã tạo Playbook & mở Planning Chat cho ${targetProject}`
+        );
+        hideDriftFixModal({ force: true });
+        if (typeof window.navigateTo === 'function') {
+          window.navigateTo('dashboard', {
+            convId: data.conversation_id,
+            draftPrompt: data.remediation_prompt || '',
+          });
+        } else if (data.conversation_url) {
+          window.location.href = data.conversation_url;
+        }
+        return;
+      }
+      showToast('Đã lưu Playbook nhưng không mở được Planning Chat (không tìm thấy dự án trong Control Plane)', 'var(--yellow)');
+      if (resEl) {
+        resEl.style.display = 'block';
+        resEl.style.borderLeftColor = 'var(--yellow)';
+        resEl.innerHTML = `
+          <div style="font-weight:700;color:var(--yellow);margin-bottom:6px">Đã lưu Playbook, nhưng chưa tạo được Planning Chat</div>
+          <div style="margin-bottom:4px">Không tìm thấy dự án <code>${esc(targetProject)}</code> (hoặc <code>factory</code>) trong Control Plane.</div>
+          <div style="margin-bottom:6px">Playbook: <code>${esc(data.playbook_path)}</code></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="btn btn-sm" id="dr-copy-prompt-btn">Copy Prompt</button>
+          </div>
+        `;
+        bindCopyBtn(data.remediation_prompt);
+      }
+      return;
+    }
+
     showToast(`Đã tạo Upgrade Playbook cho ${targetProject}`);
     if (resEl) {
       resEl.style.display = 'block';
+      resEl.style.borderLeftColor = 'var(--green)';
       resEl.innerHTML = `
         <div style="font-weight:700;color:var(--green);margin-bottom:6px">Đã tạo Drift Remediation Playbook</div>
         <div style="margin-bottom:4px"><strong>${esc(data.resource_name)}</strong>: <code class="mono">${esc(data.current_version || '?')} → ${esc(data.target_version || 'latest')}</code></div>
         <div style="margin-bottom:6px">Playbook: <code>${esc(data.playbook_path)}</code></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-          ${data.conversation_id ? `<button type="button" class="btn btn-sm btn-primary" id="dr-go-chat-btn">Mở Planning Chat ↗</button>` : ''}
           <button type="button" class="btn btn-sm" id="dr-copy-prompt-btn">Copy Prompt</button>
         </div>
       `;
-      resEl.querySelector('#dr-go-chat-btn')?.addEventListener('click', () => {
-        hideDriftFixModal();
-        if (typeof window.navigateTo === 'function') {
-          window.navigateTo('dashboard', { convId: data.conversation_id });
-        } else if (data.conversation_url) {
-          window.location.href = data.conversation_url;
-        }
-      });
-      resEl.querySelector('#dr-copy-prompt-btn')?.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(data.remediation_prompt || '');
-          showToast('Đã copy prompt xử lý drift vào clipboard');
-        } catch (_) {
-          showToast('Không thể copy tự động — xem trong Playbook', 'var(--yellow)');
-        }
-      });
+      bindCopyBtn(data.remediation_prompt);
     }
-    if (typeof window.loadResources === 'function') await window.loadResources();
+  } catch (err) {
+    const errMsg = (err && err.message) ? err.message : 'Lỗi kết nối';
+    showToast('Tạo Fix Playbook lỗi: ' + errMsg, 'var(--red)');
+    if (resEl) {
+      resEl.style.display = 'block';
+      resEl.style.borderLeftColor = 'var(--red)';
+      resEl.innerHTML = `<div style="color:var(--red);font-weight:600">Lỗi gọi server: ${esc(errMsg)}</div>`;
+    }
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = orig;
+    state.driftSubmitting = false;
+    if (openBtn) {
+      openBtn.disabled = false;
+      openBtn.textContent = origOpen;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = origSave;
     }
   }
 }
@@ -1235,6 +1315,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('dr-cancel-btn')?.addEventListener('click', () => hideDriftFixModal());
   document.getElementById('dr-save-pb-btn')?.addEventListener('click', () => submitDriftRemediation('save_playbook'));
   document.getElementById('dr-open-chat-btn')?.addEventListener('click', () => submitDriftRemediation('open_agent_chat'));
+  const driftModal = document.getElementById('drift-remediate-modal');
+  driftModal?.addEventListener('click', (ev) => {
+    if (ev.target === driftModal) hideDriftFixModal();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && document.getElementById('drift-remediate-modal')?.classList.contains('show')) {
+      hideDriftFixModal();
+    }
+  });
 
   // Close overflow menus when clicking outside or selecting an action
   document.addEventListener('click', (ev) => {

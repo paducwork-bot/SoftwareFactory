@@ -60,6 +60,142 @@ test('overview and history reflect same-day AI budget override',async()=>{
   assert.match(panel.innerHTML,/Phân tích AI · 24 phút/);
 });
 
+test('drift fix modal navigates directly with draftPrompt and handles errors without hanging',async()=>{
+  const classes = new Set();
+  const makeNode = (extra = {}) => {
+    const listeners = {};
+    return {
+      style: {},
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      disabled: false,
+      options: [],
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+      dispatch: (ev, payload = {}) => (listeners[ev] || []).forEach((fn) => fn(payload)),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      ...extra,
+    };
+  };
+  const nodes = {
+    'drift-remediate-modal': makeNode(),
+    'dr-title': makeNode(),
+    'dr-summary': makeNode(),
+    'dr-advisories': makeNode(),
+    'dr-project': makeNode({ value: 'language-extension' }),
+    'dr-goal': makeNode({ value: 'Verify build' }),
+    'dr-result': makeNode(),
+    'dr-open-chat-btn': makeNode({ textContent: 'Mở Planning Chat để Fix' }),
+    'dr-save-pb-btn': makeNode({ textContent: 'Lưu Upgrade Playbook' }),
+    'dr-cancel-btn': makeNode(),
+  };
+  const docListeners = {};
+  const document = {
+    addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+    getElementById: (id) => nodes[id] || null,
+    querySelectorAll: () => [],
+  };
+  const navCalls = [];
+  const toasts = [];
+  let resolveFetch;
+  let mode = 'ok';
+  const fetch = (url, opts) => new Promise((resolve, reject) => {
+    if (mode === 'neterr') return reject(new Error('network down'));
+    resolveFetch = () => {
+      if (mode === 'no_conv') {
+        resolve({ ok: true, status: 200, json: async () => ({ ok: true, playbook_path: 'kb/pb.md', conversation_id: null, remediation_prompt: 'Fix it' }) });
+      } else {
+        resolve({ ok: true, status: 200, json: async () => ({ ok: true, playbook_path: 'kb/pb.md', conversation_id: 'conv_123', conversation_url: '/agent-chat/conv_123', remediation_prompt: 'Fix Next.js', body: JSON.parse(opts.body) }) });
+      }
+    };
+  });
+  let loadResourcesCalled = false;
+  const neverResolves = new Promise(() => {});
+  const win = {
+    resData: {
+      meta: {
+        drift_alerts: [{
+          id: 'nextjs',
+          kind: 'security_advisory',
+          name: 'Next.js',
+          latest_version: '16.5.3',
+          message: '4 CVE',
+          advisories: [],
+          affected_projects: [{ project: 'language-extension', version: '^16.5.1', patched: '16.5.2' }],
+        }],
+      },
+      resources: [{ id: 'nextjs', name: 'Next.js', auto_metrics: { data: { npm_latest_version: '16.5.3' } } }],
+    },
+    projects: [{ name: 'language-extension', status: 'active' }],
+    navigateTo: (page, opts) => navCalls.push({ page, opts }),
+    toast: (msg, color) => toasts.push({ msg, color }),
+    loadResources: () => { loadResourcesCalled = true; return neverResolves; },
+    location: { href: '' },
+  };
+  const source = readFileSync(new URL('../dashboard/static/resource-intelligence.js', import.meta.url), 'utf8');
+  const api = runInNewContext(source.replaceAll('export ', '') + '\nwindow.sfResourceIntel', {
+    window: win,
+    document,
+    fetch,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+  });
+  (docListeners.DOMContentLoaded || []).forEach((fn) => fn());
+
+  await api.openDriftFixModal({ resourceId: 'nextjs', kind: 'security_advisory', targetProject: 'language-extension' });
+  assert.ok(classes.has('show'));
+  assert.match(nodes['dr-project'].innerHTML, /16\.5\.3 · vá từ 16\.5\.2/);
+
+  // In-flight disables both buttons and ignores Escape until resolved
+  const pending = api.submitDriftRemediation('open_agent_chat');
+  assert.equal(nodes['dr-open-chat-btn'].disabled, true);
+  assert.equal(nodes['dr-save-pb-btn'].disabled, true);
+  (docListeners.keydown || []).forEach((fn) => fn({ key: 'Escape' }));
+  assert.ok(classes.has('show'));
+
+  resolveFetch();
+  await pending;
+  assert.equal(loadResourcesCalled, true);
+  assert.equal(classes.has('show'), false);
+  assert.equal(nodes['dr-open-chat-btn'].disabled, false);
+  assert.equal(nodes['dr-save-pb-btn'].disabled, false);
+  assert.equal(navCalls.length, 1);
+  assert.equal(navCalls[0].page, 'dashboard');
+  assert.equal(navCalls[0].opts.convId, 'conv_123');
+  assert.equal(navCalls[0].opts.draftPrompt, 'Fix Next.js');
+
+  // Missing conversation_id shows warning instead of silently omitting chat link
+  mode = 'no_conv';
+  await api.openDriftFixModal({ resourceId: 'nextjs', kind: 'security_advisory', targetProject: 'language-extension' });
+  const pendingNoConv = api.submitDriftRemediation('open_agent_chat');
+  resolveFetch();
+  await pendingNoConv;
+  assert.match(nodes['dr-result'].innerHTML, /chưa tạo được Planning Chat/);
+  assert.equal(nodes['dr-result'].style.borderLeftColor, 'var(--yellow)');
+
+  // Network error is caught, reported, and modal can still close via Escape
+  mode = 'neterr';
+  await api.submitDriftRemediation('open_agent_chat');
+  assert.match(nodes['dr-result'].innerHTML, /network down/);
+  assert.equal(nodes['dr-open-chat-btn'].disabled, false);
+  (docListeners.keydown || []).forEach((fn) => fn({ key: 'Escape' }));
+  assert.equal(classes.has('show'), false);
+
+  // agent-chat.js exposes playbook card, legacy kickoff banner, ready hint, and initialDraft handoff
+  const chatJs = readFileSync(new URL('../dashboard/static/agent-chat.js', import.meta.url), 'utf8');
+  for (const token of ['initialDraft', 'ag-playbook-card', 'ag-kickoff-banner', 'data-kickoff-run', 'data-kickoff-edit', 'ag-kickoff-ready-hint', 'kickoff_prompt']) {
+    assert.ok(chatJs.includes(token), `Missing expected token in agent-chat.js: ${token}`);
+  }
+});
+
 if (process.env.RI_TEST_PAYLOAD) test('render live dashboard payload',async()=>{
   const data=JSON.parse(readFileSync(process.env.RI_TEST_PAYLOAD,'utf8'));
   const {api,panel}=dashboard(data);

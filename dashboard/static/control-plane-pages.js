@@ -2,7 +2,7 @@
 // Zero build tooling; consumes verified Control Plane APIs with Auth + CSRF headers.
 
 import { openDiffApprovalModal } from './diff-approval.js?v=4';
-import { renderAntigravityChat } from './agent-chat.js?v=34';
+import { renderAntigravityChat } from './agent-chat.js?v=37';
 import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=18';
 import {
   mountKaizenControl,
@@ -874,12 +874,13 @@ export async function loadControlPlanePage() {
 
 // ── 3. Unified Dashboard + Persistent Project Agent Chat (Home `/` & Project Tab) ──
 
-export async function loadAgentChatPage(initialConvId = null) {
+export async function loadAgentChatPage(initialConvId = null, { initialDraft = '' } = {}) {
   const container = document.getElementById('cp-agent-chat-body');
   if (container) {
     await renderAntigravityChat(container, {
       fixedProjectSlug: null,
       initialConvId,
+      initialDraft,
       showDashboardOverview: true,
     });
   }

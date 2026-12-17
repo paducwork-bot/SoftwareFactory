@@ -824,13 +824,28 @@ class TestResourceIntelligenceV2(unittest.TestCase):
                 self.assertTrue(cur["conversation_id"])
                 self.assertTrue(cur["conversation_url"].startswith("/agent-chat/"))
 
-                # Verify conversation messages exist in DB & applied_gates recorded in registry.json
+                # Verify conversation is seeded with system playbook only (no fake human turn) & applied_gates recorded
                 conv_detail = rt.chat.get_conversation_detail(cur["conversation_id"])
                 self.assertIsNotNone(conv_detail)
-                self.assertGreaterEqual(len(conv_detail.get("messages") or []), 2)
+                apply_msgs = conv_detail.get("messages") or []
+                self.assertEqual(len(apply_msgs), 1)
+                self.assertEqual(apply_msgs[0]["sender"], "system")
+                self.assertEqual(apply_msgs[0]["metadata"].get("kind"), "resource_apply_playbook")
+                self.assertEqual(apply_msgs[0]["metadata"].get("kickoff_prompt"), cur["apply_prompt"])
+                self.assertFalse(cur.get("reused_conversation"))
+                cur_again = dash_server.api_resource_apply(rt, {
+                    "resource_id": "ref-kiss-translator",
+                    "target_project": "language-extension",
+                    "apply_mode": "adopt_pattern",
+                    "custom_goal": "Tích hợp dịch phụ đề YouTube sạch vào OnlyDict",
+                    "action": "open_agent_chat",
+                })
+                self.assertTrue(cur_again["ok"], cur_again)
+                self.assertEqual(cur_again["conversation_id"], cur["conversation_id"])
+                self.assertTrue(cur_again.get("reused_conversation"))
                 updated_reg = json.loads(reg_path.read_text(encoding="utf-8"))
                 rec = next(r for r in updated_reg["resources"] if r["id"] == "ref-kiss-translator")
-                self.assertGreaterEqual(len(rec.get("applied_gates") or []), 2)
+                self.assertEqual(len(rec.get("applied_gates") or []), 2)
         finally:
             rt.shutdown()
 
@@ -1178,9 +1193,35 @@ class TestResourceIntelligenceV2(unittest.TestCase):
                 self.assertIn("CVE-2026-9999", pb_txt)
                 self.assertIn("3.2.4", pb_txt)
                 self.assertTrue(b_rem["conversation_id"])
+                self.assertFalse(b_rem.get("reused_conversation"))
                 conv = rt.chat.get_conversation_detail(b_rem["conversation_id"])
                 self.assertIsNotNone(conv)
-                self.assertGreaterEqual(len(conv.get("messages") or []), 2)
+                rem_msgs = conv.get("messages") or []
+                self.assertEqual(len(rem_msgs), 1)
+                self.assertEqual(rem_msgs[0]["sender"], "system")
+                self.assertEqual(rem_msgs[0]["metadata"].get("kind"), "resource_drift_playbook")
+                self.assertEqual(rem_msgs[0]["metadata"].get("kickoff_prompt"), b_rem["remediation_prompt"])
+
+                # Re-submitting identical unstarted remediation reuses the same conversation without duplicating history
+                st_rem2, _, raw_rem2 = _dispatch_handler(
+                    _TestHandler,
+                    "POST",
+                    "/api/resources/drift/remediate",
+                    headers=auth_headers,
+                    body=json.dumps({
+                        "resource_id": "vitest",
+                        "kind": "security_advisory",
+                        "target_project": "onlydict",
+                        "action": "open_agent_chat",
+                    }).encode(),
+                )
+                self.assertEqual(st_rem2, 200, raw_rem2)
+                b_rem2 = json.loads(raw_rem2)
+                self.assertEqual(b_rem2["conversation_id"], b_rem["conversation_id"])
+                self.assertTrue(b_rem2.get("reused_conversation"))
+                reg_after_rem = json.loads(reg_path.read_text(encoding="utf-8"))
+                vitest_after = next(r for r in reg_after_rem["resources"] if r["id"] == "vitest")
+                self.assertEqual(len(vitest_after.get("drift_remediations") or []), 1)
 
                 # 6) /api/resources/drift/sync route works
                 st_ds, _, raw_ds = _dispatch_handler(

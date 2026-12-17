@@ -5540,6 +5540,58 @@ def api_resource_set_tier(body: dict):
         return {"ok": True, "resource": resource}
 
 
+def _find_or_create_playbook_conversation(
+    cp: Any,
+    *,
+    project_id: str,
+    title: str,
+    playbook_md: str,
+    metadata: dict[str, Any],
+    match_keys: tuple[str, ...],
+) -> tuple[str, bool]:
+    """Create a Planning conversation seeded only with a system playbook message (no fake human turn).
+
+    Reuses the most recent active unstarted planning conversation whose lone system message
+    matches the same playbook identity and kickoff_prompt, avoiding duplicate orphan threads.
+    """
+    try:
+        recent = cp.chat.list_conversations(project_id=project_id, status="active", limit=15)
+    except Exception:
+        recent = []
+    for item in recent:
+        if str(item.get("session_mode") or "") != "planning":
+            continue
+        if int(item.get("message_count") or 0) != 1:
+            continue
+        cid = str(item.get("id") or "")
+        if not cid:
+            continue
+        det = cp.chat.get_conversation_detail(cid)
+        msgs = (det or {}).get("messages") or []
+        if len(msgs) != 1 or msgs[0].get("sender") != "system":
+            continue
+        existing_md = msgs[0].get("metadata") if isinstance(msgs[0].get("metadata"), dict) else {}
+        if (
+            msgs[0].get("content") == playbook_md[:6000]
+            and all(existing_md.get(k) == metadata.get(k) for k in match_keys)
+        ):
+            return cid, True
+
+    conv = cp.chat.create_conversation(
+        project_id=project_id,
+        title=title,
+        session_mode="planning",
+    )
+    conv_id = str(conv["id"])
+    cp.chat.append_message(
+        conversation_id=conv_id,
+        sender="system",
+        content=playbook_md[:6000],
+        metadata=metadata,
+    )
+    return conv_id, False
+
+
 def api_resource_apply(cp: Any, body: dict) -> dict:
     """Open an Apply Gate from any GitHub Resource / Blueprint into a current or future SoftwareFactory project.
 
@@ -5709,39 +5761,28 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
 
     conv_id = None
     conv_url = None
+    reused_conv = False
     if action == "open_agent_chat" and target_project != "__future__":
         db_proj = proj_record or cp.db.get_project_by_slug(target_project) or cp.db.get_project_by_slug("factory")
         if db_proj:
-            conv = cp.chat.create_conversation(
+            conv_id, reused_conv = _find_or_create_playbook_conversation(
+                cp,
                 project_id=db_proj["project_id"],
                 title=f"Apply {res_name[:32]} → {target_project}",
-                session_mode="planning",
-            )
-            conv_id = conv["id"]
-            conv_url = f"/agent-chat/{conv_id}"
-            cp.chat.append_message(
-                conversation_id=conv_id,
-                sender="system",
-                content=playbook_md[:6000],
+                playbook_md=playbook_md,
                 metadata={
                     "kind": "resource_apply_playbook",
                     "resource_id": rid or safe_res_slug,
+                    "resource_name": res_name,
                     "repo_url": res_url,
                     "target_project": target_project,
                     "apply_mode": apply_mode,
                     "playbook_path": pb_rel,
+                    "kickoff_prompt": apply_prompt,
                 },
+                match_keys=("kind", "resource_id", "target_project", "apply_mode", "playbook_path", "kickoff_prompt"),
             )
-            cp.chat.append_message(
-                conversation_id=conv_id,
-                sender="human",
-                content=apply_prompt,
-                metadata={
-                    "kind": "resource_apply_kickoff",
-                    "resource_id": rid or safe_res_slug,
-                    "target_project": target_project,
-                },
-            )
+            conv_url = f"/agent-chat/{conv_id}"
 
     # Record applied gate history inside registry.json when resource exists in registry
     if resource is not None:
@@ -5750,17 +5791,18 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
             target_r = next((r for r in data.get("resources", []) if r.get("id") == resource["id"]), None)
             if target_r is not None:
                 gates = list(target_r.get("applied_gates") or [])
-                gates.insert(0, {
-                    "date": today,
-                    "target_project": target_project,
-                    "apply_mode": apply_mode,
-                    "playbook_path": pb_rel,
-                    "conversation_id": conv_id,
-                    "goal": custom_goal[:140],
-                })
-                target_r["applied_gates"] = gates[:10]
-                data["last_updated"] = today
-                _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+                if not (reused_conv and conv_id and any(g.get("conversation_id") == conv_id for g in gates)):
+                    gates.insert(0, {
+                        "date": today,
+                        "target_project": target_project,
+                        "apply_mode": apply_mode,
+                        "playbook_path": pb_rel,
+                        "conversation_id": conv_id,
+                        "goal": custom_goal[:140],
+                    })
+                    target_r["applied_gates"] = gates[:10]
+                    data["last_updated"] = today
+                    _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
 
     return {
         "ok": True,
@@ -5770,6 +5812,7 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
         "playbook_path": pb_rel,
         "conversation_id": conv_id,
         "conversation_url": conv_url,
+        "reused_conversation": reused_conv,
         "apply_prompt": apply_prompt,
     }
 
@@ -6389,7 +6432,7 @@ def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
         "## Quy trình xử lý bắt buộc (SoftwareFactory)",
         "1. Đọc manifest (`package.json` / `pyproject.toml` / lockfile) trong dự án mục tiêu và xác định mọi chỗ import/cấu hình liên quan.",
         "2. Kiểm tra breaking changes / migration guide trước khi nâng cấp major version (không mù quáng bump gây gãy runtime).",
-        "3. Luôn chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` trước khi cài/update package — mọi cache/store PHẢI nằm trên `/Volumes/WD_BLACK`.",
+        "3. Mọi cache/store PHẢI nằm trên `/Volumes/WD_BLACK` (sandbox của SoftwareFactory đã tự nạp sẵn `NPM_CONFIG_CACHE`, `PNPM_STORE_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `TMPDIR` — không cần dừng lại vì `source wd_black_env.sh`; chỉ chạy `source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh` khi chạy trực tiếp ngoài sandbox).",
         "4. Chạy typecheck, lint, unit test và build của dự án để chứng minh không regression.",
         "5. Sau khi hoàn tất, Auto-Tracker (60s) hoặc `Check Drift` sẽ tự quét lại manifest và tự động đóng (resolve) Drift Finding.",
         "",
@@ -6414,59 +6457,49 @@ def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
 
     conv_id = None
     conv_url = None
+    reused_conv = False
     if action == "open_agent_chat":
         db_proj = proj_record or cp.db.get_project_by_slug(target_project) or cp.db.get_project_by_slug("factory")
         if db_proj:
-            conv = cp.chat.create_conversation(
+            conv_id, reused_conv = _find_or_create_playbook_conversation(
+                cp,
                 project_id=db_proj["project_id"],
                 title=f"Fix {kind_label[:24]}: {res_name[:22]} → {target_project}",
-                session_mode="planning",
-            )
-            conv_id = conv["id"]
-            conv_url = f"/agent-chat/{conv_id}"
-            cp.chat.append_message(
-                conversation_id=conv_id,
-                sender="system",
-                content=playbook_md[:6000],
+                playbook_md=playbook_md,
                 metadata={
                     "kind": "resource_drift_playbook",
+                    "kind_label": kind_label,
                     "resource_id": rid,
+                    "resource_name": res_name,
                     "drift_kind": kind,
                     "target_project": target_project,
                     "current_version": cur_ver,
                     "target_version": target_ver,
                     "playbook_path": pb_rel,
+                    "kickoff_prompt": remediation_prompt,
                 },
+                match_keys=("kind", "resource_id", "drift_kind", "target_project", "target_version", "playbook_path", "kickoff_prompt"),
             )
-            cp.chat.append_message(
-                conversation_id=conv_id,
-                sender="human",
-                content=remediation_prompt,
-                metadata={
-                    "kind": "resource_drift_kickoff",
-                    "resource_id": rid,
-                    "drift_kind": kind,
-                    "target_project": target_project,
-                },
-            )
+            conv_url = f"/agent-chat/{conv_id}"
 
     with REGISTRY_LOCK:
         data = load_registry_data()
         target_r = next((r for r in data.get("resources", []) if r.get("id") == rid), None)
         if target_r is not None:
             rems = list(target_r.get("drift_remediations") or [])
-            rems.insert(0, {
-                "date": today,
-                "kind": kind,
-                "target_project": target_project,
-                "current_version": cur_ver,
-                "target_version": target_ver,
-                "playbook_path": pb_rel,
-                "conversation_id": conv_id,
-            })
-            target_r["drift_remediations"] = rems[:10]
-            data["last_updated"] = today
-            _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+            if not (reused_conv and conv_id and any(r.get("conversation_id") == conv_id for r in rems)):
+                rems.insert(0, {
+                    "date": today,
+                    "kind": kind,
+                    "target_project": target_project,
+                    "current_version": cur_ver,
+                    "target_version": target_ver,
+                    "playbook_path": pb_rel,
+                    "conversation_id": conv_id,
+                })
+                target_r["drift_remediations"] = rems[:10]
+                data["last_updated"] = today
+                _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
 
     return {
         "ok": True,
@@ -6479,6 +6512,7 @@ def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
         "playbook_path": pb_rel,
         "conversation_id": conv_id,
         "conversation_url": conv_url,
+        "reused_conversation": reused_conv,
         "remediation_prompt": remediation_prompt,
     }
 
