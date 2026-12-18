@@ -3,7 +3,7 @@
 SoftwareFactory Reusable Chrome Session, Pacing & Lock Manager
 ==============================================================
 Drop-in zero-dependency Python helper for any SoftwareFactory project using
-either the shared profile (`shared`, port 9220) or a dedicated profile created
+either the shared profile (`shared`, configured in `factory.yaml`) or a dedicated profile created
 via `sf chrome create <name>`.
 
 Guarantees enforced out-of-the-box:
@@ -46,8 +46,7 @@ if str(_SF_SCRIPTS) not in sys.path:
 import chrome_profiles as cp  # noqa: E402
 
 
-class ProfileLockError(RuntimeError):
-    """Raised when a Chrome profile lock cannot be acquired within timeout."""
+ProfileLockError = cp.ProfileLockError
 
 
 class RiskCircuitOpenError(RuntimeError):
@@ -219,11 +218,12 @@ class ProfileLeaseRegistry:
         self.leases_dir = base / "leases" / safe_name
         self.leases_dir.mkdir(parents=True, exist_ok=True)
         self.lifecycle_file = self.leases_dir / "_lifecycle.json"
-        self.lifecycle_lock = ProfileLock(
-            f"{safe_name}.lifecycle",
-            lock_root=base / "locks",
-            wait_timeout=wait_timeout,
-        )
+        self.state_root = base
+        self.wait_timeout = wait_timeout
+
+    @property
+    def lifecycle_lock(self):
+        return cp.lifecycle_lock(self.safe_name, state_root=self.state_root, wait_timeout=self.wait_timeout)
 
     def _lease_path(self, session_id: str) -> Path:
         safe_sid = re.sub(r"[^A-Za-z0-9_-]+", "_", session_id.strip() or "session")
@@ -248,22 +248,7 @@ class ProfileLeaseRegistry:
 
     def prune_stale(self) -> list[dict[str, Any]]:
         """Remove lease files whose owner PID is no longer alive and return active leases."""
-        active: list[dict[str, Any]] = []
-        try:
-            entries = sorted(self.leases_dir.glob("lease-*.json"))
-        except OSError:
-            return []
-        for lp in entries:
-            data = self._read_json(lp)
-            pid = int(data.get("pid") or -1) if data else -1
-            if data is None or pid <= 0 or not _pid_is_alive(pid):
-                try:
-                    lp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                continue
-            active.append(data)
-        return active
+        return cp.active_profile_leases(self.profile_name, state_root=self.state_root, prune=True)
 
     def list_active(self) -> list[dict[str, Any]]:
         return self.prune_stale()
@@ -371,6 +356,9 @@ class ProfileLeaseRegistry:
         project: str = "",
         task: str = "",
         debug_port: int | None = None,
+        exclusive: bool = False,
+        browser_pid: int | None = None,
+        protect_idle_tabs: bool = False,
     ) -> int:
         """Register a live session lease (caller MUST hold `self.lifecycle_lock`)."""
         prior = self.prune_stale()
@@ -395,12 +383,15 @@ class ProfileLeaseRegistry:
                 "keep_open": bool(existing_lc.get("keep_open", False)) or bool(keep_open),
                 "idle_windows": existing_idle,
             }
+        lc["browser_pid"] = browser_pid if launched_browser else existing_lc.get("browser_pid")
         self._write_json_atomic(self.lifecycle_file, lc)
 
         lease_payload = {
             "session_id": session_id,
             "pid": os.getpid(),
             "profile": self.profile_name,
+            "exclusive": exclusive,
+            "protect_idle_tabs": protect_idle_tabs,
             "debug_port": int(debug_port) if debug_port else None,
             "project": project,
             "task": task,
@@ -421,10 +412,7 @@ class ProfileLeaseRegistry:
         idle_window: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Release a session lease and report whether the browser should shut down (caller holds `lifecycle_lock`)."""
-        try:
-            self._lease_path(session_id).unlink(missing_ok=True)
-        except OSError:
-            pass
+        self._lease_path(session_id).unlink(missing_ok=True)
         remaining_leases = self.prune_stale()
         lc = self._read_json(self.lifecycle_file) or {}
         eff_keep_open = bool(lc.get("keep_open", False)) or bool(keep_open)
@@ -484,9 +472,34 @@ class ProfileLeaseRegistry:
         return {
             "remaining": 0,
             "should_close_browser": should_close,
+            "browser_pid": lc.get("browser_pid"),
             "auto_launched": bool(lc.get("auto_launched", False)),
             "keep_open": eff_keep_open,
         }
+
+
+@contextlib.contextmanager
+def borrow_live_profile(sf_root: Path, profile: str) -> Iterator[int | None]:
+    """Protect a tab selected by an external CDP client without opening a browser or navigating."""
+    if profile not in cp.parse_chrome_profiles_manifest(sf_root)["profiles"]:
+        yield None
+        return
+    registry = ProfileLeaseRegistry(profile)
+    session_id = uuid.uuid4().hex
+    with registry.lifecycle_lock:
+        live = cp.active_profile_leases(profile)
+        port = None if any(item.get("exclusive") for item in live) else cp.live_profile_port(sf_root, profile)
+        if port:
+            registry.register(
+                session_id, launched_browser=False, keep_open=True, task="cdp_capture",
+                debug_port=port, protect_idle_tabs=True,
+            )
+    try:
+        yield port
+    finally:
+        if port:
+            with registry.lifecycle_lock:
+                registry.release(session_id)
 
 
 class PacingController:
@@ -623,6 +636,8 @@ class ManagedChromeSession:
         self.profile_dir = cp.resolve_profile_dir(self.sf_root, self.profile)
         self.debug_port = int(self.meta.get("debug_port") or 9220)
         self.ws_url: str = ""
+        self.browser_pid: int | None = None
+        self._private_context = False
         self.owned: bool = False
         self.reused: bool = False
         self.active_leases_on_enter: int = 0
@@ -636,46 +651,44 @@ class ManagedChromeSession:
         return f"http://127.0.0.1:{self.debug_port}"
 
     def __enter__(self) -> "ManagedChromeSession":
+        if self._lease_registered:
+            raise ProfileLockError("This Chrome session is already active")
         if self.exclusive:
             self._lock.acquire()
         try:
             with self._leases.lifecycle_lock:
+                active = cp.active_profile_leases(self.profile)
+                if (self.exclusive and active) or any(item.get("exclusive") for item in active):
+                    raise ProfileLockError(f"Chrome profile '{self.profile}' is busy")
                 res = cp.open_profile(
-                    self.sf_root,
-                    self.profile,
-                    self.start_url,
-                    wait_ready=True,
-                    ready_timeout=self.ready_timeout,
+                    self.sf_root, self.profile, self.start_url,
+                    wait_ready=True, ready_timeout=self.ready_timeout, _managed=True,
                 )
                 self.reused = bool(res.get("already_running"))
                 self.owned = not self.reused
-                if res.get("debug_port"):
-                    self.debug_port = int(res["debug_port"])
+                self.browser_pid = res.get("pid") or (res.get("pids") or [None])[0]
+                self.debug_port = int(res.get("debug_port") or self.debug_port)
                 self.ws_url = str(res.get("ws_url") or "")
-                if not self.ws_url:
-                    cdp_info = cp.wait_for_cdp_ready(self.debug_port, timeout=self.ready_timeout)
-                    if not cdp_info:
-                        raise RuntimeError(
-                            f"Chrome CDP endpoint http://127.0.0.1:{self.debug_port} did not become ready."
-                        )
-                    self.ws_url = str(cdp_info["ws_url"])
-                self.active_leases_on_enter = self._leases.register(
-                    self.session_id,
-                    launched_browser=self.owned,
-                    keep_open=self.keep_open,
-                    project=self.project_name,
-                    task=self.task_name,
-                    debug_port=self.debug_port,
-                )
-                self._lease_registered = True
-            return self
-        except Exception:
-            if self.owned:
+                self._open_tabs.clear()
+                self._idle_window_on_exit = None
+                self._private_context = False
+                self.primary_target_id = ""
+                self.window_id = None
                 try:
-                    with self._leases.lifecycle_lock:
-                        cp.close_profile(self.sf_root, self.profile, settle_seconds=0.0)
-                except Exception:
-                    pass
+                    if not self.ws_url:
+                        raise RuntimeError(f"Chrome CDP :{self.debug_port} is not ready")
+                    self.active_leases_on_enter = self._leases.register(
+                        self.session_id, launched_browser=self.owned, keep_open=self.keep_open,
+                        project=self.project_name, task=self.task_name, debug_port=self.debug_port,
+                        exclusive=self.exclusive, browser_pid=self.browser_pid,
+                    )
+                    self._lease_registered = True
+                except BaseException:
+                    if self.owned and self.browser_pid:
+                        cp.close_profile(self.sf_root, self.profile, expected_pid=self.browser_pid, _managed=True)
+                    raise
+            return self
+        except BaseException:
             if self.exclusive:
                 self._lock.release()
             raise
@@ -713,7 +726,11 @@ class ManagedChromeSession:
           - If NO other task is running concurrently, reuse Chrome's existing idle window (0 new windows).
           - ONLY when 2+ tasks run concurrently (and no non-busy idle window is free) open `newWindow=True`.
         """
+        if not self._lease_registered:
+            raise RuntimeError("Chrome session is not active")
         with self._leases.lifecycle_lock:
+            if browser_context_id:
+                self._private_context = True
             live_targets = cp.list_cdp_targets(self.debug_port)
             live_ids = {str(t.get("id") or "") for t in live_targets if t.get("id")}
             has_live_probe = bool(live_targets)
@@ -736,6 +753,7 @@ class ManagedChromeSession:
                     self.ws_url,
                     url,
                     new_window=bool(new_window),
+                    require_new_window=bool(new_window),
                     browser_context_id=browser_context_id,
                 )
                 tid = str((created or {}).get("target_id") or "")
@@ -782,18 +800,19 @@ class ManagedChromeSession:
 
             # Case 3: Auto mode — First window claim for THIS session
             other_leases = self._leases.other_active_leases(self.session_id)
-            busy_wids = self._leases.busy_window_ids(self.session_id)
+            busy_wids = {item["window_id"] for item in other_leases if item.get("window_id") is not None}
 
             # 3a: Try claiming a non-busy idle window left behind by a previously finished task
-            if not browser_context_id:
+            if not browser_context_id and has_live_probe and not any(item.get("protect_idle_tabs") for item in other_leases):
                 idle = self._leases.pop_idle_window(
                     busy_window_ids=busy_wids,
-                    live_target_ids=live_ids if has_live_probe else None,
+                    live_target_ids=live_ids,
                 )
                 if idle:
                     idle_tid = str(idle.get("target_id") or "")
                     idle_wid = idle.get("window_id")
-                    if allow_reuse_idle_tab and idle.get("reusable_tab") and idle_tid:
+                    same_url = any(t.get("id") == idle_tid and t.get("url") == url for t in live_targets)
+                    if allow_reuse_idle_tab and idle.get("reusable_tab") and idle_tid and (url == "about:blank" or same_url):
                         if idle_wid is None and has_live_probe:
                             idle_wid = cp.get_cdp_window_id(self.ws_url, idle_tid)
                         self.primary_target_id = idle_tid
@@ -841,6 +860,7 @@ class ManagedChromeSession:
             # 3b: Freshly launched Chrome with a single untouched blank startup tab -> reuse it directly
             if (
                 allow_reuse_idle_tab
+                and url == "about:blank"
                 and not self.reused
                 and not other_leases
                 and not browser_context_id
@@ -867,6 +887,7 @@ class ManagedChromeSession:
                 self.ws_url,
                 url,
                 new_window=want_new_window,
+                require_new_window=want_new_window,
                 browser_context_id=browser_context_id,
             )
             tid = str((created or {}).get("target_id") or "")
@@ -910,7 +931,11 @@ class ManagedChromeSession:
 
     def close_tab(self, target_id: str) -> bool:
         """Close ONLY a temporary tab/window via CDP `Target.closeTarget`."""
+        if not self._lease_registered or target_id not in self._open_tabs:
+            return False
         res = cp.cdp_call(self.ws_url, "Target.closeTarget", {"targetId": target_id})
+        if not res or not res.get("success"):
+            return False
         if target_id in self._open_tabs:
             self._open_tabs.remove(target_id)
         if target_id == self.primary_target_id:
@@ -942,7 +967,13 @@ class ManagedChromeSession:
         )
         try:
             yield target_id
-        finally:
+        except BaseException as original:
+            try:
+                self.close_tab(target_id)
+            except Exception as cleanup_error:
+                original.add_note(f"Chrome tab cleanup failed: {cleanup_error}")
+            raise
+        else:
             self.close_tab(target_id)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -965,15 +996,16 @@ class ManagedChromeSession:
                     rel = self._leases.release(
                         self.session_id,
                         keep_open=self.keep_open,
-                        idle_window=idle_win if self.keep_open else None,
+                        idle_window=idle_win if self.keep_open and not self._private_context else None,
                     )
                     self._lease_registered = False
                     if rel.get("should_close_browser"):
-                        cp.close_profile(
-                            self.sf_root,
-                            self.profile,
-                            settle_seconds=self.policy.cookie_flush_settle_seconds,
+                        result = cp.close_profile(
+                            self.sf_root, self.profile, settle_seconds=self.policy.cookie_flush_settle_seconds,
+                            expected_pid=rel.get("browser_pid") or self.browser_pid, _managed=True,
                         )
+                        if not result.get("ok"):
+                            raise RuntimeError(result.get("error") or "Chrome shutdown failed")
         finally:
             if self.exclusive:
                 self._lock.release()

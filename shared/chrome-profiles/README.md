@@ -33,6 +33,7 @@ Otherwise, reuse the unified default profile (`shared`, port `9222`) via `sf chr
 3. **One profile = one keychain mode forever**: Always launch with `--profile-directory=Default` and `--use-mock-keychain` on macOS.
 4. **Attach-first & graceful shutdown**: If Chrome is already open, attach via CDP temporary tabs (`Target.createTarget` / `Target.closeTarget`) and leave it open. If script-owned, wait `cookie_flush_settle_seconds` (`3.0s`), close via CDP `Browser.close` (`15s`) → fallback `SIGTERM` main PID only (`10s`, never `--type=*` helpers), and respect `restart_cooldown_seconds` (`2.5s`) before reopening.
 5. **Pacing & circuit breaker**: Use jittered delays (`1.5–3.5s` per request, `3–7s` per target), batch chunk pauses (`20–30s` every 20 targets), cross-process `ProfileLock`, and stop immediately on 3 consecutive risk/rate-limit/login failures (`shared/libs/chrome-manager/chrome_session.py`).
+6. **AI Agent MCP Control (`chrome-devtools-shared`)**: AI agents MUST control Chrome via the `chrome-devtools-shared` MCP server (attached to `shared` on `127.0.0.1:9222`), NEVER via macOS default personal Chrome (`/Users/sever/Library/Application Support/Google/Chrome/DevToolsActivePort`). Open/reuse only your own tab, close only your tab via `close_page`, and always pause for the user on login/2FA/SMS OTP/CAPTCHA/legal confirmations.
 
 ## CLI Commands
 

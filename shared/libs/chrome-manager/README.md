@@ -1,6 +1,6 @@
 # SoftwareFactory Chrome Manager (`shared/libs/chrome-manager`)
 
-Thư viện Python zero-dependency dùng chung cho mọi dự án trong SoftwareFactory để điều khiển Chrome profile tập trung mà **không bao giờ làm hỏng session, không kill ngang Network Service, hỗ trợ chạy song song nhiều dự án/task tách window riêng trên cùng 1 profile (chỉ 1 logo Chrome dưới Dock), và có delay/circuit-breaker chuẩn**.
+Thư viện Python dùng chung cho SoftwareFactory. Mỗi hồ sơ có một tiến trình Chrome chính. Các tác vụ đồng thời dùng cửa sổ riêng và phối hợp đóng trình duyệt sau khi tác vụ cuối cùng kết thúc.
 
 ## 1. Dùng profile mặc định hợp nhất (`shared`, port `9222`)
 
@@ -35,13 +35,24 @@ sf chrome create my-project \
 ```
 
 Sau đó truyền tên profile mới vào `ManagedChromeSession("my-project")`:
-- Tự động cấp phát port CDP riêng (tránh trùng `9220`, `9222`, `9224`).
+- Cấp cổng CDP riêng theo `factory.yaml` khi tạo hồ sơ.
 - Tự động khoá `--profile-directory=Default` và `--use-mock-keychain`.
 - Nếu Chrome đang mở sẵn → **attach qua CDP theo cơ chế `ProfileLeaseRegistry` + `idle_windows`**:
   - Cùng 1 session hoặc chạy nối tiếp sau khi task trước đã xong → **dùng lại window đang rảnh** (không đẻ thêm window).
   - Khi có **2+ task đang chạy song song** trên cùng 1 profile → tự động **tách sang window riêng (`Target.createTarget` với `newWindow: true`)** trong cùng 1 process Chrome (chỉ 1 logo Dock).
   - Xong chỉ đóng đúng tab/window của mình (`Target.closeTarget`) và **giữ nguyên Chrome đang chạy** cho các task khác hoặc user.
 - Nếu tự mở Chrome → chỉ đóng Chrome khi **lease cuối cùng** kết thúc (chờ `cookie_flush_settle_seconds` `3s` → gửi `Browser.close` tối đa `15s` → macOS AppKit terminate → fallback `SIGTERM` main PID `10s`, và ghi mốc `restart_cooldown_seconds` `2.5s`).
+
+Với công cụ chỉ đọc tab đang mở, giữ phiên trong toàn bộ thời gian dùng CDP. Khi không có tiến trình phù hợp hoặc hồ sơ đang bị khóa độc quyền, `port` sẽ là `None`.
+
+```python
+from chrome_session import borrow_live_profile
+
+with borrow_live_profile(Path("/Volumes/WD_BLACK/Documents/SoftwareFactory"), "shared") as port:
+    if port is None:
+        raise RuntimeError("Chrome chưa sẵn sàng")
+    # Chạy công cụ CDP tại đây, chờ công cụ kết thúc trước khi thoát khối with.
+```
 
 ## 3. Tích hợp với Playwright (Node.js / TypeScript)
 
@@ -55,6 +66,7 @@ import { chromium } from "@playwright/test";
 
 // Kết nối vào Chrome đang mở qua CDP (port 9222 mặc định cho shared, hoặc port route của project)
 const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+// Phiên tạm để kiểm thử cô lập. Dùng browser.contexts()[0] nếu cần phiên đã lưu.
 const context = await browser.newContext();
 try {
   const page = await context.newPage();

@@ -8,9 +8,8 @@ Single source of truth for managing persistent Chrome profiles stored under
 Design invariants (from postmortem 2026-11-30 & standards/chrome-profile-standard.md):
   1. Centralized only: project repos MUST NOT store local Chrome profiles.
   2. Shared vs Dedicated:
-     - `shared` (port 9220): general profile for projects that do not need isolation.
-     - Dedicated profiles (e.g. `feedcontrolbot` 9222, `language-extension` 9224,
-       or newly provisioned via `sf chrome create <name>`): isolated per project.
+     - The active profile and ports come from factory.yaml.
+     - Dedicated profiles are provisioned via `sf chrome create <name>`.
   3. One profile = one purpose & one keychain mode forever (`--use-mock-keychain`
      + `--profile-directory=Default` on macOS).
   4. Session preservation & graceful shutdown: settle delay before close ->
@@ -28,6 +27,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import fcntl
+import http.client
 import json
 import os
 import re
@@ -36,14 +38,12 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DEFAULT_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_PROFILE_NAME = "shared"
@@ -272,7 +272,10 @@ def resolve_profile_dir(sf_root: Path, name: str | None = None) -> Path:
     clean = (name or default_profile_name(sf_root)).strip()
     if not clean or "/" in clean or "\\" in clean or clean in (".", ".."):
         raise ValueError(f"Invalid profile name: {name!r}")
-    return (profiles_root(sf_root) / clean).resolve()
+    path = profiles_root(sf_root) / clean
+    if path.is_symlink():
+        raise ValueError(f"Chrome profile must not be a symlink: {clean}")
+    return path
 
 
 def runtime_state_dir() -> Path:
@@ -282,16 +285,35 @@ def runtime_state_dir() -> Path:
         d.mkdir(parents=True, exist_ok=True)
         return d
     wd_temp = Path("/Volumes/WD_BLACK/System/Temp")
-    if wd_temp.is_dir():
-        d = wd_temp / "sf-chrome-state"
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-            return d
-        except OSError:
-            pass
-    d = Path(tempfile.gettempdir()) / "sf-chrome-state"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    if not wd_temp.is_dir():
+        raise RuntimeError("WD_BLACK/System/Temp is unavailable. Chrome state requires WD_BLACK.")
+    state = wd_temp / "sf-chrome-state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    return state
+
+
+class ProfileLockError(RuntimeError):
+    """Chrome is busy or already in use by an exclusive session."""
+
+
+@contextlib.contextmanager
+def lifecycle_lock(name: str, *, state_root: Path | None = None, wait_timeout: float = 45.0) -> Iterator[None]:
+    """Serialize launch/attach, lease changes and shutdown across CLI, dashboard and workers."""
+    locks = (state_root or runtime_state_dir()) / "locks"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+    # Keep the inode stable. The kernel releases flock even if the holder crashes.
+    with (locks / f"{safe}.lifecycle.flock").open("a") as guard:
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        while True:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ProfileLockError(f"Chrome profile '{name}' is busy")
+                time.sleep(0.08)
+        yield
 
 
 def _last_closed_marker(name: str) -> Path:
@@ -432,12 +454,13 @@ def _snapshot_ps_commands() -> list[tuple[int, str]]:
             ["ps", "-axww", "-o", "pid=,command="],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5.0,
         )
-    except Exception:
-        return []
-    if res.returncode != 0:
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot verify Chrome processes") from exc
+    if res.returncode != 0 or not res.stdout.strip():
+        raise RuntimeError("Cannot verify Chrome processes")
     rows: list[tuple[int, str]] = []
     for raw_line in res.stdout.splitlines():
         line = raw_line.strip()
@@ -450,6 +473,8 @@ def _snapshot_ps_commands() -> list[tuple[int, str]]:
             rows.append((int(parts[0]), parts[1]))
         except ValueError:
             continue
+    if not rows:
+        raise RuntimeError("No readable process snapshot for Chrome")
     return rows
 
 
@@ -476,13 +501,13 @@ def _command_matches_profile_dir(command: str, profile_path: str) -> bool:
         if idx == -1:
             return False
         end = idx + len(needle)
-        if end == len(command) or command[end].isspace():
+        if (not idx or command[idx - 1].isspace()) and (end == len(command) or command[end].isspace()):
             return True
         start = end
 
 
 def _is_helper_process_command(command: str) -> bool:
-    return "--type=" in (command or "")
+    return bool(re.search(r"(?:^|\s)--type=", command or ""))
 
 
 def _extract_debug_port(command: str) -> int | None:
@@ -509,7 +534,14 @@ def find_profile_processes(
     for pid, command in rows:
         if not _command_matches_profile_dir(command, profile_path):
             continue
-        if not include_helpers and _is_helper_process_command(command):
+        helper = _is_helper_process_command(command)
+        if helper and not include_helpers:
+            continue
+        # ps flattens argv. Shell wrappers and scripts can contain the same flag.
+        binary = Path(command.split(" --", 1)[0]).name
+        if not helper and not re.fullmatch(
+            r"(?:Google Chrome(?: for Testing| Canary| Beta| Dev)?|Chrome|Chromium|chrome|chromium|google-chrome(?:-stable)?|chrome-headless-shell)", binary
+        ):
             continue
         matched.append({
             "pid": pid,
@@ -519,22 +551,54 @@ def find_profile_processes(
     return matched
 
 
-def check_cdp_port(port: int | None, timeout: float = 0.6) -> dict[str, Any] | None:
-    if not port or port <= 0:
-        return None
-    url = f"http://127.0.0.1:{port}/json/version"
+def _launch_issues(proc: dict[str, Any]) -> list[str]:
+    flags = proc["command"].split(" -- ", 1)[0].split()
+    issues = []
+    if "--use-mock-keychain" not in flags:
+        issues.append("missing_mock_keychain_flag")
+    if "--profile-directory=Default" not in flags:
+        issues.append("missing_default_profile_flag")
+    if any(f.startswith("--remote-debugging-address=") and f != "--remote-debugging-address=127.0.0.1" for f in flags):
+        issues.append("non_loopback_debugger")
+    return issues
+
+
+def _local_cdp_json(port: int, path: str, timeout: float) -> Any:
+    """Never follow a redirect or use an HTTP proxy for a debugger request."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if isinstance(data, dict) and data.get("webSocketDebuggerUrl"):
-                return {
-                    "port": port,
-                    "browser": data.get("Browser", ""),
-                    "ws_url": data["webSocketDebuggerUrl"],
-                }
-    except Exception:
-        return None
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        if resp.status == 200:
+            return json.loads(resp.read(8 * 1024 * 1024))
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
     return None
+
+
+def check_cdp_port(port: int | None, timeout: float = 0.6) -> dict[str, Any] | None:
+    if not port or not 1 <= port <= 65535:
+        return None
+    data = _local_cdp_json(port, "/json/version", timeout)
+    ws = str(data.get("webSocketDebuggerUrl") or "") if isinstance(data, dict) else ""
+    if re.fullmatch(rf"ws://127\.0\.0\.1:{port}/devtools/browser/[A-Za-z0-9_-]+", ws):
+        return {"port": port, "browser": data.get("Browser", ""), "ws_url": ws}
+    return None
+
+
+def _owns_listener(pid: int, port: int) -> bool:
+    """Require the exact browser PID to own the loopback listener, even after a port race."""
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof" if sys.platform == "darwin" else "lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpn"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lines = result.stdout.splitlines()
+    return result.returncode == 0 and f"p{pid}" in lines and f"n127.0.0.1:{port}" in lines
 
 
 def _read_devtools_active_port(profile_dir: Path) -> int | None:
@@ -572,18 +636,38 @@ def _find_active_cdp(
     *,
     timeout: float = 2.0,
 ) -> dict[str, Any] | None:
+    if len(procs) != 1:
+        return None
     for port in _candidate_debug_ports(profile_dir, procs, configured_port):
         info = check_cdp_port(port, timeout=timeout)
-        if info:
+        if info and _owns_listener(procs[0]["pid"], port):
             return info
     return None
 
 
-def wait_for_cdp_ready(port: int, timeout: float = 20.0, poll_interval: float = 0.25) -> dict[str, Any] | None:
+def live_profile_port(sf_root: Path, name: str) -> int | None:
+    """Resolve an existing debugger without opening Chrome or trusting a saved port."""
+    meta = parse_chrome_profiles_manifest(sf_root)["profiles"].get(name)
+    if not meta:
+        return None
+    directory = resolve_profile_dir(sf_root, name)
+    processes = find_profile_processes(directory)
+    if any(_launch_issues(proc) for proc in processes):
+        return None
+    info = _find_active_cdp(directory, processes, meta.get("debug_port"), timeout=0.6)
+    return info["port"] if info else None
+
+
+def wait_for_cdp_ready(
+    port: int, timeout: float = 20.0, poll_interval: float = 0.15, *,
+    pid: int | None = None, process: subprocess.Popen | None = None,
+) -> dict[str, Any] | None:
     deadline = time.monotonic() + max(0.5, float(timeout))
     while time.monotonic() < deadline:
-        info = check_cdp_port(port, timeout=1.0)
-        if info:
+        if process is not None and process.poll() is not None:
+            return None
+        info = check_cdp_port(port, timeout=min(1.0, max(0.05, deadline - time.monotonic())))
+        if info and (pid is None or _owns_listener(pid, port)):
             return info
         time.sleep(poll_interval)
     return None
@@ -680,8 +764,10 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
             while time.monotonic() < deadline:
                 try:
                     raw = _ws_read_text_frame(sock)
-                except (OSError, EOFError):
+                except (EOFError, ConnectionResetError):
                     return {} if method == "Browser.close" else None
+                except OSError:
+                    return None
                 if raw is None:
                     return {} if method == "Browser.close" else None
                 try:
@@ -690,27 +776,23 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
                     continue
                 if isinstance(msg, dict) and msg.get("id") == 1:
                     return msg.get("result") if "result" in msg else msg
-            return {} if method == "Browser.close" else None
+            return None
     except OSError:
         return None
 
 
 def _send_cdp_browser_close(ws_url: str, timeout: float = 5.0) -> bool:
-    return cdp_call(ws_url, "Browser.close", timeout=timeout) is not None
+    result = cdp_call(ws_url, "Browser.close", timeout=timeout)
+    return result is not None and "error" not in result
 
 
 def list_cdp_targets(port: int, *, timeout: float = 2.0) -> list[dict[str, Any]]:
     """Return open `page` targets reported by Chrome DevTools `/json/list`."""
     if not port or port <= 0:
         return []
-    url = f"http://127.0.0.1:{int(port)}/json/list"
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            items = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        if isinstance(items, list):
-            return [t for t in items if isinstance(t, dict) and t.get("type") == "page"]
-    except Exception:
-        pass
+    items = _local_cdp_json(port, "/json/list", timeout)
+    if isinstance(items, list):
+        return [t for t in items if isinstance(t, dict) and t.get("type") == "page"]
     return []
 
 
@@ -726,34 +808,52 @@ def get_cdp_window_id(ws_url: str, target_id: str, *, timeout: float = 3.0) -> i
         return None
 
 
-def has_active_profile_leases(profile_name: str, *, exclude_pid: int | None = None) -> bool:
-    """Check whether any live process currently holds an active lease on `profile_name`."""
-    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", (profile_name or DEFAULT_PROFILE_NAME).strip() or DEFAULT_PROFILE_NAME)
-    leases_dir = runtime_state_dir() / "leases" / safe
-    if not leases_dir.is_dir():
-        return False
+def active_profile_leases(
+    profile_name: str, *, state_root: Path | None = None, prune: bool = False,
+) -> list[dict[str, Any]]:
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", profile_name)
+    leases_dir = (state_root or runtime_state_dir()) / "leases" / safe
+    active = []
     try:
-        entries = sorted(leases_dir.glob("lease-*.json"))
-    except OSError:
-        return False
+        entries = sorted(leases_dir.iterdir())
+    except FileNotFoundError:
+        return []
     for lp in entries:
+        if not lp.match("lease-*.json"):
+            continue
         try:
             data = json.loads(lp.read_text(encoding="utf-8"))
             pid = int(data.get("pid") or -1) if isinstance(data, dict) else -1
-        except (OSError, ValueError):
-            continue
-        if pid <= 0:
-            continue
-        if exclude_pid is not None and pid == exclude_pid:
-            continue
-        try:
+            if pid <= 0:
+                raise ValueError("missing lease pid")
             os.kill(pid, 0)
-            return True
-        except PermissionError:
-            return True
         except ProcessLookupError:
+            if prune:
+                lp.unlink(missing_ok=True)
             continue
-    return False
+        except FileNotFoundError:
+            continue
+        except (OSError, TypeError, ValueError, OverflowError):
+            # Never infer that a profile is idle from unreadable state.
+            data = {"exclusive": True}
+        active.append(data)
+    return active
+
+
+def has_active_profile_leases(profile_name: str, *, exclude_pid: int | None = None) -> bool:
+    return any(exclude_pid is None or item.get("pid") != exclude_pid for item in active_profile_leases(profile_name))
+
+
+def _keep_manual_window(name: str) -> None:
+    """Manual open during automation transfers browser lifetime to the user."""
+    path = runtime_state_dir() / "leases" / name / "_lifecycle.json"
+    if path.is_file():
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state.get("auto_launched") and not state.get("keep_open"):
+            state["keep_open"] = True
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, path)
 
 
 def create_cdp_target(
@@ -764,6 +864,7 @@ def create_cdp_target(
     browser_context_id: str | None = None,
     activate: bool = False,
     fetch_window_id: bool = False,
+    require_new_window: bool = False,
     timeout: float = 5.0,
 ) -> dict[str, Any] | None:
     """Create a Chrome tab or isolated window via CDP `Target.createTarget` (same single Chrome process)."""
@@ -777,7 +878,7 @@ def create_cdp_target(
     used_new_window = bool(new_window)
     res = cdp_call(ws_url, "Target.createTarget", params, timeout=timeout)
     target_id = str((res or {}).get("targetId") or "")
-    if not target_id:
+    if not target_id and not require_new_window:
         # Bidirectional fallback:
         # - If `newWindow: true` is rejected by an older/mock environment -> retry without `newWindow`.
         # - If `newWindow: false` fails (e.g. macOS Chrome running with 0 open windows or startup race) -> retry with `newWindow: true`.
@@ -993,8 +1094,19 @@ def _has_lock_files(profile_dir: Path) -> list[str]:
 
 def clean_stale_locks(profile_dir: Path) -> list[str]:
     """Remove stale Singleton* / DevToolsActivePort locks ONLY if no main Chrome process is running."""
-    if find_profile_processes(profile_dir, include_helpers=False):
+    if find_profile_processes(profile_dir, include_helpers=True):
         return []
+    # An unrecognized binary or a separate launcher may already own Chromium's singleton.
+    singleton = profile_dir / "SingletonLock"
+    if singleton.is_symlink():
+        match = re.search(r"-(\d+)$", os.readlink(singleton))
+        if match:
+            try:
+                os.kill(int(match.group(1)), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise ProfileLockError("Chrome SingletonLock is owned by a live process")
     removed: list[str] = []
     for name in _LOCK_FILES:
         p = profile_dir / name
@@ -1026,48 +1138,22 @@ def _render_launcher_script(profile_name: str, debug_port: int, start_url: str) 
     safe_url = validate_chrome_start_url(start_url)
     quoted_profile = shlex.quote(profile_name)
     quoted_url = shlex.quote(safe_url)
-    return (
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n\n"
-        "# Canonical Chrome profile launcher generated by SoftwareFactory (`sf chrome create`).\n"
-        "# Enforces centralized WD_BLACK profile path, `--profile-directory=Default`, and `--use-mock-keychain`.\n\n"
-        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
-        f"PROFILE_NAME={quoted_profile}\n"
-        f"DEFAULT_START_URL={quoted_url}\n\n"
-        "resolve_default_profile_dir() {\n"
-        '  if [[ -n "${SF_ROOT:-}" ]]; then\n'
-        '    printf \'%s\\n\' "${SF_ROOT%/}/shared/chrome-profiles/${PROFILE_NAME}"\n'
-        "    return 0\n"
-        "  fi\n"
-        '  local cur="$SCRIPT_DIR"\n'
-        '  while [[ "$cur" != "/" ]]; do\n'
-        '    if [[ -d "$cur/shared/chrome-profiles" ]]; then\n'
-        '      printf \'%s\\n\' "$cur/shared/chrome-profiles/${PROFILE_NAME}"\n'
-        "      return 0\n"
-        "    fi\n"
-        '    cur="$(dirname "$cur")"\n'
-        "  done\n"
-        '  printf \'%s\\n\' "/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/${PROFILE_NAME}"\n'
-        "}\n\n"
-        'PROFILE_DIR="${CHROME_PROFILE_DIR:-$(resolve_default_profile_dir)}"\n'
-        f'DEBUG_PORT="${{CHROME_DEBUG_PORT:-{int(debug_port)}}}"\n'
-        'CHROME_BIN="${CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"\n'
-        'START_URL="${1:-$DEFAULT_START_URL}"\n'
-        'case "$START_URL" in\n'
-        '  http://*|https://*|about:blank) ;;\n'
-        '  *) echo "Blocked disallowed Chrome URL: $START_URL" >&2; exit 2 ;;\n'
-        'esac\n\n'
-        'mkdir -p "$PROFILE_DIR"\n\n'
-        'exec "$CHROME_BIN" \\\n'
-        '  --user-data-dir="$PROFILE_DIR" \\\n'
-        "  --profile-directory=Default \\\n"
-        "  --remote-debugging-address=127.0.0.1 \\\n"
-        '  --remote-debugging-port="$DEBUG_PORT" \\\n'
-        "  --use-mock-keychain \\\n"
-        "  --no-first-run \\\n"
-        "  --no-default-browser-check \\\n"
-        '  --new-window -- "$START_URL"\n'
-    )
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+# Generated by sf chrome create. Resolve the current port (initially {int(debug_port)}) at runtime.
+PROFILE_NAME={quoted_profile}
+DEFAULT_START_URL={quoted_url}
+START_URL="${{1:-$DEFAULT_START_URL}}"
+root="${{SF_ROOT:-}}"
+if [[ -z "$root" ]]; then
+  root="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+  while [[ "$root" != "/" && ! -f "$root/scripts/chrome_profiles.py" ]]; do
+    root="$(dirname "$root")"
+  done
+  if [[ "$root" == "/" ]]; then root=/Volumes/WD_BLACK/Documents/SoftwareFactory; fi
+fi
+exec python3 "$root/scripts/chrome_profiles.py" --sf-root "$root" open --wait-ready -- "$PROFILE_NAME" "$START_URL"
+"""
 
 
 def _append_profile_to_factory_yaml(
@@ -1548,7 +1634,12 @@ def inspect_profile(
         cdp = precomputed_cdp[1]
     else:
         cdp = check_cdp_port(debug_port) if (exists and debug_port) else None
-    running = bool(procs) or bool(cdp)
+    foreign_cdp = bool(cdp) and (len(procs) != 1 or not _owns_listener(procs[0]["pid"], debug_port))
+    if foreign_cdp:
+        cdp = None
+    if procs and not cdp:
+        cdp = _find_active_cdp(pdir, procs, debug_port, timeout=0.6)
+    running = bool(procs)
     orphaned_temps = _count_orphaned_chrome_temps(pdir, profile_directory) if exists else 0
     last_exit_type = _read_profile_exit_type(pdir, profile_directory) if (exists and not running) else None
 
@@ -1588,6 +1679,12 @@ def inspect_profile(
     if profile_directory != DEFAULT_PROFILE_DIRECTORY:
         warnings.append(f"non_default_profile_directory:{profile_directory}")
 
+    if foreign_cdp:
+        warnings.append(f"cdp_port_owner_mismatch:{debug_port}")
+    if running and not cdp:
+        warnings.append("cdp_not_ready")
+    for proc in procs:
+        warnings.extend(_launch_issues(proc))
     low_name = name.lower()
     security_zone = str(meta.get("security_zone") or "").strip().lower()
     if security_zone not in ("automation", "throwaway_qa"):
@@ -1643,6 +1740,7 @@ def inspect_profile(
         "running": running,
         "pids": [p["pid"] for p in procs],
         "cdp_active": bool(cdp),
+        "active_leases": len(active_profile_leases(name)),
         "valid_structure": valid_structure,
         "issues": issues,
         "warnings": warnings,
@@ -1884,6 +1982,7 @@ def open_profile(
     wait_ready: bool = False,
     ready_timeout: float = 20.0,
     new_window_if_running: bool | str = False,
+    _managed: bool = False,
 ) -> dict[str, Any]:
     manifest = parse_chrome_profiles_manifest(sf_root)
     target_name = (name or manifest["default_profile"]).strip()
@@ -1891,107 +1990,102 @@ def open_profile(
     if not meta:
         raise ValueError(f"Profile {target_name!r} is not registered in factory.yaml")
 
-    pdir = resolve_profile_dir(sf_root, target_name)
-    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(pdir, 0o700)
-    except OSError:
-        pass
-    port = int(meta.get("debug_port") or 9220)
+    with contextlib.nullcontext() if _managed else lifecycle_lock(target_name):
+        active = active_profile_leases(target_name)
+        if any(item.get("exclusive") for item in active):
+            raise ProfileLockError(f"Chrome profile '{target_name}' đang được sử dụng độc quyền.")
+        result = _open_locked(
+            resolve_profile_dir(sf_root, target_name), target_name, meta, manifest["lifecycle_policy"],
+            url, chrome_bin, wait_ready, ready_timeout, new_window_if_running, bool(active),
+        )
+        if not _managed and active:
+            _keep_manual_window(target_name)
+        return result
+
+
+def _open_locked(
+    pdir: Path, name: str, meta: dict[str, Any], policy: dict[str, Any],
+    url: str | None, chrome_bin: str | None, wait_ready: bool, ready_timeout: float,
+    mode: bool | str, busy: bool,
+) -> dict[str, Any]:
+    port = int(meta.get("debug_port") or 0)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Invalid Chrome debug port for '{name}'")
+    if meta.get("keychain_mode") != "mock" or meta.get("profile_directory") != DEFAULT_PROFILE_DIRECTORY:
+        raise ValueError(f"Chrome profile '{name}' requires Default and mock keychain")
     target_url = validate_chrome_start_url(url or meta.get("start_url") or "about:blank")
-    existing = find_profile_processes(pdir, include_helpers=False)
-    cdp_existing = _find_active_cdp(pdir, existing, port, timeout=1.0)
-    if existing or cdp_existing:
-        active_port = int((cdp_existing or {}).get("port") or (existing[0].get("debug_port") if existing else None) or port)
-        ws_url = str((cdp_existing or {}).get("ws_url") or "")
-        if not ws_url and wait_ready:
-            cdp_ready = wait_for_cdp_ready(active_port, timeout=min(5.0, ready_timeout))
-            ws_url = str((cdp_ready or {}).get("ws_url") or "")
-        target_id = ""
-        window_id: int | None = None
-        opened_new_window = False
-        reused_existing_window = False
-        mode = new_window_if_running
-        if mode and ws_url:
-            if isinstance(mode, str) and mode.strip().lower() == "if_busy":
-                want_new_window = has_active_profile_leases(target_name)
-                created = create_cdp_target(
-                    ws_url,
-                    target_url,
-                    new_window=want_new_window,
-                    activate=True,
-                    fetch_window_id=True,
-                )
-            else:
-                want_new_window = True
-                created = create_cdp_target(
-                    ws_url,
-                    target_url,
-                    new_window=True,
-                    activate=True,
-                    fetch_window_id=True,
-                )
-            if created and created.get("target_id"):
-                target_id = str(created["target_id"])
-                window_id = created.get("window_id")
-                opened_new_window = bool(created.get("new_window", False))
-                reused_existing_window = not opened_new_window
-        return {
-            "ok": True,
-            "already_running": True,
-            "opened_new_window": opened_new_window,
-            "reused_existing_window": reused_existing_window,
-            "target_id": target_id,
-            "window_id": window_id,
-            "url": target_url,
-            "profile": target_name,
-            "path": str(pdir),
-            "debug_port": active_port,
-            "pids": [p["pid"] for p in existing],
-            "ws_url": ws_url,
-        }
-
-    cooldown = float(manifest["lifecycle_policy"].get("restart_cooldown_seconds", DEFAULT_RESTART_COOLDOWN))
-    wait_cd = remaining_restart_cooldown(target_name, cooldown)
-    if wait_cd > 0:
-        time.sleep(wait_cd)
-
-    clean_stale_locks(pdir)
-    binary = chrome_bin or os.environ.get("CHROME_BIN") or DEFAULT_CHROME_BIN
-    args = build_chrome_args(
-        pdir,
-        port,
-        target_url,
-        profile_directory=meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY,
-        keychain_mode=meta.get("keychain_mode") or DEFAULT_KEYCHAIN_MODE,
-        new_window=True,
-    )
-    proc = subprocess.Popen(
-        [binary, *args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    # Reap detached child in background so long-lived callers (e.g. dashboard server) never leave zombie PIDs.
-    threading.Thread(target=proc.wait, daemon=True).start()
-    ws_url = ""
-    if wait_ready:
-        cdp_ready = wait_for_cdp_ready(port, timeout=ready_timeout)
-        ws_url = (cdp_ready or {}).get("ws_url", "")
-    return {
-        "ok": True,
-        "already_running": False,
-        "opened_new_window": False,
-        "target_id": "",
-        "window_id": None,
-        "url": target_url,
-        "profile": target_name,
-        "path": str(pdir),
-        "debug_port": port,
-        "pid": proc.pid,
-        "ws_url": ws_url,
+    pdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(pdir, 0o700)
+    existing = find_profile_processes(pdir)
+    if len(existing) > 1:
+        raise RuntimeError(f"Multiple Chrome processes for '{name}'. Refusing to attach.")
+    result = {
+        "ok": True, "profile": name, "path": str(pdir), "url": target_url, "debug_port": port,
+        "already_running": bool(existing), "ws_url": "", "target_id": "", "window_id": None,
+        "opened_new_window": False, "reused_existing_window": False,
     }
+    if existing:
+        issues = _launch_issues(existing[0])
+        if issues:
+            raise RuntimeError(f"Chrome '{name}' đang chạy sai cấu hình: {', '.join(issues)}")
+        pid = existing[0]["pid"]
+        result["pids"] = [pid]
+        port = int(existing[0].get("debug_port") or _read_devtools_active_port(pdir) or port)
+        info = _find_active_cdp(pdir, existing, port, timeout=1.0)
+        if not info and (wait_ready or mode):
+            info = wait_for_cdp_ready(port, timeout=ready_timeout, pid=pid)
+        if not info and (wait_ready or mode):
+            raise RuntimeError(f"Chrome '{name}' CDP :{port} chưa sẵn sàng hoặc sai tiến trình.")
+        if info:
+            result.update(debug_port=info["port"], ws_url=info["ws_url"])
+        if mode:
+            separate = busy if mode == "if_busy" else True
+            created = create_cdp_target(
+                result["ws_url"], target_url, new_window=separate, require_new_window=separate,
+                activate=True, fetch_window_id=True,
+            )
+            if not created:
+                raise RuntimeError(f"Chrome '{name}' không tạo được tab hoặc cửa sổ yêu cầu.")
+            result.update(
+                target_id=created["target_id"], window_id=created.get("window_id"),
+                opened_new_window=created["new_window"], reused_existing_window=not created["new_window"],
+            )
+        return result
+
+    if busy:
+        raise ProfileLockError(f"Chrome '{name}' còn tác vụ đang chạy. Chưa thể khởi động lại.")
+    cooldown = float(policy.get("restart_cooldown_seconds", DEFAULT_RESTART_COOLDOWN))
+    delay = remaining_restart_cooldown(name, cooldown)
+    if delay > 0:
+        time.sleep(delay)
+    if not _wait_for_helpers_exit(pdir):
+        raise RuntimeError(f"Chrome '{name}' vẫn còn tiến trình. Chưa thể khởi động lại.")
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            raise RuntimeError(f"Cổng Chrome :{port} đang bận. Không mở '{name}'.") from exc
+    clean_stale_locks(pdir)
+    if _has_lock_files(pdir):
+        raise ProfileLockError(f"Chrome '{name}' vẫn đang giữ khóa.")
+    binary = chrome_bin or os.environ.get("CHROME_BIN") or DEFAULT_CHROME_BIN
+    args = build_chrome_args(pdir, port, target_url)
+    proc = subprocess.Popen(
+        [binary, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    threading.Thread(target=proc.wait, daemon=True).start()
+    result["pid"] = proc.pid
+    if wait_ready:
+        info = wait_for_cdp_ready(port, timeout=ready_timeout, pid=proc.pid, process=proc)
+        if not info:
+            # Never close a different browser that won a race for the same port.
+            if proc.poll() is None:
+                _close_locked(pdir, name, meta, policy, settle_seconds=None, expected_pid=proc.pid)
+            raise RuntimeError(f"Chrome '{name}' không sẵn sàng trên CDP :{port}.")
+        result["ws_url"] = info["ws_url"]
+    return result
 
 
 def close_profile(
@@ -1999,136 +2093,105 @@ def close_profile(
     name: str | None = None,
     *,
     settle_seconds: float | None = None,
+    expected_pid: int | None = None,
+    _managed: bool = False,
 ) -> dict[str, Any]:
     manifest = parse_chrome_profiles_manifest(sf_root)
-    target_name = (name or manifest["default_profile"]).strip()
-    meta = manifest["profiles"].get(target_name) or {}
-    policy = manifest["lifecycle_policy"]
-    pdir = resolve_profile_dir(sf_root, target_name)
-    profile_directory = meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY
-    port = meta.get("debug_port")
+    target = (name or manifest["default_profile"]).strip()
+    meta = manifest["profiles"].get(target)
+    if not meta:
+        raise ValueError(f"Profile {target!r} is not registered in factory.yaml")
+    with contextlib.nullcontext() if _managed else lifecycle_lock(target):
+        return _close_locked(
+            resolve_profile_dir(sf_root, target), target, meta, manifest["lifecycle_policy"],
+            settle_seconds=settle_seconds, expected_pid=expected_pid,
+        )
 
-    procs = find_profile_processes(pdir, include_helpers=False)
-    cdp = _find_active_cdp(pdir, procs, port, timeout=2.0)
-    if not procs and not cdp:
-        removed = clean_stale_locks(pdir)
-        return {
-            "ok": True,
-            "method": "not_running",
-            "profile": target_name,
-            "cleaned_locks": removed,
-            "normalized_exit_type": False,
+
+def _close_locked(
+    pdir: Path, name: str, meta: dict[str, Any], policy: dict[str, Any], *,
+    settle_seconds: float | None, expected_pid: int | None,
+) -> dict[str, Any]:
+    def ensure_idle() -> None:
+        # Also check clients that register leases independently, e.g. FeedControlBot.
+        if has_active_profile_leases(name):
+            raise ProfileLockError(f"Chrome '{name}' đang có tác vụ sử dụng. Hãy đợi tác vụ kết thúc.")
+
+    def current() -> list[dict[str, Any]]:
+        rows = find_profile_processes(pdir, include_helpers=False)
+        if len(rows) > 1 or (rows and expected_pid is not None and rows[0]["pid"] != expected_pid):
+            raise RuntimeError(f"Tiến trình Chrome '{name}' đã thay đổi. Đã hủy lệnh đóng.")
+        return rows
+
+    def wait_exit(timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while current():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def finish(method: str, *, graceful: bool = False, port: int | None = None) -> dict[str, Any]:
+        result = {
+            "ok": False, "profile": name, "method": method, "cleaned_locks": [],
+            "normalized_exit_type": False, "graceful": graceful, "helpers_exited": False,
         }
+        if port:
+            result["cdp_port_used"] = port
+        if not _wait_for_helpers_exit(pdir, timeout=3.0) or current():
+            result["error"] = f"Chrome '{name}' còn tiến trình ghi dữ liệu. Đã giữ nguyên khóa."
+            return result
+        result["helpers_exited"] = True
+        if graceful:
+            result["normalized_exit_type"] = _normalize_clean_exit_preferences(
+                pdir, meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY,
+            )
+        result["cleaned_locks"] = clean_stale_locks(pdir)
+        if method != "not_running":
+            record_profile_closed(name)
+        result["ok"] = True
+        return result
 
-    settle = (
-        float(settle_seconds)
-        if settle_seconds is not None
-        else float(policy.get("cookie_flush_settle_seconds", DEFAULT_COOKIE_FLUSH_SETTLE))
+    ensure_idle()
+    procs = current()
+    if not procs:
+        return finish("not_running")
+    expected_pid = procs[0]["pid"]
+    settle = max(
+        DEFAULT_COOKIE_FLUSH_SETTLE, float(policy.get("cookie_flush_settle_seconds", 0)),
+        float(settle_seconds or 0),
     )
-    if settle > 0:
-        time.sleep(settle)
-
-    # Re-probe after settle in case Chrome was momentarily busy or exited during the flush window.
-    procs = find_profile_processes(pdir, include_helpers=False)
-    cdp = _find_active_cdp(pdir, procs, port, timeout=2.0)
-    if not procs and not cdp:
-        _wait_for_helpers_exit(pdir, timeout=2.0)
-        removed = clean_stale_locks(pdir)
-        record_profile_closed(target_name)
-        return {
-            "ok": True,
-            "method": "not_running",
-            "profile": target_name,
-            "cleaned_locks": removed,
-            "normalized_exit_type": False,
-        }
-
+    time.sleep(settle)
+    ensure_idle()
+    procs = current()
+    if not procs:
+        return finish("already_closed")
     graceful_timeout = float(policy.get("graceful_close_timeout_seconds", DEFAULT_GRACEFUL_CLOSE_TIMEOUT))
     sigterm_timeout = float(policy.get("sigterm_timeout_seconds", DEFAULT_TERMINATE_TIMEOUT))
+    cdp = _find_active_cdp(pdir, procs, meta.get("debug_port"), timeout=2.0)
+    ensure_idle()
+    if cdp and _send_cdp_browser_close(cdp["ws_url"]) and wait_exit(graceful_timeout):
+        return finish("cdp_browser_close", graceful=True, port=cdp["port"])
 
-    # Tier 1: CDP Browser.close (bypasses beforeunload cleanly, flushes SQLite & removes Singleton* locks)
-    if cdp and _send_cdp_browser_close(cdp["ws_url"]):
-        active_port = cdp.get("port") or port
-        deadline = time.monotonic() + graceful_timeout
-        while time.monotonic() < deadline:
-            if not find_profile_processes(pdir, include_helpers=False) and not check_cdp_port(active_port, timeout=0.6):
-                _wait_for_helpers_exit(pdir, timeout=3.0)
-                normalized = _normalize_clean_exit_preferences(pdir, profile_directory)
-                removed = clean_stale_locks(pdir)
-                record_profile_closed(target_name)
-                return {
-                    "ok": True,
-                    "method": "cdp_browser_close",
-                    "profile": target_name,
-                    "cdp_port_used": active_port,
-                    "cleaned_locks": removed,
-                    "normalized_exit_type": normalized,
-                }
-            time.sleep(0.3)
+    ensure_idle()
+    if sys.platform == "darwin" and current() and _terminate_macos_app(expected_pid):
+        if wait_exit(min(graceful_timeout, sigterm_timeout)):
+            return finish("macos_app_terminate", graceful=True)
 
-    # Tier 2 (macOS): native AppKit NSRunningApplication.terminate() (equivalent to Cmd+Q, writes exit_type=Normal)
-    remaining = find_profile_processes(pdir, include_helpers=False)
-    if remaining and sys.platform == "darwin":
-        terminated_any = False
-        for proc in remaining:
-            if _terminate_macos_app(proc["pid"]):
-                terminated_any = True
-        if terminated_any:
-            appkit_timeout = min(graceful_timeout, sigterm_timeout)
-            deadline = time.monotonic() + appkit_timeout
-            while time.monotonic() < deadline:
-                if not find_profile_processes(pdir, include_helpers=False):
-                    _wait_for_helpers_exit(pdir, timeout=3.0)
-                    normalized = _normalize_clean_exit_preferences(pdir, profile_directory)
-                    removed = clean_stale_locks(pdir)
-                    record_profile_closed(target_name)
-                    return {
-                        "ok": True,
-                        "method": "macos_app_terminate",
-                        "profile": target_name,
-                        "cleaned_locks": removed,
-                        "normalized_exit_type": normalized,
-                    }
-                time.sleep(0.3)
-
-    # Tier 3: SIGTERM to MAIN browser PIDs only (never --type=* helpers)
-    # Note: on macOS Chrome this writes exit_type=SessionEnded; only used if CDP & AppKit quit both failed.
+    # Revalidate the original PID before every escalation. Never target a replacement or a helper.
     method = "already_closed"
-    remaining = find_profile_processes(pdir, include_helpers=False)
-    if remaining:
-        method = "sigterm_main_pid"
-        for proc in remaining:
-            try:
-                os.kill(proc["pid"], 15)
-            except ProcessLookupError:
-                pass
-        deadline = time.monotonic() + sigterm_timeout
-        while time.monotonic() < deadline:
-            if not find_profile_processes(pdir, include_helpers=False):
-                break
-            time.sleep(0.3)
-
-    # Tier 4: SIGKILL last resort on MAIN browser PIDs only
-    still_alive = find_profile_processes(pdir, include_helpers=False)
-    if still_alive:
-        method = "sigkill_main_pid"
-        for proc in still_alive:
-            try:
-                os.kill(proc["pid"], 9)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.5)
-
-    _wait_for_helpers_exit(pdir, timeout=2.0)
-    removed = clean_stale_locks(pdir)
-    record_profile_closed(target_name)
-    return {
-        "ok": len(find_profile_processes(pdir, include_helpers=False)) == 0,
-        "method": method,
-        "profile": target_name,
-        "cleaned_locks": removed,
-        "normalized_exit_type": False,
-    }
+    for sig, label, timeout in ((15, "sigterm_main_pid", sigterm_timeout), (9, "sigkill_main_pid", 2.0)):
+        ensure_idle()
+        if not current():
+            break
+        try:
+            os.kill(expected_pid, sig)
+        except ProcessLookupError:
+            break
+        method = label
+        if wait_exit(timeout):
+            break
+    return finish(method)
 
 
 def _cmd_list(sf_root: Path, as_json: bool) -> int:
@@ -2186,7 +2249,7 @@ def _cmd_status(sf_root: Path, name: str | None, as_json: bool) -> int:
         print(f"  crash_tmp:  {p['orphaned_temp_files']}")
         if p.get("last_exit_type"):
             print(f"  last_exit:  {p['last_exit_type']}")
-        print(f"  running:    {p['running']} (pids={p['pids']}, cdp={p['cdp_active']})")
+        print(f"  running:    {p['running']} (pids={p['pids']}, cdp={p['cdp_active']}, leases={p['active_leases']})")
         if p["issues"]:
             print(f"  issues:     {', '.join(p['issues'])}")
         if p["warnings"]:
@@ -2206,6 +2269,14 @@ def _cmd_verify(sf_root: Path, as_json: bool) -> int:
     for warn in report["warnings"]:
         print(f"  WARN:  {warn}")
     return 0 if report["ok"] else 1
+
+
+def _command_error(exc: Exception, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+    else:
+        print(str(exc), file=sys.stderr)
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2295,13 +2366,15 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(sf_root, args.profile, args.json)
     if args.cmd == "open":
         target_profile = resolve_project_chrome(sf_root, args.project)["profile"] if args.project else args.profile
-        res = open_profile(
-            sf_root,
-            target_profile,
-            args.url,
-            wait_ready=args.wait_ready,
-            new_window_if_running=args.new_window,
-        )
+        # With --project the only positional argument is the URL.
+        url = args.url or (args.profile if args.project else None)
+        try:
+            res = open_profile(
+                sf_root, target_profile, url, wait_ready=args.wait_ready,
+                new_window_if_running=args.new_window,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            return _command_error(exc, args.json)
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
@@ -2321,7 +2394,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "close":
         target_profile = resolve_project_chrome(sf_root, args.project)["profile"] if args.project else args.profile
-        res = close_profile(sf_root, target_profile, settle_seconds=args.settle_seconds)
+        try:
+            res = close_profile(sf_root, target_profile, settle_seconds=args.settle_seconds)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return _command_error(exc, args.json)
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:

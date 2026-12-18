@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -320,6 +321,43 @@ class _FakeWebAppDriver:
                 "safe_buttons": [],
             },
         }
+
+
+class ChromeDriverLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        from web_qa import cdp_driver
+        self.mod = cdp_driver
+        self.session = self.enterContext(mock.patch.object(cdp_driver, "ManagedChromeSession")).return_value
+        self.session.owned = False
+        self.session.acquire_task_target.return_value = {"target_id": "t", "window_id": 5}
+        self.rpc = self.enterContext(mock.patch.object(cdp_driver.cp, "cdp_call"))
+        self.page = self.enterContext(mock.patch.object(cdp_driver, "CDPSession"))
+        self.lookup = self.enterContext(mock.patch.object(cdp_driver.ChromeTabDriver, "_find_page_ws_url"))
+
+    def test_attaching_leaves_user_window_size_unchanged(self):
+        with self.mod.ChromeTabDriver(viewport=(400, 800)):
+            pass
+        self.assertNotIn("Browser.setWindowBounds", [call.args[1] for call in self.rpc.call_args_list])
+        self.assertIn("Emulation.setDeviceMetricsOverride", [call.args[0] for call in self.page.return_value.call.call_args_list])
+        self.session.__exit__.assert_called_once()
+
+    def test_failed_setup_disposes_private_context_despite_keep_open(self):
+        self.rpc.return_value = {"browserContextId": "fixture"}
+        self.lookup.side_effect = RuntimeError("closed target")
+        with self.assertRaisesRegex(RuntimeError, "closed target"):
+            with self.mod.ChromeTabDriver(fresh_context=True, keep_open=True):
+                self.fail()
+        calls = [call.args[1] for call in self.rpc.call_args_list]
+        self.assertIn("Target.closeTarget", calls)
+        self.assertIn("Target.disposeBrowserContext", calls)
+        self.session.__exit__.assert_called_once()
+        self.session.mark_window_reusable_on_exit.assert_not_called()
+
+    def test_release_failure_is_visible_to_caller(self):
+        self.session.__exit__.side_effect = RuntimeError("shutdown incomplete")
+        with self.assertRaisesRegex(RuntimeError, "shutdown incomplete"):
+            with self.mod.ChromeTabDriver():
+                pass
 
 
 class BlackBoxBoundaryAndVaultTests(unittest.TestCase):

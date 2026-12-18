@@ -35,7 +35,6 @@ import os
 import re
 import secrets
 import shutil
-import signal
 import socket
 import struct
 import subprocess
@@ -48,6 +47,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import chrome_profiles
+except ImportError:
+    from scripts import chrome_profiles
 
 try:
     import ssrf_policy  # type: ignore[import-not-found]
@@ -1846,9 +1850,9 @@ def _ensure_wd_black_temp_dir() -> Path:
             "WD_BLACK is not mounted (/Volumes/WD_BLACK/System missing). "
             "Refusing to launch Chrome on internal SSD."
         )
-    WD_BLACK_TEMP.mkdir(parents=True, exist_ok=True)
-    prof_dir = WD_BLACK_TEMP / f"sf-preview-chrome-{uuid.uuid4().hex[:10]}"
-    prof_dir.mkdir(parents=True, exist_ok=True)
+    WD_BLACK_PROFILES.mkdir(parents=True, exist_ok=True)
+    prof_dir = WD_BLACK_PROFILES / f"sf-preview-chrome-{uuid.uuid4().hex}"
+    prof_dir.mkdir(mode=0o700)
     return prof_dir
 
 
@@ -1863,7 +1867,10 @@ def _ensure_wd_black_profile_dir(persistent_key: str = "") -> tuple[Path, bool]:
             )
         WD_BLACK_PROFILES.mkdir(parents=True, exist_ok=True)
         prof_dir = WD_BLACK_PROFILES / f"sf-preview-{clean_key}"
-        prof_dir.mkdir(parents=True, exist_ok=True)
+        if prof_dir.is_symlink():
+            raise RuntimeError("Refusing a symlinked preview profile")
+        prof_dir.mkdir(mode=0o700, exist_ok=True)
+        prof_dir.chmod(0o700)
         return prof_dir, True
     return _ensure_wd_black_temp_dir(), False
 
@@ -2233,12 +2240,6 @@ class CDPBrowserSession:
             raise RuntimeError("Google Chrome / Chromium binary not found on host.")
 
         self.profile_dir, self.is_persistent_profile = _ensure_wd_black_profile_dir(persistent_profile_key)
-        # Remove stale DevToolsActivePort from any prior crashed/persistent Chrome run before launch
-        try:
-            (self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
-        except OSError:
-            pass
-
         chrome_env = {
             k: v for k, v in os.environ.items()
             if not k.startswith("SF_DASHBOARD_")
@@ -2256,6 +2257,7 @@ class CDPBrowserSession:
             "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
             f"--user-data-dir={self.profile_dir}",
+            "--profile-directory=Default",
             f"--disk-cache-dir={cache_dir}",
             f"--window-size={init_win_w},{init_win_h}",
             "--no-first-run",
@@ -2271,29 +2273,24 @@ class CDPBrowserSession:
         if has_unpacked_extensions:
             args.append("--enable-unsafe-extension-debugging")
         args.extend(["--", "about:blank"])
-        self._stderr_path = self.profile_dir / "chrome-stderr.log"
-        self._stderr_fh = open(self._stderr_path, "wb")
-        try:
-            self._proc = subprocess.Popen(
-                args,
-                stdout=subprocess.DEVNULL,
-                stderr=self._stderr_fh,
-                text=False,
-                env=chrome_env,
-                start_new_session=True,
-            )
-        except Exception:
-            try:
-                self._stderr_fh.close()
-            except Exception:
-                pass
-            self._stderr_fh = None
-            raise
+        # Keep the same keychain on old persistent previews. New ones use the automation keychain.
+        marker = self.profile_dir / ".sf-mock-keychain"
+        if self.is_persistent_profile:
+            with chrome_profiles.lifecycle_lock(self.profile_dir.name):
+                if chrome_profiles.find_profile_processes(self.profile_dir, include_helpers=True):
+                    raise RuntimeError("Chrome preview profile is already in use")
+                if not (self.profile_dir / "Local State").exists():
+                    marker.touch(mode=0o600)
+                self._launch(args, chrome_env, mock_keychain=marker.exists())
+        else:
+            self._launch(args, chrome_env, mock_keychain=True)
         self._page_cdp: _CDPConnection | None = None
         self._browser_cdp: _CDPConnection | None = None
 
         try:
             self.debug_port, browser_ws_path = self._wait_for_devtools_port(timeout=10.0)
+            if not chrome_profiles._owns_listener(self._proc.pid, self.debug_port):
+                raise RuntimeError("Chrome preview debugger does not belong to the launched process")
             browser_ws_url = f"ws://127.0.0.1:{self.debug_port}{browser_ws_path}"
             self._browser_cdp = _CDPConnection(browser_ws_url)
 
@@ -2319,6 +2316,24 @@ class CDPBrowserSession:
                 self._page_cdp.call("Page.navigate", {"url": self.current_url})
         except Exception:
             self.close()
+            raise
+
+    def _launch(self, args: list[str], env: dict[str, str], *, mock_keychain: bool) -> None:
+        if mock_keychain:
+            args.insert(1, "--use-mock-keychain")
+        (self.profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
+        self._stderr_path = self.profile_dir / "chrome-stderr.log"
+        try:
+            self._stderr_fh = self._stderr_path.open("wb")
+            self._proc = subprocess.Popen(
+                args, stdout=subprocess.DEVNULL, stderr=self._stderr_fh,
+                text=False, env=env, start_new_session=True,
+            )
+        except Exception:
+            if self._stderr_fh:
+                self._stderr_fh.close()
+            if not self.is_persistent_profile:
+                shutil.rmtree(self.profile_dir, ignore_errors=True)
             raise
 
     def _wait_for_devtools_port(self, timeout: float = 10.0) -> tuple[int, str]:
@@ -3139,8 +3154,10 @@ class CDPBrowserSession:
         return val if isinstance(val, dict) else {}
 
     def close(self) -> None:
-        self._closed = True
         with self._frame_cond:
+            if self._closed:
+                return
+            self._closed = True
             self._frame_cond.notify_all()
         ev = None
         acquired = self._lock.acquire(timeout=1.5)
@@ -3160,62 +3177,48 @@ class CDPBrowserSession:
                 self._page_cdp.close()
         except Exception:
             pass
-        try:
-            if self._browser_cdp:
-                self._browser_cdp.close()
-        except Exception:
-            pass
+        proc = self._proc
+        if proc.poll() is None and self._browser_cdp:
+            if self.is_persistent_profile:
+                time.sleep(chrome_profiles.DEFAULT_COOKIE_FLUSH_SETTLE)
+            # Browser.close may drop the socket before acknowledging. Wait for the child either way.
+            try:
+                self._browser_cdp.call("Browser.close", timeout=3.0)
+            except (OSError, RuntimeError):
+                pass
+            try:
+                proc.wait(timeout=chrome_profiles.DEFAULT_GRACEFUL_CLOSE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pass
+        if self._browser_cdp:
+            self._browser_cdp.close()
         self._page_cdp = None
         self._browser_cdp = None
-        try:
-            if self._proc.poll() is None:
-                try:
-                    pgid = os.getpgid(self._proc.pid)
-                except OSError:
-                    pgid = None
-                try:
-                    if pgid and pgid > 0:
-                        os.killpg(pgid, signal.SIGTERM)
-                    else:
-                        self._proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    self._proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    try:
-                        if pgid and pgid > 0:
-                            os.killpg(pgid, signal.SIGKILL)
-                        else:
-                            self._proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        self._proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-            else:
-                try:
-                    self._proc.wait(timeout=0.5)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        if proc.poll() is None and self.is_persistent_profile and chrome_profiles._terminate_macos_app(proc.pid):
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                pass
+        # Popen owns only the main process. Signalling the group interrupts Network Service writes.
+        for stop, timeout in ((proc.terminate, 10.0), (proc.kill, 2.0)):
+            if proc.poll() is not None:
+                break
+            try:
+                stop()
+                proc.wait(timeout=timeout)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
         if self._stderr_fh is not None:
             try:
                 self._stderr_fh.close()
             except Exception:
                 pass
             self._stderr_fh = None
-        try:
-            if (
-                not self.is_persistent_profile
-                and self.profile_dir.exists()
-                and str(self.profile_dir).startswith(str(WD_BLACK_TEMP))
-            ):
-                shutil.rmtree(self.profile_dir, ignore_errors=True)
-        except Exception:
-            pass
+        if proc.poll() is None or not chrome_profiles._wait_for_helpers_exit(self.profile_dir):
+            raise RuntimeError("Chrome preview shutdown is incomplete. Profile kept intact.")
+        if (not self.is_persistent_profile and self.profile_dir.parent == WD_BLACK_PROFILES
+                and self.profile_dir.name.startswith("sf-preview-chrome-")):
+            shutil.rmtree(self.profile_dir, ignore_errors=True)
 
 
 class CDPBrowserManager:

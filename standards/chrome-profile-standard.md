@@ -6,7 +6,7 @@
 
 ## 1. Nguyên tắc tập trung (Centralized Only)
 
-1. **100% Chrome profile nằm tại `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/`** và được khai báo tập trung trong `factory.yaml` (`shared.chrome_profiles`).
+1. Hồ sơ automation nằm tại `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/` và được khai báo trong `factory.yaml` (`shared.chrome_profiles`). Preview và kiểm thử Chrome độc lập dùng `/Volumes/WD_BLACK/System/Chrome_Profiles/`.
 2. **Tuyệt đối không lưu thư mục Chrome profile bên trong repo dự án** (không `.chrome-test-profile/`, `.chrome-feedcontrol-profile/`, `.chrome-profile-run/`, không tạo symlink `.chrome-profile` lồng ghép trong dự án).
 3. **Không commit, không đọc/in nội dung bí mật**: Chrome profile chứa `Cookies`, OAuth tokens, `Login Data`, IndexedDB. Chỉ được kiểm tra metadata (tồn tại, kích thước, timestamp, số file tạm crash, trạng thái lock/CDP).
 
@@ -55,13 +55,13 @@ sf chrome create <project-name> \
 
 Lệnh này tự động đảm bảo:
 - Thư mục nằm đúng tại `/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/<project-name>/`.
-- Port CDP không trùng với `9220` (`shared`), `9222` (`feedcontrolbot`), `9224` (`language-extension`), hay bất kỳ profile nào khác.
+- Cổng CDP được cấp theo các hồ sơ đã đăng ký trong `factory.yaml`. Nếu cổng bận khi khởi động, lệnh mở báo lỗi.
 - Khoá cứng `profile_directory: Default` và `keychain_mode: mock`.
 
 ### Bước 2: Tích hợp vào dự án
 
 - **Python**: ưu tiên dùng trực tiếp `shared/libs/chrome-manager/chrome_session.py` (`ManagedChromeSession("<project-name>")` + `PacingController`), hoặc resolve động đường dẫn `shared/chrome-profiles/<project-name>` qua biến môi trường `CHROME_PROFILE_DIR` / `SF_ROOT`.
-- **Node.js / Playwright**: mở Chrome bằng `sf chrome open <project-name> --wait-ready` (hoặc script launcher vừa tạo), sau đó kết nối bằng `chromium.connectOverCDP("http://127.0.0.1:<port>")`, mở `newContext()` và chỉ đóng context của mình (không kill Chrome).
+- **Node.js / Playwright**: mở Chrome bằng `sf chrome open <project-name> --wait-ready` (hoặc script launcher vừa tạo), sau đó kết nối bằng `chromium.connectOverCDP("http://127.0.0.1:<port>")`, dùng `browser.contexts()[0].newPage()` để tận dụng phiên đã lưu, rồi chỉ đóng trang vừa tạo. Dùng `browser.newContext()` khi cần phiên tạm độc lập.
 - **Đăng nhập lần đầu**: luôn mở bằng `sf chrome open <project-name>` hoặc launcher chuẩn vừa sinh ra (đảm bảo dùng `--use-mock-keychain` ngay từ lần đầu).
 
 ### Bước 3: Kiểm tra tuân thủ
@@ -109,6 +109,12 @@ Mọi điểm mở Chrome (mở tay để login, Dashboard, runner tự động,
   - Xong việc chỉ đóng đúng tab/window của mình (`Target.closeTarget`) — hoặc đưa window vào `idle_windows` nếu `keep_open=True` — và chỉ gọi `close_profile()` khi **lease cuối cùng** thoát và Chrome vốn do automation tự khởi chạy (`auto_launched=True`, `keep_open=False`).
 - Mở thủ công qua `sf chrome open <profile> [url]` hoặc Dashboard: mặc định chế độ `if_busy` (tách window mới khi có task khác đang chạy, dùng lại window rảnh khi không có task chạy; truyền `--new-window` nếu luôn muốn mở thêm cửa sổ).
 
+CLI, Dashboard và `ManagedChromeSession` dùng chung khóa `flock` theo hồ sơ. File `.flock` có thể tồn tại sau khi mở khóa. Chỉ số `active_leases` trong `sf chrome status --json` cho biết số tác vụ đang giữ phiên. Một ứng dụng tự kết nối thẳng CDP cần đăng ký với `borrow_live_profile()` trong suốt thời gian sử dụng để được bảo vệ.
+
+- Chỉ kết nối khi PID Chrome đúng thư mục đang lắng nghe trên `127.0.0.1`. Cổng mở hoặc tệp `DevToolsActivePort` riêng lẻ chưa đủ để xác nhận.
+- Khi có tác vụ đang chạy, lệnh đóng trả lỗi. Mở thêm bằng Dashboard hoặc CLI sẽ giữ Chrome sau khi tác vụ tự động kết thúc. Phiên `exclusive=True` chặn cả tác vụ thường và lệnh mở thủ công.
+- Mission Control giữ phiên trong lúc REA đọc trang. Web QA bỏ qua tab ẩn danh và tab chưa xác minh khi chọn tab để dùng lại.
+
 ### 4.3. Tắt êm (Graceful Shutdown) & cửa sổ flush Cookie
 
 Chromium `SQLitePersistentCookieStore` flush cookie theo chu kỳ (~30s) hoặc khi thoát êm. Khi script tự mở Chrome (`owned=True`):
@@ -119,10 +125,28 @@ Chromium `SQLitePersistentCookieStore` flush cookie theo chu kỳ (~30s) hoặc 
 4. **Bước 3 — `SIGTERM` chỉ cho main browser PID (timeout `10.0s`)**: chỉ dùng khi cả CDP lẫn AppKit đều không đóng được (lưu ý trên macOS Chrome `SIGTERM` ghi `exit_type: "SessionEnded"`). Lọc bỏ toàn bộ helper chứa `--type=*` như `--type=utility`, `--type=renderer`, `--type=gpu-process`.
 5. **Bước 4 — `SIGKILL` (phương án cuối)**: chỉ dùng sau khi `SIGTERM` main PID đã timeout.
 6. **Chờ helper flush & gỡ kẹt sticky-crash**: sau khi main PID đã thoát, chờ thụ động tối đa ~`3s` cho các helper (`NetworkService`/`StorageService`) tự kết thúc. Chỉ khi đóng êm thành công (Bước 1 hoặc Bước 2, 0 main PID còn sống), chuẩn hoá lại `Default/Preferences` (`profile.exit_type: "Normal"`) nếu phiên trước bị dính cờ Chromium `waiting_for_user_to_ack_crash`.
-7. **Dọn stale lock an toàn**: chỉ xoá `SingletonLock`/`SingletonSocket`/`SingletonCookie`/`DevToolsActivePort` sau khi xác nhận **0 main Chrome process** còn sống trên profile đó.
+7. **Dọn stale lock an toàn**: chỉ xoá `SingletonLock`/`SingletonSocket`/`SingletonCookie`/`DevToolsActivePort` khi cả tiến trình chính và helper đã thoát. Nếu PID thay đổi hoặc helper còn ghi, giữ nguyên dữ liệu và báo lỗi.
 8. **Restart cooldown (`restart_cooldown_seconds: 2.5s`)**: sau khi đóng profile, chờ tối thiểu `2.5s` trước khi mở lại cùng profile để tránh race lock SQLite/OS.
 
 ---
+
+### 4.4. Kiểm chứng sau khi khởi động lại
+
+Cookie có hạn dùng và `localStorage` có thể tồn tại qua lần khởi động lại khi dùng đúng hồ sơ. Cookie chỉ có hiệu lực trong một phiên, `sessionStorage`, dữ liệu ẩn danh và phiên do máy chủ thu hồi có vòng đời riêng. Trạng thái `Normal` chỉ cho biết cách thoát của Chrome. Để kiểm tra bằng HTTP cục bộ, chạy lệnh sau từ thư mục SoftwareFactory. Bộ thử chỉ tạo hồ sơ dùng một lần trên WD_BLACK.
+
+```bash
+source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+SF_CHROME_LIVE=1 python3 -B scripts/test_chrome_live.py -v
+```
+
+### 4.5. Quyền & giao thức điều khiển Chrome cho AI Agent (`chrome-devtools-shared` MCP)
+
+Mọi AI Agent (Antigravity, Claude Code, Codex, Mission/QA agents) khi được người dùng yêu cầu mở hoặc thao tác trực tiếp trên Chrome **bắt buộc đi qua MCP `chrome-devtools-shared`** gắn với profile **`shared`** (`127.0.0.1:9222`, Zone 2 Automation):
+
+1. **Đúng kênh điều khiển:** Gọi trực tiếp các tool của MCP `chrome-devtools-shared` (`list_pages`, `new_page`, `select_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `close_page`). **Không** dùng subagent `browser` mặc định nếu nó tìm `/Users/sever/Library/Application Support/Google/Chrome/DevToolsActivePort` (Zone 1 Personal) và **không** yêu cầu người dùng bật `chrome://inspect/#remote-debugging` trên Chrome cá nhân.
+2. **Nếu Chrome `shared` chưa chạy:** Khởi chạy bằng `sf chrome open shared` (giữ đúng `--user-data-dir` trên `WD_BLACK` và `--use-mock-keychain`), không tự spawn Chrome trần.
+3. **Vệ sinh tab & phiên:** Luôn chạy `list_pages` trước; mở tab riêng (`new_page`) hoặc tái sử dụng `about:blank`, tuyệt đối không đè hoặc đóng nhầm các tab công việc khác; khi dừng/xong việc chỉ đóng đúng tab mình đã mở (`close_page`), không tắt cả tiến trình Chrome đang có tab khác hoạt động.
+4. **Giới hạn bảo mật & điểm dừng bàn giao cho người dùng:** Không đọc/in cookie, `Login Data`, token hay App Secret; không đăng nhập tài khoản Zone 1 cá nhân vào `shared`; luôn **dừng lại bàn giao cho người dùng thao tác tay** khi gặp màn hình đăng nhập, nhập lại mật khẩu, 2FA, SMS OTP, CAPTCHA, Business Verification, hoặc xác nhận điều khoản/thanh toán.
 
 ## 5. Quy tắc Delay, Pacing & Bảo vệ tài nguyên
 

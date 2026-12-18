@@ -23,7 +23,6 @@ import struct
 import sys
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -492,11 +491,15 @@ class AuxCDPTab:
         self._cdp: CDPSession | None = None
 
     def __enter__(self) -> "AuxCDPTab":
-        self._cdp = CDPSession(self._page_ws)
-        self._cdp.call("Page.enable")
-        self._cdp.call("Runtime.enable")
-        self._cdp.call("DOM.enable")
-        return self
+        try:
+            self._cdp = CDPSession(self._page_ws)
+            self._cdp.call("Page.enable")
+            self._cdp.call("Runtime.enable")
+            self._cdp.call("DOM.enable")
+            return self
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._cdp is not None:
@@ -607,17 +610,11 @@ class ChromeTabDriver:
 
     def _find_page_ws_url(self, debug_port: int, target_id: str, timeout: float = 10.0) -> str:
         deadline = time.monotonic() + timeout
-        list_url = f"http://127.0.0.1:{debug_port}/json/list"
+        expected_url = f"ws://127.0.0.1:{debug_port}/devtools/page/{target_id}"
         while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(list_url, timeout=2.0) as resp:
-                    items = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(items, list):
-                    for item in items:
-                        if str(item.get("id") or "") == target_id and item.get("webSocketDebuggerUrl"):
-                            return str(item["webSocketDebuggerUrl"])
-            except Exception:
-                pass
+            for item in cp.list_cdp_targets(debug_port):
+                if item.get("id") == target_id and item.get("webSocketDebuggerUrl") == expected_url:
+                    return expected_url
             time.sleep(0.15)
         raise RuntimeError(f"Could not find page WebSocketDebuggerUrl for target {target_id} on port {debug_port}")
 
@@ -626,8 +623,10 @@ class ChromeTabDriver:
             self.profile,
             sf_root=self.sf_root,
             ready_timeout=self.ready_timeout,
-            keep_open=self.keep_open,
+            # A failed setup must not pin the browser or publish an unusable idle tab.
+            keep_open=False,
         )
+        self._target_id = self._browser_context_id = self._window_id = None
         self._chrome_session.__enter__()
         try:
             browser_ws = self._chrome_session.ws_url
@@ -655,7 +654,7 @@ class ChromeTabDriver:
             self._reused_existing_tab = bool(acquired.get("reused_tab"))
             if acquired.get("window_id") is not None:
                 self._window_id = int(acquired["window_id"])
-            # Bring our QA tab to front and ensure comfortable desktop window bounds (1440x900)
+            # Resize only windows we opened. Existing windows keep their size and fullscreen state.
             try:
                 cp.cdp_call(browser_ws, "Target.activateTarget", {"targetId": tid})
                 win_id = self._window_id
@@ -665,7 +664,7 @@ class ChromeTabDriver:
                     if raw_wid is not None:
                         win_id = int(raw_wid)
                         self._window_id = win_id
-                if win_id is not None:
+                if win_id is not None and (self._chrome_session.owned or acquired.get("new_window")):
                     w, h = self.viewport or (1440, 900)
                     cp.cdp_call(
                         browser_ws,
@@ -687,12 +686,13 @@ class ChromeTabDriver:
                     "Emulation.setDeviceMetricsOverride",
                     {"width": int(w), "height": int(h), "deviceScaleFactor": 1, "mobile": False},
                 )
+            self._chrome_session.keep_open = self.keep_open
             return self
-        except Exception:
-            self._cleanup()
+        except BaseException as exc:
+            self._cleanup(setup_failed=True, original_error=exc)
             raise
 
-    def _cleanup(self) -> None:
+    def _cleanup(self, *, setup_failed: bool = False, original_error: BaseException | None = None) -> None:
         if self._cdp is not None:
             try:
                 self._cdp.close()
@@ -702,32 +702,35 @@ class ChromeTabDriver:
 
         if self._chrome_session is not None:
             browser_ws = self._chrome_session.ws_url
-            if self._target_id and self.keep_open and not self.fresh_context:
+            keep_open = self.keep_open and not setup_failed
+            if self._target_id and keep_open and not self.fresh_context:
                 self._chrome_session.mark_window_reusable_on_exit(
                     window_id=self._window_id,
                     target_id=self._target_id,
                     reusable_tab=True,
                 )
-            if self._target_id and not self.keep_open:
+            if self._target_id and not keep_open and not (setup_failed and self._reused_existing_tab):
                 try:
                     cp.cdp_call(browser_ws, "Target.closeTarget", {"targetId": self._target_id})
                 except Exception:
                     pass
                 self._target_id = None
-            if self._browser_context_id and not self.keep_open:
+            if self._browser_context_id and not keep_open:
                 try:
                     cp.cdp_call(browser_ws, "Target.disposeBrowserContext", {"browserContextId": self._browser_context_id})
                 except Exception:
                     pass
                 self._browser_context_id = None
+            session, self._chrome_session = self._chrome_session, None
             try:
-                self._chrome_session.__exit__(None, None, None)
-            except Exception:
-                pass
-            self._chrome_session = None
+                session.__exit__(None, None, None)
+            except Exception as cleanup_error:
+                if original_error is None:
+                    raise
+                original_error.add_note(f"Chrome cleanup failed: {cleanup_error}")
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._cleanup()
+        self._cleanup(original_error=exc)
 
     def _require_cdp(self) -> CDPSession:
         if self._cdp is None:
@@ -898,13 +901,7 @@ class ChromeTabDriver:
         """List all open Chrome page targets on this CDP debug port."""
         if self._chrome_session is None:
             return []
-        list_url = f"http://127.0.0.1:{self._chrome_session.debug_port}/json/list"
-        try:
-            with urllib.request.urlopen(list_url, timeout=3.0) as resp:
-                items = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return [t for t in items if isinstance(t, dict) and t.get("type") == "page"] if isinstance(items, list) else []
-        except Exception:
-            return []
+        return cp.list_cdp_targets(self._chrome_session.debug_port, timeout=3.0)
 
     def open_auxiliary_tab(self, url: str = "about:blank") -> AuxCDPTab:
         """
@@ -925,7 +922,11 @@ class ChromeTabDriver:
         tid = str((created or {}).get("targetId") or "")
         if not tid:
             raise RuntimeError(f"Failed to create auxiliary tab for {url}")
-        page_ws = self._find_page_ws_url(self._chrome_session.debug_port, tid)
+        try:
+            page_ws = self._find_page_ws_url(self._chrome_session.debug_port, tid)
+        except BaseException:
+            cp.cdp_call(browser_ws, "Target.closeTarget", {"targetId": tid})
+            raise
         return AuxCDPTab(browser_ws=browser_ws, target_id=tid, page_ws=page_ws, close_on_exit=True)
 
     def attach_existing_target(self, target_id: str) -> AuxCDPTab:
