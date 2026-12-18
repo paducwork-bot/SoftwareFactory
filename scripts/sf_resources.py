@@ -14,7 +14,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 sys.path.insert(0, str(ROOT / "dashboard"))
+import factory_health as _factory_health
 import tool_connectors
 from control_plane import docker_manager, github_scout, mission_backend, project_ai
 
@@ -208,8 +212,14 @@ def inventory(probe=False):
             p["docker_inherited"] = policy["inherited_global"]
             p["auto_start"] = policy["auto_start"]
             path = ROOT / p.pop("canonical_path")
-            p["ai_session_eligible"] = (p["status"] == "active" and path.is_dir() and path == path.resolve()
-                                        and path.is_relative_to(ROOT / "projects"))
+            ext_root = _factory_health.resolve_registered_external_project(ROOT, p["slug"])
+            p["ai_session_eligible"] = (
+                p["status"] == "active"
+                and path.is_dir()
+                and not path.is_symlink()
+                and path == path.resolve()
+                and (path.is_relative_to(ROOT / "projects") or (ext_root is not None and path == ext_root))
+            )
             if p["ai_session_eligible"]:
                 p["direct_dependencies"] = direct_dependencies(path)
     registry = [classify(r, blocked, watched) for r in json.loads((directory / "registry.json").read_text())["resources"]]
@@ -274,6 +284,35 @@ def summary(report):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] in (["run"],["supply"],["bench"]):
+        from control_plane import resource_supply as supply
+        parser = argparse.ArgumentParser(prog="sf resources")
+        parser.add_argument("action",choices=["run","bench","supply"])
+        parser.add_argument("operation",nargs="?",choices=list(supply.actions.SLOTS))
+        args = parser.parse_args()
+        try:
+            with supply.local_service() as ri:
+                if args.action=="run":
+                    if not args.operation:
+                        parser.error("run requires an operation and JSON stdin")
+                    data = sys.stdin.buffer.read(2_000_001)
+                    if len(data)>2_000_000:
+                        parser.error("maximum input 2 MB")
+                    res = supply.run(ri,args.operation,json.loads(data),"cli")
+                elif args.action=="bench":
+                    res = supply.refresh(ri,lambda:supply.admission(ri),force=True)
+                    res["ok"] = len(res)==len(supply.actions.OPERATIONS) and all(t.get("passed")==3 for t in res.values())
+                else:
+                    with ri.db.connection() as conn:
+                        res = supply.status(conn)
+                    res["reserve_gaps"] = supply.reserve_gaps(ri.scout)
+                print(json.dumps(res,ensure_ascii=False,indent=2))
+                sys.exit(0 if res.get("ok",True) else 1)
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+    if sys.argv[1:2] in (["review"], ["backfill"], ["find"]):
+        import sf_resource_reviews
+        sys.exit(sf_resource_reviews.main())
     parser = argparse.ArgumentParser()
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--project", help="Show the effective inventory for one active app")

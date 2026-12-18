@@ -13,24 +13,26 @@ Design Philosophy (Lean & Replaceable — Zero Bloat):
        NEVER cloned, NEVER installed — recorded concisely in `knowledge-base/tech-radar/github-watchlist.md`
        with `why_useful` + `future_trigger` (capped at top 50 high-signal items).
   3. Hard Anti-Entropy Cap:
-     - Each Capability Slot allows at most 1 `primary` + 1 `fallback`.
+     - Each Capability Slot allows at most 1 `primary` + 2 `fallback`.
      - Any excess tool is automatically `retired` (`replaced_by` recorded) and sandbox clones
        are immediately purged so SoftwareFactory gets leaner and faster over time.
 """
 
 from __future__ import annotations
 
-from . import resource_feedback
+from . import resource_components, resource_feedback
 
 import base64
 import hashlib
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -50,6 +52,7 @@ from .worktree_manager import get_git_bin
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
 GITHUB_CACHE_DIR = Path("/Volumes/WD_BLACK/System/Caches/github-resource-discovery")
 
+REGISTRY_LOCK = threading.RLock()
 DETHRONE_MARGIN = 5.0
 LOSER_COOLDOWN_DAYS = 60
 MAX_WATCHLIST_ENTRIES = 50
@@ -63,7 +66,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Passive CDP/HAR/script/flow capture for clean-room website reconstruction & external oracle.",
         "axis_focus": "time",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -86,7 +89,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Rendered DOM extraction, CSS snapshot, and desktop/mobile visual regression parity.",
         "axis_focus": "space",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -121,7 +124,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Reliable CDP/Playwright automation for E2E verification and live website differential checks.",
         "axis_focus": "time",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -144,7 +147,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Zero-token static analysis for Trục 1 (Space) to detect unused exports, dead deps & duplicates.",
         "axis_focus": "space",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -167,7 +170,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Measures TTFB, P95, Core Web Vitals & speedup_vs_reference for Trục 2 (Time x10-x100).",
         "axis_focus": "time",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -190,7 +193,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "AST symbol slicing, prompt compression & reusable skills for Trục 3 (Energy / Min Tokens).",
         "axis_focus": "energy",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -213,7 +216,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
         "description": "Fast, immutable unit/API/E2E verification runners with zero flake for auto-merge gates.",
         "axis_focus": "energy",
         "max_primaries": 1,
-        "max_fallbacks": 1,
+        "max_fallbacks": 2,
         "benchmark_kind": "cli_smoke_and_footprint",
         "incumbents": [
             {
@@ -235,6 +238,7 @@ DEFAULT_CAPABILITY_SLOTS: list[dict[str, Any]] = [
 _SLOT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "web-reverse-engineering": (
         "reverse-engineer", "reverse engineering", "har capture", "cdp capture",
+        "http archive", "har viewer", "har parser", "har analyzer", "har file",
         "website clone", "clone website", "web reconstruct", "api reconstruct", "rea-agents",
     ),
     "visual-parity-diff": (
@@ -260,6 +264,7 @@ _SLOT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "testing-verification-harness": (
         "test runner", "test framework", "testing framework", "e2e testing", "contract testing", "mutation testing",
         "property-based testing", "vitest", "pytest plugin", "snapshot testing",
+        "unittest", "node --test", "unit test", "unit tests", "test suite", "regression test", "regression tests",
     ),
 }
 
@@ -315,12 +320,27 @@ _GOAL_VI_EN_MAP: tuple[tuple[str, str], ...] = (
     ("tải trang", "core web vitals performance benchmark"),
     ("dịch ngược", "reverse engineering web cdp har"),
     ("clone web", "website clone reverse engineering cdp"),
+    ("kiểm tra giao diện", "browser automation"),
+    ("kiểm thử giao diện", "browser automation"),
     ("kiểm thử", "test runner e2e testing"),
+    ("kiểm thử đơn vị", "unit test"),
+    ("kiểm thử hồi quy", "regression test"),
+    ("tối ưu chi phí token", "context compression"),
     ("kỹ năng agent", "agent skills claude code mcp"),
     ("extension", "chrome extension manifest v3"),
     ("cấu trúc", "architecture control plane orchestration"),
     ("kiến trúc", "architecture blueprint orchestration"),
     ("điều phối agent", "agent orchestration control plane governance"),
+    ("tự cải tiến", "self-improvement agent harness kaizen"),
+    ("agent tự tối ưu", "recursive agent harness self-improvement blind-evaluation"),
+    ("chọn phương án", "blind-evaluation"),
+    ("kiểm tra ngân sách", "budget-invariants"),
+    ("trùng sự kiện", "event-deduplication"),
+    ("kết nối lại", "reconnect backoff"),
+    ("chấm ẩn danh", "blind evaluation"),
+    ("chấm mù", "blind evaluation"),
+    ("khôi phục checkpoint", "checkpoint resume"),
+    ("gộp sự kiện", "event deduplication"),
     ("phê duyệt", "approval workflow governance budget"),
     ("phụ đề", "subtitle translation video caption"),
     ("dịch thuật", "translation dictionary browser extension"),
@@ -332,11 +352,11 @@ _GOAL_VI_EN_MAP: tuple[tuple[str, str], ...] = (
     ("sửa lỗi", "debugging error recovery fix verification"),
     ("giao diện", "frontend ui design components"),
     ("hiệu năng", "performance optimization web vitals benchmark"),
-    ("triển khai", "deploy cloudflare workers ci cd"),
+    ("triển khai", "deploy ci cd"),
     ("bot telegram", "telegram bot automation webhook"),
-    ("bộ nhớ", "memory knowledge base context compression"),
+    ("bộ nhớ", "memory"),
     ("tìm kiếm", "search indexing semantic rag"),
-    ("tối ưu token", "token compression context ast skills"),
+    ("tối ưu token", "context compression"),
 )
 
 _AUTO_SELECT_STOPWORDS = frozenset({
@@ -500,9 +520,13 @@ def analyze_blueprint_from_tree(
     pyproj_raw = str(manifests.get("pyproject.toml") or "")[:6000]
 
     # Combined searchable signal across paths, metadata, topics, and README headings
-    lower_paths_blob = "\n".join(p.lower() for p in paths[:1500])
+    # A demo video or a vendored benchmark runner does not describe the project's own capabilities.
+    lower_paths_blob = "\n".join(
+        p.lower() for p in paths[:1500] if not p.lower().startswith(("assets/", "third_party/"))
+    )
     readme_headings = "\n".join(
         ln.strip().lower() for ln in readme.splitlines() if ln.strip().startswith("#")
+        and ln.strip("# ").lower() not in {"demo video", "video overview", "video demo"}
     )[:3000]
     signal_blob = "\n".join([
         full_name.lower(),
@@ -517,8 +541,24 @@ def analyze_blueprint_from_tree(
     layers: list[str] = []
     patterns: list[str] = []
     hooks_set: list[str] = []
+    recursive_harness = (
+        "recursive agent harnessing" in readme.lower()
+        and all(any(p.endswith("/core/" + name + ".py") for p in paths)
+                for name in ("recursion", "selection", "library"))
+    )
+    if recursive_harness:
+        layers.append("Recursive Agent Harnessing")
+        patterns.extend((
+            "Propose–Probe–Compose · So sánh cùng tác vụ, lưu bài học có bằng chứng cho lần sau",
+            "Tách vòng thử trên từng tác vụ khỏi bộ nhớ theo miền và theo dõi ngân sách riêng.",
+        ))
+        hooks_set.extend(("kaizen", "self-improvement", "agent-harness", "regression-testing", "reflection"))
     for layer_name, triggers, pattern_desc, hooks in _BLUEPRINT_LAYER_RULES:
-        hits = sum(1 for t in triggers if t in signal_blob)
+        # Short tokens inside unrelated words (assets, prediction, description) are not evidence.
+        hits = sum(1 for t in triggers if (
+            re.search(rf"(?<![a-z0-9]){t}(?![a-z0-9])", signal_blob) if t in {"sse", "dict", "ocr"}
+            else t in signal_blob
+        ))
         if hits >= 1:
             layers.append(layer_name)
             patterns.append(pattern_desc)
@@ -541,6 +581,10 @@ def analyze_blueprint_from_tree(
 
     # Pick high-value entry & architecture files worth inspecting
     key_files: list[str] = []
+    if recursive_harness:
+        key_files.extend(p for p in paths if not p.startswith("third_party/") and p.endswith((
+            "/core/recursion.py", "/core/selection.py", "/core/library.py", "/core/ledger.py", "/substrate/codex.py"
+        )))
     key_file_re = re.compile(
         r"(^|/)(readme\.md|architecture[^/]*\.md|design[^/]*\.md|skill\.md|package\.json|pyproject\.toml|"
         r"docker-compose\.ya?ml|dockerfile|schema\.sql|schema\.prisma|server\.(py|ts|js)|"
@@ -548,10 +592,10 @@ def analyze_blueprint_from_tree(
         re.IGNORECASE,
     )
     for p in paths:
-        if key_file_re.search(p):
+        if len(key_files) >= 12:
+            break
+        if key_file_re.search(p) and not (recursive_harness and p.startswith("third_party/")):
             key_files.append(p)
-            if len(key_files) >= 12:
-                break
 
     # Extract concise README summary if description is short
     summary = desc
@@ -564,6 +608,9 @@ def analyze_blueprint_from_tree(
             summary = " ".join(paras[:2])[:260]
     if not summary:
         summary = f"High-leverage GitHub architecture & pattern reference ({full_name})."
+    if recursive_harness:
+        summary = ("Tối ưu prompt, công cụ và cách điều phối của agent trên cùng tác vụ rồi lưu kinh nghiệm "
+                   "cho tác vụ sau. Trọng số mô hình giữ nguyên.")
 
     # Decide reuse_mode: drop_in_tool vs extract_pattern_blueprint vs hybrid_fork_or_learn
     has_cli = '"bin"' in pkg_raw or "[project.scripts]" in pyproj_raw or any("cli" in p.lower() for p in paths[:200])
@@ -585,6 +632,9 @@ def analyze_blueprint_from_tree(
 
     # Anti-bloat / clean-room warnings
     avoid: list[str] = []
+    if recursive_harness and "sandbox" in readme.lower() and "disabled" in readme.lower():
+        avoid.append("Giữ sandbox và giới hạn mạng của Factory. Chỉ tham khảo thuật toán và kiểm tra riêng executor.")
+        reuse_mode = "extract_pattern_blueprint"
     if len(paths) >= 350:
         avoid.append(f"Repo lớn ({len(paths)} files) — chỉ trích xuất đúng module/pattern cần dùng, không kéo nguyên repo vào project")
     if lic and lic.lower() not in _PERMISSIVE_LICENSES:
@@ -793,11 +843,18 @@ def _repo_key(value: str) -> str:
         return ""
 
 
+def _stale_verdict(resource):
+    return (resource.get("verdict_source") == "auto"
+            and resource.get("verdict") in ("essential","effective")
+            and (resource.get("auto_experience") or {}).get("experience_score") is None)
+
+
 def _auto_pickable(resource: dict, blocked: dict[str, str], *, named=False) -> bool:
     """Only recommend evaluated, active resources. Untried tools remain in the catalog."""
     return (
         (named or resource.get("leverage_tier") != "baseline")
         and str(resource.get("verdict") or "").lower() in ("essential", "effective")
+        and not _stale_verdict(resource)
         and not resource.get("archived")
         and (resource.get("blueprint") or {}).get("safety_ok", True)
         and not ((resource.get("auto_metrics") or {}).get("data") or {}).get("archived")
@@ -1308,11 +1365,37 @@ def _scout_docker_ready_for_runtime(runtime_kind: str) -> tuple[bool, str, str]:
         return False, "", ""
 
 
+def _docker_output(cmd, env, timeout_seconds):
+    """Drain both streams into a bounded tail. Never spool untrusted output to disk."""
+    deadline = time.monotonic() + timeout_seconds
+    tail = bytearray()
+    with subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise subprocess.TimeoutExpired(cmd, timeout_seconds)
+                    chunk = os.read(proc.stdout.fileno(), 16384)
+                    if not chunk:
+                        break
+                    tail.extend(chunk)
+                    del tail[:-_SCOUT_MAX_OUTPUT_BYTES]
+            code = proc.wait(timeout=max(0,deadline-time.monotonic()))
+            return code, tail.decode("utf-8", errors="replace").strip()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def _run_isolated_scout_cmd(
     cmd: list[str],
     *,
     repo_dir: Path,
     timeout_seconds: int = 30,
+    docker_only: bool = False,
 ) -> tuple[bool, int, str, str]:
     """Execute a challenger smoke command ONLY inside Docker or strict default-deny Seatbelt (never unsandboxed host).
 
@@ -1322,6 +1405,8 @@ def _run_isolated_scout_cmd(
     if not cmd:
         return False, 1, "Empty command", "none"
     backend_pref = str(os.environ.get("SF_SCOUT_SANDBOX_BACKEND") or "auto").strip().lower()
+    if docker_only:
+        backend_pref = "docker"
     if backend_pref not in ("auto", "docker", "seatbelt"):
         backend_pref = "auto"
 
@@ -1330,6 +1415,7 @@ def _run_isolated_scout_cmd(
     repo_resolved = repo_dir.resolve()
     temp_base = wd_temp_root()
 
+    name = "sf-trial-" + os.urandom(12).hex()
     # 1) Prefer hardened Docker container for untrusted Node/Python code (non-root, --read-only, --network none, --cap-drop ALL)
     if backend_pref in ("auto", "docker") and runtime_kind in ("node", "python"):
         docker_ok, docker_bin, image = _scout_docker_ready_for_runtime(runtime_kind)
@@ -1337,7 +1423,7 @@ def _run_isolated_scout_cmd(
             container_cmd = (["node", *cmd[1:]] if runtime_kind == "node" else ["python3", "-B", *cmd[1:]])
             docker_args = [
                 docker_bin, "--context", "desktop-linux", "run",
-                "--pull=never", "--rm",
+                "--pull=never", "--rm", "--name", name, "--init",
                 "--network", "none",
                 "--read-only",
                 "--cap-drop", "ALL",
@@ -1363,18 +1449,15 @@ def _run_isolated_scout_cmd(
             ]
             clean_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG")}
             try:
-                with tempfile.TemporaryFile(dir=temp_base) as out_f:
-                    proc = subprocess.run(
-                        docker_args,
-                        env=clean_env,
-                        stdout=out_f,
-                        stderr=subprocess.STDOUT,
-                        timeout=timeout_seconds,
-                    )
-                    out_f.seek(0)
-                    raw = out_f.read(_SCOUT_MAX_OUTPUT_BYTES).decode("utf-8", errors="replace").strip()[-600:]
-                    return proc.returncode == 0, proc.returncode, raw, "docker"
+                code, raw = _docker_output(docker_args,clean_env,timeout_seconds)
+                return code == 0, code, raw if docker_only else raw[-600:], "docker"
             except subprocess.TimeoutExpired:
+                # Kill only our own throwaway container if the Docker client timed out.
+                try:
+                    subprocess.run([docker_bin,"--context","desktop-linux","rm","-f",name],
+                                   env=clean_env,timeout=10,capture_output=True)
+                except (OSError,subprocess.SubprocessError):
+                    pass
                 return False, 124, f"Docker sandbox execution timed out after {timeout_seconds}s", "docker"
             except OSError as exc:
                 if backend_pref == "docker":
@@ -1382,6 +1465,8 @@ def _run_isolated_scout_cmd(
         elif backend_pref == "docker":
             raise _ScoutSandboxUnavailableError("SF_SCOUT_SANDBOX_BACKEND=docker requested but local hardened Docker backend is unavailable.")
 
+    if docker_only:
+        raise _ScoutSandboxUnavailableError("Isolated trials require a pinned Docker runtime")
     # 2) Strict default-deny macOS Seatbelt sandbox (no network, read-only repo, ephemeral scratch tmpdir, ulimits)
     if backend_pref in ("auto", "seatbelt") and _SCOUT_SEATBELT_BIN.is_file() and os.access(_SCOUT_SEATBELT_BIN, os.X_OK):
         cpu_limit = max(5, min(int(timeout_seconds), 60))
@@ -1720,12 +1805,71 @@ class GitHubScoutEngine:
     def safety_blocks(self) -> dict[str, str]:
         return {key: name for key, (name, _) in self.exclusions().items()}
 
+    def adoption_blocks(self):
+        # A study reference is useful even when it may not enter the toolchain.
+        blocked = {key: reason for key, (_, reason) in self.exclusions().items()}
+        with self.db.connection() as conn:
+            for row in conn.execute("""SELECT repo_full_name,track,status FROM github_candidates
+                    WHERE track!='direct_code' OR status IN ('rejected','lost_arena','stale')"""):
+                blocked.setdefault(row[0].lower(), "watchlist" if row[1]=="idea_watchlist" else row[2])
+            for row in conn.execute("""SELECT e.resource_id,e.evidence_json,r.sha FROM capability_slot_entries e
+                    LEFT JOIN resource_reviews r ON r.repo=e.resource_id WHERE e.role!='retired'
+                    AND e.repo_url!='' AND e.evidence_json!='{}'"""):
+                proof = _safe_json(row[1],{})
+                if (not row[2] or proof.get("sha")!=row[2] or proof.get("score_version")!=3
+                        or proof.get("verification_tier") not in ("unit_tests","slot_benchmark")):
+                    blocked.setdefault(row[0].lower(), "needs_benchmark")
+            for repo, in conn.execute("""SELECT repo FROM resource_reviews WHERE decision='screened'
+                    AND julianday(checked_at)<julianday('now','-7 days')"""):
+                blocked.setdefault(repo.lower(), "review_expired")
+            revisions = {r[0].lower(): r[1] for r in conn.execute(
+                "SELECT repo,sha FROM resource_reviews WHERE decision='screened'")}
+        for r in self._load_registry_cached().get("resources", []):
+            key = _repo_key(r.get("url"))
+            if key and r.get("verdict_sha") and r["verdict_sha"] != revisions.get(key):
+                blocked.setdefault(key, "review_changed")
+            if key and (r.get("verdict") in ("replaced","ineffective","safety_failed")
+                        or r.get("archived") or ((r.get("auto_metrics") or {}).get("data") or {}).get("archived")
+                        or not (r.get("blueprint") or {}).get("safety_ok",True)):
+                if blocked.get(key) in (None, "watchlist", "needs_benchmark"):
+                    blocked[key] = "inactive"
+        return blocked
+
+    def adoption_error(self, item, *, mode="integrate_tool", sha=""):
+        """Check again at the operation boundary, including direct API requests."""
+        key = _repo_key(item.get("url"))
+        study = mode == "adopt_pattern"
+        blocks = self.adoption_blocks()
+        if (key in blocks and not (study and blocks[key] in ("watchlist","needs_benchmark"))
+                and not (mode == "evaluation" and blocks[key] == "review_changed")):
+            return f"Không thể áp dụng tài nguyên ({blocks[key]})."
+        if item.get("verdict") in ("replaced","ineffective","safety_failed","archived","blocked",
+                                  "license_review","incomplete") or item.get("archived") or not (
+                item.get("blueprint") or {}).get("safety_ok",True):
+            return "Tài nguyên không đủ điều kiện."
+        if study:
+            return ""
+        if mode in ("integrate_tool", "prototype_feature") and item.get("id") and (
+                item.get("verdict") not in ("essential", "effective") or _stale_verdict(item)):
+            return "Cần đánh giá tài nguyên trước khi tích hợp."
+        if item.get("type") in ("blueprint","reference"):
+            return "Chỉ được tham khảo kiến trúc."
+        if item.get("source")=="github" and not key:
+            return "Địa chỉ GitHub không hợp lệ."
+        if key:
+            with self.db.connection() as conn:
+                review = conn.execute("""SELECT sha FROM resource_reviews WHERE repo=? AND decision='screened'
+                    AND julianday(checked_at)>=julianday('now','-7 days')""", (key,)).fetchone()
+            if not review or not re.fullmatch("[a-f0-9]{40}",review[0]) or (sha and sha!=review[0]):
+                return "Cần sàng lọc lại đúng phiên bản GitHub."
+        return ""
+
     def catalog_with_safety(self, resources: list[dict]) -> list[dict]:
-        blocked = self.exclusions()
+        blocked = self.adoption_blocks()
         return [
-            {**r, "verdict": blocked[key][1], "install_method": "", "capability_slot": "",
+            {**r, "verdict": r.get("verdict") if blocked[key] == "inactive" and r.get("verdict") in ("replaced", "ineffective") else blocked[key], "install_method": "", "capability_slot": "",
              "deep_summary": {}, "blueprint": {}}
-            if (key := _repo_key(r.get("url"))) in blocked else r for r in resources
+            if (key := _repo_key(r.get("url"))) in blocked else ({**r,"verdict":"not_tested"} if _stale_verdict(r) else r) for r in resources
         ]
 
     def ensure_default_slots(self) -> None:
@@ -1813,7 +1957,7 @@ class GitHubScoutEngine:
         return {}
 
     def get_slot_matrix(self) -> list[dict[str, Any]]:
-        """Single source of truth: 1 Active Champion (+ optional 1 Fallback) per Capability Slot."""
+        """Single source of truth: 1 Active Champion (+ up to 2 fallbacks) per Capability Slot."""
         self.ensure_default_slots()
         with self.db.connection() as conn:
             slots = [dict(r) for r in conn.execute("SELECT * FROM capability_slots ORDER BY slot_key ASC").fetchall()]
@@ -1824,11 +1968,18 @@ class GitHubScoutEngine:
                 ).fetchall()
             ]
         blocked = self.safety_blocks()
+        denied = self.adoption_blocks()
         by_slot: dict[str, list[dict[str, Any]]] = {}
         for e in entries:
             if _repo_key(e["repo_url"] or e["resource_id"]) in blocked and e["role"] != "retired":
                 continue
             e["evidence"] = _safe_json(e.get("evidence_json"), {})
+            key = _repo_key(e["repo_url"] or e["resource_id"])
+            path = str(e.get("install_path") or "")
+            base = Path(__file__).resolve().parents[2] if e["resource_id"].startswith("softwarefactory/") else self.sf_root
+            e["available"] = bool(path and e["runnable_verified"] and (base / path).exists() and key not in denied)
+            e["evidence_status"] = (denied.get(key) or ("missing_path" if not e["available"] else
+                                    "benchmark" if e["evidence"].get("sha") else "configured"))
             by_slot.setdefault(e["slot_key"], []).append(e)
 
         matrix: list[dict[str, Any]] = []
@@ -1841,6 +1992,7 @@ class GitHubScoutEngine:
                 **s,
                 "primary": primaries[0] if primaries else None,
                 "fallbacks": fallbacks,
+                "preferred": next((e for e in primaries+fallbacks if e["available"]), None),
                 "retired_count": len(retired),
                 "retired": retired[:5],
             })
@@ -1966,7 +2118,10 @@ class GitHubScoutEngine:
         last_err = ""
         for raw_q in (profile.get("queries") or []):
             q = resolve_query_template(str(raw_q))
-            qs = urllib.parse.urlencode({"q": q, "sort": "stars", "order": "desc", "per_page": min(max_c, 15)})
+            opts = {"q": q, "sort": "stars", "order": "desc", "per_page": min(max_c, 15)}
+            if profile.get("page"):
+                opts["page"] = max(1,int(profile["page"]))
+            qs = urllib.parse.urlencode(opts)
             url = f"https://api.github.com/search/repositories?{qs}"
             try:
                 data = fetch(url)
@@ -2056,6 +2211,7 @@ class GitHubScoutEngine:
         fetcher_fn: Callable[[str], Any] | None = None,
         revision: str = "",
         metadata: dict | None = None,
+        include_sources: bool = False,
     ) -> dict[str, Any]:
         """Zero-disk pre-clone inspection using GitHub Repo + Git Trees + Contents API (ETag cached)."""
         full_name, canonical_url = parse_github_repo_full_name(repo_url_or_slug)
@@ -2065,6 +2221,7 @@ class GitHubScoutEngine:
             return {"ok": False, "error": "Invalid or private GitHub repository"}
 
         complete = truncated = False
+        source_blobs = {}
         default_branch = revision or str(meta.get("default_branch") or "main")
         tree_paths: list[str] = []
         try:
@@ -2079,6 +2236,11 @@ class GitHubScoutEngine:
                 ]
                 tree_paths.sort(key=lambda path: (path.count("/"), path.lower()))
                 tree_paths = tree_paths[:2000]
+                # Retain the Git object identity and mode for pinned, read-only source review.
+                source_blobs = {n["path"]: (n.get("sha"), n.get("size"))
+                                for n in (tree_resp.get("tree") or []) if include_sources and isinstance(n, dict)
+                                and n.get("type") == "blob" and resource_components.valid_path(n.get("path"))
+                                and n.get("mode") in ("100644", "100755")}
         except Exception:
             tree_paths = []
 
@@ -2123,6 +2285,7 @@ class GitHubScoutEngine:
             "truncated": truncated,
             "pre_audit": pre_audit,
             "readme_excerpt": readme_excerpt,
+            **({"source_blobs": source_blobs} if include_sources else {}),
             "tree_paths": tree_paths,
             "manifests": manifests,
         }
@@ -2301,6 +2464,7 @@ class GitHubScoutEngine:
 
         # Sync into registry.json (always as High-Leverage!)
         if save_to_registry and self.registry_path.is_file():
+            REGISTRY_LOCK.acquire()
             try:
                 reg = json.loads(self.registry_path.read_text(encoding="utf-8"))
                 resources = reg.get("resources") if isinstance(reg, dict) else None
@@ -2375,6 +2539,8 @@ class GitHubScoutEngine:
                     os.replace(tmp_reg, self.registry_path)
             except Exception:
                 pass
+            finally:
+                REGISTRY_LOCK.release()
 
         try:
             self.sync_ai_tooling_index_markdown()
@@ -2500,7 +2666,7 @@ class GitHubScoutEngine:
                 """SELECT repo_full_name, track, status, archived, description, topics_json
                    FROM github_candidates ORDER BY stars DESC"""
             ).fetchall()
-        blocked = set(self.safety_blocks())
+        blocked = set(self.adoption_blocks())
         for resource in self._load_registry_cached().get("resources", []):
             if not isinstance(resource, dict):
                 continue
@@ -2553,6 +2719,9 @@ class GitHubScoutEngine:
         ]
         local_recs.extend({"source": "registry", **r} for r in sel["selected_resources"] if r["task_matched"])
         blueprint_matches = [b for b in sel["selected_blueprints"] if b["task_matched"]]
+        local_recs.extend({"source":"component", "id":x["repo"], "name":x["path"],
+                           "url":x["url"], "reason":x["mechanism"], "score":x["score"]}
+                          for x in sel["selected_components"])
         watchlist_matches = sel["watchlist_hits"]
         _, goal_tokens = _expand_query_terms(raw_goal)
 
@@ -2606,6 +2775,7 @@ class GitHubScoutEngine:
             "normalized_query": gh_query,
             "matched_slots": matched_slots,
             "blueprint_matches": blueprint_matches[:6],
+            "component_matches": sel["selected_components"],
             "local_recommendations": local_recs[:8],
             "watchlist_matches": watchlist_matches[:6],
             "github_candidates": github_candidates,
@@ -2757,7 +2927,7 @@ class GitHubScoutEngine:
             return False, str(exc)[:300]
 
     def prune_slot_overflow(self, slot_key: str) -> list[dict[str, Any]]:
-        """Enforce hard Anti-Entropy Cap (max 1 Primary + max 1 Fallback per slot) & retire overflow."""
+        """Enforce hard Anti-Entropy Cap (max 1 Primary + max 2 fallbacks per slot) & retire overflow."""
         now = utc_now_iso()
         retired_items: list[dict[str, Any]] = []
         with self.db.transaction() as conn:
@@ -2765,7 +2935,7 @@ class GitHubScoutEngine:
             if not slot:
                 return []
             max_p = int(slot["max_primaries"] or 1)
-            max_f = int(slot["max_fallbacks"] or 1)
+            max_f = int(slot["max_fallbacks"])
             entries = [
                 dict(r)
                 for r in conn.execute(
@@ -2833,6 +3003,9 @@ class GitHubScoutEngine:
         if clone_fn is None:
             if is_scout_exec_disabled():
                 return {"ok": True, "won": False, "verdict": "skipped_disabled"}
+            block = self.adoption_blocks().get(full_name.lower())
+            if candidate.get("track") != "direct_code" or block not in (None, "needs_benchmark"):
+                return {"ok": False,"won": False,"verdict": "excluded"}
             from .resource_intelligence import ResourceIntelligence
             try:
                 review = ResourceIntelligence(self).inspect(full_name)
@@ -2846,6 +3019,8 @@ class GitHubScoutEngine:
         safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", full_name)[:60]
         trial_dir = self.sandbox_root / (run_id or new_id("arena")) / safe_slug
         champion = self.get_slot_champion(slot_key)
+        if champion and champion["resource_id"].lower() == full_name.lower() and not champion.get("available"):
+            champion = next((s["preferred"] for s in self.get_slot_matrix() if s["slot_key"] == slot_key), None)
         now = utc_now_iso()
 
         clones_cleaned = 0
@@ -2945,8 +3120,13 @@ class GitHubScoutEngine:
             # 4) Head-to-Head Scoring vs Current Champion
             champ_score = float(champion["arena_score"]) if champion else 50.0
             with self.db.connection() as conn:
-                reuses = conn.execute("""SELECT COUNT(DISTINCT task_id) FROM resource_tasks t, json_each(t.used_json) j
-                    WHERE t.outcome='verified' AND t.rollback=0 AND lower(j.value)=lower(?)""", (full_name,)).fetchone()[0]
+                reuses = conn.execute("""SELECT count(DISTINCT o.task_id) FROM resource_outcome_records o
+                    JOIN resource_tasks t USING(task_id)
+                    JOIN resource_run_evidence u ON u.task_id=o.task_id AND u.run_id=o.run_id AND u.resource_id=o.resource_id
+                    WHERE u.signal='used' AND u.evidence_src IN ('run_command','backend')
+                      AND t.outcome='verified' AND t.rollback=0 AND o.outcome='verified' AND o.rollback=0
+                      AND lower(o.resource_id)=? AND julianday(o.recorded_at)>=julianday('now','-30 days')""",
+                    (resource_feedback.canonical(full_name),)).fetchone()[0]
             scored = compute_arena_score(
                 slot_match=slot_key in _SLOT_KEYWORDS and candidate.get("track") == "direct_code",
                 pushed_at=candidate.get("pushed_at", ""), verified_reuses=reuses,
@@ -2990,7 +3170,7 @@ class GitHubScoutEngine:
             if won:
                 # PROMOTE Challenger -> Primary; Demote old Primary -> Fallback; Auto-Retire overflow!
                 with self.db.transaction() as conn:
-                    if not champion:
+                    if not champion or champion.get("role", "primary") != "primary":
                         conn.execute("UPDATE capability_slot_entries SET role = 'retired', updated_at = ? "
                                      "WHERE slot_key = ? AND role = 'primary'", (now, slot_key))
                     else:
@@ -3008,7 +3188,7 @@ class GitHubScoutEngine:
                             UPDATE capability_slot_entries
                                SET role = 'primary', arena_score = ?, execution_ms = ?,
                                    footprint_kb = ?, dependency_count = ?, runnable_verified = 1,
-                                   replaced_by = '', retired_reason = '',
+                                   replaced_by = '', retired_reason = '', install_path = '',
                                    evidence_json = ?, promoted_at = ?, updated_at = ?
                              WHERE id = ?
                             """,
@@ -3156,6 +3336,11 @@ class GitHubScoutEngine:
         install_path: str = "",
     ) -> bool:
         """Synchronize promoted Capability Slot Champion & Trial evidence into `shared/resource-registry/registry.json`."""
+        with REGISTRY_LOCK:
+            return self._write_champion(slot_key, winner_full_name, winner_url, arena_report,
+                                        retired_ids, candidate, install_path)
+
+    def _write_champion(self, slot_key, winner_full_name, winner_url, arena_report, retired_ids, candidate, install_path):
         if not self.registry_path.is_file():
             return False
         try:
@@ -3315,6 +3500,9 @@ class GitHubScoutEngine:
         repo_url = str(ent.get("repo_url") or "").strip()
         if ent["role"] == "retired" or _repo_key(repo_url or resource_id) in self.safety_blocks():
             return {"ok": False, "error": "Cannot install a retired or safety-blocked tool"}
+        if repo_url and not clone_fn and (is_scout_exec_disabled() or not _safe_json(ent["evidence_json"],{}).get("sha")
+                or self.adoption_error({"url":repo_url},sha=_safe_json(ent["evidence_json"],{}).get("sha"))):
+            return {"ok": False, "error": "Cannot install a retired or safety-blocked tool"}
         if not repo_url:
             return {"ok": True, "install_path": ent.get("install_path") or "", "note": "Builtin tool — no clone needed"}
 
@@ -3449,7 +3637,9 @@ class GitHubScoutEngine:
         with self.db.connection() as conn:
             revision = conn.execute("SELECT sha FROM resource_reviews WHERE repo=? AND decision='screened'",
                                     (full_name,)).fetchone()
-        if (not arena_rep.get("challenger_score") or not revision or revision[0] != arena_rep.get("sha")
+        if (cand["track"]!="direct_code" or cand["status"] in ("rejected","lost_arena","stale")
+                or arena_rep.get("score_version")!=3 or self.adoption_error({"url":canonical_url},sha=arena_rep.get("sha"))
+                or not arena_rep.get("challenger_score") or not revision or revision[0] != arena_rep.get("sha")
                 or arena_rep.get("slot_key") != target_slot
                 or arena_rep.get("verification_tier") not in ("slot_benchmark", "unit_tests")
                 or not _safe_json(cand.get("safety_report_json"), {}).get("ok")
@@ -3575,6 +3765,78 @@ class GitHubScoutEngine:
         self.sync_watchlist_markdown()
         return {"ok": True, "rejected": full_name, "cooldown_days": int(cooldown_days)}
 
+    def _without_reusable_pattern(self):
+        # An empty or negative sample may still be browsed, but should not be suggested
+        # via a generic blueprint or watchlist fallback. Arena tool rankings stay separate.
+        with self.db.connection() as conn:
+            return {r[0].lower() for r in conn.execute("""
+                SELECT repo FROM resource_reviews r WHERE decision='screened'
+                AND json_extract(ai_json,'$.version')=? AND json_extract(ai_json,'$.sha')=r.sha
+                AND json_extract(ai_json,'$.reviewed_lines')>0 AND NOT EXISTS (
+                    SELECT 1 FROM json_each(r.ai_json,'$.components') AS part
+                    WHERE json_extract(part.value,'$.decision')='adapt')""", (resource_components.VERSION,))}
+
+    def find_components(self, query):
+        """Look up pinned mechanisms locally without a live GitHub search or attribution."""
+        _, tokens = _expand_query_terms(query)
+        return self._component_matches(query, tokens, self.adoption_blocks())
+
+    def _component_matches(self, query, tokens, denied, *, exact_tags=False):
+        """Rank reviewed patterns, never whole packages. Only expose pinned study references."""
+        if not query:
+            return []
+        with self.db.connection() as conn:
+            rows = conn.execute("""SELECT r.repo,r.sha,r.ai_json FROM resource_reviews r
+                LEFT JOIN github_candidates c ON r.repo=c.repo_full_name COLLATE NOCASE
+                WHERE r.decision='screened' AND julianday(r.checked_at)>=julianday('now','-7 days')
+                AND COALESCE(c.archived,0)=0
+                AND COALESCE(c.status,'') NOT IN ('safety_failed','rejected','lost_arena','stale')
+                AND json_valid(r.ai_json) AND json_extract(r.ai_json,'$.version')=?
+                AND json_extract(r.ai_json,'$.sha')=r.sha AND json_extract(r.ai_json,'$.adapter')='agy_local'
+                AND json_array_length(r.ai_json,'$.components')>0""", (resource_components.VERSION,)).fetchall()
+        matches = []
+        for repo, sha, raw in rows:
+            key = _repo_key(repo)
+            if (not key or not re.fullmatch("[a-f0-9]{40}", sha)
+                    or denied.get(key) not in (None, "watchlist", "needs_benchmark")):
+                continue
+            review = json.loads(raw)
+            basename = key.split("/")[-1]
+            named = not exact_tags and (key in query.lower() or (
+                basename not in ("skills","agent-skills","core","cli","tools","app","repo","agent","api","sdk")
+                and basename in _terms(query.lower())))
+            for item in review["components"]:
+                if not isinstance(item, dict) or item.get("decision") != "adapt":
+                    continue
+                path, n = item.get("path"), item.get("line")
+                if not resource_components.valid_path(path) or path not in (review.get("samples") or []) or type(n) is not int or n < 1:
+                    continue
+                tags = item.get("tags") or []
+                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                    continue
+                hits = tokens & _terms(" ".join(tags))
+                exact = hits.intersection(tags)
+                if exact_tags and not exact:
+                    continue
+                if not exact_tags and not named and len(hits) < 2 and not any("-" in tag for tag in exact):
+                    continue
+                url = f"https://github.com/{key}/blob/{sha}/{urllib.parse.quote(path)}#L{n}"
+                matches.append({**item, "repo":key, "sha":sha, "url":url, "study_only":True,
+                                "score":len(hits) + 2*len(exact) + 10*int(named)})
+        return sorted(matches, key=lambda x: (-x["score"], x["repo"], x["path"], x["line"]))[:4]
+
+    def component_probes(self, cases):
+        """Only local test cases and pinned links may enter an autonomous workflow audit."""
+        if not cases:
+            return []
+        matches = self._component_matches(" ".join(cases), set(cases), self.adoption_blocks(), exact_tags=True)
+        probes = []
+        for tag, case in cases.items():
+            match = next((item for item in matches if tag in item["tags"]), None)
+            if match and not any(p["source"] == match["url"] for p in probes):
+                probes.append({"case": case, "source": match["url"]})
+        return probes[:2]
+
     def select_relevant_resources(
         self,
         project_slug: str = "",
@@ -3591,6 +3853,7 @@ class GitHubScoutEngine:
         pslug_low = pslug.lower()
         feedback_surface = {"mission_arch":"mission", "mission_build":"mission", "chat_resume":"chat"}.get(surface,surface)
         feedback = resource_feedback.weights(self.db, pslug, feedback_surface) if pslug else {}
+        proven = resource_feedback.proven_fit(self.db, pslug, feedback_surface) if pslug and feedback_surface else {}
         # P2.6: Shadow mode keeps computed weights observable without mutating ranking until enabled.
         feedback_shadow = str(os.environ.get("SF_RESOURCE_FEEDBACK_SHADOW_MODE", "1")).strip().lower() not in (
             "0", "false", "no", "off",
@@ -3602,15 +3865,28 @@ class GitHubScoutEngine:
             else {}
         )
         q_text = str(query or "").strip()
+        if feedback_surface == "director":
+            q_text = re.sub(r"^\[(?:[^\]]+ critique|self-audit[^\]]*)\]\s*", "", q_text, flags=re.I)
+            q_text = re.sub(r"\bSuggested by independent critic\s+\S+", "", q_text, flags=re.I).strip()
+        # Paths supply evidence for the compiler, not terms for retrieval. Keep
+        # explicit repo names and tool invocations.
+        q_text = re.sub(r"(?i)(?:[\w.-]+/)+[\w.-]+\.(?:py|[cm]?[jt]sx?|html|css|json|sql|md)\b", " ", q_text)
         tags_text = " ".join(str(t) for t in (project_tags or []) if t)
         q_expanded, q_tokens = _expand_query_terms(q_text)
         named_tools = _terms(q_text.lower())
+        q_tokens -= {"tac","vu","dong","ghi","loi","thoi","quan","he","bang","kiem","thu",
+                     "dashboard","json","py","self","audit","critic","suggestion","time","energy","space"}
+        if "control" in q_tokens and "plane" in q_tokens and not (q_tokens & {"approval","governance","budget"}):
+            q_tokens -= {"control","plane"}
         p_expanded, p_tokens = _expand_query_terms(f"{pslug} {tags_text}")
         combined_expanded = f"{q_expanded} {p_expanded}".strip()
         all_tokens = q_tokens | p_tokens
 
         # 1) Safety-failed repos (always excluded & added to anti-list)
         safety_failed = self.safety_blocks()
+        denied = self.adoption_blocks()
+
+        no_pattern = self._without_reusable_pattern()
 
         # 2) Capability Slots & Champions
         try:
@@ -3618,17 +3894,31 @@ class GitHubScoutEngine:
         except Exception:
             matrix = []
 
+        unavailable = {_repo_key(entry.get("repo_url") or entry["resource_id"]) for s in matrix
+                       for entry in [s.get("primary"), *s["fallbacks"]] if entry and not entry["available"]}
+        unavailable.discard("")
         matched_slots: list[str] = []
         if combined_expanded:
             for sk, kws in _SLOT_KEYWORDS.items():
-                if any(kw in combined_expanded for kw in kws):
+                if any(re.search(r"(?<![a-z0-9])"+re.escape(kw)+r"(?![a-z0-9])",q_expanded if q_text else combined_expanded)
+                       for kw in kws):
                     matched_slots.append(sk)
 
+        for key, pattern in (
+                ("agent-skills-orchestration",r"event.deduplication|duplicate events?|sự kiện trùng"),
+                ("web-reverse-engineering",r"\bhar\b"),
+                ("web-perf-benchmark",r"\bp95\b"),
+                ("browser-automation",r"\bcheckbox\b|\b(?:css|html) selector\b|\bresponsive (?:html|layout)\b"),
+                ("visual-parity-diff",r"\brgba\b|điểm ảnh"),
+                ("testing-verification-harness",r"\bcontract test\b|json test"),
+                ("code-pruning-analysis",r"duplicate (?:code|blocks)|mã trùng lặp")):
+            if key not in matched_slots and re.search(pattern,q_text,re.I):
+                matched_slots.append(key)
         champions: list[dict[str, Any]] = []
         champion_by_url: dict[str, str] = {}
         champion_by_id: dict[str, str] = {}
         for s in matrix:
-            p = s.get("primary")
+            p = s.get("preferred")
             if not p:
                 continue
             sk = s["slot_key"]
@@ -3667,7 +3957,13 @@ class GitHubScoutEngine:
                 replaced_items.append(f"{rname} -> use `{rep}`")
                 continue
             named = rid.lower() in named_tools or (len(rname) >= 4 and rname.lower() in named_tools)
-            if not _auto_pickable(r, safety_failed, named=named):
+            repo_key = _repo_key(rurl)
+            if repo_key in no_pattern and r.get("type") in ("reference", "blueprint"):
+                continue
+            if repo_key and (repo_key in q_text.lower() or repo_key.split("/")[-1] in named_tools
+                    and repo_key.split("/")[-1] not in ("skills","agent-skills","core","cli","tools","app","repo")):
+                named = True
+            if repo_key in unavailable or not _auto_pickable(r, denied, named=named):
                 continue
             rurl_norm = rurl.rstrip("/").lower()
 
@@ -3727,7 +4023,7 @@ class GitHubScoutEngine:
             task_hits: list[str] = []
 
             if q_expanded:
-                if rid.lower() in q_tokens or (len(rname) >= 4 and rname.lower() in q_tokens):
+                if named:
                     score += 12.0
                     task_hits.append(rname)
                 p_hits = sorted(q_tokens & primary_terms)
@@ -3774,14 +4070,35 @@ class GitHubScoutEngine:
             if is_reference:
                 task_matched = bool(named or slot_matched or (q_tokens & primary_terms))
             else:
-                task_matched = bool(named or slot_matched or (q_tokens & primary_terms) or len(task_hits) >= 2)
+                # Free-form descriptions often repeat the task language regardless of relevance.
+                strong_hits = q_tokens & (primary_terms - {"ai", "agent", "agents", "skills", "skill", "automation",
+                    "frontend", "integration", "cli", "github", "deploy", "testing", "test", "data", "api", "ui",
+                    "type", "installed", "browser", "development", "control", "plane", "dev", "auto", "framework"})
+                task_matched = bool(named or slot_matched or strong_hits)
             allow_empty_query_fallback = bool(
                 not q_tokens
                 and project_fit
                 and verdict in ("essential", "effective")
                 and (not is_reference or (pslug_low != "factory" and verdict == "essential"))
             )
-            if not task_matched and not allow_empty_query_fallback:
+            if not named and not slot_matched:
+                # Incidental matches in generated descriptions or generic tags
+                # cannot recruit a specialist for unrelated work.
+                if rid in ("morluto-rea", "manish-tamang-dittu", "eshaangulati123-perfectclone"):
+                    task_matched = False  # specialists require their own slot or an explicit name
+                if rid == "decolua-9router":
+                    task_matched = task_matched and ("9router" in q_tokens or "ai gateway" in q_expanded)
+                if rid == "cloudflare-skills":
+                    task_matched = bool(q_tokens & {"cloudflare", "wrangler", "d1"})
+                if rid == "gstack":
+                    task_matched = bool(q_tokens & {"gstack", "browse", "qa", "governance", "approval", "claude-code"})
+                if rid == "addyosmani-agent-skills":
+                    task_matched = bool(q_tokens & {"code-review", "tdd", "agent-skills", "antigravity"}
+                                        or "code review" in q_expanded or "review code" in q_expanded)
+                if is_reference and "active_projects" in (r.get("auto_experience") or {}) and not (
+                        r["auto_experience"]["active_projects"] or pslug_low in used_projs):
+                    task_matched = len(q_tokens & primary_terms)>=2
+            if not task_matched and (q_text or not allow_empty_query_fallback):
                 continue
 
             if verdict == "essential":
@@ -3793,7 +4110,11 @@ class GitHubScoutEngine:
 
             tldr = str(deep.get("tldr") or r.get("description") or "").strip().replace("\n", " ")[:120]
             apply_hint = str(bp.get("kb_doc_path") or rurl).strip()
-            effect = feedback.get(rid.lower(), feedback.get(_repo_key(rurl), 0))
+            key = resource_feedback.canonical(rid)
+            effect = feedback.get(key, feedback.get(resource_feedback.canonical(_repo_key(rurl)), 0))
+            if not named and feedback_shadow and key in proven:
+                score += proven[key]
+                reasons.insert(0, f"verified-fit:{proven[key]:+g}")
             if effect and not feedback_shadow:
                 score += effect
                 reasons.insert(0, f"feedback:{effect:+g}")
@@ -3825,17 +4146,21 @@ class GitHubScoutEngine:
                 "score": round(score, 2),
                 **({"feedback_shadow": round(float(effect), 2)} if (effect and feedback_shadow) else {}),
                 "task_matched": task_matched,
+                "named": named,
                 "project_fit": project_fit,
                 "reason": "; ".join(reasons[:3]) or "project-stack",
             })
 
-        scored_resources.sort(key=lambda x: (1 if x["task_matched"] else 0, x["score"]), reverse=True)
+        scored_resources.sort(key=lambda x: (x["named"], x["task_matched"], x["score"]), reverse=True)
         selected_resources = scored_resources[:lim]
 
         # 4) Architectural Blueprints
+        components = self._component_matches(q_text, q_tokens, denied)
         blueprints = self.list_blueprints(limit=30)
         scored_bps: list[dict[str, Any]] = []
         for b in blueprints:
+            if b["repo_full_name"].lower() in denied or b["repo_full_name"].lower() in no_pattern:
+                continue
             bp_blob = _strip_vi_accents(" ".join([
                 str(b.get("repo_full_name") or ""),
                 str(b.get("summary") or ""),
@@ -3850,14 +4175,20 @@ class GitHubScoutEngine:
             scored_bps.append({
                 **b,
                 "matched_terms": (q_bp_hits + p_bp_hits)[:4],
-                "task_matched": len(q_bp_hits) >= 1,
+                "task_matched": ((len(q_bp_hits) >= 2 and bool(named_tools & {"blueprint", "architecture", "pattern",
+                                  "governance", "orchestration", "harness"}) or
+                                  (len(q_bp_hits) >= 3 and any(phrase in q_text.lower()
+                                    for phrase in ("kiến trúc", "điều phối agent", "cấu trúc control plane"))))
+                                  or b["repo_full_name"].lower() in q_text.lower()
+                                  or b["repo_full_name"].lower().split("/")[-1] in named_tools),
                 "match_score": bp_score,
             })
         scored_bps.sort(key=lambda b: (1 if b["task_matched"] else 0, b["match_score"], int(b.get("stars") or 0)), reverse=True)
 
         # 5) Track B Watchlist (future_trigger wakeup on project OR current query!)
         watchlist_hits: list[dict[str, Any]] = []
-        if include_watchlist and all_tokens:
+        if include_watchlist and all_tokens and (not q_text or re.search(
+                r"\b(idea|watchlist|inspiration|future|y tuong|du an moi|tham khao|new project)\b",q_expanded)):
             try:
                 with self.db.connection() as conn:
                     w_rows = conn.execute(
@@ -3869,7 +4200,7 @@ class GitHubScoutEngine:
                         """
                     ).fetchall()
                 for w in w_rows:
-                    if w["repo_full_name"].lower() in safety_failed:
+                    if w["repo_full_name"].lower() in safety_failed or w["repo_full_name"].lower() in no_pattern:
                         continue
                     blob = _strip_vi_accents(
                         f"{w['repo_full_name']} {w['why_useful']} {w['future_trigger']} {w['topics_json']}"
@@ -3902,6 +4233,7 @@ class GitHubScoutEngine:
             "matched_slots": matched_slots,
             "champions": champions,
             "selected_resources": selected_resources,
+            "selected_components": components,
             "essential_fallback": essential_fallback,
             "selected_blueprints": scored_bps[:4],
             "watchlist_hits": watchlist_hits,
@@ -3909,7 +4241,7 @@ class GitHubScoutEngine:
             "feedback_shadow_mode": feedback_shadow,
             "feedback_weights": feedback,
             "query_active": bool(
-                any(r["task_matched"] for r in selected_resources)
+                components or any(r["task_matched"] for r in selected_resources)
                 or any(b["task_matched"] for b in scored_bps[:4])
                 or any(w["task_matched"] for w in watchlist_hits)
                 or bool(matched_slots)
@@ -4052,6 +4384,151 @@ class GitHubScoutEngine:
             "recent": [dict(r) for r in recent_rows],
         }
 
+    def _task_brief(self, sel, *, surface, query, max_chars, record, seen=(), target_files=()):
+        """One path for fresh and resumed turns. Only whole, attributable lines fit."""
+        seen = {resource_feedback.canonical(x) for x in seen}
+        pool, slots, usable = [], set(), set()
+        def add(rid, kind, hint, reason, slot=""):
+            key = resource_feedback.canonical(rid)
+            if not key or not re.fullmatch(r"[a-z0-9_./-]+",key):
+                return
+            if slot and kind != "study only":
+                slots.add(slot)
+                if key in seen:
+                    usable.add(slot)
+            if key in seen:
+                return
+            seen.add(key)
+            # No shell snippets, model output or free-form README text in action hints.
+            hint = " ".join(str(hint or "").replace("`","").split())[:420 if reason == "matched component" else 145]
+            pool.append({"id":rid,"kind":kind,"reason":reason,"slot":slot,
+                         "line":f"- `{rid}` ({kind}) {hint}".rstrip()})
+
+        choices = [r for r in sel["selected_resources"] if r["task_matched"]]
+        def add_choice(r):
+            study = r["type"] in ("blueprint","reference")
+            add(r["id"],"study only" if study else r["type"],r["apply_hint"],r["reason"],r["slot_key"])
+        for r in choices:
+            if r["named"]:
+                add_choice(r)
+        # Only advertise verified operations whose input matches this request.
+        from .resource_actions import OPERATIONS, readiness
+        ready = {}
+        if sel["matched_slots"]:
+            with self.db.connection() as conn:
+                ready = readiness(conn)
+        for slot in sel["matched_slots"]:
+            if slot not in ready or not ready[slot]["ready"]:
+                continue
+            op, detail = OPERATIONS[slot]
+            if re.search({
+                "events":r"dedup|duplicate event|event stream|sự kiện trùng",
+                "har":r"\bhar\b", "latency":r"p95|\bhar\b", "contract":r"contract|json test",
+                "browser":r"checkbox|selector|responsive|html", "pixels":r"pixel|rgba|điểm ảnh",
+                "duplicates":r"duplicat|trùng lặp",
+            }[op],query,re.I):
+                add("softwarefactory/action-"+op,"local action",
+                    f"sf_resource_run({op}) or sf resources run {op} via JSON stdin. {detail}","verified action",slot)
+        # Include the specific, reviewed mechanism next to the executable operation.
+        for part in sel.get("selected_components", [])[:1]:
+            # Use a server-built link only. Free-form model output stays out of the agent prompt.
+            if len(part["url"]) <= 420:
+                add(part["repo"], "study only, no install", part["url"], "matched component")
+        for c in sel["champions"]:
+            if c["matched"] and c["slot_key"] not in slots:
+                hint = c["install_path"]
+                if c["resource_id"] == "softwarefactory/stdlib-test-runners":
+                    hint = "Use project test discovery (python -m unittest or node --test)"
+                add(c["resource_id"], c["slot_key"], hint, "slot:"+c["slot_key"], c["slot_key"])
+        if sel["project_slug"] == "factory":
+            # Factory-only implementation references. Never treat reading source as execution.
+            local = _strip_vi_accents(sel["query"].lower())
+            # Use exact module-to-test relationships, never path tokens for ranking.
+            from .budget_reservation import select_scoped_verify_tests
+            checks = {
+                "kaizen_benchmark": "kaizen_benchmark_diagnostics",
+                "kaizen_pareto": "kaizen_manifest_comparability",
+                "cli_adapters": "cli_adapters_agy", "planning_chat": "planning_group_chat",
+                "chat_service": "chat_session_resume", "run_manager": "control_plane_cp2",
+                "backend_service": "mission_backend_registry", "backend_adapter": "mission_backend_registry",
+            }
+            modules = [Path(p).stem for p in target_files or ()
+                       if re.fullmatch(r"dashboard/(?:control_plane/)?[a-z0-9_]+\.py", str(p))]
+            if "digest" in local and set(modules) & {"factory_self_optimizer", "kaizen_benchmark"}:
+                checks.update(factory_self_optimizer="kaizen_digest_peak", kaizen_benchmark="kaizen_digest_peak")
+            tests = select_scoped_verify_tests(self.sf_root, target_files or [])
+            for module in modules:
+                test = checks.get(module, module)
+                path = f"scripts/test_{test}.py"
+                if (self.sf_root / path).is_file():
+                    tests.insert(0, path)
+                    break
+            if tests:
+                add("softwarefactory/" + Path(tests[0]).stem.replace("_", "-"),
+                    "related test, read only", tests[0], "target module")
+            for pattern, module in (
+                (r"\b(sqlite3?|sql|migration|wal)\b", "db"),
+                (r"\b(pareto|_inspect_test_evidence)\b", "kaizen_pareto"),
+                (r"\b(context compiler|context_compiler|context pack|prompt budget)\b", "context_compiler"),
+                (r"\b(mission_pacing|mission pacing|no.progress streak)\b", "mission_pacing"),
+                (r"\b(kaizen digest|digest packer|digest peak)\b", "kaizen_benchmark"),
+                (r"\b(resource registry|github scout|github_scout)\b", "github_scout"),
+            ):
+                path = f"dashboard/control_plane/{module}.py"
+                if module not in modules and re.search(pattern, local) and (self.sf_root / path).is_file():
+                    rid = "context-compiler-v3" if module == "context_compiler" else module.replace("_", "-")
+                    add("softwarefactory/" + rid, "local reference", path, "factory implementation")
+                    break
+        for r in choices:
+            if not r["slot_key"] or r["slot_key"] not in slots:
+                add_choice(r)
+        for b in sel["selected_blueprints"]:
+            if b["task_matched"]:
+                add(b["repo_full_name"],"blueprint",b.get("kb_doc_path"),"study only")
+        for w in sel["watchlist_hits"]:
+            if w["task_matched"]:
+                add(w["repo_full_name"],"watchlist","future study only, never install","future idea")
+
+        # Scale to independent capabilities, never fill spare space with unrelated picks.
+        breadth = len(set(sel["matched_slots"])) + sum(bool(r["named"] and not r["slot_key"]) for r in choices)
+        if breadth and sel.get("selected_components"):
+            breadth += 1
+        pick_limit = max(2, breadth)
+        char_limit = min(max_chars, 740 + 220 * (pick_limit - 2))
+        header = "**Auto-Selected Resources for This Task** · WD_BLACK only"
+        footer = "Use only when applicable. References are study-only. Check `shared/resource-registry/AI_TOOLING_INDEX.md`."
+        shown, text = [], ""
+        for candidate in pool:
+            trial = "\n".join([header, *(r["line"] for r in shown), candidate["line"], footer])
+            if len(trial) <= char_limit and len(trial.encode()) <= 900 + 280 * (pick_limit - 2):
+                shown.append(candidate)
+                if candidate["slot"] and candidate["kind"]!="study only":
+                    usable.add(candidate["slot"])
+                text = trial
+            if len(shown) >= pick_limit:
+                break
+        if record:
+            if shown:
+                self.record_auto_selections(shown,project_slug=sel["project_slug"],surface=surface,query=query)
+            tracked = sel["matched_slots"]
+            if not tracked and not pool and not seen and len(sel["query"].split()) >= 4:
+                tracked = ["unclassified"]
+            if tracked:
+                try:
+                    with self.db.transaction() as conn:
+                        conn.executemany("""INSERT INTO resource_demand(day,slot_key,requests,gaps)
+                            VALUES(date('now'),?,1,?) ON CONFLICT(day,slot_key) DO UPDATE SET
+                            requests=requests+1,gaps=gaps+excluded.gaps""",
+                            [(key, int(key not in usable)) for key in tracked])
+                        from .resource_supply import request_slot
+                        for key in tracked:
+                            if key not in usable and key not in slots and key in _SLOT_KEYWORDS:
+                                request_slot(conn, key)
+                except Exception:
+                    # A read-only compiler can still provide the vetted local catalog.
+                    pass
+        return text, [r["id"] for r in shown]
+
     def build_agent_tooling_brief(
         self,
         project_slug: str = "",
@@ -4059,6 +4536,7 @@ class GitHubScoutEngine:
         query: str = "",
         project_tags: list[str] | None = None,
         max_chars: int = 2200,
+        target_files: list[str] | None = None,
         surface: str = "",
         record_attribution: bool = False,
     ) -> str:
@@ -4081,6 +4559,9 @@ class GitHubScoutEngine:
             include_watchlist=True,
             surface=surface.split(":")[-1] if surface else "",
         )
+        if str(query or "").strip():
+            return self._task_brief(sel, surface=surface, query=query, max_chars=max_chars,
+                                    record=record_attribution, target_files=target_files)[0]
         lines: list[str] = []
 
         picked_for_attr: list[dict[str, Any]] = []
@@ -4222,73 +4703,8 @@ class GitHubScoutEngine:
             include_watchlist=True,
             surface=surface.split(":")[-1] if surface else "",
         )
-        if not sel.get("query_active"):
-            return "", []
-
-        lines: list[str] = []
-        new_ids: list[str] = []
-        attr_items: list[dict[str, Any]] = []
-
-        for r in sel["selected_resources"]:
-            if not r.get("task_matched"):
-                continue
-            rid = str(r["id"])
-            if rid.lower() in seen:
-                continue
-            hint = f" | Ref: `{r['apply_hint']}`" if r.get("apply_hint") else ""
-            tldr = f" — {r['tldr'][:95]}" if r.get("tldr") else ""
-            lines.append(f"- `{rid}` ({r['name']}, {r['type']}){tldr}{hint}")
-            new_ids.append(rid)
-            seen.add(rid.lower())
-            attr_items.append({"id": rid, "name": r["name"], "kind": r["type"], "reason": r.get("reason", "")})
-            if len(new_ids) >= 3:
-                break
-
-        for b in sel["selected_blueprints"]:
-            if len(new_ids) >= 4:
-                break
-            if not b.get("task_matched"):
-                continue
-            bid = str(b["repo_full_name"])
-            if bid.lower() in seen:
-                continue
-            doc = b.get("kb_doc_path") or b.get("repo_url") or ""
-            pat = (b.get("borrowable_patterns") or [""])[0]
-            lines.append(f"- Blueprint `{bid}` ({b.get('reuse_mode', 'blueprint')}): {str(pat)[:80]} | Doc: `{doc}`")
-            new_ids.append(bid)
-            seen.add(bid.lower())
-            attr_items.append({"id": bid, "name": bid, "kind": "blueprint", "reason": "blueprint:" + ",".join(b.get("matched_terms") or [])})
-
-        for w in sel["watchlist_hits"]:
-            if len(new_ids) >= 4:
-                break
-            if not w.get("task_matched"):
-                continue
-            wid = str(w["repo_full_name"])
-            if wid.lower() in seen:
-                continue
-            lines.append(f"- Watchlist `{wid}`: {w['why_useful'][:80]} ({w['repo_url']})")
-            new_ids.append(wid)
-            seen.add(wid.lower())
-            attr_items.append({"id": wid, "name": wid, "kind": "watchlist", "reason": "watchlist:" + ",".join(w.get("matched_terms") or [])})
-
-        if not lines:
-            return "", []
-
-        block = (
-            "[SoftwareFactory Auto-Selected Resources for this turn — adopt if helpful, WD_BLACK only; "
-            "full index: `shared/resource-registry/AI_TOOLING_INDEX.md`]"
-        )
-        shown = []
-        for line, item in zip(lines, attr_items):
-            if len(block) + 1 + len(line) <= max_chars:
-                block += "\n" + line
-                shown.append(item)
-        if not shown:
-            return "", []
-        if record_attribution:
-            self.record_auto_selections(shown, project_slug=project_slug, surface=surface, query=q)
-        return block, [item["id"] for item in shown]
+        return self._task_brief(sel, surface=surface, query=q, max_chars=max_chars,
+                                record=record_attribution, seen=seen)
 
     def sync_ai_tooling_index_markdown(self) -> str:
         """Write a compact (~3-6 KB) Markdown index at `shared/resource-registry/AI_TOOLING_INDEX.md`
@@ -4320,6 +4736,11 @@ class GitHubScoutEngine:
                     seen_bp_names.add(bkey)
 
         gems: list[dict[str, Any]] = []
+        denied = self.adoption_blocks()
+        no_pattern = self._without_reusable_pattern()
+        blueprints = [b for b in blueprints if _repo_key(b.get("repo_full_name")) not in denied.keys() | no_pattern]
+        missing = {_repo_key(e.get("repo_url")) for slot in matrix
+                   for e in [slot.get("primary"), *slot["fallbacks"]] if e and not e["available"]} - {""}
         blocked: list[str] = []
         for r in resources:
             if not isinstance(r, dict):
@@ -4328,7 +4749,9 @@ class GitHubScoutEngine:
             if v == "replaced":
                 blocked.append(f"`{r.get('name', r.get('id'))}` → dùng `{r.get('replaced_by') or 'champion'}`")
                 continue
-            if _auto_pickable(r, safety_failed):
+            if r.get("type") in ("blueprint","reference") and _repo_key(r.get("url")) in no_pattern:
+                continue
+            if _auto_pickable(r, denied) and _repo_key(r.get("url")) not in missing:
                 gems.append(r)
 
         def _gem_sort_key(item: dict[str, Any]) -> tuple[int, float]:
@@ -4342,6 +4765,8 @@ class GitHubScoutEngine:
         gems.sort(key=_gem_sort_key, reverse=True)
 
         blocked.extend(f"`{name}` ({reason})" for name, reason in self.exclusions().values())
+        blocked.extend(f"`{name}` ({reason})" for name, reason in denied.items()
+                       if reason in ("needs_benchmark", "review_changed", "review_expired"))
 
         lines: list[str] = [
             "# SoftwareFactory AI Auto-Tooling Index",
@@ -4350,6 +4775,9 @@ class GitHubScoutEngine:
             "> Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.",
             f"> Cập nhật tự động: `{utc_now_iso()}` · Nguồn gốc: `shared/resource-registry/registry.json`.",
             "",
+            'Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục checkpoint"`. '
+            'Xem cả phần nên tránh bằng `sf resources review OWNER/REPO`. Chỉ tham khảo, cần thử riêng trước khi áp dụng.',
+            "",
             "## 1. Active Capability Slot Champions (Ưu tiên dùng trước)",
             "",
             "| Slot | Champion | Path / URL |",
@@ -4357,7 +4785,7 @@ class GitHubScoutEngine:
         ]
         if matrix:
             for s in matrix:
-                p = s.get("primary")
+                p = s.get("preferred")
                 if not p:
                     continue
                 loc = str(p.get("install_path") or p.get("repo_url") or "—").replace("|", "/")
@@ -4494,7 +4922,7 @@ class GitHubScoutEngine:
         return self.watchlist_md_path.relative_to(self.sf_root).as_posix()
 
     def enforce_anti_entropy_cleanup(self) -> dict[str, Any]:
-        """Sweep orphan sandbox clones, enforce <=1 primary + <=1 fallback per slot, and prune stale watchlist rows."""
+        """Sweep orphan sandbox clones, enforce <=1 primary + <=2 fallbacks per slot, and prune stale watchlist rows."""
         self.ensure_default_slots()
         now = utc_now_iso()
         stale_cutoff = (datetime.now(timezone.utc) - timedelta(days=WATCHLIST_STALE_DAYS)).strftime(
@@ -5072,23 +5500,12 @@ class GitHubScoutEngine:
 
     def get_panel_summary(self) -> dict[str, Any]:
         """Only data displayed by the Director. Runtime initialization seeds slots."""
-        blocked = self.safety_blocks()
+        slots = []
+        for slot in self.get_slot_matrix():
+            p = slot["preferred"]
+            slots.append({"slot_key": slot["slot_key"], "axis_focus": slot["axis_focus"], "primary": p,
+                          "fallbacks": [e for e in slot["fallbacks"] if e["available"] and e != p]})
         with self.db.connection() as conn:
-            slots = {
-                r["slot_key"]: {**dict(r), "primary": None, "fallbacks": []}
-                for r in conn.execute("SELECT slot_key, axis_focus FROM capability_slots ORDER BY slot_key")
-            }
-            for row in conn.execute(
-                """SELECT slot_key, role, resource_id, arena_score, execution_ms, footprint_kb
-                     FROM capability_slot_entries WHERE role IN ('primary', 'fallback') ORDER BY arena_score DESC"""
-            ):
-                if row["resource_id"].lower() in blocked:
-                    continue
-                slot = slots[row["slot_key"]]
-                if row["role"] == "fallback":
-                    slot["fallbacks"].append(dict(row))
-                elif slot["primary"] is None:
-                    slot["primary"] = dict(row)
             watchlist = [dict(r) for r in conn.execute(
                 """SELECT repo_full_name, repo_url, stars, why_useful FROM github_candidates
                     WHERE track = 'idea_watchlist' AND status = 'watchlisted'
@@ -5097,7 +5514,7 @@ class GitHubScoutEngine:
             latest = conn.execute("SELECT status FROM github_scout_runs ORDER BY started_at DESC LIMIT 1").fetchone()
             total = conn.execute("SELECT COUNT(*) FROM knowledge_radar_items").fetchone()[0]
         return {
-            "ok": True, "slot_matrix": list(slots.values()), "watchlist": watchlist[:8],
+            "ok": True, "slot_matrix": slots, "watchlist": watchlist[:8],
             "watchlist_count": len(watchlist), "recent_runs": [dict(latest)] if latest else [],
             "knowledge_radar": {"total_items": total}, "backend_metrics": self.backend_metrics(),
         }

@@ -45,6 +45,7 @@ from control_plane.github_scout import (  # noqa: E402
     run_static_safety_audit,
 )
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
+from control_plane.storage_guard import wd_temp_root
 
 
 def _load_script_module(name: str, path: Path):
@@ -59,7 +60,7 @@ class TestResourceIntelligenceV2(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(
             prefix="sf_res_intel_v2_",
-            dir="/Volumes/WD_BLACK/System/Temp",
+            dir=wd_temp_root(),
         )
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "shared" / "resource-registry").mkdir(parents=True, exist_ok=True)
@@ -446,6 +447,10 @@ class TestResourceIntelligenceV2(unittest.TestCase):
                 ]
             }
 
+        # A registered slot is usable only if its local implementation exists.
+        compiler = self.tmp_root / "dashboard/control_plane/context_compiler.py"
+        compiler.parent.mkdir(parents=True, exist_ok=True)
+        compiler.touch()
         gres = self.scout.discover_by_goal("tối ưu context cho agent", fetcher_fn=_fake_goal_search)
         self.assertTrue(gres["ok"])
         self.assertIn("agent-skills-orchestration", gres["matched_slots"])
@@ -1253,6 +1258,30 @@ class TestResourceIntelligenceV2(unittest.TestCase):
                     self.assertTrue(b_chk["sync"]["ok"])
         finally:
             rt.shutdown()
+
+    def test_14b_auto_watcher_detects_nested_monorepo_manifests_and_startup_stale(self) -> None:
+        nested = self.tmp_root / "projects" / "learning" / "mono-demo" / "app" / "apps" / "web"
+        nested.mkdir(parents=True, exist_ok=True)
+        nm = self.tmp_root / "projects" / "learning" / "mono-demo" / "node_modules" / "pkg"
+        nm.mkdir(parents=True, exist_ok=True)
+        (nm / "package.json").write_text('{"name":"ignored"}', encoding="utf-8")
+        pkg = nested / "package.json"
+        pkg.write_text('{"dependencies":{"next":"^16.5.1"}}', encoding="utf-8")
+        os.utime(pkg, (1700000000, 1700000000))
+        with mock.patch.object(dash_server, "SF_ROOT", self.tmp_root):
+            fp1, mt1 = dash_server._compute_projects_fingerprint_with_mtime()
+            self.assertIn("app/apps/web/package.json", fp1)
+            self.assertNotIn("node_modules", fp1)
+            os.utime(pkg, (1700001000, 1700001000))
+            fp2, mt2 = dash_server._compute_projects_fingerprint_with_mtime()
+            self.assertNotEqual(fp1, fp2)
+            self.assertGreaterEqual(mt2, 1700001000)
+        from datetime import datetime
+        stale_date = datetime.fromtimestamp(1700000500).strftime("%Y-%m-%d %H:%M")
+        fresh_date = datetime.fromtimestamp(1700001000).strftime("%Y-%m-%d %H:%M")
+        self.assertTrue(dash_server._is_scan_stale_for_manifests({"last_scan": {"date": stale_date}}, 1700001000.0, now_ts=1700001100.0))
+        self.assertFalse(dash_server._is_scan_stale_for_manifests({"last_scan": {"date": fresh_date}}, 1700001000.0, now_ts=1700001100.0))
+        self.assertFalse(dash_server._is_scan_stale_for_manifests({"last_scan": {"date": stale_date}}, 1700009000.0, now_ts=1700001100.0))
 
     def test_15_enrich_only_missing_preserves_last_full_enriched(self) -> None:
         enrich_mod = _load_script_module("enrich_only_missing_test", SF_ROOT / "scripts" / "enrich-registry.py")

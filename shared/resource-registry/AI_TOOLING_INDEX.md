@@ -2,13 +2,13 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-17T07:22:07.446776Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-18T10:18:28.122042Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 ## 1. Active Capability Slot Champions (Ưu tiên dùng trước)
 
 | Slot | Champion | Path / URL |
 |---|---|---|
-| `agent-skills-orchestration` | **DietrichGebert/ponytail** | `https://github.com/DietrichGebert/ponytail` |
+| `agent-skills-orchestration` | **softwarefactory/context-compiler-v3** | `dashboard/control_plane/context_compiler.py` |
 | `browser-automation` | **microsoft/playwright** | `/Volumes/WD_BLACK/System/Caches/playwright` |
 | `code-pruning-analysis` | **softwarefactory/kaizen-3d-scanner** | `dashboard/control_plane/kaizen_benchmark.py` |
 | `testing-verification-harness` | **softwarefactory/stdlib-test-runners** | `scripts/test_autonomous_kaizen.py` |
@@ -16,16 +16,13 @@
 | `web-perf-benchmark` | **softwarefactory/kaizen-http-probe** | `dashboard/control_plane/kaizen_benchmark.py` |
 | `web-reverse-engineering` | **morluto/rea** | `/Volumes/WD_BLACK/System/Tools/rea-run.sh` |
 
-## 2. High-Leverage Resources (16 Gems · Auto-Select Pool)
+## 2. High-Leverage Resources (13 Gems · Auto-Select Pool)
 
 | ID / Name | Type | Verdict | Best For / TL;DR | Quick Use / Ref |
 |---|---|---|---|---|
-| `dietrichgebert-ponytail` · **DietrichGebert/ponytail** | `agent-skill` | `essential` | Makes your AI agent think like the laziest senior dev in the room. The best code is the code you never wr (`agent-skills-orchestration, slot-champion, agent-skills, ai-agents`) | `https://github.com/DietrichGebert/ponytail` |
 | `addyosmani-agent-skills` · **Production Agent Skills** | `agent-skill` | `essential` | Production-grade engineering skills for AI coding agents. Skills encode the workflows, quality gates, and (`skills, cursor, codex, antigravity`) | `https://github.com/addyosmani/agent-skills` |
 | `gstack` · **gstack (Garry Tan)** | `tool` | `essential` | gstack: ship agent-written code you can trust. Review that catches blocking bugs, a guard that catches de (`devtools, claude-code, browse, qa`) | `https://github.com/garrytan/gstack` |
 | `cloudflare-skills` · **Cloudflare Official Agent Skills** | `agent-skill` | `essential` | A collection of Agent Skills for building on Cloudflare, Workers, the Agents SDK, and the wider Cloudflar (`agent-skills, cloudflare, workers, antigravity`) | `https://github.com/cloudflare/skills` |
-| `cloakbrowser` · **CloakBrowser** | `tool` | `effective` | Stealth Chromium that passes every bot detection test. Not a patched config. Not a JS injection. A real C (`stealth, browser, chromium, anti-detect`) | `https://github.com/CloakHQ/CloakBrowser` |
-| `patchright` · **Patchright** | `tool` | `effective` | Undetected version of the Playwright testing and automation library. 🔍 IP Filtering: Proxies are guarante (`stealth, browser, playwright, automation`) | `https://github.com/Kaliiiiiiiiii-Vinyzu/patchright` |
 | `morluto-rea` · **morluto/rea** | `tool` | `effective` | Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binaries.   (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/morluto/rea` |
 | `decolua-9router` · **decolua/9router** | `tool` | `effective` | Unlimited FREE AI coding. Connect Claude Code, Codex, Cursor, Cline, Copilot, Antigravity to FREE Claude/ (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/decolua/9router` |
 | `ref-douyin-tiktok-download-api` · **Evil0ctal/Douyin_TikTok_Download_API** | `reference` | `effective` | 🚀 A self-hosted data API for Douyin and TikTok. One docker compose up, an identity pool that maintains it (`github-ref, auto-discovered`) | `https://github.com/Evil0ctal/Douyin_TikTok_Download_API` |
@@ -37,13 +34,11 @@
 | `ref-ecdict` · **skywind3000/ECDICT** | `reference` | `effective` | Free English to Chinese Dictionary Database. 这是一份英文->中文字典的双解词典数据库，根据各类考试大纲和语料库词频收录数十万条各类单词的英文和中文释义，并按照各类考 (`github-ref, auto-discovered`) | `https://github.com/skywind3000/ECDICT` |
 | `ref-easysubs` · **Nitrino/easysubs** | `reference` | `effective` | Browser extension for learning languages with watching movies and TV shows. Browser extension to learn la (`github-ref, auto-discovered`) | `https://github.com/Nitrino/easysubs` |
 
-## 3. Architectural Blueprints (4 · Clean-Room Pattern Cards)
+## 3. Architectural Blueprints (2 · Clean-Room Pattern Cards)
 
 | Repo | Mode | Key Borrowable Pattern | KB Card |
 |---|---|---|---|
-| `DietrichGebert/ponytail` | `hybrid_fork_or_learn` | Biên kiến trúc Plugin / MCP / Adapter tách rời giúp cắm-rút năng lực không đụng core | `knowledge-base/patterns/github-blueprints/dietrichgebert-ponytail.md` |
 | `garrytan/gstack` | `hybrid_fork_or_learn` | Cấu trúc Control Plane điều phối agent (approval gates, budget cap, heartbeat, trạng thái bền vững) | `knowledge-base/patterns/github-blueprints/garrytan-gstack.md` |
-| `google-research/harness2` | `hybrid_fork_or_learn` | Luồng sự kiện realtime (SSE/WebSocket) để cập nhật tiến độ & log tức thì | `knowledge-base/patterns/github-blueprints/google-research-harness2.md` |
 | `DeadInternetStudios/100x-engineer-skill` | `hybrid_fork_or_learn` | Cấu trúc Control Plane điều phối agent (approval gates, budget cap, heartbeat, trạng thái bền vững) | `knowledge-base/patterns/github-blueprints/deadinternetstudios-100x-engineer-skill.md` |
 
 ## 4. Anti-List (Tuyệt đối KHÔNG dùng / KHÔNG cài lại)
@@ -81,8 +76,19 @@
 - `paperclipai/paperclip` (safety_failed)
 - `lemomo-ai/lemo-opuscar` (license_review)
 - `mjmirza/app-store-compliance` (license_review)
+- `web-platform-tests/wpt` (license_review)
+- `developit/karmatic` (license_review)
+- `marathonlabs/marathon` (license_review)
+- `weavejester/eftest` (license_review)
+- `browser-use/browser-use` (safety_failed)
+- `BorisSun0424-boop/zaoba` (safety_failed)
+- `feder-cr/Jobs_Applier_AI_Agent` (safety_failed)
+- `jo-inc/camofox-browser` (safety_failed)
+- `Graphify-Labs/graphify` (safety_failed)
+- `rtk-ai/rtk` (safety_failed)
 - `affaan-m/ECC` (safety_failed)
 - `stablyai/orca` (safety_failed)
+- `dietrichgebert/ponytail` (needs_benchmark)
 
 ## 5. Idea Watchlist (Off-Track Future Ideas)
 

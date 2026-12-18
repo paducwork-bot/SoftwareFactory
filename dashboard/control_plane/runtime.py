@@ -94,6 +94,8 @@ class ControlPlaneRuntime:
         self._initialized = False
         self._sched_stop = threading.Event()
         self._sched_thread: threading.Thread | None = None
+        self._review_thread: threading.Thread | None = None
+        self._supply_thread: threading.Thread | None = None
 
         self.approval = ApprovalService(
             self.db,
@@ -337,7 +339,9 @@ class ControlPlaneRuntime:
                         boot_sha = head_res.stdout.strip()
             except Exception:
                 boot_sha = ""
-            self.deploy_coord.clear_on_boot(current_sha=boot_sha)
+            # Only the serving dashboard can acknowledge a deploy. Detached chat workers,
+            # CLI tools and offline runtimes initialize the same class on every launch.
+            self.boot_sha = boot_sha
             self.kaizen.record_boot_sha(boot_sha)
             rec = self.reconcile_on_startup() if reconcile else {}
             self._initialized = True
@@ -423,6 +427,8 @@ class ControlPlaneRuntime:
 
     def _run_resource_updates(self) -> None:
         self.ensure_initialized()
+        if self.deploy_coord.is_draining():
+            return
         starred_synced = False
         try:
             result = self.run_scheduled_knowledge_radar()
@@ -431,14 +437,14 @@ class ControlPlaneRuntime:
                 logging.warning("Knowledge Radar partial refresh: %s", result["errors"])
         except Exception:
             logging.exception("Knowledge Radar failed")
-        if not self._sched_stop.is_set() and self.scout.should_run_daily_now():
+        if not self._sched_stop.is_set() and not self.deploy_coord.is_draining() and self.scout.should_run_daily_now():
             # The Arena queue includes Radar's freshly synced stars.
             try:
                 self.run_scheduled_daily_scout(include_starred=False if starred_synced else None)
             except Exception:
                 logging.exception("Daily Scout failed")
         if not self._sched_stop.is_set():
-            self.resources.tick(self.kaizen.check_resource_admission, self._sched_stop)
+            self.resources.tick(self.kaizen.check_resource_admission, self._sched_stop, lane="maintenance")
 
     def start_maintenance_scheduler(self, interval_seconds: float = 1800.0) -> None:
         """Start an opt-in background thread running resource-aware maintenance & retention cycles."""
@@ -477,12 +483,33 @@ class ControlPlaneRuntime:
                         except Exception:
                             logging.exception("Maintenance job failed: %s", getattr(job, "__name__", "maintenance_job"))
 
+            # Independent reviews can take several minutes. Keep maintenance and run dispatch responsive.
+            def _reviews():
+                while not self._sched_stop.wait(timeout=30):
+                    try:
+                        self.ensure_initialized()
+                        self.resources.tick(self.kaizen.check_resource_admission, self._sched_stop, lane="ai")
+                    except Exception:
+                        logging.exception("Resource component review failed")
+            if not self._review_thread or not self._review_thread.is_alive():
+                self._review_thread = threading.Thread(target=_reviews, daemon=True, name="ResourceReviews")
+                self._review_thread.start()
+            if not self._supply_thread or not self._supply_thread.is_alive():
+                from .resource_supply import scheduler
+                self._supply_thread = threading.Thread(target=scheduler,args=(self,),daemon=True,name="ResourceSupply")
+                self._supply_thread.start()
             t = threading.Thread(target=_loop, daemon=True, name="ControlPlaneMaintenance")
             self._sched_thread = t
             t.start()
 
     def shutdown(self) -> None:
         self._sched_stop.set()
+        if self._supply_thread is not None and self._supply_thread.is_alive():
+            from .resource_supply import WAKE
+            WAKE.set()
+            self._supply_thread.join(timeout=2.0)
+        if self._review_thread is not None and self._review_thread.is_alive():
+            self._review_thread.join(timeout=2.0)
         try:
             self.missions.stop_scheduler()
         except Exception:
@@ -538,7 +565,7 @@ class ControlPlaneRuntime:
             except Exception:
                 out["active_leases"] = []
         if include_toolchain:
-            out["toolchain"] = inspect_toolchain_status(self.sf_root, blocked=self.scout.safety_blocks())
+            out["toolchain"] = inspect_toolchain_status(self.sf_root, blocked=self.scout.adoption_blocks())
         return out
 
     def list_capabilities(self) -> dict[str, Any]:

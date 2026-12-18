@@ -1,7 +1,6 @@
 """Bounded background work for GitHub Scout. SQLite stores evidence, never fetched files."""
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import math
@@ -13,11 +12,11 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
 
-from . import resource_feedback
+from . import resource_components, resource_feedback
 from .contracts import new_id, utc_now_iso
 from .db import ExecutionLeaseHeartbeat
+from .deploy_coordinator import DeployCoordinator
 from .gateway_cooldowns import read_gateway_cooldown
 from .sandbox import _sbpl_quote, wrap_cmd_in_seatbelt
 from .storage_guard import wd_temp_root
@@ -39,11 +38,22 @@ def _decision(meta, safety):
     return "screened"
 
 
+class ReviewPaused(RuntimeError):
+    """Scheduling or operator limit. Do not attribute this interruption to a repository."""
+
+
+class MetadataLimit(ReviewPaused):
+    """Code reviews can continue after the separate metadata allowance runs out."""
+
+
 class ResourceIntelligence:
     def __init__(self, scout, governor=None):
         self.scout = scout
         self.db = scout.db
         self.governor = governor
+        guard = getattr(self.db,"guard",None)
+        self.deploy = DeployCoordinator(barrier_path=guard.config.worktrees_dir.parent / "sf-deploy-barrier.json"
+                                        if guard is not None else None)
 
     def _fetch(self, url):
         # Stale fallback is useful for the news feed but cannot attest a repository revision.
@@ -55,7 +65,7 @@ class ResourceIntelligence:
             row = conn.execute("SELECT * FROM resource_reviews WHERE repo=?", (name,)).fetchone()
         return dict(row) if row else {}
 
-    def inspect(self, name, *, fetch=None, intake=False, deep=False):
+    def inspect(self, name, *, fetch=None, intake=False, deep=False, refresh=False, allowed=None, cancelled=None):
         """Only fetch public metadata, manifests and bounded excerpts. Pin every blob to the same SHA."""
         fetch = fetch or self._fetch
         name, _ = parse_github_repo_full_name(name)
@@ -90,8 +100,10 @@ class ResourceIntelligence:
             raise ValueError("Missing commit SHA")
         if intake:
             candidate = self.scout.upsert_candidate(meta, allow_low_stars=True, source_tag="user_submitted")
+        prior = _safe_json(previous.get("ai_json"), {})
+        current = prior.get("version") == resource_components.VERSION and prior.get("sha") == sha
         if (previous.get("sha") == sha and previous.get("decision") != "incomplete"
-                and (not deep or previous.get("ai_json") != "{}") and not intake):
+                and (not deep or (not refresh and current)) and not intake):
             evidence = json.loads(previous["evidence_json"])
             if (evidence.get("license") == (meta.get("license") or {}).get("spdx_id")
                     and not (meta.get("archived") or meta.get("disabled") or previous["decision"] == "archived")):
@@ -102,7 +114,7 @@ class ResourceIntelligence:
                                  "evidence_json=? WHERE repo=? AND sha=?",
                                  (utc_now_iso(), evidence["pushed_at"], json.dumps(evidence), name, sha))
                 return {"decision": previous["decision"], "sha": sha, "cached": True, "evidence": evidence}
-        info = self.scout.inspect_repo_remote(name, fetcher_fn=fetch, revision=sha, metadata=meta)
+        info = self.scout.inspect_repo_remote(name, fetcher_fn=fetch, revision=sha, metadata=meta, include_sources=deep)
         safety = info["pre_audit"]
         decision = _decision(meta, safety)
         exclusions = self.scout.exclusions()
@@ -135,13 +147,13 @@ class ResourceIntelligence:
             if decision == "archived":
                 conn.execute("UPDATE github_candidates SET archived=1,updated_at=? WHERE repo_full_name=? COLLATE NOCASE",
                              (stamp, name))
-        if previous.get("decision", "screened") != decision:
+        if previous.get("decision", "screened") != decision or previous.get("sha") != sha:
             self.scout.sync_ai_tooling_index_markdown()
         result = {"decision": decision, "sha": sha, "evidence": evidence}
         if intake and decision == "screened":
             result["inspection"] = {**info, "candidate": candidate}
         if deep and decision == "screened":
-            result["ai"] = self.analyze(name, info, evidence, sha, fetch)
+            result["ai"] = self.analyze(name, info, evidence, sha, fetch, allowed=allowed, cancelled=cancelled)
         return result
 
     def screen_batch(self, limit=12, *, stop=None, fetch=None):
@@ -201,7 +213,7 @@ class ResourceIntelligence:
                 AND verification_status='verified' AND production_enabled=1""", (aid,)).fetchone()
         return bool(row and (aid != "agy_local" or row[0]) and not read_gateway_cooldown(self.db, aid))
 
-    def _agy_review(self, system, prompt, cfg):
+    def _agy_review(self, system, prompt, cfg, *, structured=False, cancelled=None):
         """One headless turn without project context, connectors, shared chat history or tool grants."""
         import cli_adapters as cli
         aid = "agy_local"
@@ -219,8 +231,9 @@ class ResourceIntelligence:
             env = {k: os.environ[k] for k in ("USER","LOGNAME","LANG","TERM") if k in os.environ}
             env.update(PATH=path, HOME=str(Path.home()), TMPDIR=scratch, XDG_CACHE_HOME=scratch, NO_BROWSER="1")
             # Never inherit custom CLI flags or a conversation from an interactive session.
+            timeout = 360 if structured else 75
             args = cli.build_command(aid, binary, system + "\n\n" + prompt, readonly=True,
-                                     model=model, timeout_seconds=75)
+                                     model=model, timeout_seconds=timeout)
             args[args.index("--settings")+1] = json.dumps({"permissions":{"allow":[], "deny":["*"]}})
             args.extend(["--log-file", str(Path(scratch) / "agy.log")])
             cmd, profile = wrap_cmd_in_seatbelt(args, execution_cwd=cwd, scratch_dir=scratch, adapter_id=aid,
@@ -231,15 +244,35 @@ class ResourceIntelligence:
                 policy.write(f"\n(deny file-write* (subpath {_sbpl_quote(env['HOME'])}))\n")
             proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+            deadline = time.monotonic() + timeout
             try:
-                out, err = proc.communicate(timeout=75)
-            except subprocess.TimeoutExpired:
-                cli._terminate_proc_group(proc)
-                raise TimeoutError("agy review timeout") from None
+                while True:
+                    if cancelled and cancelled():
+                        raise ReviewPaused("Review stopped")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("agy review timeout")
+                    try:
+                        out, err = proc.communicate(timeout=min(1, remaining) if cancelled else remaining)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not cancelled:
+                            raise TimeoutError("agy review timeout") from None
+            except BaseException:
+                cli._terminate_proc_group(proc, grace_seconds=0.5)
+                proc.communicate()
+                raise
             reply = cli.parse_cli_output(aid, out, err)
             if proc.returncode or reply.get("error") or reply.get("permission_denied"):
                 raise RuntimeError("agy review unavailable")
-            return self._parse_review(reply.get("reply"), aid, reply.get("model_used") or model or "(default)")
+            model = reply.get("model_used") or model or "(default)"
+            if structured:
+                raw = str(reply.get("reply") or "").strip()
+                data = json.loads(raw.removeprefix("```json").removeprefix("```").removesuffix("```"))
+                if not isinstance(data, dict):
+                    raise ValueError("Expected a JSON object")
+                return data, model
+            return self._parse_review(reply.get("reply"), aid, model)
 
     @staticmethod
     def _api_review(system, prompt, cfg, aid):
@@ -302,56 +335,126 @@ class ResourceIntelligence:
             clean[field] = " ".join(text.split())[:240]
         return {**clean, "model": model, "adapter": aid, "at": utc_now_iso()}
 
-    def analyze(self, name, info, evidence, sha, fetch):
-        from .context_compiler import redact_secrets
-        base = "https://api.github.com/repos/" + name
-        paths = [p for p in info["tree_paths"] if re.fullmatch(r"[\w./-]+\.(py|[jt]sx?|rs|go|java|swift)", p)
-                 and ".." not in p and not re.search(r"(^|/)(test[s]?|vendor|dist|fixtures|node_modules)/|\.min\.", p)]
-        paths.sort(key=lambda p: (not p.startswith(("src/", "lib/")), p.count("/"), len(p)))
-        data = {"repo": name, "evidence": evidence, "files": [p[:100] for p in info["tree_paths"][:40]],
-                "readme": info["manifests"].get("README.md", "")[:1600], "samples": {}, "issues": []}
-        for path in paths[:2]:
-            try:
-                item = fetch(f"{base}/contents/{quote(path)}?ref={sha}")
-                if item.get("type") == "file" and 0 < item.get("size", 0) <= 131072:
-                    data["samples"][path] = base64.b64decode(item["content"]).decode("utf-8")[:1100]
-            except (OSError, ValueError, KeyError):
-                continue
-        try:
-            issues = fetch(base + "/issues?state=open&per_page=6")
-            data["issues"] = [i["title"][:120] for i in issues if "pull_request" not in i][:3]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        payload = json.loads(redact_secrets(json.dumps(data, ensure_ascii=False)))
-        answer = self._infer(payload)
-        answer.update(samples=list(data["samples"]), issues_read=len(data["issues"]))
+    def analyze(self, name, info, evidence, sha, fetch, *, allowed=None, cancelled=None):
+        """Use verified AGY CLI only for source. Never send source to the metadata fallback."""
+        from .run_manager import redact_secrets
+        if not info.get("complete") or not info["pre_audit"]["ok"]:
+            raise ValueError("Incomplete repository review")
+        if resource_components.candidates(info):
+            import cli_adapters as cli
+            cfg = cli._load_config()
+            models = []
+            def ask(system, data):
+                prompt = json.dumps(data, ensure_ascii=False)
+                for attempt in range(2):
+                    if (allowed and not allowed()) or not self.governor or not self._available("agy_local"):
+                        raise ReviewPaused("AGY unavailable or work paused")
+                    with self.governor.slot_context("resource_review", new_id("ri")):
+                        if not self._reserve_ai_call(source=True):
+                            raise ReviewPaused("Daily review limit reached")
+                        try:
+                            response, model = self._agy_review(system, prompt, cfg, structured=True,
+                                                               cancelled=cancelled)
+                        except (ValueError, TimeoutError):
+                            if attempt:
+                                raise
+                            models.append("")
+                            continue
+                        models.append(model)
+                        return response
+            slots, gov = self.governor.available_slots("resource_review")
+            if slots < 1 or gov.get("ram_pressure_level") == "critical":
+                raise ReviewPaused("No resource slots")
+            workers = min(slots, 3 if gov.get("ram_available_mb", 0) > 8192 else 1)
+            answer = resource_components.review(name, sha, info, fetch, ask, workers=workers)
+            answer.update(adapter="agy_local", model=", ".join(sorted(set(models) - {""})), calls=len(models))
+        else:
+            # Documentation-only repos have no code evidence and can never provide a component pick.
+            if not self._reserve_ai_call():
+                raise MetadataLimit("Metadata review limit reached")
+            answer = self._infer({"repo":name, "evidence":evidence, "files":info["tree_paths"][:40],
+                                  "readme":redact_secrets(info["manifests"].get("README.md",""))[:3200]})
+            answer.update(version=resource_components.VERSION, sha=sha, samples=[], components=[],
+                          eligible_files=0, calls=1)
+        if (cancelled and cancelled()) or (not cancelled and allowed and not allowed()):
+            raise ReviewPaused("Review lease expired or work paused")
         with self.db.transaction() as conn:
-            conn.execute("UPDATE resource_reviews SET ai_json=? WHERE repo=? AND sha=? AND decision='screened'",
-                         (json.dumps(answer, ensure_ascii=False), name, sha))
+            updated = conn.execute("""UPDATE resource_reviews SET ai_json=?,retry_at=NULL
+                WHERE repo=? AND sha=? AND decision='screened' AND NOT EXISTS (
+                    SELECT 1 FROM github_candidates c WHERE c.repo_full_name=? COLLATE NOCASE AND
+                    (c.archived=1 OR c.status IN ('safety_failed','rejected','stale','lost_arena')))""",
+                (json.dumps(answer, ensure_ascii=False), name, sha, name))
+            if not updated.rowcount:
+                raise ReviewPaused("Repository changed or excluded during review")
         return answer
 
-    def deep_batch(self, limit=4, stop=None, admission=None):
+    def review_repo(self, name, *, refresh=False, stop=None, admission=None):
+        name, _ = parse_github_repo_full_name(name)
+        keys, holder = ["resource-review:" + name.lower(), "singleton:resource_source_analysis"], new_id("ri")
+        if not self.db.acquire_execution_leases(keys, holder_id=holder, workload_kind="resource_review",
+                                                 project_slug="", ttl_seconds=600).get("acquired"):
+            raise ReviewPaused("Review in progress")
+        heartbeat = ExecutionLeaseHeartbeat(self.db, keys=keys, holder_id=holder, ttl_seconds=600).start()
+        try:
+            def cancelled():
+                return bool(stop and stop.is_set()) or not heartbeat.is_valid()
+            def allowed():
+                return not cancelled() and not self.deploy.is_draining() and (not admission or admission()[0])
+            if not allowed():
+                raise ReviewPaused("Work paused")
+            report = self.inspect(name, deep=True, refresh=refresh, allowed=allowed, cancelled=cancelled)
+            if report.get("cached") and report["decision"] == "screened":
+                report["ai"] = _safe_json(self._review(name).get("ai_json"), {})
+            return report
+        finally:
+            heartbeat.stop()
+            self.db.release_execution_leases(keys, holder)
+
+    def pending_reviews(self, limit):
         with self.db.connection() as conn:
-            rows = conn.execute("""SELECT r.repo FROM resource_reviews r
+            # This read path also works on a service that has not yet applied the demand migration.
+            demand = ("COALESCE((SELECT sum(gaps) FROM resource_demand WHERE slot_key=c.slot_key "
+                      "AND day>=date('now','-6 days')),0)" if conn.execute(
+                      "SELECT 1 FROM sqlite_master WHERE name='resource_demand'").fetchone() else "NULL")
+            rows = conn.execute(f"""SELECT r.repo FROM resource_reviews r
                 LEFT JOIN github_candidates c ON c.repo_full_name=r.repo COLLATE NOCASE
-                WHERE r.decision='screened' AND r.ai_json='{}' AND COALESCE(c.archived,0)=0
+                WHERE r.decision='screened' AND (COALESCE(json_extract(r.ai_json,'$.version'),0) < ?
+                    OR COALESCE(json_extract(r.ai_json,'$.sha'),'')!=r.sha)
+                AND COALESCE(c.archived,0)=0
                 AND COALESCE(c.status,'') NOT IN ('safety_failed','rejected','stale','lost_arena')
+                AND NOT EXISTS (SELECT 1 FROM factory_execution_leases l
+                    WHERE l.lease_key='resource-review:' || lower(r.repo) AND julianday(l.expires_at)>julianday('now'))
                 AND (r.retry_at IS NULL OR r.retry_at<=?)
-                ORDER BY r.intake_at DESC,c.status='promoted' DESC,c.star_velocity DESC,c.stars DESC LIMIT ?""",
-                (utc_now_iso(), max(0,min(limit,16)))).fetchall()
+                ORDER BY r.intake_at DESC,c.status='promoted' DESC,
+                        {demand} DESC,
+                        CASE c.track WHEN 'idea_watchlist' THEN 1 ELSE 0 END,
+                        c.star_velocity DESC,c.stars DESC LIMIT ?""",
+                (resource_components.VERSION, utc_now_iso(), max(0,limit))).fetchall()
+        return [r[0] for r in rows]
+
+    def deep_batch(self, limit=4, stop=None, admission=None):
         counts = Counter()
-        for row in rows:
+        for _ in range(min(limit, 16)):
             if (stop and stop.is_set()) or (admission and not admission()[0]):
                 break
+            pending = self.pending_reviews(1)
+            if not pending:
+                break
+            name = pending[0]
             try:
-                if not self._reserve_ai_call():
-                    counts["daily_limit"] = 1
-                    break
-                report = self.inspect(row[0], deep=True)
+                report = self.review_repo(name, stop=stop, admission=admission)
                 counts["analyzed" if report.get("ai") else report["decision"]] += 1
+            except MetadataLimit:
+                self.retry(name)
+                counts["deferred_metadata"] += 1
+                continue
+            except ReviewPaused as exc:
+                logging.getLogger(__name__).info("Review paused for %s: %s", name, exc)
+                counts["paused"] += 1
+                break
             except Exception as exc:
-                self.retry(row[0])
-                logging.warning("AI review %s: %s", row[0], type(exc).__name__)
+                self.retry(name)
+                logging.warning("AI review %s: %s", name, type(exc).__name__)
                 counts["deferred"] += 1
                 if counts["deferred"] >= 2:
                     break
@@ -370,8 +473,8 @@ class ResourceIntelligence:
             return max(lo, min(num, hi)) if math.isfinite(num) else default
         return {
             "limit": _num("limit", 16, 0, 500, int),
-            "batch": _num("batch", 4, 1, 16, int),
-            "interval_hours": _num("interval_hours", 6.0, 0.05, 168.0, float),
+            "batch": _num("batch", 16, 1, 16, int),
+            "interval_hours": _num("interval_hours", 0.05, 0.05, 168.0, float),
         }
 
     def _ai_budget(self, conn=None):
@@ -391,13 +494,22 @@ class ResourceIntelligence:
         with self.db.connection() as c:
             return _read(c)
 
-    def _reserve_ai_call(self):
+    def _reserve_ai_call(self, *, source=False):
         # Count attempts, even on failure or a SHA change. Calendar day follows the host.
         now = utc_now_iso()
         with self.db.transaction() as conn:
             raw, used, budget = self._ai_budget(conn)
-            if used >= budget["limit"]:
+            # An explicit operator limit applies to all attempts. Only local source analysis
+            # is uncapped by default. Metadata/API usage keeps its separate allowance.
+            source_calls = raw.get("source_calls", 0)
+            if type(source_calls) is not int or not 0 <= source_calls <= used:
+                source_calls = 0
+            if "limit" in raw and used >= budget["limit"]:
                 return False
+            if not source and used - source_calls >= budget["limit"]:
+                return False
+            if source:
+                raw["source_calls"] = source_calls + 1
             conn.execute("""INSERT INTO resource_cycles(kind,last_attempt,report_json) VALUES('ai_budget',?,?)
                 ON CONFLICT(kind) DO UPDATE SET last_attempt=excluded.last_attempt,report_json=excluded.report_json""",
                 (now, json.dumps({**raw, "calls": used + 1})))
@@ -434,21 +546,28 @@ class ResourceIntelligence:
         return result
 
     def discover(self):
+        from .github_scout import classify_candidate_track
         with self.db.connection() as conn:
             needs = list(conn.execute("""SELECT category,'' FROM findings WHERE status='open'
                 UNION ALL SELECT category,axis FROM kaizen_opportunities WHERE status='open'
                 UNION ALL SELECT 'verification','' FROM runs WHERE verification_status='failed'
                 AND julianday(created_at)>=julianday('now','-7 days')"""))
         # Never send project names, prompts or error text to Search.
+        profiles = self.scout.load_query_profiles()
         signals = Counter()
         for category, axis in needs:
             key = "testing" if re.search("review|fix|qa|verification|reliability", category) else (
                 "browser" if "website" in category else {"space": "code-pruning", "time": "web-perf"}.get(axis, "agent-skills"))
-            signals[key] += 1
-        profiles = self.scout.load_query_profiles()
+            slot = next((p["slot_key"] for p in profiles if p.get("id", "").startswith(key)), key)
+            signals[slot] += 1
+        with self.db.connection() as conn:
+            for slot, gaps in conn.execute("""SELECT slot_key,sum(gaps) FROM resource_demand
+                    WHERE day>=date('now','-6 days') GROUP BY slot_key HAVING sum(gaps)>0"""):
+                if slot != "unclassified":
+                    signals[slot] += gaps
         seen, errors = set(), 0
         for key, _ in signals.most_common(2):
-            profile = next((p for p in profiles if p.get("id", "").startswith(key)), None)
+            profile = next((p for p in profiles if p.get("slot_key")==key or p.get("id", "").startswith(key)), None)
             if not profile:
                 continue
             items, err = self.scout.fetch_profile_candidates({**profile, "max_candidates": 6}, fetcher_fn=self._fetch)
@@ -456,6 +575,9 @@ class ResourceIntelligence:
             for item in items[:6]:
                 slug = _repo_key(item.get("full_name"))
                 if not slug or slug in seen or item.get("private"):
+                    continue
+                target = profile.get("slot_key")
+                if target and classify_candidate_track(item,hint_slot=target)["slot_key"] != target:
                     continue
                 self.scout.upsert_candidate(item, hint_slot=profile.get("slot_key", ""),
                                             hint_track=profile.get("track", ""), source_tag="demand")
@@ -492,13 +614,22 @@ class ResourceIntelligence:
         self.scout.sync_watchlist_markdown()
         return {"expired_cache": removed, "watchlist_archived": stale}
 
-    def tick(self, admission, stop):
+    def tick(self, admission, stop, *, lane="all"):
+        if self.deploy.is_draining() or stop.is_set():
+            return {}
         _, _, budget = self._ai_budget()
         jobs = [("feedback", 0.5, lambda: resource_feedback.reconcile(self.db)),
                 ("demand", 6, self.discover), ("screen", 6, lambda: self.screen_batch(16, stop=stop)),
                 ("weekly", 168, self.weekly),
                 ("ai", budget["interval_hours"], lambda: self.deep_batch(budget["batch"], stop, admission))]
-        keys, holder = ["singleton:resource_intelligence"], new_id("ri")
+        if lane == "ai":
+            jobs = jobs[-1:]
+        elif lane == "maintenance":
+            jobs = jobs[:-1]
+        keys = ["singleton:resource_intelligence"] if lane != "ai" else []
+        if lane != "maintenance":
+            keys.append("singleton:resource_component_review")
+        holder = new_id("ri")
         if not self.db.acquire_execution_leases(keys, holder_id=holder, workload_kind="resource_review",
                                                  project_slug="", ttl_seconds=600).get("acquired"):
             return {}
@@ -508,13 +639,18 @@ class ResourceIntelligence:
             heartbeat = ExecutionLeaseHeartbeat(self.db, keys=keys, holder_id=holder, ttl_seconds=600).start()
             for kind, hours, action in jobs:
                 with self.db.connection() as conn:
+                    # Also respect a detached backfill started before the global analysis lease existed.
+                    if kind == "ai" and conn.execute("""SELECT 1 FROM factory_execution_leases
+                            WHERE lease_key LIKE 'resource-review:%' AND julianday(expires_at)>julianday('now')
+                            LIMIT 1""").fetchone():
+                        continue
                     row = conn.execute("SELECT * FROM resource_cycles WHERE kind=?", (kind,)).fetchone()
                     priority = kind == "ai" and conn.execute("""SELECT 1 FROM resource_reviews
                         WHERE intake_at>? AND decision='screened' AND ai_json='{}' LIMIT 1""",
                         (row["last_attempt"] if row else "",)).fetchone()
                 if row and not priority and ((row["last_success"] or "") > _after(-hours) or row["last_attempt"] > _after(-min(1,hours))):
                     continue
-                if stop.is_set() or not heartbeat.is_valid() or not admission()[0]:
+                if stop.is_set() or self.deploy.is_draining() or not heartbeat.is_valid() or not admission()[0]:
                     break
                 start = utc_now_iso()
                 try:
@@ -522,12 +658,18 @@ class ResourceIntelligence:
                 except Exception as exc:
                     logging.exception("Resource cycle %s failed", kind)
                     report = {"error": type(exc).__name__}
-                success = not (stop.is_set() or any(report.get(k) for k in ("error","errors","deferred","retry")))
+                success = not (stop.is_set() or any(report.get(k) for k in (
+                    "error","errors","deferred","deferred_metadata","retry","paused")))
                 with self.db.transaction() as conn:
                     conn.execute("""INSERT INTO resource_cycles(kind,last_attempt,last_success,report_json) VALUES(?,?,?,?)
                         ON CONFLICT(kind) DO UPDATE SET last_attempt=excluded.last_attempt,
                         last_success=COALESCE(excluded.last_success,last_success),report_json=excluded.report_json""",
                         (kind, start, utc_now_iso() if success else None, json.dumps(report)))
+                    conn.execute("INSERT OR REPLACE INTO resource_cycle_history VALUES(?,?,?,?,?)",
+                                 (kind,start,utc_now_iso(),int(success),json.dumps(report)))
+                    conn.execute("DELETE FROM resource_cycle_history WHERE started_at<?", (_after(-24*30),))
+                    conn.execute("DELETE FROM resource_invocations WHERE created_at<?", (_after(-24*30),))
+                    conn.execute("DELETE FROM resource_demand WHERE day<date('now','-30 days')")
                 results[kind] = report
         finally:
             if heartbeat:
@@ -537,25 +679,59 @@ class ResourceIntelligence:
 
     def summary(self):
         with self.db.connection() as conn:
+            from .resource_supply import status, reserve_gaps
+            supply = status(conn)
+            supply["reserve_gaps"] = reserve_gaps(self.scout)
+            from .resource_trials import enabled
+            supply["docker_trials"] = enabled(self.scout)
             cycles = [dict(r) for r in conn.execute("SELECT * FROM resource_cycles ORDER BY kind")]
-            _, _, budget = self._ai_budget(conn)
+            budget_settings, _, budget = self._ai_budget(conn)
+            effectiveness = resource_feedback.effectiveness(conn, limit=50)
             reports = [dict(r) for r in conn.execute("""SELECT r.*,c.slot_key,c.track FROM resource_reviews r
                 LEFT JOIN github_candidates c ON r.repo=c.repo_full_name COLLATE NOCASE
                 ORDER BY r.intake_at DESC,r.retry_at IS NOT NULL DESC,json_extract(r.ai_json,'$.at') DESC,r.checked_at DESC LIMIT 200""")]
             coverage = dict(conn.execute("""SELECT count(*) total,count(CASE WHEN decision='screened' THEN 1 END) screened,
                 count(CASE WHEN decision='license_review' THEN 1 END) licenses,
                 count(CASE WHEN ai_json!='{}' AND decision='screened' THEN 1 END) analyzed,
+                count(CASE WHEN decision='screened' AND json_extract(ai_json,'$.version')=?
+                    AND json_extract(ai_json,'$.sha')=sha AND json_extract(ai_json,'$.reviewed_lines')>0
+                    THEN 1 END) source_reviewed,
                 count(CASE WHEN retry_at IS NOT NULL THEN 1 END) retries,
                 count(CASE WHEN julianday(checked_at)<julianday('now','-7 days') THEN 1 END) overdue
-                FROM resource_reviews""").fetchone())
-            surfaces = [dict(r) for r in conn.execute("""SELECT surface,count(*) tasks,
-                sum(suggested_json!='[]') suggested,sum(used_json!='[]') used,
-                sum(used_json!='[]' AND outcome='verified' AND rollback=0) verified,
-                sum(CASE WHEN used_json!='[]' AND outcome='verified' AND rollback=0 AND manual=0 AND
-                    EXISTS (SELECT 1 FROM json_each(used_json) u JOIN json_each(suggested_json) s
-                    ON lower(u.value)=lower(s.value)) THEN 1 ELSE 0 END) automated,
-                sum(rollback) rollbacks,sum(saved_loc) loc_delta
-                FROM resource_tasks WHERE julianday(created_at)>=julianday('now','-30 days') GROUP BY surface""")]
+                FROM resource_reviews""", (resource_components.VERSION,)).fetchone())
+            # Task summaries provide denominators. Credit requires a join on the
+            # same run and resource, never the union of several retries.
+            surfaces = [dict(r) for r in conn.execute("""
+                WITH recent AS (
+                    SELECT * FROM resource_tasks WHERE julianday(created_at)>=julianday('now','-30 days')
+                ), matches AS (
+                    SELECT u.task_id,
+                        max(o.outcome='verified' AND o.rollback=0 AND o.manual=0) automatic,
+                        max(o.outcome='verified' AND o.rollback=0) passed,
+                        max(u.evidence_src IN ('run_command','backend')) chosen
+                    FROM resource_run_evidence u JOIN resource_run_evidence s
+                      ON s.task_id=u.task_id AND s.run_id=u.run_id AND s.resource_id=u.resource_id
+                      AND s.signal='suggested'
+                    LEFT JOIN resource_outcome_records o ON o.task_id=u.task_id AND o.run_id=u.run_id
+                      AND o.resource_id=u.resource_id
+                    WHERE u.signal='used' AND u.run_id!='' AND u.evidence_src NOT IN ('read_file','incomplete_turn')
+                      AND NOT (u.surface='director' AND (u.evidence_src IN ('verification','snapshot_unittest')
+                              OR (u.run_id=u.task_id AND u.resource_id='softwarefactory/stdlib-test-runners')))
+                    GROUP BY u.task_id
+                )
+                SELECT t.surface,count(*) tasks,sum(t.suggested_json!='[]') suggested,
+                    sum(t.used_json!='[]') used,
+                    sum(t.used_json!='[]' AND t.outcome='verified' AND t.rollback=0) verified,
+                    count(m.task_id) matched,coalesce(sum(m.chosen),0) adopted,
+                    sum(CASE WHEN m.passed AND t.rollback=0 AND t.outcome='verified' THEN 1 ELSE 0 END) matched_verified,
+                    sum(CASE WHEN m.automatic AND t.outcome='verified' AND t.rollback=0 AND t.manual=0
+                        THEN 1 ELSE 0 END) automated,
+                    sum(t.manual IS NULL) manual_unknown,sum(t.rollback) rollbacks,sum(t.saved_loc) loc_delta
+                FROM recent t LEFT JOIN matches m ON m.task_id=t.task_id GROUP BY t.surface""")]
+            history = [dict(r) for r in conn.execute("""SELECT * FROM resource_cycle_history
+                ORDER BY started_at DESC LIMIT 40""")]
+            demand = [dict(r) for r in conn.execute("""SELECT slot_key,sum(requests) requests,sum(gaps) gaps
+                FROM resource_demand WHERE day>=date('now','-6 days') GROUP BY slot_key ORDER BY gaps DESC""")]
             active = {r[0].lower() for r in conn.execute("""SELECT repo_full_name FROM github_candidates
                     WHERE status IN ('watchlisted','discovered','trial_passed','promoted') AND archived=0""")}
             reviewed = {r[0].lower() for r in conn.execute("SELECT repo FROM resource_reviews WHERE sha!='' AND decision!='incomplete'")}
@@ -567,12 +743,13 @@ class ResourceIntelligence:
         for r in reports:
             r["ai"] = _safe_json(r.pop("ai_json"), {})
             r["evidence"] = _safe_json(r.pop("evidence_json"), {})
-        for row in cycles:
+        for row in cycles + history:
             row["report"] = _safe_json(row.pop("report_json"), {})
         tasks = sum(r["tasks"] for r in surfaces)
         automated = sum(r["automated"] for r in surfaces)
         rate = round(100 * automated / tasks, 2) if tasks and any(r["used"] for r in surfaces) else None
-        return {"coverage": coverage, "reviews": reports, "cycles": cycles, "surfaces": surfaces,
+        return {"supply": supply, "coverage": coverage, "reviews": reports, "cycles": cycles, "history": history, "demand": demand, "surfaces": surfaces,
+                "effectiveness": effectiveness, "ai_explicit_limit": "limit" in budget_settings,
                 "preferred_adapter": "agy_local", "ai_daily_limit": budget["limit"],
                 "ai_batch_limit": budget["batch"], "ai_interval_hours": budget["interval_hours"],
                 "tasks": tasks, "automated": automated, "automation_pct": rate}

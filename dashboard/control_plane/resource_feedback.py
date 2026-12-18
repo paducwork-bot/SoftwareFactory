@@ -88,6 +88,8 @@ def _upsert_outcome(
             project, surface, outcome, rollback, manual, recorded_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(attribution_key) DO UPDATE SET
+            run_id = excluded.run_id,
+            resource_id = excluded.resource_id,
             outcome = excluded.outcome,
             rollback = excluded.rollback,
             manual = excluded.manual,
@@ -112,10 +114,25 @@ def _upsert_outcome(
     )
 
 
+# Stable registry IDs shared by slot champions, adapters and backend references.
+_ALIASES = {
+    "microsoft/playwright": "playwright", "vitest-dev/vitest": "vitest",
+    "biomejs/biome": "biomejs", "manish-tamang/dittu": "manish-tamang-dittu",
+    "morluto/rea": "morluto-rea", "eshaangulati123/perfectclone": "eshaangulati123-perfectclone",
+    "garrytan/gstack": "gstack", "dietrichgebert/ponytail": "dietrichgebert-ponytail",
+    "cloudflare/skills": "cloudflare-skills", "addyosmani/agent-skills": "addyosmani-agent-skills",
+}
+
+
+def canonical(rid):
+    key = str(rid or "").strip().lower()
+    return _ALIASES.get(key, key)
+
+
 def brief_ids(brief):
     # Only apply to the factory-generated section, never to user messages.
     ids = re.findall(r"^- `([\w./-]+)` \(|^- `[\w-]+`: \*\*([\w./-]+)\*\*|\x60([\w.-]+/[\w.-]+)\x60 \([^)]*doc:", brief, re.M)
-    return list(dict.fromkeys(a or b or c for a, b, c in ids))[:5]
+    return list(dict.fromkeys(a or b or c for a, b, c in ids))
 
 
 def from_refs(compiled, prompt):
@@ -123,25 +140,35 @@ def from_refs(compiled, prompt):
             for rid in ref.get("resource_ids", []) if f"`{rid}`" in prompt or f"**{rid}**" in prompt]
 
 
-def observe(db, task, project, surface, ids, *, required=False, events=None, run_id=""):
+def observe(db, task, project, surface, ids, *, required=False, events=None, run_id="", verification=False, turn_ok=True):
     used_entries: dict[str, str] = {}
     for e in events or []:
         if not isinstance(e, dict) or e.get("state") != "done":
             continue
-        rid = str(e.get("resource_id") or "").strip()
+        rid = canonical(e.get("resource_id"))
+        ename = str(e.get("name") or "")
+        if not rid and ename in ("read_file", "view_file"):
+            # Only attribute the generated local IDs present in this particular brief.
+            path = str(e.get("detail") or "").replace("\\", "/")
+            match = re.search(r"(?:^|/)(scripts/test_[a-z0-9_]+|dashboard/control_plane/[a-z0-9_]+)\.py$", path)
+            if match:
+                key = "softwarefactory/" + Path(match[1]).name.replace("_", "-")
+                if key == "softwarefactory/context-compiler":
+                    key += "-v3"
+                if key in (ids or []):
+                    rid = key
         if not rid:
             continue
-        ename = str(e.get("name") or "")
-        if ename in ("run_command", "command_execution"):
-            used_entries[rid] = "run_command"
-        elif ename == "read_file" or e.get("kind") == "blueprint_read":
+        if ename in ("run_command", "command_execution", "sf_resource_run"):
+            used_entries[rid] = "verification" if verification else ("run_command" if turn_ok else "incomplete_turn")
+        elif ename in ("read_file", "view_file") or e.get("kind") == "blueprint_read":
             used_entries.setdefault(rid, "read_file")
-    used = {rid for rid, src in used_entries.items() if src == "run_command"}
-    clean_ids = [str(x).strip() for x in (ids or []) if x is not None and str(x).strip()]
+    used = {rid for rid, src in used_entries.items() if src != "read_file"}
+    clean_ids = list(dict.fromkeys(canonical(x) for x in (ids or []) if canonical(x)))
     if not task or not (clean_ids or required or used_entries):
         return
     eff_run_id = str(run_id or "").strip()
-    if surface == "director" and not eff_run_id:
+    if surface in ("director", "mission", "chat") and not eff_run_id:
         eff_run_id = task
     now = utc_now_iso()
     try:
@@ -182,7 +209,35 @@ def observe(db, task, project, surface, ids, *, required=False, events=None, run
         logging.exception("Resource telemetry unavailable")
 
 
+def completed_commands(path, adapter):
+    """Read bounded structured CLI output. Plain text never counts as execution."""
+    from adapters.parsing import _extract_progress_event
+    if not path.is_file() or path.is_symlink() or adapter not in ("codex_local", "agy_local"):
+        return []
+    events = {}
+    with path.open("rb") as log:
+        if log.seek(0, 2) > 2_000_000:
+            log.seek(-2_000_000, 2)
+            log.readline()
+        else:
+            log.seek(0)
+        for line in log:
+            if len(line) > 128_000:
+                continue
+            parsed = _extract_progress_event(adapter, line.decode("utf-8", "replace")) or {}
+            event = parsed.get("tool_event") or {}
+            if event.get("state") == "done" and event.get("resource_id"):
+                events[event["resource_id"]] = event
+    return list(events.values())
+
+
 def command_id(command):
+    if isinstance(command,str):
+        action = re.fullmatch(r"sf resources run ([a-z]+)(?:\s*<\s*[\w./-]+)?",command.strip())
+        if action:
+            from .resource_actions import SLOTS
+            if action[1] in SLOTS:
+                return "softwarefactory/action-"+action[1]
     if not isinstance(command, str) or not command or re.search(r"[;&|<>$\n`]", command):
         return None
     try:
@@ -194,13 +249,27 @@ def command_id(command):
     exe = Path(args[0]).name
     if exe == "node" and "--test" in args[1:]:
         return "softwarefactory/stdlib-test-runners"
+    if exe in ("python", "python3"):
+        while len(args) > 1 and args[1] in ("-B", "-u", "-q", "-I"):
+            args.pop(1)
     if exe in ("python", "python3") and len(args) == 2 and re.fullmatch(r"(?:\./)?scripts/test_[\w-]+\.py", args[1]):
         return "softwarefactory/stdlib-test-runners"
-    if exe in ("npx", "pnpm", "bunx") and len(args) > 1:
-        exe = args[1]
+    if exe in ("npx", "pnpm", "bunx", "yarn", "npm") and len(args) > 1:
+        rest = args[1:]
+        if rest[0] in ("exec", "dlx"):
+            rest = rest[1:]
+        elif exe == "npm":
+            return None
+        while rest and rest[0] in ("--", "--yes", "-y", "--no-install"):
+            rest = rest[1:]
+        if not rest:
+            return None
+        exe = rest[0]
     elif exe in ("python", "python3") and args[1:2] == ["-m"] and len(args) > 2:
         exe = args[2]
     return {"vitest": "vitest", "playwright": "playwright", "biome": "biomejs", "dittu-run.sh": "manish-tamang-dittu",
+            "rea-run.sh": "morluto-rea", "perfectclone-run.sh": "eshaangulati123-perfectclone",
+            "wrangler": "wrangler", "turbo": "turborepo", "next": "nextjs", "expo": "expo",
             "unittest": "softwarefactory/stdlib-test-runners"}.get(exe)
 
 
@@ -231,7 +300,7 @@ def reconcile(db):
                    w.status AS wi_status, w.human_interventions_count, w.integration_status,
                    v.test_command, v.test_exit_code
               FROM resource_tasks t
-              JOIN work_items w ON w.id = t.task_id
+              JOIN work_items w ON w.id = t.task_id AND t.surface IN ('review','fix','build')
               JOIN runs r ON r.work_item_id = w.id
               LEFT JOIN verification_results v ON v.id = (
                   SELECT id FROM verification_results WHERE run_id = r.id
@@ -242,6 +311,15 @@ def reconcile(db):
              ORDER BY t.task_id ASC, r.created_at ASC, r.rowid ASC
             """
         ).fetchall()
+
+        # Legacy callers can submit a task-scoped suggestion before creating a run.
+        # Bind only when a single attempt exists, never across two runs.
+        conn.execute("""INSERT OR IGNORE INTO resource_run_evidence
+            SELECT s.task_id,r.id,s.resource_id,s.project,s.surface,s.signal,'single_run',s.recorded_at
+            FROM resource_run_evidence s JOIN runs r ON r.work_item_id=s.task_id
+            WHERE s.signal='suggested' AND s.run_id='' AND s.surface IN ('review','fix','build')
+              AND s.recorded_at<=r.created_at AND NOT EXISTS
+                (SELECT 1 FROM runs r2 WHERE r2.work_item_id=r.work_item_id AND r2.id!=r.id)""")
 
         latest_by_task: dict[str, tuple[Any, set[str], str]] = {}
         seen_task_ids: set[str] = set()
@@ -267,6 +345,9 @@ def reconcile(db):
             cmd_res = command_id(row["test_command"]) if row["test_exit_code"] not in (None, 124, 126, 127) else None
             if cmd_res:
                 used_for_run.add(cmd_res)
+                conn.execute("""INSERT OR IGNORE INTO resource_run_evidence VALUES
+                    (?,?,?,?,?,'used','verification',?)""",
+                    (tid, rid, cmd_res, row["project"], row["surface"], row["finished_at"]))
 
             passed = row["verification_status"] == "passed" and row["execution_status"] == "succeeded"
             outcome = "unknown"
@@ -328,9 +409,8 @@ def reconcile(db):
             latest_by_task[tid] = (row, used_for_run, outcome)
 
         for tid, (row, latest_used, latest_outcome) in latest_by_task.items():
-            # Preserve existing observed `used_json` if the latest run has no per-run rows recorded
-            prev_used = set(_safe_json_list(row["task_used_json"]))
-            final_used = sorted(latest_used) if latest_used else sorted(prev_used)
+            # Earlier attempts live in the per-run ledger, never on the latest result.
+            final_used = sorted(latest_used)
             conn.execute(
                 """
                 UPDATE resource_tasks
@@ -350,33 +430,57 @@ def reconcile(db):
                 ),
             )
 
-        # ── 2) Chat runs ──
-        conn.execute(
-            """UPDATE resource_tasks AS t SET tokens=r.total_tokens,duration_ms=r.duration_ms,
-               finished_at=r.finished_at FROM runs r WHERE t.task_id=r.id AND t.surface='chat' AND t.finished_at IS NULL"""
-        )
-
-        if has_rre and has_ror:
-            for event in conn.execute("""
-                SELECT e.*,r.finished_at,r.execution_status,r.verification_status
-                FROM resource_run_evidence e JOIN runs r ON r.id=e.run_id
-                WHERE e.surface IN ('chat','planning') AND e.signal='used' AND e.evidence_src='run_command'
-                AND r.finished_at IS NOT NULL AND julianday(e.recorded_at)>=julianday('now','-30 days')
-            """):
-                # A conversational response alone does not verify that the tool helped.
-                outcome = "verified" if (event["execution_status"] == "succeeded" and
-                                          event["verification_status"] == "passed") else "unknown"
-                _upsert_outcome(conn, attribution_key=f"chat:{event['task_id']}:{event['run_id']}:{event['resource_id']}",
-                                kind="chat", task_id=event["task_id"], run_id=event["run_id"], backend_id="",
-                                resource_id=event["resource_id"], project=event["project"], surface=event["surface"],
-                                outcome=outcome, rollback=0, manual=0, recorded_at=event["finished_at"])
+        # Chat and Planning can have multiple participants. Only verified runs
+        # with execution evidence receive credit. A reply alone stays unknown.
+        conversations = conn.execute("""
+            SELECT DISTINCT t.task_id,t.surface,r.id,r.execution_status,r.verification_status,
+                   r.finished_at,r.duration_ms,r.total_tokens,w.human_interventions_count,w.integration_status
+            FROM resource_tasks t JOIN runs r ON r.id=t.task_id OR r.id IN
+                (SELECT run_id FROM resource_run_evidence WHERE task_id=t.task_id AND run_id!='')
+            JOIN work_items w ON w.id=r.work_item_id
+            WHERE t.surface IN ('chat','planning') AND r.finished_at IS NOT NULL
+              AND julianday(t.created_at)>=julianday('now','-30 days')
+            ORDER BY t.task_id,r.finished_at,r.id
+        """).fetchall()
+        conversation_totals = {}
+        for run in conversations:
+            tid = run["task_id"]
+            executed = list(conn.execute("""SELECT * FROM resource_run_evidence
+                WHERE task_id=? AND run_id=? AND signal='used' AND evidence_src='run_command'""",
+                (tid,run["id"])))
+            rollback = int(run["integration_status"] == "rolled_back")
+            manual = int(bool(run["human_interventions_count"]))
+            outcome = "unknown"
+            if executed and run["verification_status"] == "passed" and run["execution_status"] == "succeeded":
+                outcome = "verified"
+            elif executed and run["verification_status"] == "failed":
+                outcome = "failed"
+            for event in executed:
+                _upsert_outcome(conn, attribution_key=f"chat:{tid}:{run['id']}:{event['resource_id']}",
+                    kind="chat",task_id=tid,run_id=run["id"],backend_id="",resource_id=event["resource_id"],
+                    project=event["project"],surface=event["surface"],outcome=outcome,
+                    rollback=rollback,manual=manual,recorded_at=run["finished_at"])
+            totals = conversation_totals.setdefault(tid, dict(tokens=0, duration=0, manual=0, rollback=0, outcomes=set()))
+            totals["tokens"] += run["total_tokens"] or 0
+            totals["duration"] += run["duration_ms"] or 0
+            totals["manual"] |= manual
+            totals["rollback"] |= rollback
+            totals["finished"] = run["finished_at"]
+            if executed:
+                totals["outcomes"].add(outcome)
+        for tid, totals in conversation_totals.items():
+            outcomes = totals["outcomes"]
+            result = "failed" if "failed" in outcomes else ("verified" if outcomes == {"verified"} else "unknown")
+            conn.execute("""UPDATE resource_tasks SET tokens=?,duration_ms=?,finished_at=?,outcome=?,manual=?,
+                         rollback=? WHERE task_id=?""", (totals["tokens"], totals["duration"], totals["finished"],
+                         result, totals["manual"], totals["rollback"], tid))
 
         # ── 3) Kaizen cycles: verified ONLY when merged AND verification_passed AND NOT rolled_back ──
         kc_rows = conn.execute(
             """
             SELECT t.task_id, t.project, t.surface, t.used_json,
                    k.status, k.outcome_class, k.tokens_used, k.duration_ms, k.finished_at,
-                   k.rollback_reason, k.approved_by, k.baseline_snapshot_id, k.candidate_snapshot_id,
+                   k.rollback_reason, k.approved_by, k.merge_policy, k.baseline_snapshot_id, k.candidate_snapshot_id,
                    k.post_merge_h1_json, k.pareto_verdict_json
               FROM resource_tasks t
               JOIN kaizen_cycles k ON k.id = t.task_id
@@ -389,7 +493,7 @@ def reconcile(db):
             kst = str(krow["status"] or "")
             oc = str(krow["outcome_class"] or "").upper()
             rolled_back = 1 if (kst == "rolled_back" or bool(str(krow["rollback_reason"] or "").strip())) else 0
-            manual = 1 if str(krow["approved_by"] or "").strip() else None
+            manual = 1 if str(krow["approved_by"] or "").strip() else (0 if krow["merge_policy"] == "auto_merge_main" else None)
             if rolled_back:
                 k_outcome = "failed"
             elif kst == "merged":
@@ -430,26 +534,21 @@ def reconcile(db):
                 ),
             )
             if has_ror:
-                used_k = set(_safe_json_list(krow["used_json"]))
-                if has_rre:
-                    for er in conn.execute(
-                        "SELECT resource_id FROM resource_run_evidence WHERE task_id = ? AND signal = 'used' AND evidence_src != 'read_file'",
-                        (cid,),
-                    ).fetchall():
-                        if er["resource_id"]:
-                            used_k.add(str(er["resource_id"]))
-                for res_id in sorted(used_k):
+                for er in conn.execute("""SELECT resource_id,run_id,evidence_src FROM resource_run_evidence
+                        WHERE task_id=? AND signal='used' AND evidence_src!='read_file'""",(cid,)):
+                    res_id, attempt, source = er
+                    key = f"kc:{cid}" if attempt == cid else f"kc:{cid}:{attempt}"
                     _upsert_outcome(
                         conn,
-                        attribution_key=f"kc:{cid}:{res_id.lower()}",
+                        attribution_key=f"{key}:{res_id.lower()}",
                         kind="kaizen_cycle",
                         task_id=cid,
-                        run_id=cid,
+                        run_id=attempt,
                         backend_id="",
                         resource_id=res_id,
                         project=str(krow["project"] or ""),
                         surface=str(krow["surface"] or ""),
-                        outcome=k_outcome,
+                        outcome="unknown" if source == "incomplete_turn" else k_outcome,
                         rollback=rolled_back,
                         manual=1 if manual else 0,
                         recorded_at=str(krow["finished_at"] or now),
@@ -460,7 +559,9 @@ def reconcile(db):
             """
             SELECT t.task_id, t.project, t.surface,
                    m.total_tokens, m.completed_at, m.clean_room_verified,
-                   m.obligations_total, m.obligations_verified
+                   m.obligations_total, m.obligations_verified,
+                   EXISTS(SELECT 1 FROM mission_resource_requests q WHERE q.mission_id=m.id
+                          AND q.status IN ('fulfilled','dismissed')) AS human_help
               FROM resource_tasks t
               JOIN missions m ON m.id = t.task_id
              WHERE m.status = 'completed'
@@ -482,18 +583,34 @@ def reconcile(db):
                 """,
                 (mid,),
             ).fetchall()
-            repos = sorted({str(b["repo"]) for b in backends if b["repo"]})
+            turns = conn.execute("""
+                SELECT u.resource_id,u.run_id,i.status,i.consensus_passed,i.clean_room_passed
+                FROM resource_run_evidence u LEFT JOIN mission_iterations i
+                  ON i.mission_id=u.task_id AND i.resource_run_id=u.run_id AND i.resource_run_id!=''
+                WHERE u.task_id=? AND u.signal='used' AND u.evidence_src='run_command'
+                """, (mid,)).fetchall()
+            repos = sorted({canonical(b["repo"]) for b in backends if b["repo"]} | {r["resource_id"] for r in turns})
+            human = int(mrow["human_help"])
+            turn_verified = False
+            for turn in turns:
+                passed = m_verified and turn["status"] == "approved" and turn["consensus_passed"] and turn["clean_room_passed"]
+                turn_verified |= bool(passed)
+                _upsert_outcome(conn, attribution_key=f"mt:{mid}:{turn['run_id']}:{turn['resource_id']}",
+                    kind="work_item_run", task_id=mid, run_id=turn["run_id"], backend_id="",
+                    resource_id=turn["resource_id"], project=mrow["project"], surface="mission",
+                    outcome="verified" if passed else "unknown", rollback=0, manual=human,
+                    recorded_at=mrow["completed_at"] or now)
             has_fb = any(b["outcome"] == "fallback" for b in backends)
             has_int = any(b["outcome"] == "integrated" for b in backends)
             # Overall Mission outcome remains distinct from individual backend outcomes
-            mission_outcome = "fallback" if has_fb else ("verified" if (m_verified and has_int) else "unknown")
+            mission_outcome = "fallback" if has_fb else ("verified" if (m_verified and (has_int or turn_verified)) else "unknown")
             conn.execute(
                 """
                 UPDATE resource_tasks
-                   SET tokens = ?, finished_at = ?, used_json = ?, outcome = ?
+                   SET tokens = ?, finished_at = ?, used_json = ?, outcome = ?, manual = ?
                  WHERE task_id = ?
                 """,
-                (mrow["total_tokens"], mrow["completed_at"], json.dumps(repos), mission_outcome, mid),
+                (mrow["total_tokens"], mrow["completed_at"], json.dumps(repos), mission_outcome, human, mid),
             )
             if has_ror:
                 for b in backends:
@@ -502,22 +619,42 @@ def reconcile(db):
                         continue
                     sha = str(b["sha"] or "head").strip() or "head"
                     bid = f"{repo}@{sha}"
+                    repo = canonical(repo)
+                    conn.execute("""INSERT OR IGNORE INTO resource_run_evidence VALUES
+                        (?,?,?,?,?,'used','backend',?)""",
+                        (mid,bid,repo,mrow["project"],mrow["surface"],mrow["completed_at"] or now))
                     b_out = "fallback" if b["outcome"] == "fallback" else ("verified" if m_verified else "unknown")
                     _upsert_outcome(
                         conn,
                         attribution_key=f"mb:{mid}:{bid.lower()}:{repo.lower()}",
                         kind="mission_backend",
                         task_id=mid,
-                        run_id="",
+                        run_id=bid,
                         backend_id=bid,
                         resource_id=repo,
                         project=str(mrow["project"] or ""),
                         surface=str(mrow["surface"] or ""),
                         outcome=b_out,
                         rollback=0,
-                        manual=0,
+                        manual=human,
                         recorded_at=str(mrow["completed_at"] or now),
                     )
+
+        # Rebuild rolling slot counters from distinct task evidence. This is
+        # idempotent on every reconciliation, including restored snapshots.
+        counters = {}
+        for item in conn.execute("""SELECT resource_id, task_id, max(recorded_at)
+                FROM resource_run_evidence WHERE signal='used' AND evidence_src!='read_file'
+                AND julianday(recorded_at)>=julianday('now','-30 days') GROUP BY resource_id,task_id"""):
+            tasks, last = counters.setdefault(canonical(item[0]), (set(), ""))
+            tasks.add(item[1])
+            counters[canonical(item[0])] = (tasks, max(last, item[2]))
+        for slot in conn.execute("SELECT id,resource_id,usage_count,last_used_at FROM capability_slot_entries").fetchall():
+            tasks, last = counters.get(canonical(slot[1]), ((), None))
+            count = len(tasks)
+            if (count,last)!=(slot[2],slot[3]):
+                conn.execute("UPDATE capability_slot_entries SET usage_count=?,last_used_at=? WHERE id=?",
+                             (count,last,slot[0]))
 
     return {
         "work_items": len(seen_task_ids),
@@ -546,12 +683,17 @@ def weights(db, project, surface):
                   LEFT JOIN resource_tasks rt ON rt.task_id = ror.task_id
                  WHERE ror.project = ?
                    AND (ror.surface = ? OR ? = '')
+                   AND NOT EXISTS (SELECT 1 FROM resource_run_evidence e WHERE e.task_id=ror.task_id
+                     AND e.run_id=ror.run_id AND e.resource_id=ror.resource_id AND e.signal='used'
+                     AND (e.evidence_src IN ('snapshot_unittest','incomplete_turn') OR
+                         (ror.kind='kaizen_cycle' AND (e.evidence_src='verification'
+                          OR (e.run_id=e.task_id AND e.resource_id='softwarefactory/stdlib-test-runners')))))
                    AND julianday(ror.recorded_at) >= julianday('now', '-30 days')
                  GROUP BY lower(ror.resource_id)
                 """,
                 (project, surface, surface),
             ).fetchall()
-            return {key: max(-3, min(2, value * 0.5)) for key, value in rows if key}
+            return {canonical(key): max(-3, min(2, value * 0.5)) for key, value in rows if key}
         rows = conn.execute(
             """SELECT lower(j.value),sum(CASE WHEN rollback=1 OR outcome IN ('failed','fallback')
                THEN -2 WHEN outcome='verified' THEN 1 ELSE 0 END) FROM resource_tasks t, json_each(t.used_json) j
@@ -559,7 +701,36 @@ def weights(db, project, surface):
                GROUP BY lower(j.value)""",
             (project, surface, surface),
         ).fetchall()
-        return {key: max(-3, min(2, value * 0.5)) for key, value in rows if key}
+        return {canonical(key): max(-3, min(2, value * 0.5)) for key, value in rows if key}
+
+
+def proven_fit(db, project, surface):
+    """Small tie-break only after repeated, same-run, self-selected successes.
+    Raw outcome weights remain in shadow. Any rollback or negative evidence
+    suspends the bonus until the observations age out.
+    """
+    if os.getenv("SF_RESOURCE_VERIFIED_FIT", "1") != "1":
+        return {}
+    with db.connection() as conn:
+        rows = conn.execute("""
+            SELECT o.resource_id,count(DISTINCT o.task_id) n
+            FROM resource_outcome_records o JOIN resource_tasks t USING(task_id)
+            JOIN resource_run_evidence u ON u.task_id=o.task_id AND u.run_id=o.run_id
+                AND u.resource_id=o.resource_id AND u.signal='used' AND u.evidence_src IN ('run_command','backend')
+            JOIN resource_run_evidence s ON s.task_id=o.task_id AND s.run_id=o.run_id
+                AND s.resource_id=o.resource_id AND s.signal='suggested'
+            WHERE o.project=? AND o.surface=? AND o.run_id!='' AND o.manual=0 AND t.manual=0
+                AND julianday(o.recorded_at)>=julianday('now','-30 days')
+                AND o.outcome='verified' AND t.outcome='verified' AND t.rollback=0 AND o.rollback=0
+                AND NOT EXISTS (SELECT 1 FROM resource_outcome_records f
+                    WHERE f.project=o.project AND f.surface=o.surface AND f.resource_id=o.resource_id
+                      AND (f.outcome IN ('failed','fallback') OR f.rollback=1)
+                      AND julianday(f.recorded_at)>=julianday('now','-30 days'))
+                AND NOT EXISTS (SELECT 1 FROM resource_evaluations e JOIN resource_tasks a USING(task_id)
+                    WHERE a.project=o.project AND a.surface=o.surface AND e.resource_id=o.resource_id
+                      AND e.decision IN ('failed','rejected') AND julianday(e.recorded_at)>=julianday('now','-30 days'))
+            GROUP BY o.resource_id HAVING n>=3""", (project,surface))
+        return {canonical(key):min(1.0,n*0.15) for key,n in rows}
 
 
 def unused_suggestion_counts(db, project, surface=""):
@@ -590,6 +761,9 @@ def unused_suggestion_counts(db, project, surface=""):
 
 def evaluate(db, task, run_id, resource_id, decision, reason):
     """Record an explicit evaluation, independently of automated task success."""
+    resource_id = canonical(resource_id)
+    if decision not in ("trial", "rejected", "applied", "benefit", "failed"):
+        raise ValueError("Invalid evaluation decision")
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("Evaluation requires evidence")
     with db.transaction() as conn:
@@ -598,13 +772,13 @@ def evaluate(db, task, run_id, resource_id, decision, reason):
             raise ValueError("Unattributed resource")
         if decision in ("applied", "benefit") and not conn.execute("""SELECT 1 FROM resource_run_evidence
             WHERE task_id=? AND run_id=? AND resource_id=? AND signal='used'
-              AND evidence_src IN ('run_command','command_execution','snapshot_unittest')""",
+              AND evidence_src IN ('run_command','command_execution','snapshot_unittest','verification','backend')""",
             (task, run_id, resource_id)).fetchone():
             raise ValueError("No execution evidence")
         if decision == "benefit" and not conn.execute("""SELECT 1 FROM resource_outcome_records o
             JOIN resource_tasks t USING(task_id)
             WHERE o.task_id=? AND o.run_id=? AND o.resource_id=? AND o.outcome='verified'
-              AND o.rollback=0 AND COALESCE(t.rollback,0)=0""",
+              AND o.rollback=0 AND COALESCE(t.rollback,0)=0 AND t.outcome='verified'""",
             (task, run_id, resource_id)).fetchone():
             raise ValueError("Benefit requires a verified outcome")
         conn.execute("""INSERT INTO resource_evaluations VALUES(?,?,?,?,?,?)
@@ -623,8 +797,8 @@ def effectiveness(conn, limit=50):
           UNION ALL
           SELECT e.task_id,e.project,e.surface,e.resource_id,e.signal='suggested',
             e.signal='used' AND e.evidence_src='read_file',
-            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest'),
-            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest') AND t.finished_at IS NOT NULL
+            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest','verification','backend'),
+            e.signal='used' AND e.evidence_src IN ('run_command','command_execution','snapshot_unittest','verification','backend') AND t.finished_at IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM resource_outcome_records o WHERE o.task_id=e.task_id
              AND o.run_id=e.run_id AND o.resource_id=e.resource_id),0
           FROM resource_run_evidence e JOIN tasks t USING(task_id)

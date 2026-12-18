@@ -222,6 +222,7 @@ function renderDriftBanner() {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <strong style="color:var(--yellow);font-size:12.5px">Cảnh báo Drift &amp; Security (${alerts.length})</strong>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-xs" id="ri-drift-rescan-btn" title="Quét lại manifest/lockfile của các dự án để cập nhật cảnh báo Drift">Quét lại</button>
           ${alerts.length > 4 ? `<button type="button" class="btn btn-xs" id="ri-drift-toggle-btn">${state.driftExpanded ? 'Thu gọn' : `Xem tất cả (+${hiddenCnt})`}</button>` : ''}
         </div>
       </div>
@@ -239,6 +240,9 @@ function renderDriftBanner() {
       </div>
     </div>
   `;
+  host.querySelector('#ri-drift-rescan-btn')?.addEventListener('click', () => {
+    runDriftCheck({ enrich: false, btnId: 'ri-drift-rescan-btn' });
+  });
   host.querySelector('#ri-drift-toggle-btn')?.addEventListener('click', () => {
     state.driftExpanded = !state.driftExpanded;
     renderDriftBanner();
@@ -280,7 +284,7 @@ function renderSlotsTab() {
       <div class="ri-card-head">
         <div>
           <h3 style="margin:0">Capability Slot Matrix</h3>
-          <div class="ri-card-sub">Mỗi nhóm có tối đa một công cụ chính và một dự phòng. Điểm mặc định có thể chưa qua Arena.</div>
+          <div class="ri-card-sub">Mỗi nhóm có tối đa một công cụ chính và hai dự phòng. Điểm mặc định có thể chưa qua Arena.</div>
         </div>
         <span class="mono kz-subbar-hint">${slots.length} slots · Anti-Entropy auto</span>
       </div>
@@ -297,9 +301,9 @@ function renderSlotsTab() {
           </thead>
           <tbody>
             ${slots.map((s) => {
-              if (!s.primary) return `<tr><td class="mono">${esc(s.slot_key)}</td><td colspan="4">Chưa có công cụ chính đủ điều kiện.</td></tr>`;
-              const p = s.primary;
-              const fb = (s.fallbacks || [])[0];
+              const p = s.primary || s.preferred;
+              if (!p) return `<tr><td class="mono">${esc(s.slot_key)}</td><td colspan="4">Chưa có công cụ đủ điều kiện.</td></tr>`;
+              const fb = (s.fallbacks || []).filter(x=>x.resource_id!==p.resource_id);
               const ev = p.evidence || {};
               return `
                 <tr>
@@ -315,8 +319,9 @@ function renderSlotsTab() {
                       ? `<a href="${esc(safeUrl(p.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(p.display_name || p.resource_id)}</a>`
                       : `<strong>${esc(p.display_name || p.resource_id || 'empty')}</strong>`}
                     <div class="mono ri-res-meta" style="margin-top:3px">
-                      ${p.install_path ? esc(p.install_path) : (p.repo_url ? 'GitHub verified' : 'Builtin')}
+                      ${esc(p.install_path || 'Chưa có đường dẫn')}
                     </div>
+                    <div class="ri-res-desc">${s.preferred ? 'Đang ưu tiên ' + esc(s.preferred.resource_id) : 'Chưa sẵn sàng'}</div>
                   </td>
                   <td style="text-align:right">
                     <div class="mono" style="font-size:15px;font-weight:700;color:var(--green)">${Number(p.arena_score || 0).toFixed(1)}</div>
@@ -327,9 +332,10 @@ function renderSlotsTab() {
                       ${p.execution_ms != null ? `${p.execution_ms}ms` : '—'} · ${Number(p.footprint_kb || 0).toFixed(0)}KB · ${p.dependency_count ?? 0} deps
                     </div>
                     ${ev.verification_tier ? `<div style="margin-top:4px">${tierPill(ev.verification_tier)}</div>` : ''}
+                    <div class="ri-res-desc">${esc(p.evidence_status || 'Chưa xác minh')} · ${Number(p.usage_count||0)} tác vụ / 30 ngày</div>
                   </td>
                   <td style="font-size:12px">
-                    ${fb ? `<div class="mono" style="font-size:11.5px">${esc(fb.resource_id)} <span style="color:var(--muted)">(${Number(fb.arena_score || 0).toFixed(1)})</span></div>` : '<span style="color:var(--muted)">—</span>'}
+                    ${fb.map(x=>`<div class="mono">${esc(x.resource_id)} · ${x.available ? "Sẵn sàng" : esc(x.evidence_status || "Chờ thử")}</div>`).join("") || "—"}
                     ${s.retired_count ? `<div class="mono" style="color:var(--muted);font-size:10.5px;margin-top:2px">${s.retired_count} retired</div>` : ''}
                   </td>
                 </tr>
@@ -406,6 +412,7 @@ function renderBlueprintsTab() {
             ${modeBadge(bp.reuse_mode)}
           </div>
           <div class="ri-bp-summary">${esc(bp.summary)}</div>
+          ${componentCard(bp.repo_full_name)}
           ${(bp.architecture_layers || []).length ? `
             <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">
               ${bp.architecture_layers.map((l) => kzPill(l, 'is-cyan')).join('')}
@@ -429,7 +436,7 @@ function renderBlueprintsTab() {
           ` : ''}
           <div class="ri-bp-foot mono">
             <span>${esc(bp.kb_doc_path || '—')}</span>
-            <span>AI Auto-Pick</span>
+            <span>Tham khảo kiến trúc</span>
           </div>
         </div>
       `).join('') || `
@@ -682,6 +689,69 @@ function renderRadarTab() {
   });
 }
 
+function reviewForRepo(url) {
+  const key = String(url || '').trim().toLowerCase().replace(/^https?:\/\/(?:www\.)?github\.com\//, '')
+    .split(/[?#]/)[0].replace(/\/$/, '').replace(/\.git$/, '');
+  return state.intel?.intelligence?.reviews?.find(row => row.repo.toLowerCase() === key);
+}
+
+function componentCard(url) {
+  const row = reviewForRepo(url);
+  const body = row && componentReview(row);
+  if (!body) return '';
+  const items = componentItems(row.ai);
+  const counts = kind => items.filter(x => x.decision === kind).length;
+  return `<details style="margin:12px 0;line-height:1.55">
+    <summary style="cursor:pointer"><b>Phân tích mã nguồn</b> · ${esc(row.sha.slice(0,10))}<br>
+    ${counts('adapt')} đáng áp dụng · ${counts('study')} cần nghiên cứu · ${counts('avoid')} nên tránh</summary>
+    <p>${esc(row.ai.purpose)}</p><p>${esc(row.ai.risk)}</p>${body}</details>`;
+}
+
+function updateComponentDetail() {
+  const host = document.getElementById('ri-component-detail');
+  if (!host) return;
+  const open = host.querySelector('details')?.open;
+  host.innerHTML = componentCard(host.dataset.repoUrl);
+  const rendered = host.querySelector('details');
+  if (open && rendered) rendered.open = true;
+}
+
+function validLocation(ai,x) {
+  return x && Number.isSafeInteger(x.line) && x.line > 0 && typeof x.path === 'string' &&
+    x.path.split('/').every(part => /^[a-zA-Z0-9_@+-][a-zA-Z0-9_@+.-]*$/.test(part)) &&
+    ai.samples.includes(x.path);
+}
+
+function componentItems(ai) {
+  return ai.components.filter(x => validLocation(ai,x) && ['adapt','study','avoid'].includes(x.decision));
+}
+
+function sourceLink(r,x) {
+  const url = 'https://github.com/'+r.repo+'/blob/'+r.sha+'/'+x.path.split('/').map(encodeURIComponent).join('/')+'#L'+x.line;
+  return `<a class="mono" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(x.path)}:${x.line}</a>`;
+}
+
+function componentReview(r) {
+  const ai = r.ai;
+  if (r.decision !== 'screened' || ai?.version !== 2 || ai.adapter !== 'agy_local' ||
+      ai.sha !== r.sha || !/^[a-f0-9]{40}$/.test(r.sha) || !/^[\w.-]+\/[\w.-]+$/.test(r.repo) ||
+      !Array.isArray(ai.samples) || !Array.isArray(ai.components) || !ai.reviewed_lines) return '';
+  const items = componentItems(ai);
+  const scope = `${ai.samples.length}/${ai.eligible_files} tệp · ${ai.reviewed_lines} dòng · ${ai.calls} lượt AGY`;
+  const sections = [['adapt','Đáng áp dụng'],['study','Cần nghiên cứu'],['avoid','Nên tránh']].map(([kind,label]) => {
+    const group = items.filter(x => x.decision === kind);
+    if (!group.length) return '';
+    return `<section><h4>${label} (${group.length})</h4>${group.map(x => {
+      return `<article style="border-top:1px solid var(--border);padding:10px 0;overflow-wrap:anywhere">
+        ${sourceLink(r,x)}${validLocation(ai,x.crosscheck)?' · Đối chiếu '+sourceLink(r,x.crosscheck):''}
+        <p>${esc(x.mechanism)}</p><p><b>Lý do</b> · ${esc(x.reason)}</p>
+        <p><b>Khuyến nghị</b> · ${esc(x.application)}</p><p><b>Phép thử</b> · ${esc(x.test)}</p></article>`;
+    }).join('')}</section>`;
+  }).join('');
+  return `<p class="ri-card-sub">${esc(scope)} · Giữ ${items.length}/${esc(ai.proposed)} nhận xét sau phản biện.
+    Phân tích tĩnh, chưa chạy kiểm thử.</p>${sections || '<p>Chưa có cơ chế nào đủ bằng chứng trong mẫu đã đọc.</p>'}`;
+}
+
 function renderIntelligence() {
   const host = document.getElementById('res-intelligence-panel');
   if (!host) return;
@@ -707,6 +777,9 @@ function renderIntelligence() {
     host.innerHTML = table('Chu kỳ gần nhất', ['Tác vụ','Lần thử','Thành công gần nhất','Chi tiết'],
       v.cycles.filter(r=>r.kind!=='ai_budget').map(r=>[labels[r.kind] || r.kind,date(r.last_attempt),date(r.last_success),
         Object.entries(r.report).map(([k,x])=>k+' '+x).join(' · ') || 'Không có mục đến hạn'])) +
+      table('Lịch sử các chu kỳ', ['Tác vụ','Bắt đầu','Hoàn tất','Kết quả','Chi tiết'],
+        (v.history||[]).map(r=>[labels[r.kind]||r.kind,date(r.started_at),date(r.finished_at),r.succeeded?'Đạt':'Lỗi',
+          Object.entries(r.report||{}).map(([k,x])=>k+' '+x).join(' · ')])) +
       table('Lịch sử tìm repo', ['Bắt đầu','Trạng thái','Repo','Số lượt Arena','Lỗi'],
         (d.recent_runs||[]).map(r=>[date(r.started_at),r.dry_run?'Chạy thử':r.status,r.candidates_found,r.summary?.arena_results?.length || 0,r.error]));
     return;
@@ -714,8 +787,9 @@ function renderIntelligence() {
   const c = v.coverage;
   const budget = v.cycles.find(r=>r.kind==="ai_budget");
   const calls = budget && new Date(budget.last_attempt).toDateString()===new Date().toDateString() ? budget.report.calls : 0;
+  const sourceCalls = calls && !v.ai_explicit_limit ? Number(budget.report.source_calls || 0) : 0;
   const a = d.arena_coverage || {};
-  const active = (d.slot_matrix || []).filter(s=>s.primary).length;
+  const active = (d.slot_matrix || []).filter(s=>s.preferred).length;
   const labels = {screened:'Đã sàng lọc',blocked:'Đã chặn',license_review:'Chờ xác minh giấy phép',archived:'Đã lưu trữ',incomplete:'Đang chờ dữ liệu'};
   const expanded = new Set(Array.from(host.querySelectorAll('details[open]'), el=>el.dataset.repo));
   const records = v.reviews.slice(0,tab==='overview'?5:200).map(r=>{
@@ -723,23 +797,39 @@ function renderIntelligence() {
     const e = r.evidence || {};
     const fields = [['Mục đích',ai.purpose],['Kiến trúc',ai.architecture],['Rủi ro',ai.risk],['Phép thử đề xuất',ai.proposed_test],
       ['Nguồn phân tích',ai.at ? [ai.adapter === 'agy_local' ? 'agy CLI' : ai.adapter, ai.model, ai.fallback_from ? 'dự phòng' : ''].filter(Boolean).join(' · ') : ''],
-      ['Mẫu đã đọc',ai.at ? (ai.samples || []).length+' tệp · '+(ai.issues_read||0)+' issue' : ''],
+      ['Mẫu đã đọc',ai.at && !ai.reviewed_lines ? (ai.samples || []).length+' tệp · '+(ai.issues_read||0)+' issue' : ''],
       ['Cảnh báo',e.truncated ? 'GitHub trả thiếu cây tệp. Tạm loại khỏi lựa chọn tự động.' : (e.flags||[]).join(', ')],['Thử lại',r.retry_at && date(r.retry_at)]];
     return `<details data-repo="${esc(r.repo)}" ${expanded.has(r.repo)?'open':''}>
       <summary><b>${esc(r.repo)}</b> · ${esc(labels[r.decision] || r.decision)} · ${esc(e.license || 'Chưa rõ giấy phép')}${ai.at?' · Có phân tích AI':''}</summary>
       <div class="ri-card-sub">${esc(date(r.checked_at))} · ${esc(r.slot_key || r.track || 'Registry')} ·
       <a href="https://github.com/${esc(r.repo)}${r.sha?'/tree/'+esc(r.sha):''}" target="_blank" rel="noopener noreferrer">${esc(r.sha.slice(0,10) || 'GitHub')}</a></div>
-      ${fields.filter(([,x])=>x).map(([k,x])=>`<p><b>${k}</b> · ${esc(x)}</p>`).join('')}</details>`;
+      ${fields.filter(([,x])=>x).map(([k,x])=>`<p><b>${k}</b> · ${esc(x)}</p>`).join('')}${componentReview(r)}</details>`;
   }).join('');
-  const metrics = [['Sàng lọc từ xa',c.checked+'/'+c.scope],['AI đã phân tích',c.analyzed],['Cần xem giấy phép',c.licenses],
-      ['Có điểm Arena', (a.scored||0)+'/'+(a.total||0)],['Nhóm có công cụ chính',active+'/'+(d.slot_matrix||[]).length],
+  const metrics = [['Sàng lọc từ xa',c.checked+'/'+c.scope],['AI đã phân tích',c.analyzed],['Đã đọc mã nguồn',c.source_reviewed ?? '—'],['Cần xem giấy phép',c.licenses],
+      ['Có điểm Arena', (a.scored||0)+'/'+(a.total||0)],['Nhóm sẵn sàng',active+'/'+(d.slot_matrix||[]).length],
       ['Tự động có kiểm chứng', v.automation_pct == null ? 'Chưa đủ dữ liệu' : v.automation_pct+'%']];
   host.innerHTML = (tab==='overview' ? `<div class="ri-summary-grid">${metrics.map(([k,x])=>
     `<div class="card"><div class="ri-card-sub">${k}</div><strong>${esc(x)}</strong></div>`).join('')}</div>
-    <p>${a.execution_disabled?'Đang khóa chạy mã bên ngoài. ':''}Sàng lọc từ xa và nhận xét AI không thay thế kiểm thử. ${v.preferred_adapter==='agy_local'?'Ưu tiên agy CLI. ':''}Hôm nay đã gọi AI ${calls}/${v.ai_daily_limit ?? 16} lượt. Có ${c.retries} mục cần thử lại, ${c.overdue} mục quá 7 ngày.</p>` : '') +
-    table('Hiệu quả theo luồng trong 30 ngày', ['Luồng','Nhiệm vụ','Có gợi ý','Đã dùng','Đã kiểm chứng','Tự động đạt','Hoàn tác'],
-      v.surfaces.map(r=>[r.surface,r.tasks,r.suggested,r.used,r.verified,r.automated,r.rollbacks])) +
-    `<p class="ri-card-sub">Mục tiêu 99% · ${v.automated}/${v.tasks} nhiệm vụ được ghi nhận có dùng tài nguyên được gợi ý, kiểm thử đạt, không can thiệp và không hoàn tác. Chat và Planning ghi nhận khi có gợi ý hoặc bằng chứng chạy công cụ.</p>
+    <p>${v.supply?.docker_trials?'Thử repo đã sàng lọc trong Docker cách ly. ':a.execution_disabled?'Đang khóa chạy mã bên ngoài. ':''}Sàng lọc từ xa và nhận xét AI không thay thế kiểm thử. ${v.preferred_adapter==='agy_local'?'Ưu tiên agy CLI. ':''}Hôm nay đã gọi AI ${Number(calls || 0)-sourceCalls}/${Number(v.ai_daily_limit ?? 16)} lượt.${sourceCalls ? ' Phân tích mã nguồn riêng ' + sourceCalls + ' lượt.' : ''} Có ${c.retries} mục cần thử lại, ${c.overdue} mục quá 7 ngày.</p>` : '') +
+    (v.supply ? table('Thao tác ngoại tuyến · kiểm thử và sử dụng trong 7 ngày', ['Nhóm','Thao tác','Sẵn sàng','Thứ tự thử','Lượt dùng','Lỗi','Còn thiếu trong danh mục'],
+      Object.entries(v.supply.actions||{}).map(([slot,x])=>[slot,x.operation,x.ready+'/3',
+        x.providers.filter(y=>y.ready).map(y=>y.provider).join(', '),
+        x.providers.reduce((s,y)=>s+y.uses,0),x.providers.reduce((s,y)=>s+y.failures,0),v.supply.reserve_gaps?.[slot]??"—"])) +
+      table('Đối chứng cùng dữ liệu mẫu', ['Nhóm','Đối chứng','Phương án','Đúng','ms đối chứng','ms thử','Token đầu ra ước tính (gốc / thử)'],
+        (v.supply.comparisons||[]).map(x=>[x.slot_key,x.reference,x.provider,x.correct+'/'+x.cases,
+          Number(x.reference_ms).toFixed(3),Number(x.provider_ms).toFixed(3),x.reference_tokens_est+' / '+x.provider_tokens_est])) +
+      table('Tìm kiếm theo yêu cầu',['Nhóm','Yêu cầu lúc','Trạng thái','Đã sàng lọc','Lỗi'],
+        (v.supply.requests||[]).map(x=>[x.slot_key,date(x.requested_at),x.pending?'Đang chờ':'Đã tìm',x.result.screened,x.result.error||x.result.errors])) +
+      table('Kết quả thử trong Docker',['Repo','Phiên bản','Kết quả','Số ca repo báo','Thời gian (ms)'],
+        (v.supply.trials||[]).map(x=>[x.repo,x.sha.slice(0,12),x.verdict,x.report.reported_cases,x.report.duration_ms])) : '') +
+    table('Hiệu quả theo luồng trong 30 ngày', ['Luồng','Nhiệm vụ','Có gợi ý','Đã dùng','Đã kiểm chứng','Dùng đúng gợi ý','Chủ động chọn','Đúng và đạt','Tự động đạt','Chưa rõ can thiệp','Hoàn tác'],
+      v.surfaces.map(r=>[r.surface,r.tasks,r.suggested,r.used,r.verified,r.matched,r.adopted,r.matched_verified,r.automated,r.manual_unknown,r.rollbacks])) +
+    (tab==='learning' ? table('Bằng chứng theo tài nguyên trong 30 ngày',
+      ['Dự án','Luồng','Tài nguyên','Gợi ý','Đọc','Chạy','Đạt','Thiếu kết quả','Từ chối','Có lợi ích'],
+      (v.effectiveness||[]).map(r=>[r.project,r.surface,r.resource,r.suggested,r.patterns,r.executed,r.verified,r.gaps,r.rejected,r.benefits])) : '') +
+    table('Nhu cầu trong 7 ngày', ['Nhóm năng lực','Lượt yêu cầu','Thiếu công cụ phù hợp'],
+      (v.demand||[]).map(r=>[r.slot_key,r.requests,r.gaps])) +
+    `<p class="ri-card-sub">${v.automated}/${v.tasks} nhiệm vụ dùng đúng gợi ý trong cùng lượt chạy, kiểm thử đạt, không can thiệp và không hoàn tác. Cột chủ động chọn loại lệnh kiểm thử bắt buộc. Nhóm unclassified chỉ đếm yêu cầu chưa phân loại.</p>
     <section class="card"><b>${tab==='overview'?'Repo mới và link đã gửi':'Đánh giá theo phiên bản'} · ${v.reviews.slice(0,tab==='overview'?5:200).length}/${c.total}</b>
     ${records || '<p>Chưa có repo.</p>'}</section>`;
 }
@@ -797,6 +887,7 @@ export async function refresh() {
     const { ok, data } = await riApi('/api/resources/intelligence', { timeoutMs: 30000 });
     if (ok) {
       state.intel = data;
+      updateComponentDetail();
       renderTabsBar();
       renderDriftBanner();
       syncTabVisibility();
@@ -993,12 +1084,11 @@ export async function pruneEntropy() {
 
 export function getSlotForResource(res) {
   if (!res) return null;
-  if (res.capability_slot) return res.capability_slot;
   const slots = (state.intel && state.intel.slot_matrix) || [];
   const url = String(res.url || '').replace(/\/+$/, '').toLowerCase();
   const idLower = String(res.id || '').toLowerCase();
   for (const s of slots) {
-    const p = s.primary;
+    const p = s.preferred;
     if (!p) continue;
     const pUrl = String(p.repo_url || '').replace(/\/+$/, '').toLowerCase();
     const pId = String(p.resource_id || '').toLowerCase();
@@ -1009,12 +1099,12 @@ export function getSlotForResource(res) {
   return null;
 }
 
-export async function runDriftCheck() {
-  return runBusy('', '', async () => {
+export async function runDriftCheck({ enrich = true, btnId = '' } = {}) {
+  return runBusy(btnId, btnId ? 'Đang quét...' : '', async () => {
     const { ok, data } = await riApi('/api/resources/drift/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rescan: true, enrich: true }),
+      body: JSON.stringify({ rescan: true, enrich: Boolean(enrich) }),
     });
     if (ok) {
       const cnt = (data.drift_alerts || []).length;
@@ -1282,6 +1372,7 @@ export async function submitDriftRemediation(action = 'open_agent_chat') {
 }
 
 window.sfResourceIntel = {
+  updateComponentDetail,
   refresh,
   switchTab,
   ingestRepo,

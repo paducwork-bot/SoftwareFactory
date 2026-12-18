@@ -1,0 +1,192 @@
+"""Automatic Docker-only trials of screened public revisions. No clone hooks, installs or production writes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+from . import github_scout as gs
+from .contracts import new_id, utc_now_iso
+from .resource_supply import lease, later
+from .storage_guard import wd_temp_root
+
+
+def enabled(scout):
+    # The legacy Arena (which may promote, install or use Seatbelt) remains independently disabled.
+    if "SF_DISABLE_SCOUT_EXEC" in os.environ and gs.is_scout_exec_disabled():
+        return False
+    return scout.load_profiles_config().get("policy",{}).get("docker_trials") is True
+
+
+def _unpack(path, dest, sha):
+    with zipfile.ZipFile(path) as z:
+        files = z.infolist()
+        if z.comment != sha.encode() or not files:
+            raise ValueError("invalid_revision")
+        if len(files)>20000 or sum(f.file_size for f in files)>128*1024**2:
+            raise ValueError("archive_size")
+        top = files[0].filename.split("/")[0]
+        for f in files:
+            parts = PurePosixPath(f.filename).parts
+            if (not parts or parts[0]!=top or ".." in parts or "\\" in f.filename or f.filename.startswith("/")
+                    or len(parts)>40 or ".git" in parts or re.search(r"[\x00-\x1f]",f.filename)):
+                raise ValueError("invalid_path")
+            if f.is_dir():
+                continue
+            if len(parts)<2 or stat.S_IFMT(f.external_attr>>16) not in (0,stat.S_IFREG):
+                raise ValueError("not_regular")
+            output = dest.joinpath(*parts[1:])
+            output.parent.mkdir(parents=True,exist_ok=True)
+            with z.open(f) as src, output.open("xb") as dst:
+                shutil.copyfileobj(src,dst)
+            output.chmod(0o644)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def download(repo,sha,dest):
+    if not repo or gs._repo_key(repo)!=repo.lower() or not re.fullmatch("[a-f0-9]{40}",sha):
+        raise ValueError("invalid_repo")
+    url = f"https://codeload.github.com/{repo}/zip/{sha}"
+    opener = urllib.request.build_opener(_NoRedirect)
+    limit = 32*1024**2
+    deadline = time.monotonic()+60
+    with tempfile.TemporaryFile(dir=dest.parent) as handle:
+        with opener.open(url,timeout=15) as src:
+            while True:
+                chunk = src.read(131072)
+                if not chunk:
+                    break
+                if time.monotonic()>deadline or handle.tell()+len(chunk)>limit:
+                    raise ValueError("size_or_time")
+                handle.write(chunk)
+        _unpack(handle,dest,sha)
+
+
+def probe(root):
+    """Run only fixed test runners. A successful exit with zero cases is inconclusive."""
+    if any((root/"tests").glob("test_*.py")):
+        cmd,kind = ["python3","-m","unittest","discover","-s","tests"], "python"
+    else:
+        tests = sorted("./"+p.relative_to(root).as_posix() for p in root.rglob("*.test.*")
+                       if p.suffix in (".mjs",".js",".cjs") and "node_modules" not in p.parts)
+        if not tests:
+            return {"verdict":"needs_adapter"}
+        cmd,kind = ["node","--test",*tests[:20]], "node"
+    start = time.monotonic()
+    ok,code,out,backend = gs._run_isolated_scout_cmd(cmd,repo_dir=root,timeout_seconds=30,docker_only=True)
+    if backend!="docker":
+        raise gs._ScoutSandboxUnavailableError("Docker required")
+    ms = round((time.monotonic()-start)*1000,2)
+    pattern = r"Ran (\d+) tests? in " if kind=="python" else r"(?:#|ℹ) pass (\d+)"
+    counts = re.findall(pattern,out)
+    count = int(counts[-1][:8]) if counts else 0
+    skipped = re.search(r"skipped=(\d+)",out) if kind=="python" else None
+    if skipped:
+        count = max(0,count-int(skipped.group(1)[:8]))
+    if code in (125,126,127):
+        raise gs._ScoutSandboxUnavailableError("Docker runner unavailable")
+    verdict = "tests_passed" if ok and count else "no_evidence" if ok else "timeout" if code==124 else "test_error"
+    if not ok and ("ModuleNotFoundError" in out or "ERR_MODULE_NOT_FOUND" in out):
+        verdict = "missing_dependency"
+    # Untrusted output can neither set a production score nor enter a prompt or API response.
+    return dict(verdict=verdict,backend=backend,runtime=kind,reported_cases=count,duration_ms=ms,exit_code=code)
+
+
+def candidates(ri):
+    with ri.db.connection() as conn:
+        rows = conn.execute("""SELECT c.repo_full_name repo,c.slot_key,r.sha,json_extract(r.evidence_json,'$.license') license
+            FROM github_candidates c JOIN resource_reviews r ON r.repo=c.repo_full_name
+            LEFT JOIN resource_docker_trials t ON t.repo=r.repo AND t.sha=r.sha
+            WHERE c.track='direct_code' AND c.status='discovered' AND c.archived=0 AND r.decision='screened'
+            AND julianday(r.checked_at)>=julianday('now','-7 days')
+            AND (c.cooldown_until IS NULL OR c.cooldown_until<=?)
+            AND (t.repo IS NULL OR t.retry_at<=?)
+            AND NOT EXISTS (SELECT 1 FROM capability_slot_entries e WHERE e.role='primary'
+                AND e.resource_id=r.repo COLLATE NOCASE)
+            ORDER BY t.repo IS NOT NULL,
+                coalesce((SELECT sum(gaps) FROM resource_demand d WHERE d.slot_key=c.slot_key
+                        AND day>=date('now','-6 days')),0) DESC,
+                coalesce(json_extract(r.ai_json,'$.reviewed_lines')>0,0) DESC,
+                c.language IN ('Python','JavaScript') DESC,c.star_velocity DESC,c.stars DESC""",
+                (utc_now_iso(),utc_now_iso())).fetchall()
+    denied = ri.scout.adoption_blocks()
+    return [dict(r) for r in rows if r["slot_key"] in gs._SLOT_KEYWORDS and gs._repo_key(r["repo"])
+            and r["repo"].lower() not in denied and re.fullmatch("[a-f0-9]{40}",r["sha"])
+            and str(r["license"]).lower() in gs._PERMISSIVE_LICENSES]
+
+
+def trial_next(ri, allow, *, docker):
+    if not enabled(ri.scout) or not allow():
+        return {"paused":True}
+    with lease(ri.db,["global:heavy_slot","singleton:resource_docker"]) as beat:
+        if not beat:
+            return {"paused":True}
+        queue = candidates(ri)
+        if not queue:
+            return {"pending":0}
+        item = queue[0]
+        repo,sha = item["repo"],item["sha"]
+        ident = new_id("trial")
+        def allowed():
+            return beat.is_valid() and allow() and enabled(ri.scout)
+        if not allowed():
+            return {"paused":True}
+        ready = docker.ensure_running_for_project("factory",None,scope="verify",
+                            reason="resource_docker_trial",lease_id=ident)
+        if not ready.get("ok"):
+            return {"paused":True,"reason":ready.get("code","docker")}
+        try:
+            if not docker.status(force=True)["storage"]["active_disk_verified"] or not allowed():
+                return {"paused":True,"reason":"storage_or_busy"}
+            ri.db.guard.assert_disk_headroom()
+            retry = None
+            try:
+                with tempfile.TemporaryDirectory(dir=wd_temp_root(),prefix="sf-challenger-") as tmp:
+                    root = Path(tmp)/"repo"
+                    root.mkdir()
+                    download(repo,sha,root)
+                    safety = gs.run_static_safety_audit(root)
+                    if not safety["ok"]:
+                        report = {"verdict":"safety_failed","files_scanned":safety["files_scanned"]}
+                    else:
+                        if not allowed() or item not in candidates(ri):
+                            return {"paused":True}
+                        report = probe(root)
+            except gs._ScoutSandboxUnavailableError:
+                return {"paused":True,"reason":"sandbox_unavailable"}
+            except (zipfile.BadZipFile,ValueError,RuntimeError,NotImplementedError,FileExistsError) as exc:
+                reason = str(exc) if str(exc) in {"invalid_revision","archive_size","size_or_time","invalid_path","not_regular"} else type(exc).__name__
+                report = {"verdict":"archive_rejected","reason":reason}
+            except OSError as exc:
+                retry = later(6*3600)
+                report = {"verdict":"retry","reason":type(exc).__name__}
+            if not beat.is_valid() or item not in candidates(ri):
+                return {"paused":True,"reason":"revision_changed"}
+            now = utc_now_iso()
+            with ri.db.transaction() as conn:
+                if not conn.execute("""SELECT 1 FROM resource_reviews r JOIN github_candidates c ON r.repo=c.repo_full_name
+                    WHERE r.repo=? AND r.sha=? AND r.decision='screened' AND c.status='discovered'
+                    AND c.slot_key=? AND c.archived=0 AND c.track='direct_code'""",
+                    (repo,sha,item["slot_key"])).fetchone():
+                    return {"paused":True,"reason":"changed"}
+                conn.execute("INSERT OR REPLACE INTO resource_docker_trials VALUES(?,?,?,?,?,?,?)",
+                             (repo,sha,item["slot_key"],now,report["verdict"],json.dumps(report),retry))
+                if report["verdict"]=="safety_failed":
+                    conn.execute("""UPDATE github_candidates SET status='safety_failed',safety_report_json=?,
+                        updated_at=? WHERE repo_full_name=?""",(json.dumps(report),now,repo))
+            if report["verdict"]=="safety_failed":
+                ri.scout.sync_ai_tooling_index_markdown()
+            return dict(repo=repo,sha=sha,**report)
+        finally:
+            docker.release_lease(ident)

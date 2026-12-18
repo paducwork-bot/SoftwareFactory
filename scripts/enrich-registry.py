@@ -37,7 +37,7 @@ from resource_drift import (
     normalize_github_advisories,
     parse_semver_tuple as _parse_semver_tuple,
 )
-from resource_scoring import compute_combined_score
+from resource_scoring import AUTO_WEIGHTS, compute_combined_score
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
 REGISTRY = SF_ROOT / "shared/resource-registry/registry.json"
@@ -204,17 +204,7 @@ def score_release_freq(releases_per_year: float) -> float:
 
 
 def calc_auto_score(metrics: dict) -> tuple[float | None, dict]:
-    base_weights = {
-        "stars": 0.22,
-        "downloads": 0.14,
-        "freshness": 0.22,
-        "issues_health": 0.12,
-        "contributors": 0.12,
-        "typescript": 0.06,
-        "license": 0.05,
-        "release_frequency": 0.07,
-    }
-
+    base_weights = AUTO_WEIGHTS
     breakdown = {}
     if "stars" in metrics:
         breakdown["stars"] = score_stars(metrics["stars"])
@@ -1222,8 +1212,9 @@ def main():
         # Never overwrite last_enriched / last_full_enriched when a targeted/only-missing run enriches 0 resources!
         if enriched > 0:
             data["last_enriched"] = now_stamp
-            if run_mode == "full":
+            if run_mode == "full" and not failed_ids:
                 data["last_full_enriched"] = now_stamp
+        data.setdefault("scoring", {})["auto_weights"] = AUTO_WEIGHTS
         data["last_enrich_stats"] = {
             **dict(_ENRICH_STATS),
             "mode": run_mode,

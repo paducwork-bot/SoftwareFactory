@@ -206,3 +206,71 @@ if (process.env.RI_TEST_PAYLOAD) test('render live dashboard payload',async()=>{
   api.switchTab('history');
   assert.match(panel.innerHTML,/Phân tích AI/);
 });
+
+test('matches, unmet demand and history escape remote details',async()=>{
+  const data = {...intelligence, demand:[{slot_key:'<unsafe-slot>',requests:7,gaps:3}],
+    history:[{kind:'screen',started_at:'2026-12-18',finished_at:'2026-12-18',succeeded:1,report:{result:'<unsafe-report>'}}],
+    surfaces:[{surface:'director',matched:6,adopted:4,matched_verified:3,automated:2}]};
+  const {api,panel} = dashboard({intelligence:data});
+  await api.refresh();
+  assert.match(panel.innerHTML,/Dùng đúng gợi ý/);
+  assert.match(panel.innerHTML,/&lt;unsafe-slot&gt;/);
+  assert.doesNotMatch(panel.innerHTML,/Mục tiêu 99%/);
+  api.switchTab('history');
+  assert.match(panel.innerHTML,/&lt;unsafe-report&gt;/);
+  assert.doesNotMatch(panel.innerHTML,/<unsafe-report>/);
+});
+
+test('component findings stay separate, escaped and pinned to the reviewed commit', async () => {
+  const row = intelligence.reviews[0];
+  const ai = {...row.ai, version:2, sha:row.sha, samples:['core/loop.py','../fake.py'], eligible_files:57,
+    reviewed_lines:4271, proposed:12, calls:8, components:['adapt','study','avoid'].map((decision,i) => ({
+      decision, path:'core/loop.py', line:73+i, mechanism:'<script>no</script>', application:'<a href=x>',
+      reason:'a & b', test:'expect <img>', url:'https://bad.invalid/'
+    }))};
+  ai.components.push({...ai.components[0], path:'../fake.py'}, {...ai.components[0], line:-1});
+  ai.components[0].crosscheck = {path:'core/loop.py',line:114};
+  ai.components[1].crosscheck = {path:'../fake.py',line:117};
+  const fixture = {intelligence:{...intelligence, reviews:[{...row,ai}],
+    cycles:[{kind:'ai_budget', last_attempt:new Date().toISOString(), report:{calls:35,source_calls:30}}]}};
+  const {api,panel,nodes} = dashboard(fixture);
+  nodes['ri-component-detail'] = {dataset:{repoUrl:'https://github.com/Example/DEMO.git'}, querySelector:()=>null};
+  nodes['res-tab-blueprints'] = {style:{}};
+  fixture.blueprints = [{repo_full_name:'example/demo'}];
+  await api.refresh();
+  assert.match(nodes['ri-component-detail'].innerHTML,/1 đáng áp dụng · 1 cần nghiên cứu · 1 nên tránh/);
+  assert.doesNotMatch(nodes['ri-component-detail'].innerHTML,/<script>|<img|bad\.invalid|fake\.py/);
+  api.switchTab('blueprints');
+  assert.match(nodes['res-tab-blueprints'].innerHTML,/core\/loop.py:73/);
+  api.switchTab('overview');
+  assert.match(panel.innerHTML,/5\/16 lượt/);
+  assert.match(panel.innerHTML,/30 lượt/);
+  api.switchTab('learning');
+  for (const label of ['Đáng áp dụng (1)','Cần nghiên cứu (1)','Nên tránh (1)','2/57 tệp','Giữ 3/12','chưa chạy kiểm thử']) {
+    assert.ok(panel.innerHTML.includes(label),label);
+  }
+  assert.ok(panel.innerHTML.includes('https://github.com/example/demo/blob/'+row.sha+'/core/loop.py#L73'));
+  assert.ok(panel.innerHTML.includes('core/loop.py#L114'));
+  assert.match(panel.innerHTML,/&lt;script&gt;/);
+  assert.doesNotMatch(panel.innerHTML,/<script>|<img|bad\.invalid|fake\.py|#L-1/);
+  ai.sha = 'b'.repeat(40);
+  await api.refresh();
+  assert.doesNotMatch(panel.innerHTML,/core\/loop|Đáng áp dụng/);
+});
+
+test('compares local operations and separates Docker reports from adoption',async()=>{
+  const supply={docker_trials:true,
+    actions:{metrics:{operation:'latency',ready:2,providers:[{provider:'python',ready:true,uses:3,failures:0}]}},
+    requests:[{slot_key:'queue',pending:true,result:{errors:1}}],
+    trials:[{repo:'<img src=x>',sha:'123456789abcdef',verdict:'needs_adapter',report:{}}],
+    comparisons:[{slot_key:'metrics',provider:'sqlite',reference:'python',cases:2,correct:2,
+      reference_ms:1, provider_ms:2,reference_tokens_est:3,provider_tokens_est:3}]};
+  const {api,panel}=dashboard({intelligence:{...intelligence,supply},arena_coverage:{execution_disabled:true}});
+  await api.refresh();
+  assert.match(panel.innerHTML,/Docker cách ly/);
+  assert.match(panel.innerHTML,/2\/2/);
+  assert.match(panel.innerHTML,/needs_adapter/);
+  assert.match(panel.innerHTML,/sqlite/);
+  assert.match(panel.innerHTML,/&lt;img/);
+  assert.doesNotMatch(panel.innerHTML,/<img|Đang khóa chạy/);
+});

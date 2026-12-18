@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from resource_drift import parse_semver_tuple, recompute_resource_drift
-from resource_scoring import compute_combined_score
+from resource_scoring import AUTO_WEIGHTS, compute_combined_score
 
 
 @functools.lru_cache(maxsize=1)
@@ -48,6 +48,10 @@ def _get_git_bin() -> str:
     return shutil.which("git") or "git"
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent)
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import factory_health as _factory_health  # noqa: E402
 REGISTRY = SF_ROOT / "shared/resource-registry/registry.json"
 
 # User's own GitHub org/username(s) — comma-separated via SF_OWN_GITHUB_OWNERS env var
@@ -344,6 +348,13 @@ def find_canonical_projects() -> list[dict]:
                 if d.is_dir() and not d.name.startswith("."):
                     register(d.name, d, "archived", "archive")
 
+    manifest_projects = _factory_health.parse_factory_manifest(SF_ROOT).get("projects") or {}
+    for slug, ext_path in sorted(_factory_health.get_external_project_roots(SF_ROOT).items()):
+        meta = manifest_projects.get(slug) or {}
+        st = str(meta.get("status") or yaml_statuses.get(slug, "paused"))
+        cat = str(meta.get("category") or "external")
+        register(slug, ext_path, st, cat)
+
     projects = sorted(by_real_path.values(), key=lambda x: len(str(x["path"])))
     non_nested = []
     for p in projects:
@@ -404,6 +415,8 @@ def scan_cloned_third_party_repos(project_path: Path) -> list[dict]:
                 "is_referral": is_referral,
             })
 
+    root_ignore = _factory_health.load_project_ignore_dirs(project_path)
+
     def _walk_clones(cur_path: str, is_root: bool) -> None:
         try:
             with os.scandir(cur_path) as it:
@@ -415,7 +428,7 @@ def scan_cloned_third_party_repos(project_path: Path) -> list[dict]:
                         has_git = True
                         continue
                     try:
-                        if de.is_dir(follow_symlinks=False) and not _is_pruned_dir(name, _CLONE_WALK_SKIP):
+                        if de.is_dir(follow_symlinks=False) and not _is_pruned_dir(name, _CLONE_WALK_SKIP) and not (is_root and name in root_ignore):
                             subdirs.append(de.path)
                     except OSError:
                         continue
@@ -505,6 +518,7 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
     # 2. Pruned os.scandir walk for manifests, footprints, and source imports (zero extra stat/Path allocs)
     root_str = str(project_path)
     root_prefix = root_str + os.sep
+    root_ignore = _factory_health.load_project_ignore_dirs(project_path)
 
     def _walk_src(cur_path: str) -> None:
         try:
@@ -529,6 +543,8 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
                                 }
                                 continue
                             if de.path in cloned_abs_dirs:
+                                continue
+                            if cur_path == root_str and name in root_ignore:
                                 continue
                             if not _is_pruned_dir(name, SKIP_DIRS):
                                 subdirs.append(de.path)
@@ -1205,12 +1221,15 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
     existing_by_id = {}
     removed_libraries = 0
 
+    data.setdefault("scoring", {})["auto_weights"] = AUTO_WEIGHTS
+    statuses = {p["name"]: p.get("status") for p in projects}
     for r in data.get("resources", []):
         # Drop ALL libraries and unwanted auto-discovered clutter!
         if r.get("type") not in ALLOWED_TYPES:
             removed_libraries += 1
             continue
-        if "auto-discovered" in r.get("tags", []) and not r.get("curated") and r["id"] not in all_res:
+        if "auto-discovered" in r.get("tags", []) and not r.get("curated") and r["id"] not in all_res and (
+                r.get("verdict_source") not in ("manual","trial") and not r.get("applied_gates")):
             removed_libraries += 1
             continue
         if "auto-discovered" not in r.get("tags", []):
@@ -1235,7 +1254,11 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             u for u in r.get("usage", [])
             if not str(u.get("purpose", "")).startswith(("Auto-detected:", "Used in ", "Reference repo:", "Cloned repo:", ".gstack workspace", "Active Antigravity plugin", "Installed WD_BLACK Factory Tool:", "Cloudflare ", "Monorepo pipeline", "Biome config", "Imported in "))
         ]
-        if r["id"] not in all_res and r.get("auto_experience"):
+        if not quick and r["id"] not in all_res and r.get("verdict_source")=="auto" and r.get("verdict") in ("essential","effective"):
+            r["prior_verdict"] = r["verdict"]
+            r["verdict"] = "not_tested"
+            r["evidence_status"] = "missing_current_usage"
+        if not quick and r["id"] not in all_res and r.get("auto_experience"):
             r["auto_experience"] = {}
             recompute_resource_drift(r)
             r["combined_score"] = compute_combined_score(r)
@@ -1296,6 +1319,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             "projects_list": sorted(p["project"] for p in sig["projects"]),
             "versions_used": sorted(sig["versions"])[:12],
             "project_versions": project_versions,
+            "active_projects": sorted(p["project"] for p in sig["projects"] if statuses.get(p["project"])=="active"),
         }
         exp_score, exp_breakdown = calc_experience_from_signals(cid, rtype, auto_experience)
         auto_experience["experience_score"] = exp_score
@@ -1314,6 +1338,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
         if cid in existing_by_id:
             r = existing_by_id[cid]
             r["auto_experience"] = auto_experience
+            r.pop("evidence_status",None)
             existing_projects = {u["project"] for u in r.get("usage", [])}
             for p in sig["projects"]:
                 if p["project"] not in existing_projects:

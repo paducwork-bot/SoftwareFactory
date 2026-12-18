@@ -1,6 +1,10 @@
 """Resource scoring shared by the scanner, enrichment CLI, and dashboard."""
 
 
+AUTO_WEIGHTS = dict(stars=0.22, downloads=0.14, freshness=0.22, issues_health=0.12,
+                    contributors=0.12, typescript=0.06, license=0.05, release_frequency=0.07)
+
+
 def compute_combined_score(r: dict) -> float | None:
     auto_score = r.get("auto_metrics", {}).get("auto_score")
     ae_score = r.get("auto_experience", {}).get("experience_score")

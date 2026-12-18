@@ -6,7 +6,7 @@ Covers:
   - Strict 2-Track Triage: Track A (`direct_code`) vs Track B (`idea_watchlist` — never cloned) vs `rejected`
   - Zero-Trust Static Safety Gate: blocks malicious `postinstall`, `~/.ssh` access, and prompt injection in `SKILL.md`
   - Real Head-to-Head Sandbox Arena: fast, lean, runnable challenger dethrones incumbent (`dittu`), demotes it to
-    fallback, auto-retires overflow (`perfectclone`) under Anti-Entropy Cap (max 1 Primary + 1 Fallback), and
+    fallback, keeps two backups unless the configured cap is smaller, and
     deletes sandbox clone immediately
   - Non-runnable / broken challenger (even with 50,000 stars) automatically loses and enters 60-day cooldown
   - Full Daily Scout pipeline: Track A Arena + Track B clean `github-watchlist.md` + orphan sandbox sweep
@@ -117,7 +117,7 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         self.assertIn("code-pruning-analysis", slot_keys)
         self.assertIn("web-perf-benchmark", slot_keys)
 
-        # Every slot starts cleanly within Anti-Entropy cap (<=1 primary, <=1 fallback)
+        # Every slot starts cleanly within Anti-Entropy cap (<=1 primary, <=2 fallbacks)
         for s in matrix:
             self.assertIsNotNone(s["primary"])
             self.assertLessEqual(len(s["fallbacks"]), int(s["max_fallbacks"]))
@@ -289,14 +289,21 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertTrue(res["won"], f"Expected lean runnable challenger to dethrone dittu, got: {res}")
         self.assertEqual(res["verdict"], "promoted_new_champion")
-        self.assertIn("eshaangulati123/perfectclone", res["retired"])
+        self.assertEqual(res["retired"], [])
 
-        # Verify slot matrix obeys hard Anti-Entropy Cap: 1 primary + 1 fallback + 1 retired!
+        # Keep the displaced primary and the original fallback.
         matrix = self.scout.get_slot_matrix()
         vslot = next(s for s in matrix if s["slot_key"] == "visual-parity-diff")
         self.assertEqual(vslot["primary"]["resource_id"], "acme/ultra-visual-diff")
-        self.assertEqual(len(vslot["fallbacks"]), 1)
+        self.assertEqual(len(vslot["fallbacks"]), 2)
         self.assertEqual(vslot["fallbacks"][0]["resource_id"], "Manish-Tamang/dittu")
+        self.assertEqual(vslot["fallbacks"][1]["resource_id"], "eshaangulati123/perfectclone")
+        self.assertEqual(vslot["retired_count"], 0)
+        # Respect an operator's narrower limit and retire overflow.
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE capability_slots SET max_fallbacks=1 WHERE slot_key='visual-parity-diff'")
+        self.scout.prune_slot_overflow("visual-parity-diff")
+        vslot = next(s for s in self.scout.get_slot_matrix() if s["slot_key"]=="visual-parity-diff")
         self.assertEqual(vslot["retired_count"], 1)
         self.assertEqual(vslot["retired"][0]["resource_id"], "eshaangulati123/perfectclone")
         self.assertEqual(vslot["retired"][0]["replaced_by"], "acme/ultra-visual-diff")
