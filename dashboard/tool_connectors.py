@@ -178,7 +178,7 @@ TARGET_AGENTS: list[dict[str, Any]] = [
         "id": "agy_local",
         "label": "Antigravity",
         "short": "AGY",
-        "config_path": str(HOME_DIR / ".gemini/antigravity/mcp_config.json"),
+        "config_path": str(HOME_DIR / ".gemini/config/mcp_config.json"),
         "format": "json_mcpServers",
     },
     {
@@ -1225,7 +1225,7 @@ def _discover_host_mcp_servers() -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
 
     # 1. Antigravity mcp_config.json
-    agy_mcp_path = HOME_DIR / ".gemini/antigravity/mcp_config.json"
+    agy_mcp_path = HOME_DIR / ".gemini/config/mcp_config.json"
     agy_data = _safe_read_json(agy_mcp_path)
     if isinstance(agy_data, dict):
         servers = agy_data.get("mcpServers") or agy_data.get("servers") or {}
@@ -1235,8 +1235,8 @@ def _discover_host_mcp_servers() -> list[dict[str, Any]]:
                 if entry:
                     found.append(entry)
 
-    # 1b. Antigravity lazy MCP directories (~/.gemini/antigravity/mcp/<server>)
-    agy_mcp_dir = HOME_DIR / ".gemini/antigravity/mcp"
+    # 1b. Antigravity lazy MCP directories (~/.gemini/antigravity-cli/mcp/<server>)
+    agy_mcp_dir = HOME_DIR / ".gemini/antigravity-cli/mcp"
     try:
         if agy_mcp_dir.is_dir():
             for child in sorted(agy_mcp_dir.iterdir()):
@@ -2916,6 +2916,12 @@ def sync_connector_to_agent(body: dict[str, Any]) -> dict[str, Any]:
 
     agent_spec = TARGET_AGENT_MAP[target_agent]
     target_path = Path(agent_spec["config_path"])
+    if target_agent == "agy_local" and target_path.is_symlink():
+        # Atomic replacement of the link would silently move config onto the internal SSD.
+        resolved = target_path.resolve()
+        if resolved != WD_BLACK_SYSTEM / "Environments/antigravity/mcp_config.json":
+            return {"ok": False, "error": "Unexpected Antigravity MCP config symlink target"}
+        target_path = resolved
     server_key = item.get("mcp_server_key") or _slugify_id(cid)
 
     entry: dict[str, Any] | None = None

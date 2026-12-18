@@ -466,7 +466,9 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
     # 1) Try whole-payload JSON (claude/gemini/agy --output-format json)
     try:
         obj = json.loads(raw)
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and not (
+            adapter_id == "agy_local" and obj.get("event") == "result"
+        ):
             result["parsed_format"] = "json"
             result["reply"] = _extract_text_from_obj(obj)
             result["session_id"] = str(
@@ -660,6 +662,9 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
                 else:
                     chunks.append(txt)
         elif ev_type in ("result", "final", "turn.completed"):
+            if adapter_id == "codex_local" and ev_type == "turn.completed":
+                # A reconnect notice is not a failure if the turn later completed.
+                stream_error = ""
             ep, ed, et = _extract_permission_denials_from_list(
                 ev.get("denied_actions") or ev.get("permission_denials")
             )
@@ -693,7 +698,7 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
             if item_type in ("agent_message", "message") and item.get("text"):
                 txt = str(item["text"]).strip()
                 if txt:
-                    if saw_tool_since_msg:
+                    if saw_tool_since_msg or item.get("phase") == "final_answer":
                         chunks = [txt]
                         saw_tool_since_msg = False
                     else:
@@ -808,7 +813,10 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             or ""
         ).strip().strip('"')
         short_name = Path(raw_path).name if raw_path else ""
-        verb = "Đang đọc" if is_active else "Đã đọc"
+        if is_error:
+            verb = "Bị chặn quyền đọc" if is_perm_err else "Không đọc được"
+        else:
+            verb = "Đang đọc" if is_active else "Đã đọc"
         label = f"{verb}: {short_name[:60]}" if short_name else f"{verb} tệp..."
         return {
             "stage": label,
@@ -816,7 +824,7 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             "tool_event": {
                 "id": f"step-{step_idx}" if step_idx is not None else tname,
                 "name": tname,
-                "state": "running" if is_active else "done",
+                "state": "error" if is_error else ("running" if is_active else "done"),
                 "label": label,
                 "detail": raw_path[-120:] if raw_path else "",
             },
@@ -877,6 +885,12 @@ def _format_agy_tool_progress(su: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
+    if tname.endswith("sf_resource_run") and state=="DONE" and not raw_tool_err:
+        op = params.get("operation")
+        if op in ("events","har","pixels","latency","contract","duplicates","browser"):
+            return {"stage":"Resource · "+op,"step":False,"tool_event":{
+                "id":f"step-{step_idx}", "name":"sf_resource_run", "state":"done",
+                "resource_id":"softwarefactory/action-"+op,"detail":op,"label":"Resource · "+op}}
     if is_perm_err:
         verb = "Bị chặn quyền tool"
         ev_state = "error"
@@ -959,6 +973,27 @@ def _extract_progress_event(adapter_id: str, raw_line: str) -> dict[str, Any] | 
     if ev_type in ("item.started", "item.completed") and isinstance(ev.get("item"), dict):
         item = ev["item"]
         itype = str(item.get("type") or "").lower()
+        if itype == "mcp_tool_call":
+            running = ev_type == "item.started"
+            name = str(item.get("tool") or "MCP")[:80]
+            failed = bool(item.get("error")) or item.get("status") == "failed"
+            state = "running" if running else ("error" if failed else "done")
+            label = f"MCP · {name}"
+            extra = {}
+            if name=="sf_resource_run" and state=="done":
+                args = item.get("arguments")
+                result = item.get("result")
+                if isinstance(args,dict) and isinstance(result,dict) and not result.get("isError"):
+                    op = args.get("operation")
+                    if op in ("events","har","pixels","latency","contract","duplicates","browser"):
+                        extra["resource_id"] = "softwarefactory/action-"+op
+            return {
+                "stage": label, "step": running,
+                "tool_event": {
+                    "id": str(item.get("id") or name), "name": name, "state": state,
+                    "label": label, "detail": str(item.get("server") or "")[:80], **extra,
+                },
+            }
         if itype == "command_execution":
             cmd_str = str(item.get("command") or "").strip()
             m = re.match(r'^/bin/(?:z?sh|bash)\s+-lc\s+([\'"])(.*)\1$', cmd_str, re.S)

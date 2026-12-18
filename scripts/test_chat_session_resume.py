@@ -88,6 +88,72 @@ class TestChatSessionResumeAndRecovery(unittest.TestCase):
             "max_rounds": 3,
         }
 
+    def test_chat_errors_and_cancellation_are_not_successful_turns(self) -> None:
+        conv = self.cp.chat.create_conversation(project_id="proj_beta", title="Failed turns")
+        for result in ({"metadata": {"status": "error", "error_kind": "permission_denied"}},
+                       {"cancelled": True}, {"interrupted": True}):
+            with self.subTest(result=result):
+                turn = self.cp.chat.send_message(
+                    conversation_id=conv["id"], content="Test", adapter_override="agy_local",
+                    mode="review", qa_responder=lambda ctx: {"reply": "Stopped", **result},
+                )
+                self.assertFalse(turn["ok"])
+                self.assertEqual(turn["agent_message"]["content"], "Stopped")
+                self.assertEqual(turn["cancelled"], bool(result.get("cancelled")))
+                self.assertEqual(turn["interrupted"], bool(result.get("interrupted")))
+                if "metadata" in result:
+                    self.assertEqual(turn["error"], "permission_denied")
+
+    def test_vietnamese_handoff_keeps_latest_decision_and_tools(self) -> None:
+        from control_plane.context_compiler import ContextCompiler
+        compiler = ContextCompiler(resource_brief_provider=lambda *a, **kw: "REGISTRY " + "ệ" * 3000)
+        with mock.patch("tool_connectors.build_active_tools_context", return_value="TOOL_LIST " + "ệ" * 500):
+            pack = compiler.compile_context(
+                project_dir=self.proj_dir, project_slug="beta", token_budget=1400,
+                conversation_history=[{"sender": "human", "content": "ộ" * 4000 + " GIỮ_LẠI"}] * 14,
+                custom_instructions="RULE " + "ữ" * 4000, live_status_summary="ồ" * 3500,
+            )
+        self.assertLessEqual(pack["context_tokens_est"], 1400)
+        self.assertIn("conversation_history", pack["truncated_sections"])
+        for expected in ("GIỮ_LẠI", "RULE", "TOOL_LIST", "REGISTRY"):
+            self.assertIn(expected, pack["prompt_context"])
+        self.assertNotIn("�", pack["prompt_context"])
+
+    def test_codex_native_turn_and_reconstruction_after_http_fallback(self) -> None:
+        conv = self.cp.chat.create_conversation(project_id="proj_beta", title="Native and fallback")
+        def send(text):
+            return self.cp.chat.send_message(
+                conversation_id=conv["id"], content=text, adapter_override="codex_local",
+                model="gpt-6.3-astra", mode="auto", qa_responder=dash_server._make_chat_qa_responder(cp=self.cp),
+            )
+
+        calls = []
+        def execute(req, **kwargs):
+            calls.append(req)
+            if len(calls) == 3:
+                fallback = kwargs["http_prompt"]()
+                self.assertIn("previous-decision", fallback)
+                return {"ok": True, "adapter_id": "custom_api_9router", "reply": "API-decision",
+                        "failover_from": "codex_local/gpt-6.3-astra", "session_id": ""}
+            return {"ok": True, "reply": "previous-decision", "session_id": "native-42"}
+
+        with mock.patch.object(cli_adapters, "execute_prompt_with_codex_api_fallback", side_effect=execute):
+            send("unique-current-goal")
+            self.assertEqual(calls[0]["prompt"].count("unique-current-goal"), 1)
+            with mock.patch.object(self.cp.compiler, "compile_context", side_effect=AssertionError("redundant compile")):
+                second = send("second")
+            self.assertEqual(second["agent_message"]["metadata"]["context_mode"], "native_resume")
+            self.assertEqual(calls[1]["session_id"], "native-42")
+            send("fallback")
+            send("fourth")
+            self.assertEqual(calls[-1]["session_id"], "")
+            self.assertIn("API-decision", calls[-1]["prompt"])
+
+    def test_session_retry_never_replays_tool_execution(self) -> None:
+        stale = {"ok": False, "error": "no rollout found for thread id 123"}
+        self.assertTrue(dash_server._is_stale_session_error(stale))
+        self.assertFalse(dash_server._is_stale_session_error({**stale, "tool_events": [{"name": "edit"}]}))
+
     def test_01_planning_to_standard_chat_never_resumes_synthetic_plan_session(self) -> None:
         """Exact repro of screenshot bug: Planning (agy_local + codex_local) followed by
         standard Auto chat on agy_local MUST reconstruct context and NEVER pass plan_* to CLI."""

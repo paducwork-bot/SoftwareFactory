@@ -29,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -439,7 +440,7 @@ ADAPTER_SPECS: list[dict[str, Any]] = [
             str(HOME_DIR / ".codex/config.toml"),
         ],
         "login_cmd": "codex login",
-        "supports_resume": False,
+        "supports_resume": True,
         "supports_json": True,
         "install_cmd": "source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh && npm install -g @openai/codex",
         "docs_url": "https://github.com/openai/codex",
@@ -862,6 +863,8 @@ ADAPTER_MAP: dict[str, dict[str, Any]] = {a["id"]: a for a in ADAPTER_SPECS}
 # ── Env & Persistence Helpers ────────────────────────────────
 
 _BLOCKED_CLI_ENV_KEYS: frozenset[str] = frozenset({
+    "SF_MCP_BROKER_TOKEN",
+    "SF_MCP_BROKER_URL",
     "SF_DASHBOARD_PASSWORD",
     "SF_DASHBOARD_SESSION_SECRET",
     "SF_PREVIEW_SIGNING_SECRET",
@@ -1180,7 +1183,7 @@ def _load_runs() -> list[dict[str, Any]]:
 
 
 _RUN_HISTORY_SECRET_RES = (
-    re.compile(r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,})", re.IGNORECASE),
+    re.compile(r"(sfmb_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,})", re.IGNORECASE),
     re.compile(r"\b(?:ya29\.[A-Za-z0-9._\-]{16,}|1//[A-Za-z0-9._\-]{16,}|GOCSPX-[A-Za-z0-9._\-]{10,})\b"),
     re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{25,80}\b"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -1201,6 +1204,8 @@ def _sanitize_run_entry_for_disk(entry: dict[str, Any]) -> dict[str, Any]:
     for field in ("reply", "raw_stdout", "raw_stderr", "error", "command_preview", "prompt"):
         if field in clean and isinstance(clean[field], str):
             clean[field] = _redact_run_text(clean[field])
+    if isinstance(clean.get("reply"), str):
+        clean["reply"] = _truncate_head_tail(clean["reply"], MAX_OUTPUT_CHARS)
     return clean
 
 
@@ -1457,6 +1462,14 @@ def _check_auth(
     return "missing", "unconfigured", f"No CLI session or API key ({hints})"
 
 
+def _factory_health_mod():
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import factory_health as _fh  # noqa: PLC0415
+    return _fh
+
+
 def _validate_cwd(raw_cwd: str | None) -> Path:
     if not raw_cwd:
         return SF_ROOT
@@ -1465,10 +1478,12 @@ def _validate_cwd(raw_cwd: str | None) -> Path:
         candidate = SF_ROOT / candidate
     resolved = candidate.resolve()
     vol_root = Path(os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK"))
+    ext_roots = list(_factory_health_mod().get_external_project_roots(SF_ROOT).values())
     allowed_roots = [
         SF_ROOT.resolve(),
         (vol_root / "System" / "Temp" / "sf-worktrees").resolve(),
         (vol_root / "System" / "Temp" / "sf-review-snapshots").resolve(),
+        *ext_roots,
     ]
     inside_allowed = False
     for root in allowed_roots:
@@ -1527,6 +1542,139 @@ _AGY_REVIEW_READONLY_SETTINGS = json.dumps(
 )
 
 
+def _cli_sandbox_disabled() -> bool:
+    return str(os.environ.get("SF_DISABLE_CLI_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _native_codex_provider(cfg: dict[str, Any], model: str) -> bool:
+    """Use the signed-in ChatGPT account for native Astra when Seatbelt blocks 9Router."""
+    from control_plane.sandbox import codex_uses_blocked_local_router
+
+    env = {**os.environ, **(cfg.get("env_overrides") or {})}
+    if model != CODEX_ASTRA_MODEL or not codex_uses_blocked_local_router(env):
+        return False
+    home = Path(env.get("CODEX_HOME") or HOME_DIR / ".codex")
+    try:
+        return json.loads((home / "auth.json").read_text()).get("auth_mode") == "chatgpt"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _mode_args(adapter_id: str, args: list[str], mode: str) -> list[str]:
+    """An explicit chat mode owns permission and session flags, including on resume."""
+    if not mode or adapter_id not in ("agy_local", "codex_local"):
+        return args
+    agy = adapter_id == "agy_local"
+    valued = ({"--mode", "--settings", "--conversation", "--resume", "-r"} if agy
+              else {"--sandbox", "-s", "--ask-for-approval", "-a", "--model", "-m"})
+    if agy and mode != "review":
+        valued.discard("--settings")  # Preserve configured restrictions outside the fixed read-only policy.
+    flags = ({"--dangerously-skip-permissions", "--continue", "-c", "--disable-slash-commands"} if agy else {
+        "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--approve-for-me", "--ephemeral",
+    })
+    cleaned = []
+    it = iter(args)
+    for arg in it:
+        key, sep, _ = arg.partition("=")
+        if arg == "--":
+            cleaned.extend([arg, *it])
+            break
+        if key in valued:
+            if not sep:
+                next(it, None)
+        elif key in flags or (not agy and arg.startswith(("-s", "-a", "-m"))):
+            continue
+        elif not agy and (key == "--config" or arg.startswith("-c")):
+            if arg.startswith("-c") and len(arg) > 2:
+                value = arg[2:].removeprefix("=")
+            else:
+                value = arg.split("=", 1)[1] if sep else next(it, "")
+            if value.partition("=")[0].strip() not in ("sandbox_mode", "approval_policy", "model_provider", "model"):
+                cleaned.extend(["-c", value])
+        else:
+            cleaned.append(arg)
+    return cleaned
+
+
+def _agy_mode_flags(mode: str, cfg: dict[str, Any], args: list[str]) -> list[str]:
+    # AGY ignores --mode when --disable-slash-commands is present.
+    if mode == "review":
+        return ["--mode", "plan", "--settings", _AGY_REVIEW_READONLY_SETTINGS]
+    if mode == "auto":
+        return ["--mode", "auto"]
+    if mode == "turbo":
+        return ["--dangerously-skip-permissions"]
+    if cfg.get("mode") and not any(a == "--mode" or a.startswith("--mode=") for a in args):
+        return ["--mode", str(cfg["mode"])]
+    return []
+
+
+def _agy_git_read_rules(cwd: str) -> list[str]:
+    """Grant exact workspace Git status files, never .git/config, hooks or external worktrees."""
+    if not cwd:
+        return []
+    git = Path(cwd) / ".git"
+    head = git / "HEAD"
+    # AGY treats wildcards and parentheses in paths as permission syntax.
+    if not git.is_absolute() or re.search(r"[(){}*?\[\]\\\x00-\x1f]", str(git)):
+        return []
+    rules = []
+    try:
+        if head.resolve(strict=True) != head or not head.is_file() or head.stat().st_nlink != 1:
+            return []
+        rules.append(f"read_file({head})")
+        with head.open("rb") as f:
+            line = f.read(1024)
+        match = re.fullmatch(rb"ref: (refs/heads/[a-zA-Z0-9_./-]+)\r?\n?", line)
+        if match:
+            ref = git / match[1].decode("ascii")
+            if (".." not in ref.parts and ref.resolve(strict=True) == ref
+                    and ref.is_file() and ref.stat().st_nlink == 1):
+                rules.append(f"read_file({ref})")
+    except (OSError, RuntimeError):
+        pass  # An unborn or packed branch has no loose ref.
+    return rules
+
+
+def _agy_chat_broker_permissions(cmd: list[str], broker: Any, project_slug: str, mode: str, *, cwd: str = "") -> None:
+    """Merge local read grants with optional scoped MCP reads in one AGY session setting."""
+    if mode not in ("review", "auto"):
+        return
+    if mode == "auto" and any(a == "--settings" or a.startswith("--settings=") for a in cmd):
+        return  # Keep operator-supplied restrictions intact.
+    rules = _agy_git_read_rules(cwd) if mode == "auto" else []
+    if broker is not None:
+        caller = {"adapter_id": "agy_local", "project_slug": project_slug, "readonly": True}
+        try:
+            names = [str(spec["name"]) for spec in broker.list_tools_for_caller(caller)]
+        except Exception:
+            names = []
+        rules.extend(f"mcp(sf-tool-broker/{name})" for name in names if re.fullmatch(r"[A-Za-z0-9_-]+", name))
+    if not rules:
+        return
+    if mode == "review":
+        idx = cmd.index("--settings") + 1
+        settings = json.loads(_AGY_REVIEW_READONLY_SETTINGS)
+        settings["permissions"]["allow"].extend(rules)
+        cmd[idx] = json.dumps(settings, separators=(",", ":"))
+    else:
+        cmd.extend(["--settings", json.dumps({"permissions": {"allow": rules}}, separators=(",", ":"))])
+
+
+def _chat_attachment_dirs(conv_key: str) -> list[str]:
+    # Planning participants use "<conversation>:<slot>". Never grant another
+    # conversation or a symlink target based on text pasted into a prompt.
+    cid = conv_key.partition(":")[0]
+    if not re.fullmatch(r"conv_[0-9]+_[a-f0-9]{8}", cid):
+        return []
+    path = WD_BLACK_SYSTEM / "Temp" / "sf-review-snapshots" / "chat-attachments" / cid
+    return [str(path)] if path.resolve() == path else []
+
+
+def _agy_frame(prompt: str) -> str:
+    return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+
+
 def build_command(
     adapter_id: str,
     binary_path: str,
@@ -1560,6 +1708,7 @@ def build_command(
     session_id = _sanitize_cli_session_id(session_id)
     eff_mode = normalize_execution_mode(execution_mode, readonly=readonly, probe_mode=probe_mode)
     is_ro = probe_mode or readonly or eff_mode == "review"
+    extra_args = _mode_args(adapter_id, extra_args, eff_mode)
     if is_ro and extra_args:
         # Never allow extra_args to smuggle permission-bypass flags into read-only/review mode (P1.3)
         _RO_STRIP_FLAGS = {
@@ -1577,10 +1726,6 @@ def build_command(
         cmd = [binary_path, "-p", prompt]
         has_output_fmt = any(a == "--output-format" or a.startswith("--output-format=") for a in extra_args)
         has_print_timeout = any(a == "--print-timeout" or a.startswith("--print-timeout=") for a in extra_args)
-        has_mode_flag = any(a == "--mode" or a.startswith("--mode=") for a in extra_args)
-        has_skip_perm = "--dangerously-skip-permissions" in extra_args
-        has_disable_slash = "--disable-slash-commands" in extra_args
-        has_settings_flag = any(a == "--settings" or a.startswith("--settings=") for a in extra_args)
         if not has_output_fmt:
             # Use stream-json so live progress events (init, tool calls, text deltas, result)
             # stream immediately instead of staying silent until process exit.
@@ -1594,27 +1739,13 @@ def build_command(
         if session_id:
             cmd += ["--conversation", session_id]
         if probe_mode:
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-        elif eff_mode == "review":
-            # Request Review / Read-only: keep read-only tools allowed in headless print mode
-            # without triggering interactive approval prompts or write permissions.
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_settings_flag and not has_skip_perm:
-                cmd += ["--settings", _AGY_REVIEW_READONLY_SETTINGS]
-        elif eff_mode == "turbo":
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_skip_perm:
-                cmd += ["--dangerously-skip-permissions"]
-        elif eff_mode == "auto":
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_mode_flag and not has_skip_perm:
-                cmd += ["--mode", str(cfg.get("mode") or "auto")]
-        elif cfg.get("mode") and not has_mode_flag:
-            cmd += ["--mode", str(cfg["mode"])]
+            cmd += ["--disable-slash-commands"]
+        elif is_ro and not execution_mode:
+            # Non-chat metadata evaluators process untrusted text without
+            # interactive slash-command or skill expansion.
+            cmd += ["--disable-slash-commands", "--settings", _AGY_REVIEW_READONLY_SETTINGS]
+        else:
+            cmd += _agy_mode_flags(eff_mode, cfg, extra_args)
         return cmd + extra_args
 
     if adapter_id == "gemini_local":
@@ -1649,8 +1780,10 @@ def build_command(
 
     if adapter_id == "codex_local":
         cmd = [binary_path, "exec", "--json"]
-        if use_model:
-            cmd += ["-m", use_model]
+        use_model = use_model or CODEX_ASTRA_MODEL
+        if _native_codex_provider(cfg, use_model):
+            cmd += ["-c", 'model_provider="openai"']
+        cmd += ["-m", use_model]
         if cwd:
             cmd += ["-C", cwd]
         has_sandbox = any(a in ("--sandbox", "-s") or a.startswith("--sandbox=") for a in extra_args)
@@ -1666,6 +1799,11 @@ def build_command(
                 cmd += ["--sandbox", "workspace-write"]
         if "--skip-git-repo-check" not in extra_args and (is_ro or (cwd and not (Path(cwd) / ".git").exists())):
             cmd += ["--skip-git-repo-check"]
+        if session_id:
+            # -C and --sandbox belong to exec, before its resume subcommand.
+            if "--" in extra_args:
+                raise ValueError("Unexpected positional arguments for Codex resume")
+            return cmd + extra_args + ["resume", session_id, "--", prompt]
         sep = [] if "--" in extra_args else ["--"]
         return cmd + extra_args + sep + [prompt]
 
@@ -1713,7 +1851,7 @@ def build_command(
 
 
 _PREVIEW_SECRET_RE = re.compile(
-    r"(sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,})",
+    r"(sfmb_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,})",
     re.IGNORECASE,
 )
 
@@ -1756,6 +1894,12 @@ def list_workspaces() -> list[dict[str, str]]:
                         "label": f"📁 {cat.name}/{proj.name}",
                         "path": str(proj),
                     })
+    for slug, ext_path in sorted(_factory_health_mod().get_external_project_roots(SF_ROOT).items()):
+        items.append({
+            "id": slug,
+            "label": f"📁 external/{slug}",
+            "path": str(ext_path),
+        })
     return items
 
 
@@ -3176,18 +3320,29 @@ class _WarmAgyWorker:
         self.stderr_seq = 0
         self.stderr_last_activity = 0.0
         self.stdout_queue: queue.Queue[str | None] = queue.Queue()
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-        )
+        # A persistent process must have the same workspace boundary as a one-shot run.
+        from control_plane.sandbox import wrap_cmd_in_seatbelt
+        self._scratch = tempfile.TemporaryDirectory(dir=WD_BLACK_SYSTEM / "Temp", prefix="sf_agy_")
+        try:
+            env = {**env, "TMPDIR": self._scratch.name}
+            extra_read = [str(Path(cmd[0]).resolve().parent), *_chat_attachment_dirs(key[0])]
+            broker_port = None
+            if broker_token:
+                from urllib.parse import urlsplit
+                broker_port = urlsplit(env["SF_MCP_BROKER_URL"]).port
+                extra_read.append(str(SF_ROOT / "dashboard/mcp_servers/mcp_broker_bridge.py"))
+            wrapped, _ = wrap_cmd_in_seatbelt(
+                cmd, execution_cwd=cwd, scratch_dir=self._scratch.name, adapter_id="agy_local",
+                readonly_workspace=key[3] == "review", network_policy="adapter_only",
+                extra_read_paths=extra_read, broker_port=broker_port,
+            )
+            self.proc = subprocess.Popen(
+                wrapped, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1, start_new_session=True,
+            )
+        except Exception:
+            self._scratch.cleanup()
+            raise
         self._stdout_thread = threading.Thread(target=self._drain_stdout, daemon=True)
         self._stdout_thread.start()
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
@@ -3235,7 +3390,11 @@ class _WarmAgyWorker:
                 self.proc.stdin.close()
             except Exception:
                 pass
-        _terminate_proc_group(self.proc, grace_seconds=1.5)
+        # Give AGY a chance to close its MCP clients normally after stdin EOF.
+        try:
+            self.proc.wait(timeout=0.6)
+        except subprocess.TimeoutExpired:
+            _terminate_proc_group(self.proc, grace_seconds=1.5)
         for t in (self._stdout_thread, self._stderr_thread):
             try:
                 if t.is_alive():
@@ -3252,6 +3411,7 @@ class _WarmAgyWorker:
                 self.proc.stderr.close()
             except Exception:
                 pass
+        self._scratch.cleanup()
 
 
 def _record_cli_tool_event(
@@ -3375,39 +3535,20 @@ class PersistentAgySessionPool:
         if clean_model.startswith("-"):
             raise ValueError("Invalid model name: must not start with '-'")
         eff_mode = normalize_execution_mode(execution_mode, readonly=readonly)
-        has_mode_flag = any(a == "--mode" or a.startswith("--mode=") for a in extra_args)
-        has_skip_perm = "--dangerously-skip-permissions" in extra_args
-        has_disable_slash = "--disable-slash-commands" in extra_args
-        has_settings_flag = any(a == "--settings" or a.startswith("--settings=") for a in extra_args)
+        extra_args = _mode_args("agy_local", extra_args, eff_mode)
         cmd = [binary_path, "--input-format", "stream-json", "--output-format", "stream-json"]
         session_id = _sanitize_cli_session_id(session_id)
         if clean_model:
             cmd += ["--model", clean_model]
         if session_id:
             cmd += ["--conversation", session_id]
-        if eff_mode == "review":
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_settings_flag and not has_skip_perm:
-                cmd += ["--settings", _AGY_REVIEW_READONLY_SETTINGS]
-        elif eff_mode == "turbo":
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_skip_perm:
-                cmd += ["--dangerously-skip-permissions"]
-        elif eff_mode == "auto":
-            if not has_disable_slash:
-                cmd += ["--disable-slash-commands"]
-            if not has_mode_flag and not has_skip_perm:
-                cmd += ["--mode", str(cfg.get("mode") or "auto")]
-        elif cfg.get("mode") and not has_mode_flag:
-            cmd += ["--mode", str(cfg["mode"])]
-        return cmd + extra_args
+        return cmd + _agy_mode_flags(eff_mode, cfg, extra_args) + extra_args
 
     def execute_turn(
         self,
         *,
         conv_key: str,
+        project_slug: str = "",
         binary_path: str,
         prompt: str,
         cwd: str,
@@ -3436,6 +3577,12 @@ class PersistentAgySessionPool:
 
         with self._lock:
             to_close.extend(self._evict_locked())
+            # A process for a different mode/model can retain an old copy of
+            # the same on-disk AGY session. Never reuse it after switching back.
+            if session_id:
+                for old_key, old in list(self._workers.items()):
+                    if old_key != key and old_key[0] == conv_key and not old.lock.locked():
+                        to_close.append(self._workers.pop(old_key))
             worker = self._workers.get(key)
             # If caller requested a different explicit session_id than the warm worker holds, recycle it ONLY if idle
             if worker is not None and session_id and worker.session_id and worker.session_id != session_id:
@@ -3467,34 +3614,29 @@ class PersistentAgySessionPool:
                         adapter_cfg=adapter_cfg,
                     )
                     w_env = dict(env)
+                    _brk = None
                     if not w_env.get("SF_MCP_BROKER_TOKEN"):
                         try:
                             from control_plane import mcp_broker as _mb  # noqa: PLC0415
-                            _brk = _mb.get_running_broker()
+                            _brk = _mb.get_enabled_broker("agy_local", project_slug)
                             if _brk is not None:
-                                w_proj = ""
-                                try:
-                                    _rp = Path(cwd).resolve().relative_to((SF_ROOT / "projects").resolve()).parts
-                                    if len(_rp) >= 2:
-                                        w_proj = _rp[1]
-                                except Exception:
-                                    w_proj = ""
                                 w_broker_tok = _brk.issue_token(
                                     adapter_id="agy_local",
-                                    project_slug=w_proj,
+                                    project_slug=project_slug,
                                     readonly=(eff_mode == "review"),
-                                    ttl_seconds=3600.0,
+                                    ttl_seconds=max(3600.0, float(max_wall_seconds or MAX_WALL_SECONDS)),
                                 )
                                 w_broker_revoke = _brk.revoke_token
                                 w_env["SF_MCP_BROKER_URL"] = _brk.url
                                 w_env["SF_MCP_BROKER_TOKEN"] = w_broker_tok
                         except Exception:
                             pass
-                    worker = _WarmAgyWorker(
-                        key, cmd, cwd, w_env,
-                        broker_token=w_broker_tok,
-                        broker_revoke=w_broker_revoke,
+                    _agy_chat_broker_permissions(cmd, _brk if w_broker_tok else None, project_slug, eff_mode, cwd=cwd)
+                    broker_args = (
+                        {"broker_token": w_broker_tok, "broker_revoke": w_broker_revoke}
+                        if w_broker_tok else {}
                     )
+                    worker = _WarmAgyWorker(key, cmd, cwd, w_env, **broker_args)
                     self._workers[key] = worker
                     self._ensure_reaper_started()
                 except Exception:
@@ -3544,8 +3686,7 @@ class PersistentAgySessionPool:
 
             try:
                 assert worker.proc.stdin is not None and worker.proc.stdout is not None
-                frame = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
-                worker.proc.stdin.write(frame)
+                worker.proc.stdin.write(_agy_frame(prompt))
                 worker.proc.stdin.flush()
 
                 while True:
@@ -3624,7 +3765,7 @@ class PersistentAgySessionPool:
                         last_activity = time.monotonic()
                         saw_output = True
                         child_io_grace_start = None
-                    want_progress = on_progress is not None or ("run_command" in line or "command_execution" in line)
+                    want_progress = on_progress is not None or "step_update" in line
                     if want_progress:
                         prog = _extract_progress_event("agy_local", line)
                         if prog:
@@ -3704,7 +3845,7 @@ class PersistentAgySessionPool:
                 "model": parsed.get("model_used") or resolved_model or "(default)",
                 "cwd": cwd,
                 "prompt": prompt[:500],
-                "reply": (parsed.get("reply") or "")[:MAX_OUTPUT_CHARS],
+                "reply": parsed.get("reply") or "",
                 "session_id": parsed.get("session_id") or worker.session_id or session_id,
                 "usage": parsed.get("usage") or {},
                 "parsed_format": parsed.get("parsed_format", "stream-json"),
@@ -3904,14 +4045,14 @@ def _execute_prompt_core(
                 if len(_hp) >= 2:
                     http_proj = _hp[1]
             except ValueError:
-                http_proj = ""
+                http_proj = _factory_health_mod().find_project_slug_for_path(SF_ROOT, cwd_path)
         http_broker_url = ""
         http_broker_tok = ""
         http_broker_revoke = None
         if http_enable_tools:
             try:
                 from control_plane import mcp_broker as _mb  # noqa: PLC0415
-                _brk = _mb.get_running_broker()
+                _brk = _mb.get_enabled_broker(aid, http_proj)
                 if _brk is not None:
                     http_broker_tok = _brk.issue_token(
                         adapter_id=aid,
@@ -3968,7 +4109,7 @@ def _execute_prompt_core(
             "model": http_res.get("model") or chosen_model or "(default)",
             "cwd": str(cwd_path),
             "prompt": prompt[:500],
-            "reply": (http_res.get("reply") or "")[:MAX_OUTPUT_CHARS],
+            "reply": http_res.get("reply") or "",
             "session_id": "",
             "usage": http_res.get("usage") or {},
             "parsed_format": http_res.get("parsed_format", f"http-{proto}"),
@@ -3995,13 +4136,15 @@ def _execute_prompt_core(
         return {"ok": False, "adapter_id": aid, "error": "Invalid model name: must not start with '-'"}
 
     project_slug = str(body.get("project_slug") or "").strip()
+    if not project_slug and cwd_path == SF_ROOT.resolve():
+        project_slug = "factory"
     if not project_slug:
         try:
             rel_parts = cwd_path.resolve().relative_to((SF_ROOT / "projects").resolve()).parts
             if len(rel_parts) >= 2:
                 project_slug = rel_parts[1]
         except ValueError:
-            project_slug = ""
+            project_slug = _factory_health_mod().find_project_slug_for_path(SF_ROOT, cwd_path)
 
     tool_env: dict[str, str] = {}
     if not probe_mode:
@@ -4042,12 +4185,18 @@ def _execute_prompt_core(
         and bool(conv_key)
         and not probe_mode
         and os.environ.get("SF_AGY_PERSISTENT_SESSIONS", "1") != "0"
+        and not _cli_sandbox_disabled()
         and "--output-format" not in extra_raw
         and "--input-format" not in extra_raw
     )
     if allow_persistent:
+        # Reconstructed chat context must start clean. A previous worker may
+        # still contain an older turn from before a model or permission switch.
+        if not session_id:
+            _AGY_POOL.close_conversation(conv_key)
         warm_rec = _AGY_POOL.execute_turn(
             conv_key=conv_key,
+            project_slug=project_slug,
             binary_path=binary_path,
             prompt=prompt,
             cwd=str(cwd_path),
@@ -4084,6 +4233,21 @@ def _execute_prompt_core(
     except ValueError as exc:
         return {"ok": False, "adapter_id": aid, "error": str(exc)}
 
+    # Keep chat prompts out of argv (Darwin ARG_MAX includes the environment).
+    stdin_payload = None
+    if conv_key or len(prompt.encode("utf-8")) >= 64 * 1024:
+        if aid == "codex_local":
+            cmd[-1] = "-"
+            stdin_payload = prompt
+            for directory in _chat_attachment_dirs(conv_key):
+                for name in dict.fromkeys(re.findall(r"(?m)^\[Attached file: (.+?)\]$", prompt)):
+                    img = Path(name)
+                    if (img.parent == Path(directory) and img.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                            and not img.is_symlink() and img.is_file()):
+                        cmd[2:2] = ["--image", str(img)]
+        elif aid == "agy_local" and "--output-format" not in extra_raw and "--input-format" not in extra_raw:
+            cmd[1:3] = ["--input-format", "stream-json"]
+            stdin_payload = _agy_frame(prompt)
     cmd_preview = format_command_preview(cmd)
     started = time.monotonic()
     activity_state = {"last": started, "saw_output": False}
@@ -4099,14 +4263,12 @@ def _execute_prompt_core(
     stderr_capture = _BoundedStreamCapture(max_bytes=MAX_STDERR_CAPTURE_BYTES, keep_head_lines=4)
     exit_code = -1
 
-    import tempfile as _tempfile
-
-    sb_scratch_td: _tempfile.TemporaryDirectory | None = None
+    sb_scratch_td: tempfile.TemporaryDirectory | None = None
     spawn_cmd = cmd
     # The mission Critic needs shell tools but must not write to the workspace.
     # This grant is internal only. Never take it from a request body or prompt.
     is_effective_readonly = bool(readonly_mode or eff_exec_mode == "review" or verify_port is not None)
-    sandbox_disabled = str(os.environ.get("SF_DISABLE_CLI_SANDBOX") or "").strip().lower() in ("1", "true", "yes")
+    sandbox_disabled = _cli_sandbox_disabled()
     if verify_port is not None and (probe_mode or sandbox_disabled):
         return {"ok": False, "adapter_id": aid, "error": "Live mission review requires Seatbelt"}
     _NATIVE_READONLY_ADAPTERS = frozenset({"agy_local", "claude_local", "codex_local"})
@@ -4127,7 +4289,7 @@ def _execute_prompt_core(
     if not probe_mode and verify_port is None:
         try:
             from control_plane import mcp_broker as _mb  # noqa: PLC0415
-            _brk = _mb.get_running_broker()
+            _brk = _mb.get_enabled_broker(aid, project_slug)
             if _brk is not None:
                 cli_broker_token = _brk.issue_token(
                     adapter_id=aid,
@@ -4143,11 +4305,26 @@ def _execute_prompt_core(
             cli_broker_token = ""
             cli_broker_port = None
 
+    if aid == "agy_local" and conv_key and not probe_mode and verify_port is None:
+        _agy_chat_broker_permissions(
+            cmd, _brk if cli_broker_token else None, project_slug, eff_exec_mode, cwd=str(cwd_path)
+        )
+        cmd_preview = format_command_preview(cmd)
+
     if not probe_mode and not sandbox_disabled:
         try:
             from control_plane.sandbox import SandboxGateError, codex_uses_blocked_local_router, wrap_cmd_in_seatbelt
 
-            if aid == "codex_local" and codex_uses_blocked_local_router(env):
+            if aid == "codex_local" and cli_broker_port is not None:
+                # Override only this invocation. The detached worker owns its
+                # own loopback listener, not the dashboard's default port.
+                cmd[2:2] = [
+                    "-c", f'mcp_servers.sf-tool-broker.url="http://127.0.0.1:{cli_broker_port}/mcp"',
+                    "-c", 'mcp_servers.sf-tool-broker.bearer_token_env_var="SF_MCP_BROKER_TOKEN"',
+                ]
+            if aid == "codex_local" and codex_uses_blocked_local_router(env) and not _native_codex_provider(acfg, model):
+                if cli_broker_token and cli_broker_revoke:
+                    cli_broker_revoke(cli_broker_token)
                 return {
                     "ok": False, "adapter_id": aid, "error_kind": "blocked_local_router",
                     "error": "Seatbelt chặn Codex CLI kết nối tới 9Router nội bộ (localhost:20128).",
@@ -4155,11 +4332,11 @@ def _execute_prompt_core(
                 }
 
             sb_base = (WD_BLACK_SYSTEM / "Temp") if (WD_BLACK_SYSTEM / "Temp").is_dir() else cwd_path.parent
-            sb_scratch_td = _tempfile.TemporaryDirectory(dir=sb_base, prefix=f"sf_cli_sb_{aid}_")
+            sb_scratch_td = tempfile.TemporaryDirectory(dir=sb_base, prefix=f"sf_cli_sb_{aid}_")
+            env["TMPDIR"] = sb_scratch_td.name
             if verify_port is not None:
-                env["TMPDIR"] = sb_scratch_td.name
                 env["PLAYWRIGHT_BROWSERS_PATH"] = str(WD_BLACK_SYSTEM / "Caches/playwright")
-            extra_read_dirs: list[str] = []
+            extra_read_dirs = _chat_attachment_dirs(conv_key) if aid in ("agy_local", "codex_local") else []
             try:
                 extra_read_dirs.append(str(Path(binary_path).resolve().parent))
             except OSError:
@@ -4194,12 +4371,18 @@ def _execute_prompt_core(
                 "duration_ms": 0,
             }
 
+    prompt_file = None
     try:
+        if stdin_payload is not None:
+            # A seekable anonymous file avoids blocking cancellation on a full pipe.
+            prompt_file = tempfile.TemporaryFile(dir=WD_BLACK_SYSTEM / "Temp")
+            prompt_file.write(stdin_payload.encode("utf-8"))
+            prompt_file.seek(0)
         proc = subprocess.Popen(
             spawn_cmd,
             cwd=str(cwd_path),
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=prompt_file if prompt_file is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -4226,7 +4409,7 @@ def _execute_prompt_core(
                                 quota_abort_state["reason"] = q_msg
                     want_progress = on_progress is not None or (
                         aid in ("agy_local", "codex_local")
-                        and ("run_command" in line or "command_execution" in line)
+                        and any(k in line for k in ("step_update", "command_execution", "file_change", "mcp_tool_call"))
                     )
                     if want_progress:
                         prog = _extract_progress_event(aid, line)
@@ -4362,6 +4545,8 @@ def _execute_prompt_core(
             "duration_ms": duration_ms,
         }
     finally:
+        if prompt_file is not None:
+            prompt_file.close()
         if cli_broker_token and cli_broker_revoke is not None:
             try:
                 cli_broker_revoke(cli_broker_token)
@@ -4416,7 +4601,7 @@ def _execute_prompt_core(
         "model": parsed.get("model_used") or model or "(default)",
         "cwd": str(cwd_path),
         "prompt": prompt[:500],
-        "reply": (parsed.get("reply") or "")[:MAX_OUTPUT_CHARS],
+        "reply": parsed.get("reply") or "",
         "session_id": parsed.get("session_id") or session_id,
         "usage": parsed.get("usage") or {},
         "parsed_format": parsed.get("parsed_format", "text"),
@@ -4727,7 +4912,7 @@ def execute_prompt_with_codex_api_fallback(
     fallback_on_timeout: bool = False,
     skip_codex_cli: bool = False,
     skip_reason: str = "",
-    http_prompt: str | None = None,
+    http_prompt: str | Callable[[], str] | None = None,
     http_context_note: str = "",
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -4784,7 +4969,7 @@ def execute_prompt_with_codex_api_fallback(
             primary_run,
             fallback_on_timeout=fallback_on_timeout,
         )
-        if not should_fb or not fallbacks:
+        if not should_fb or not fallbacks or (allow_write_fallback and primary_run.get("tool_events")):
             return primary_run
         failover_kind = fb_kind
         failover_reason = str(primary_run.get("error") or primary_run.get("raw_stderr") or fb_kind)[:240]
@@ -4795,6 +4980,8 @@ def execute_prompt_with_codex_api_fallback(
         "model": primary_model,
         "error": failover_reason or "Codex CLI unavailable",
     }
+    if callable(http_prompt):
+        http_prompt = http_prompt()
     base_http_prompt = str(http_prompt if http_prompt is not None else req.get("prompt") or "").strip()
     if http_context_note and base_http_prompt and http_context_note not in base_http_prompt:
         base_http_prompt = f"{http_context_note.strip()}\n\n{base_http_prompt}"

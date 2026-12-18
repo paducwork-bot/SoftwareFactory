@@ -24,6 +24,184 @@ from control_plane.planning_chat import (  # noqa: E402
 
 
 class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
+    def test_native_resume_keeps_mode_and_model(self) -> None:
+        self.assertTrue(cli_adapters.get_adapter_spec("codex_local")["supports_resume"])
+        cfg = {"extra_args": "--sandbox=danger-full-access --dangerously-bypass-approvals-and-sandbox "
+                             "-c approval_policy=never -c model_reasoning_effort=high --ephemeral"}
+        for mode, sandbox in (("review", "read-only"), ("auto", "workspace-write"), ("turbo", "")):
+            cmd = cli_adapters.build_command(
+                "codex_local", "codex", "second", model="gpt-6.3-astra", cwd=str(SF_ROOT),
+                session_id="thread-42", execution_mode=mode, adapter_cfg=cfg,
+            )
+            self.assertEqual(cmd[-4:], ["resume", "thread-42", "--", "second"])
+            self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.3-astra")
+            self.assertNotIn("--ephemeral", cmd)
+            self.assertNotIn("approval_policy=never", cmd)
+            self.assertNotIn("--sandbox=danger-full-access", cmd)
+            self.assertIn("model_reasoning_effort=high", cmd)
+            self.assertEqual("--dangerously-bypass-approvals-and-sandbox" in cmd, mode == "turbo")
+            if sandbox:
+                self.assertEqual(cmd[cmd.index("--sandbox") + 1], sandbox)
+        self.assertNotIn("resume", cli_adapters.build_command("codex_local", "codex", "x", session_id="plan_1"))
+
+    def test_agy_chat_mode_cannot_be_overridden_by_extra_flags(self) -> None:
+        cfg = {"extra_args": "--mode accept-edits --disable-slash-commands --dangerously-skip-permissions "
+                             "--conversation wrong --settings {} --effort high"}
+        for mode in ("auto", "review", "turbo"):
+            options = dict(adapter_cfg=cfg, execution_mode=mode, session_id="real", model="gemini-4-neon-high")
+            commands = [
+                cli_adapters.build_command("agy_local", "agy", "hello", **options),
+                cli_adapters._AGY_POOL.build_persistent_cmd("agy", **options),
+            ]
+            for cmd in commands:
+                self.assertEqual(cmd[cmd.index("--conversation") + 1], "real")
+                self.assertNotIn("wrong", cmd)
+                self.assertNotIn("--disable-slash-commands", cmd)
+                self.assertIn("--effort", cmd)
+                self.assertEqual("--dangerously-skip-permissions" in cmd, mode == "turbo")
+                if mode != "turbo":
+                    self.assertEqual(cmd[cmd.index("--mode") + 1], "plan" if mode == "review" else mode)
+
+    def test_broker_token_hidden_in_history_context_and_command_preview(self) -> None:
+        from control_plane.run_manager import redact_secrets
+        token = "sfmb_" + "test_123-" * 5
+        for value in (cli_adapters._redact_run_text(token), cli_adapters.format_command_preview([token]),
+                      redact_secrets(token)):
+            self.assertNotIn(token, value)
+            self.assertIn("REDACTED", value)
+
+    def test_agy_session_scoped_mcp_read_permissions(self) -> None:
+        broker = mock.Mock()
+        broker.list_tools_for_caller.return_value = [{"name": "sf_broker_status"}, {"name": "unexpected/*"}]
+        for mode in ("review", "auto", "turbo"):
+            cmd = cli_adapters.build_command("agy_local", "agy", "prompt", execution_mode=mode)
+            cli_adapters._agy_chat_broker_permissions(cmd, broker, "beta", mode)
+            if mode == "turbo":
+                self.assertNotIn("--settings", cmd)
+                continue
+            broker.list_tools_for_caller.assert_called_with(
+                {"adapter_id": "agy_local", "project_slug": "beta", "readonly": True})
+            rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["allow"]
+            self.assertEqual([r for r in rules if r.startswith("mcp")], ["mcp(sf-tool-broker/sf_broker_status)"])
+            self.assertEqual("read_file" in rules, mode == "review")
+        custom = ["agy", "--mode", "auto", "--settings", "local.json"]
+        cli_adapters._agy_chat_broker_permissions(custom, broker, "beta", "auto")
+        self.assertEqual(custom[-2:], ["--settings", "local.json"])
+
+    def test_auto_git_reads_are_local_and_independent_of_mcp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            head = root / ".git/HEAD"
+            ref = root / ".git/refs/heads/feature/one"
+            ref.parent.mkdir(parents=True)
+            head.write_text("ref: refs/heads/feature/one\n")
+            self.assertEqual(cli_adapters._agy_git_read_rules(str(root)), [f"read_file({head})"])
+            ref.write_text("a" * 40)
+            broker = mock.Mock()
+            broker.list_tools_for_caller.return_value = [{"name": "sf_broker_status"}]
+            for source in (None, broker):
+                cmd = ["agy", "--mode", "auto"]
+                cli_adapters._agy_chat_broker_permissions(cmd, source, "demo", "auto", cwd=str(root))
+                self.assertEqual(cmd.count("--settings"), 1)
+                rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["allow"]
+                expected = [f"read_file({head})", f"read_file({ref})"]
+                if source:
+                    expected.append("mcp(sf-tool-broker/sf_broker_status)")
+                self.assertEqual(rules, expected)
+            custom = ["agy", "--settings=custom.json"]
+            cli_adapters._agy_chat_broker_permissions(custom, broker, "demo", "auto", cwd=str(root))
+            self.assertEqual(custom, ["agy", "--settings=custom.json"])
+
+    def test_git_rule_rejects_symlinks_path_traversal_and_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            secret = root / "secret"
+            secret.write_text("private")
+            head = root / ".git/HEAD"
+            (head.parent / "refs/heads").mkdir(parents=True)
+            ref = head.parent / "refs/heads/main"
+            ref.symlink_to(secret)
+            for name in ("main", "../../../secret", "*", "foo)"):
+                head.write_text(f"ref: refs/heads/{name}\n")
+                self.assertEqual(cli_adapters._agy_git_read_rules(str(root)), [f"read_file({head})"])
+            head.unlink()
+            head.symlink_to(secret)
+            self.assertEqual(cli_adapters._agy_git_read_rules(str(root)), [])
+            linked = root / "other"
+            linked.mkdir()
+            (linked / ".git").symlink_to(head.parent)
+            self.assertEqual(cli_adapters._agy_git_read_rules(str(linked)), [])
+
+    def test_read_denial_does_not_suggest_turbo_or_claim_success(self) -> None:
+        step = {"step_type": "tool", "tool_name": "read_file", "state": "ERROR",
+                "tool_info": {"parameters": {"Path": "/repo/.git/HEAD"},
+                              "error": {"message": "permission check failed for read_file: user denied permission"}}}
+        event = cli_adapters._extract_progress_event("agy_local", json.dumps({"event": "step_update", "step_update": step}))
+        self.assertEqual(event["tool_event"]["state"], "error")
+        self.assertNotIn("Đã đọc", event["stage"])
+        run = {"ok": False, "permission_denied": {"permissions": ["read_file"],
+               "blocked_tools": [{"tool_name": "read_file", "target": "/repo/.git/HEAD"}]}}
+        for mode in ("auto", "review"):
+            message, md = dashboard_server._format_permission_denied_reply("agy_local", run, execution_mode=mode)
+            self.assertNotIn("Turbo", message)
+            self.assertNotIn("permissions.allow", message)
+            self.assertIn("/repo/.git/HEAD", message)
+            self.assertEqual(md["settings_hint"], "")
+
+    def test_long_chat_stdin_and_full_response(self) -> None:
+        prompt = "Tin nhắn dài " * 23000 + "FINAL_MARKER"
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "chat"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,sys\n"
+                "s=sys.stdin.read()\n"
+                "if '--input-format' in sys.argv: s=json.loads(s)['message']['content']\n"
+                "assert 'FINAL_MARKER' not in str(sys.argv)\n"
+                "print(json.dumps({'response':s}))\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o700)
+            with (
+                mock.patch.dict("os.environ", {"CODEX_HOME": td, "SF_AGY_PERSISTENT_SESSIONS": "0"}),
+                mock.patch.object(cli_adapters, "_append_run"),
+                mock.patch.object(cli_adapters, "_resolve_binary", return_value=str(fake)),
+                mock.patch.object(cli_adapters, "_load_config", return_value={"adapters": {}}),
+                mock.patch("tool_connectors.get_enabled_tool_env", return_value={}),
+            ):
+                for aid in ("codex_local", "agy_local"):
+                    run = cli_adapters.execute_prompt(dict(
+                        adapter_id=aid, prompt=prompt, conversation_id="long", execution_mode="review",
+                    ))
+                    self.assertTrue(run["ok"], run.get("error"))
+                    self.assertEqual(run["reply"], prompt)
+                    self.assertNotIn("FINAL_MARKER", run["command_preview"])
+                    self.assertLess(len(cli_adapters._sanitize_run_entry_for_disk(run)["reply"]), len(prompt))
+
+    def test_codex_reconnect_final_answer_and_mcp_tool_status(self) -> None:
+        events = [
+            {"type": "thread.started", "thread_id": "thread-42"},
+            {"type": "error", "message": "Reconnecting... 1/5"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": "Done"}},
+            {"type": "turn.completed"},
+        ]
+        parsed = cli_adapters.parse_cli_output("codex_local", "\n".join(map(json.dumps, events)), "")
+        self.assertEqual(parsed["reply"], "Done")
+        self.assertFalse(parsed.get("error"))
+        item = {"type": "mcp_tool_call", "id": "unique", "server": "sf", "tool": "status", "arguments": "private"}
+        for kind, state in (("item.started", "running"), ("item.completed", "done")):
+            event = cli_adapters._extract_progress_event("codex_local", json.dumps({"type": kind, "item": item}))
+            self.assertEqual(event["tool_event"]["state"], state)
+            self.assertNotIn("private", str(event))
+
+    def test_chat_attachments_scoped_to_conversation(self) -> None:
+        cid = "conv_123_0123abcd"
+        self.assertEqual(cli_adapters._chat_attachment_dirs("../other"), [])
+        self.assertEqual(cli_adapters._chat_attachment_dirs("conv_123_0123abcd/../other"), [])
+        self.assertEqual(cli_adapters._chat_attachment_dirs(cid + ":lead"), cli_adapters._chat_attachment_dirs(cid))
+        self.assertEqual(Path(cli_adapters._chat_attachment_dirs(cid)[0]).name, cid)
+
     def test_01_build_command_uses_stream_json_and_headroom_timeout(self) -> None:
         cmd = cli_adapters.build_command(
             "agy_local",
@@ -327,9 +505,9 @@ class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
     def test_07_execution_modes_review_auto_turbo_cli_flags(self) -> None:
         # Antigravity CLI (`agy_local`)
         agy_rev = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Check code", execution_mode="review")
-        self.assertIn("--disable-slash-commands", agy_rev)
+        self.assertNotIn("--disable-slash-commands", agy_rev)
         self.assertNotIn("--dangerously-skip-permissions", agy_rev)
-        self.assertNotIn("--mode", agy_rev)
+        self.assertEqual(agy_rev[agy_rev.index("--mode") + 1], "plan")
 
         agy_auto = cli_adapters.build_command("agy_local", "/usr/bin/agy", "Fix bug", execution_mode="auto")
         self.assertIn("--mode", agy_auto)

@@ -188,42 +188,59 @@ class ContextCompiler:
         excluded_files: list[str] | None = None,
         live_status_summary: str = "",
         resource_query: str = "",
+        resource_surface: str = "",
     ) -> dict[str, Any]:
         """Assemble a strictly budgeted context pack and return provenance & token stats."""
         pdir = Path(project_dir)
         pdir_resolved = pdir.resolve()
-        char_budget = max(1200, int(token_budget) * 4)
+        byte_budget = max(1200, int(token_budget) * 4)
         sections: list[str] = []
         refs: list[dict[str, Any]] = []
         truncated_sections: list[str] = []
-        used_chars = 0
+        used_bytes = 0
         excluded_set = {_strip_dot_slash(str(p).strip()) for p in (excluded_files or []) if str(p).strip()}
 
         # Reserve guaranteed budget for Operator Instructions FIRST so earlier sections can never starve them!
-        reserved_instr_chars = 0
+        reserved_instr_bytes = 0
         redacted_instr = redact_secrets(custom_instructions).strip() if custom_instructions.strip() else ""
         if redacted_instr:
-            reserved_instr_chars = min(len(redacted_instr) + 40, max(400, int(char_budget * 0.18)))
+            reserved_instr_bytes = min(len(redacted_instr.encode("utf-8")) + 40, max(400, int(byte_budget * 0.18)))
 
         def _append_section(name: str, header: str, body: str, max_share: float = 0.35, *, use_reserved: bool = False) -> None:
-            nonlocal used_chars
-            avail_budget = char_budget if use_reserved else max(0, char_budget - reserved_instr_chars)
-            remaining = avail_budget - used_chars
+            nonlocal used_bytes
+            avail_budget = byte_budget if use_reserved or name in ("active_tools", "factory_tooling_brief") else max(0, byte_budget - reserved_instr_bytes)
+            # Keep space for connected tools and the task-specific registry even
+            # when history, live status and source excerpts fill their shares.
+            if name not in ("active_tools", "factory_tooling_brief"):
+                avail_budget -= min(3300, int(byte_budget * (0.18 if self.resource_brief_provider else 0.04)))
+            remaining = avail_budget - used_bytes
             if remaining < 200 or not body.strip():
                 if body.strip():
                     truncated_sections.append(name)
                 return
-            cap = min(remaining, max(300, int(char_budget * max_share)))
-            content = body.strip()
-            was_cut = False
-            if len(content) > cap:
-                content = content[:cap] + "\n... [budget-capped]"
-                was_cut = True
-            block = f"### {header}\n{content}"
-            sections.append(block)
-            used_chars += len(block) + 2
-            if was_cut:
+            prefix = f"### {header}\n"
+            cap = min(remaining - len(prefix.encode("utf-8")) - 2, max(300, int(byte_budget * max_share)))
+            raw = body.strip().encode("utf-8")
+            if cap < 32:
                 truncated_sections.append(name)
+                return
+            if len(raw) > cap:
+                truncated_sections.append(name)
+                if name == "conversation_history":
+                    marker = "[Earlier turns omitted]\n"
+                    # Retain the beginning of the older digest and spend the rest on recent turns.
+                    head = raw[:cap // 5] if raw.startswith(b"**Compacted Earlier Context:") else b""
+                    tail_bytes = cap - len(head) - len(marker) - 1
+                    content = (head.decode("utf-8", errors="ignore") + "\n" if head else "") + marker
+                    content += raw[-tail_bytes:].decode("utf-8", errors="ignore")
+                else:
+                    marker = "\n... [budget-capped]"
+                    content = raw[:cap - len(marker)].decode("utf-8", errors="ignore") + marker
+            else:
+                content = body.strip()
+            block = prefix + content
+            sections.append(block)
+            used_bytes += len(block.encode("utf-8")) + 2
 
         # 1) Feature Spec (highest priority when feature-scoped)
         spec: dict[str, Any] = {}
@@ -263,7 +280,7 @@ class ContextCompiler:
             conv_lines: list[str] = []
             recent_window = 10
             if len(conversation_history) > recent_window:
-                compacted = _compact_older_history(conversation_history[:-recent_window], max_chars=min(1200, char_budget // 8))
+                compacted = _compact_older_history(conversation_history[:-recent_window], max_chars=min(1200, byte_budget // 8))
                 if compacted:
                     conv_lines.append("**Compacted Earlier Context:**\n" + compacted)
             tail = conversation_history[-recent_window:]
@@ -284,12 +301,17 @@ class ContextCompiler:
                     if (meta.get("is_final_plan") or meta.get("needs_user_input") or phase in ("synthesis", "clarification"))
                     else 600
                 )
-                txt = redact_secrets(str(msg.get("content") or "")).strip()[:per_msg_cap]
+                txt = redact_secrets(str(msg.get("content") or "")).strip()
+                if len(txt) > per_msg_cap:
+                    half = per_msg_cap // 2
+                    txt = txt[:half] + " … " + txt[-half:]
                 conv_lines.append(f"- **{who}**{f' ({adapter_tag})' if adapter_tag else ''}{link}: {txt}")
+            # Prefer recent decisions over the oldest entries when handing off.
+            history = "\n".join(conv_lines)
             _append_section(
                 "conversation_history",
                 f"Persistent Conversation History ({len(tail)} recent + {max(0, len(conversation_history) - len(tail))} compacted)",
-                "\n".join(conv_lines),
+                history,
                 max_share=0.28,
             )
 
@@ -309,7 +331,7 @@ class ContextCompiler:
                     and ctx_resolved.is_file()
                     and not is_sensitive_path(ctx_rel_resolved)
                 ):
-                    txt, cut = _read_capped(ctx_resolved, min(4000, char_budget // 4))
+                    txt, cut = _read_capped(ctx_resolved, min(4000, byte_budget // 4))
                     refs.append({"kind": "context_card", "path": raw_ctx, "sha256": _file_sha256_short(ctx_resolved)})
                     _append_section("context_card", f"Feature Context Card (`{raw_ctx}`)", txt, max_share=0.20)
                     if cut and "context_card" not in truncated_sections:
@@ -338,7 +360,7 @@ class ContextCompiler:
 
         cs_p = pdir / "project-os" / "current-state.md"
         if cs_p.is_file() and "project-os/current-state.md" not in excluded_set:
-            txt, _ = _read_capped(cs_p, min(2800, char_budget // 5))
+            txt, _ = _read_capped(cs_p, min(2800, byte_budget // 5))
             refs.append({"kind": "project_os", "path": "project-os/current-state.md", "sha256": _file_sha256_short(cs_p)})
             _append_section("current_state", f"Project State ({project_slug})", txt, max_share=0.15)
         elif project_slug == "factory":
@@ -350,7 +372,7 @@ class ContextCompiler:
                     continue
                 doc_p = pdir / rel_doc
                 if doc_p.is_file():
-                    txt, _ = _read_capped(doc_p, min(2600, char_budget // 5))
+                    txt, _ = _read_capped(doc_p, min(2600, byte_budget // 5))
                     refs.append({"kind": kind, "path": rel_doc, "sha256": _file_sha256_short(doc_p)})
                     _append_section(kind, title, txt, max_share=share)
 
@@ -383,7 +405,7 @@ class ContextCompiler:
             if rel and rel not in candidate_files:
                 candidate_files.append(rel)
 
-        if candidate_files and (char_budget - reserved_instr_chars - used_chars) > 600:
+        if candidate_files and (byte_budget - reserved_instr_bytes - used_bytes) > 600:
             seen_src: set[str] = set()
             src_chunks: list[str] = []
             for rel in candidate_files:
@@ -399,7 +421,7 @@ class ContextCompiler:
                 if not fp.is_file():
                     continue
                 seen_src.add(rel)
-                per_file_cap = max(500, min(2000, (char_budget - reserved_instr_chars - used_chars) // 3))
+                per_file_cap = max(500, min(2000, (byte_budget - reserved_instr_bytes - used_bytes) // 3))
                 snippet, _ = _extract_smart_code_excerpt(fp, per_file_cap)
                 refs.append({"kind": "source_file", "path": rel, "sha256": _file_sha256_short(fp)})
                 src_chunks.append(f"#### `{rel}`\n```\n{snippet}\n```")
@@ -425,7 +447,7 @@ class ContextCompiler:
             try:
                 query_parts: list[str] = []
                 if str(resource_query or "").strip():
-                    query_parts.append(str(resource_query).strip()[:600])
+                    query_parts.append(redact_secrets(str(resource_query)).strip()[:600])
                 elif redacted_instr:
                     query_parts.append(redacted_instr[:600])
                 if safe_fid:
@@ -444,7 +466,9 @@ class ContextCompiler:
                         self.resource_brief_provider(
                             project_slug,
                             query=brief_query,
-                            surface=f"context_compiler:{execution_profile}",
+                            surface=f"context_compiler:{resource_surface or execution_profile}",
+                            **({"target_files": [p for p in (pinned_files or []) if p not in excluded_set]}
+                               if resource_surface == "director" and project_slug == "factory" else {}),
                             record_attribution=bool(brief_query),
                         )
                         or ""
@@ -454,6 +478,10 @@ class ContextCompiler:
                     brief_md = str(self.resource_brief_provider(project_slug) or "").strip()
                 if brief_md:
                     safe_brief = redact_secrets(brief_md)
+                    # Preserve complete lines even on small budgets.
+                    capacity = min(byte_budget - used_bytes - 65, max(300, int(byte_budget * 0.14)))
+                    if brief_query and "\n" in safe_brief and len(safe_brief.encode()) > capacity:
+                        safe_brief = safe_brief.encode()[:max(0,capacity)].decode(errors="ignore").rpartition("\n")[0]
                     before = len(sections)
                     refs.append({
                         "kind": "factory_tooling_brief",
@@ -467,7 +495,11 @@ class ContextCompiler:
                         max_share=0.14 if brief_query else 0.10,
                     )
                     if len(sections) > before and brief_query:
-                        refs[-1]["resource_ids"] = resource_feedback.brief_ids(sections[-1])
+                        # Downstream callers cap the assembled context a second time. Keep
+                        # the compact task-specific block intact before long source excerpts.
+                        section = sections.pop()
+                        sections.insert(0, section)
+                        refs[-1]["resource_ids"] = resource_feedback.brief_ids(section)
             except Exception:
                 pass
 

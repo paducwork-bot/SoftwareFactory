@@ -536,6 +536,110 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             handler._json_response({"ok": False, "error": str(exc)}, status=400)
         return True
 
+    if len(parts) == 2 and parts[1] == "execute-plan":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det = cp.chat.get_conversation_detail(parts[0])
+            if not det:
+                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+                return True
+            conv = det["conversation"]
+            msgs = det.get("messages") or []
+            req_mid = str(body.get("plan_message_id") or "").strip()
+            plan_msg = None
+            plan_idx = -1
+            for idx in range(len(msgs) - 1, -1, -1):
+                m = msgs[idx]
+                md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+                if m.get("sender") != "agent" or not (md.get("is_final_plan") or md.get("phase") == "synthesis"):
+                    continue
+                if req_mid and str(m.get("id") or "") != req_mid:
+                    continue
+                plan_msg = m
+                plan_idx = idx
+                break
+            if plan_msg is None or not str(plan_msg.get("content") or "").strip():
+                handler._json_response(
+                    {"ok": False, "error": "Không tìm thấy kế hoạch đã chốt để triển khai."},
+                    status=404,
+                )
+                return True
+            plan_md = plan_msg.get("metadata") if isinstance(plan_msg.get("metadata"), dict) else {}
+            plan_turn_id = str(plan_md.get("planning_turn_id") or "").strip()
+            orig_goal = ""
+            if plan_turn_id:
+                for m in msgs[:plan_idx]:
+                    md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+                    if m.get("sender") == "human" and str(md.get("planning_turn_id") or "").strip() == plan_turn_id:
+                        orig_goal = str(m.get("content") or "").strip()
+            if not orig_goal:
+                for m in reversed(msgs[:plan_idx]):
+                    if m.get("sender") == "human" and str(m.get("content") or "").strip():
+                        orig_goal = str(m.get("content") or "").strip()
+                        break
+            if not orig_goal:
+                orig_goal = str(conv.get("title") or "Triển khai kế hoạch đã duyệt")
+
+            raw_perm = str(body.get("permission_mode") or "turbo").strip().lower()
+            perm_mode = "auto" if raw_perm == "auto" else "turbo"
+            base_cfg = conv.get("planning_config") if isinstance(conv.get("planning_config"), dict) else {}
+            exec_cfg = {
+                **base_cfg,
+                "auto_execute": True,
+                "executor_permission_mode": perm_mode,
+                "execute_plan_message_id": str(plan_msg["id"]),
+            }
+            use_real_cli = bool(body.get("live_cli", True))
+            if bool(body.get("async", True)):
+                job = srv._start_async_chat_job(
+                    cp,
+                    conversation_id=parts[0],
+                    content=orig_goal,
+                    mode="planning",
+                    adapter_override="",
+                    model="",
+                    execution_profile=None,
+                    feature_id=conv.get("feature_id"),
+                    use_real_cli=use_real_cli,
+                    planning_config=exec_cfg,
+                )
+                handler._json_response({"ok": True, "async": True, "job": job}, status=202)
+            else:
+                if srv._get_active_chat_job_for_conv(parts[0]) is not None:
+                    handler._json_response(
+                        {"ok": False, "error": "Cuộc hội thoại này đang có một yêu cầu đang xử lý. Hãy chờ hoặc bấm Dừng."},
+                        status=409,
+                    )
+                    return True
+                with cp.governor.slot_context(
+                    "chat_sync",
+                    f"sync-{secrets.token_hex(4)}",
+                    metadata={"conversation_id": parts[0]},
+                ):
+                    res = cp.chat.send_message(
+                        conversation_id=parts[0],
+                        content=orig_goal,
+                        mode="planning",
+                        feature_id=conv.get("feature_id"),
+                        planning_config=exec_cfg,
+                        planning_responder=srv._make_planning_agent_responder(cp=cp) if use_real_cli else None,
+                    )
+                handler._json_response(res)
+        except ConcurrencyLimitError as exc:
+            handler._json_response(
+                exc.to_dict(),
+                status=exc.http_status,
+                extra_headers={"Retry-After": str(exc.retry_after_seconds)},
+            )
+        except (ValueError, TypeError) as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=409)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        return True
+
     if len(parts) == 2 and parts[1] == "planning-config":
         try:
             cp = handler._cp()

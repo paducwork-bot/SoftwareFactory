@@ -557,6 +557,55 @@ class TestUnifiedDashboardAndFactoryProject(unittest.TestCase):
             with dash_server._ACTIVE_CLI_RUNS_LOCK:
                 dash_server._ACTIVE_CLI_RUNS.pop(cli_run_id, None)
 
+    def test_09_visual_intent_gating_and_streamlined_chat_ui(self) -> None:
+        # Routine coding prompts pay zero visual schema overhead even in `auto` mode
+        self.assertEqual(
+            dash_server.build_visual_prompt_instruction("factory", "auto", content="Fix lint warning in parser.py"),
+            "",
+        )
+        self.assertEqual(
+            dash_server.build_visual_prompt_instruction("language-extension", "auto", content="Sửa lỗi null pointer"),
+            "",
+        )
+        # Visual/comparison prompts automatically receive schema even on sub-projects when `auto`
+        sub_cmp = dash_server.build_visual_prompt_instruction(
+            "language-extension", "auto", content="So sánh tốc độ build giữa 2 phương án"
+        )
+        self.assertIn("```sf-slide", sub_cmp)
+        # Explicit /slide bypasses intent gating even for terse coding text
+        self.assertIn(
+            "REQUIRED — Slide Mode",
+            dash_server.build_visual_prompt_instruction("language-extension", "slide", content="parser.py"),
+        )
+
+        # Verify streamlined UI markers in agent-chat.js & CSS/JS cache bumps
+        chat_js = (SF_ROOT / "dashboard" / "static" / "agent-chat.js").read_text(encoding="utf-8")
+        self.assertNotIn("ag-visual-toggle", chat_js)
+        self.assertNotIn("ag-new-plan-btn", chat_js)
+        self.assertNotIn("ag-plan-mode-banner", chat_js)
+        self.assertNotIn("ag-composer-new", chat_js)
+        self.assertIn("ag-plan-trace", chat_js)
+        self.assertIn("/execute-plan", chat_js)
+        self.assertIn("ag-escalate-plan-btn", chat_js)
+
+        # Execute-plan route returns 404 for unknown plan_message_id
+        prev_override = dash_server.DashboardHandler._control_plane_override
+        dash_server.DashboardHandler._control_plane_override = self.cp
+        try:
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+                conv = self.cp.chat.create_conversation(project_id="proj_factory", title="Empty", session_mode="planning")
+                st, _, raw = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    f"/api/conversations/{conv['id']}/execute-plan",
+                    body=json.dumps({"plan_message_id": "missing"}).encode("utf-8"),
+                    headers={"X-SF-Requested-With": "SoftwareFactory"},
+                )
+                self.assertEqual(st, 404)
+                self.assertFalse(json.loads(raw.decode("utf-8"))["ok"])
+        finally:
+            dash_server.DashboardHandler._control_plane_override = prev_override
+
 
 if __name__ == "__main__":
     unittest.main()

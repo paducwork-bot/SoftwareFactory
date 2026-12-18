@@ -76,6 +76,13 @@ TELEGRAM_READONLY_TOOLS: frozenset[str] = frozenset({
 
 _BUILTIN_SPECS: list[dict[str, Any]] = [
     {
+        "name": "sf_resource_run",
+        "description": "Offline Factory operations. Pass JSON data, never paths or secrets. events: events with string id. har: log.entries. pixels: before and after RGBA hex. browser: static html and CSS selector. latency: times in ms or HAR. duplicates: source. contract: cases with expected and actual.",
+        "inputSchema":{"type":"object","properties":{
+            "operation":{"enum":["events","har","pixels","browser","latency","duplicates","contract"]},
+            "data":{"type":"object"}},"required":["operation","data"],"additionalProperties":False},
+    },
+    {
         "name": "sf_broker_status",
         "description": "Report live readiness of SoftwareFactory's own credentials & CLIs (Google OAuth, Gmail/Workspace scopes, rclone, wrangler/Cloudflare, Telegram, GitHub) without exposing secrets.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -119,7 +126,7 @@ def _connector_enabled_for_caller(cfg: dict[str, Any], cid: str, caller: dict[st
 
 
 def _is_write_tool(name: str) -> bool:
-    if name in ("sf_broker_status", "sf_cloudflare_whoami"):
+    if name in ("sf_broker_status", "sf_cloudflare_whoami", "sf_resource_run"):
         return False
     if name in GMAIL_WRITE_TOOLS:
         return True
@@ -500,7 +507,11 @@ class LocalMcpBroker:
             with tool_connectors._LOCK:
                 cfg = tool_connectors._load_config()
             try:
-                if tname == "sf_broker_status":
+                if tname == "sf_resource_run":
+                    from .resource_supply import local_service, run
+                    with local_service() as ri:
+                        res = run(ri,targs.get("operation"),targs.get("data"),caller.get("project_slug") or "")
+                elif tname == "sf_broker_status":
                     res = _tool_broker_status(caller, self)
                 elif tname == "sf_cloudflare_whoami":
                     res = _tool_cloudflare_whoami(caller)
@@ -706,6 +717,16 @@ def stop_broker() -> None:
 def get_running_broker() -> LocalMcpBroker | None:
     with _SINGLETON_LOCK:
         return _RUNNING_BROKER
+
+
+def get_enabled_broker(adapter_id: str, project_slug: str) -> LocalMcpBroker | None:
+    broker = get_running_broker()
+    if broker is None:
+        return None
+    caller = {"adapter_id": adapter_id, "project_slug": project_slug}
+    with tool_connectors._LOCK:
+        cfg = tool_connectors._load_config()
+    return broker if _connector_enabled_for_caller(cfg, "sf_tool_broker", caller) else None
 
 
 def get_broker_status() -> dict[str, Any]:

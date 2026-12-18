@@ -93,7 +93,7 @@ def normalize_chat_execution_mode(raw_mode: str | None) -> str:
         return "planning"
     if m == "work_item":
         return "work_item"
-    if m in ("review", "request_review", "request-review", "readonly", "read-only", "qa"):
+    if m in ("review", "request_review", "request-review", "readonly", "read-only", "qa", "plan"):
         return "review"
     if m in ("turbo", "full_auto", "full-auto", "yolo", "danger"):
         return "turbo"
@@ -632,12 +632,14 @@ class ChatService:
         )
         eff_profile = execution_profile or inferred_profile
 
+        req_model = normalize_model_name(model, max_len=120)
         # 2) Persist human turn first (so history always contains every user message)
         human_msg = self.append_message(
             conversation_id=conversation_id,
             sender="human",
             content=content,
             adapter_id=adapter_id,
+            model=req_model,
             metadata={"execution_mode": exec_mode} if not is_explicit_work_item else {},
         )
 
@@ -693,6 +695,10 @@ class ChatService:
             and has_real_cli_session
             and not newer_other_msgs
         )
+        # The interactive responder adds the full current message after this
+        # pack. Do not repeat it as both history and truncated instructions.
+        direct_chat = qa_responder is not None and not is_explicit_work_item
+        history = [m for m in all_messages if m["id"] != human_msg["id"]] if direct_chat else all_messages
         if can_native_resume:
             context_mode = "native_resume"
             native_session_id = existing_sid
@@ -716,6 +722,7 @@ class ChatService:
                     project_slug=proj["slug"],
                     feature_id=eff_feature_id,
                     execution_profile=eff_profile,
+                    resource_surface="chat",
                     conversation_history=all_messages[-4:],
                     token_budget=min(token_budget, 2500),
                     custom_instructions=content,
@@ -729,9 +736,11 @@ class ChatService:
                 project_slug=proj["slug"],
                 feature_id=eff_feature_id,
                 execution_profile=eff_profile,
-                conversation_history=all_messages,
+                conversation_history=history,
                 token_budget=token_budget,
-                custom_instructions=content,
+                custom_instructions="" if direct_chat else content,
+                resource_query=human_msg["content"] if direct_chat else "",
+                resource_surface="chat",
             )
 
         if switched_adapter:
@@ -745,7 +754,6 @@ class ChatService:
                 adapter_id=adapter_id,
             )
 
-        req_model = normalize_model_name(model, max_len=120)
         handoff_ctx = {
             "conversation_id": conversation_id,
             "project": proj,
@@ -758,6 +766,7 @@ class ChatService:
             "switched_adapter": switched_adapter,
             "compiled_context": compiled,
             "content": content,
+            "human_message_id": human_msg["id"],
             "execution_profile": eff_profile,
             "execution_mode": exec_mode,
             "visual_mode": (visual_mode or "").strip().lower(),
@@ -771,6 +780,7 @@ class ChatService:
             model_used = req_model
             skip_session_upsert = False
             recovery_attempted = False
+            resp: dict[str, Any] = {}
             msg_metadata: dict[str, Any] = {"execution_mode": exec_mode}
             if qa_responder is not None:
                 resp = qa_responder(handoff_ctx)
@@ -803,9 +813,10 @@ class ChatService:
                                 project_slug=proj["slug"],
                                 feature_id=eff_feature_id,
                                 execution_profile=eff_profile,
-                                conversation_history=all_messages,
+                                conversation_history=history,
                                 token_budget=token_budget,
-                                custom_instructions=content,
+                                resource_query=human_msg["content"],
+                                resource_surface="chat",
                             )
                             context_mode = "context_compiler_reconstructed"
                             handoff_native_session_id = ""
@@ -866,14 +877,20 @@ class ChatService:
                     native_session_id=native_session_id,
                     context_digest=compiled["context_digest"],
                 )
+            cancelled = bool(resp.get("cancelled"))
+            interrupted = bool(resp.get("interrupted"))
+            failed = resp.get("ok") is False or msg_metadata.get("status") == "error"
             return {
-                "ok": True,
+                "ok": not (failed or cancelled or interrupted),
+                "cancelled": cancelled,
+                "interrupted": interrupted,
+                "error": str(msg_metadata.get("error_kind") or "cli_error") if failed else "",
                 "route_mode": route_mode,
                 "execution_mode": exec_mode,
                 "adapter_id": adapter_id,
                 "model": model_used,
                 "switched_adapter": switched_adapter,
-                "context_mode": context_mode,
+                "context_mode": msg_metadata.get("context_mode") or context_mode,
                 "context_tokens_est": compiled["context_tokens_est"],
                 "adapter_session": sess_row,
                 "human_message": human_msg,

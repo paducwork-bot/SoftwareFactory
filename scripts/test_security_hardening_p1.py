@@ -784,7 +784,8 @@ class TestP15CredentialsMcpChromeAndRoutes(unittest.TestCase):
         self.assertEqual(args[-2:], ["--", "https://example.com"])
 
         script = chrome_profiles._render_launcher_script("demo-profile", 9226, "https://example.com")
-        self.assertIn('--new-window -- "$START_URL"', script)
+        self.assertIn('open --wait-ready -- "$PROFILE_NAME" "$START_URL"', script)
+        self.assertNotIn('exec "$CHROME_BIN"', script)
 
     def test_unified_sensitive_path_denylist(self) -> None:
         for p in (

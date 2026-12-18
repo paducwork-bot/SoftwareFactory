@@ -644,6 +644,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 )
                 detail = cp.missions.resume_mission(
                     mission_id,
+                    enable_project_ai=body.get("enable_project_ai", False),
                     auto_step=bool(body.get("auto_step", True)),
                     max_iterations=max_iter_arg,
                     extra_iterations=extra_iter_arg,
@@ -698,6 +699,7 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 detail = cp.missions.reopen_for_feedback(
                     mission_id,
                     str(body.get("feedback") or body.get("directive") or "").strip(),
+                    enable_project_ai=body.get("enable_project_ai", False),
                     auto_step=bool(body.get("auto_step", True)),
                 )
                 handler._json_response({"ok": True, **detail})

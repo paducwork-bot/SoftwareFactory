@@ -55,6 +55,7 @@ from .storage_guard import StorageGuard
 RUN_SHIM_SCRIPT = Path(__file__).resolve().parent / "run_shim.py"
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsfmb_[A-Za-z0-9_-]{16,}"), "[REDACTED_BROKER_TOKEN]"),
     (re.compile(r"\b(sk-[A-Za-z0-9_\-]{12,})\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{16,})\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\b(AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_GOOGLE_KEY]"),
@@ -1120,6 +1121,16 @@ class RunManager:
                 "duration_ms": duration_ms,
             },
         )
+
+        if run.get("execution_profile") in ("review", "fix", "build") and run.get("work_item_id"):
+            try:
+                events = resource_feedback.completed_commands(exit_path.parent / "stdout.log", run.get("adapter_id"))
+                if events:
+                    project = self.db.get_project_by_id(run["project_id"]) or {}
+                    resource_feedback.observe(self.db, run["work_item_id"], project.get("slug", run["project_id"]),
+                                              run["execution_profile"], [], events=events, run_id=rid)
+            except Exception:
+                logger.exception("Could not record command evidence for run %s", rid)
 
     def _handle_dead_supervisor(self, run: dict[str, Any]) -> dict[str, Any]:
         """Handle abnormal supervisor death: verify child_pgid ownership before cleanup (Condition #2)."""

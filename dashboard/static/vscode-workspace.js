@@ -2,7 +2,7 @@
 // Full per-project IDE workspace with resizable panes, split editors, file explorer,
 // search, git diff/timeline, integrated scoped terminal, and docked multi-CLI AI Chat.
 
-import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=37';
+import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=40';
 import { mountWorkspaceBrowser } from './workspace-browser.js?v=9';
 import { apiJson as wsApi } from './api-json.js?v=1';
 const LAYOUT_KEY = 'sf_vsc_layout_v1';

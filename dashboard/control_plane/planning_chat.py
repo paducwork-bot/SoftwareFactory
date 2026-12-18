@@ -320,10 +320,12 @@ def resolve_effective_model(*candidates: Any, max_len: int | None = None) -> str
 
 
 def sanitize_planning_config_models(raw_config: dict[str, Any] | None) -> dict[str, Any]:
-    """Return a copy of planning_config with '(default)' placeholders stripped from participant/executor models."""
+    """Return a copy of planning_config with '(default)' placeholders and transient run keys stripped."""
     if not isinstance(raw_config, dict):
         return {}
     out = dict(raw_config)
+    for transient_key in ("execute_plan_message_id",):
+        out.pop(transient_key, None)
     raw_participants = out.get("participants")
     if isinstance(raw_participants, list):
         sanitized_participants: list[Any] = []
@@ -346,13 +348,265 @@ def sanitize_planning_config_models(raw_config: dict[str, Any] | None) -> dict[s
         }
     return out
 
+_MODEL_PREFIX_RE = re.compile(
+    r"^(?:cx|openai|anthropic|google|deepseek|qwen|meta-llama|x-ai|xai|mistralai|groq|openrouter)/",
+    re.I,
+)
+_MODEL_SUFFIX_RE = re.compile(
+    r"(?:\[\d+[km]\]|-(?:auto-review|review|xhigh|high|medium|med|low|minimal|latest|preview|exp))+$",
+    re.I,
+)
+_SKIP_AUTO_MODEL_RE = re.compile(r"(?:^|/)(?:auto$|codex-auto-review$)|(?:auto-review|-review)$", re.I)
+_SECURITY_GOAL_RE = re.compile(
+    r"(?:\b(?:auth|oauth|jwt|csrf|xss|ssrf|rbac|acl|permission|permissions|security|secret|secrets|token|sandbox|migration|migrate|deploy|deployment|production|rollback|infra|infrastructure|docker|firewall|ssl|tls|encrypt|encryption|sql\s+injection)\b|bảo\s*mật|phân\s*quyền|xác\s*thực|triển\s*khai\s*prod)",
+    re.I,
+)
+
+
+def normalize_model_variant(adapter_id: str, model: Any = "") -> str:
+    """Return a canonical variant key so proxy aliases (e.g. `cx/gpt-6.3-astra` and `gpt-6.3-astra`) match.
+
+    Empty model names fall back to `adapter:<adapter_id>` so two distinct adapters using their
+    own CLI defaults are still counted separately when no model catalog is attached.
+    """
+    aid = str(adapter_id or "").strip().lower()
+    raw = normalize_model_name(model).lower()
+    if not raw:
+        return f"adapter:{aid}" if aid else ""
+    cleaned = _MODEL_PREFIX_RE.sub("", raw)
+    cleaned = _MODEL_SUFFIX_RE.sub("", cleaned).strip("-_/")
+    return cleaned or raw
+
+
+def normalize_provider_family(adapter_id: str, model: Any = "") -> str:
+    """Map an adapter/model pair to a broad underlying model family (`openai`, `anthropic`, `gemini`, ...)."""
+    variant = normalize_model_variant(adapter_id, model)
+    aid = str(adapter_id or "").strip().lower()
+    if not variant or variant.startswith("adapter:"):
+        if "claude" in aid or "anthropic" in aid:
+            return "anthropic"
+        if "codex" in aid or "openai" in aid or "9router" in aid:
+            return "openai"
+        if "gemini" in aid or "agy" in aid:
+            return "gemini"
+        if "deepseek" in aid:
+            return "deepseek"
+        if "xai" in aid or "grok" in aid:
+            return "xai"
+        return aid or "unknown"
+    if variant.startswith(("gpt-", "gpt4", "gpt5", "gpt6", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if variant.startswith(("claude", "sonnet", "opus", "haiku")):
+        return "anthropic"
+    if variant.startswith("gemini"):
+        return "gemini"
+    if variant.startswith("deepseek"):
+        return "deepseek"
+    if variant.startswith("grok"):
+        return "xai"
+    if variant.startswith("qwen"):
+        return "qwen"
+    if variant.startswith("llama"):
+        return "llama"
+    return variant
+
+
+def _model_tier_score(model: str, *, is_default: bool = False) -> int:
+    low = model.lower()
+    score = 40 if is_default else 0
+    if any(t in low for t in ("xhigh", "opus", "reasoner", "o3")):
+        score += 30
+    elif any(t in low for t in ("-high", "pro", "sonnet", "astra", "carbon")):
+        score += 24
+    elif any(t in low for t in ("-medium", "sol", "terra", "neon", "gpt-5", "gpt-6", "gpt-4.1", "grok-3")):
+        score += 18
+    if any(t in low for t in ("-low", "-mini", "-lite", "haiku", "flash-lite", "minimal")):
+        score -= 16
+    elif "flash" in low:
+        score -= 8
+    return score
+
+
+def _read_active_cooldowns(db: Any) -> tuple[set[str], set[tuple[str, str]]]:
+    """Return `(cooled_adapters, cooled_pairs)` with positive remaining cooldown."""
+    if db is None:
+        return set(), set()
+    try:
+        from .gateway_cooldowns import read_cooldowns
+        entries = read_cooldowns(db)
+    except Exception:
+        return set(), set()
+    adapters: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    for key, cd in (entries or {}).items():
+        try:
+            if float(getattr(cd, "remaining", 0.0)) <= 0.0:
+                continue
+            _scope, aid, mdl = key
+        except Exception:
+            continue
+        aid_s = str(aid or "").strip()
+        mdl_s = normalize_model_name(mdl)
+        if not aid_s:
+            continue
+        if not mdl_s:
+            adapters.add(aid_s)
+        else:
+            pairs.add((aid_s, mdl_s.lower()))
+    return adapters, pairs
+
+
+def auto_resolve_planning_participants(
+    *,
+    verified_map: dict[str, dict[str, Any]],
+    adapter_catalog: list[dict[str, Any]] | None = None,
+    cooldown_adapters: set[str] | None = None,
+    cooldown_pairs: set[tuple[str, str]] | None = None,
+    user_goal: str = "",
+    desired_count: int = MAX_PLANNING_AGENTS,
+) -> list[dict[str, Any]]:
+    """Auto-assemble 2–3 diverse planning participants prioritizing distinct families & healthy adapters."""
+    target = max(MIN_PLANNING_AGENTS, min(MAX_PLANNING_AGENTS, int(desired_count or MAX_PLANNING_AGENTS)))
+    cooled_a = {str(a).strip() for a in (cooldown_adapters or set()) if str(a).strip()}
+    cooled_p = {(str(a).strip(), str(m).strip().lower()) for a, m in (cooldown_pairs or set())}
+
+    catalog_by_id: dict[str, dict[str, Any]] = {}
+    for item in adapter_catalog or []:
+        if isinstance(item, dict) and item.get("id"):
+            catalog_by_id[str(item["id"]).strip()] = item
+
+    def _adapter_rank(aid: str) -> tuple[int, str]:
+        cap = verified_map.get(aid) or {}
+        score = (
+            (250 if int(cap.get("supports_readonly") or 0) else 0)
+            + (100 if int(cap.get("supports_structured_out") or 0) else 0)
+            + (50 if int(cap.get("supports_usage_metrics") or 0) else 0)
+            + (25 if int(cap.get("supports_native_resume") or 0) else 0)
+        )
+        return (-score, aid)
+
+    ordered_aids = sorted(verified_map.keys(), key=_adapter_rank)
+
+    def _build_candidates(skip_cooldowns: bool) -> list[tuple[int, int, str, str]]:
+        # Returns tuples: (is_primary_default_rank, -score, adapter_id, model)
+        out: list[tuple[int, int, str, str]] = []
+        for aid_idx, aid in enumerate(ordered_aids):
+            if skip_cooldowns and aid in cooled_a:
+                continue
+            cat = catalog_by_id.get(aid) or {}
+            cfg_obj = cat.get("config") if isinstance(cat.get("config"), dict) else {}
+            default_model = normalize_model_name(
+                cfg_obj.get("default_model") or cat.get("cli_default_model") or "",
+                max_len=120,
+            )
+            raw_models: list[str] = []
+            if default_model and not _SKIP_AUTO_MODEL_RE.search(default_model):
+                raw_models.append(default_model)
+            for it in cat.get("available_model_items") or []:
+                mid = normalize_model_name((it.get("id") if isinstance(it, dict) else it), max_len=120)
+                if mid and mid not in raw_models and not _SKIP_AUTO_MODEL_RE.search(mid):
+                    raw_models.append(mid)
+            for m in cat.get("available_models") or []:
+                mid = normalize_model_name(m, max_len=120)
+                if mid and mid not in raw_models and not _SKIP_AUTO_MODEL_RE.search(mid):
+                    raw_models.append(mid)
+
+            # Avoid duplicate proxy-prefixed models on codex_local or proxy models already represented by default
+            aid_low = aid.lower()
+            if aid_low == "codex_local":
+                raw_models = [m for m in raw_models if not m.lower().startswith("cx/")]
+                if "gpt-6.3-astra" in raw_models:
+                    raw_models.remove("gpt-6.3-astra")
+                    raw_models.insert(0, "gpt-6.3-astra")
+            elif aid_low == "custom_api_9router" or "9router" in aid_low:
+                raw_models = [default_model] if default_model else raw_models[:1]
+
+            if not raw_models:
+                if skip_cooldowns and (aid, "") in cooled_p:
+                    continue
+                out.append((aid_idx, 0, aid, ""))
+                continue
+
+            for m_idx, mid in enumerate(raw_models):
+                if skip_cooldowns and (aid, mid.lower()) in cooled_p:
+                    continue
+                # Keep at most 1 best candidate per model_variant within the same adapter
+                tier = _model_tier_score(mid, is_default=(mid == default_model or m_idx == 0))
+                out.append((aid_idx if m_idx == 0 else aid_idx + 100, -tier, aid, mid))
+        return out
+
+    def _pick_from(candidates: list[tuple[int, int, str, str]]) -> list[tuple[str, str]]:
+        chosen: list[tuple[str, str]] = []
+        used_families: set[str] = set()
+        used_variants: set[str] = set()
+
+        # Pass 1: distinct provider family + distinct model variant (strongest primary first)
+        for _a_rank, _neg_tier, aid, mid in sorted(candidates, key=lambda x: (x[0], x[1], x[2], x[3])):
+            if len(chosen) >= target:
+                break
+            fam = normalize_provider_family(aid, mid)
+            var = normalize_model_variant(aid, mid)
+            if fam in used_families or var in used_variants:
+                continue
+            chosen.append((aid, mid))
+            used_families.add(fam)
+            used_variants.add(var)
+
+        # Pass 2: distinct model variant (e.g. gemini-4-carbon vs gemini-4-neon), still never duplicating same variant
+        if len(chosen) < target:
+            for _a_rank, _neg_tier, aid, mid in sorted(candidates, key=lambda x: (x[1], x[0], x[2], x[3])):
+                if len(chosen) >= target:
+                    break
+                var = normalize_model_variant(aid, mid)
+                if var in used_variants:
+                    continue
+                chosen.append((aid, mid))
+                used_variants.add(var)
+
+        return chosen
+
+    healthy_candidates = _build_candidates(skip_cooldowns=True)
+    chosen = _pick_from(healthy_candidates)
+    if len(chosen) < MIN_PLANNING_AGENTS and (cooled_a or cooled_p):
+        chosen = _pick_from(_build_candidates(skip_cooldowns=False))
+
+    # Last-resort: if host only exposes 1 distinct adapter/model, duplicate with Architect + Critic roles
+    # so planning can still run rather than crashing when a single provider is configured.
+    if len(chosen) == 1:
+        chosen.append(chosen[0])
+    elif len(chosen) == 0 and ordered_aids:
+        chosen = [(ordered_aids[0], ""), (ordered_aids[0], "")]
+
+    is_security = bool(_SECURITY_GOAL_RE.search(str(user_goal or "")))
+    if len(chosen) >= 3:
+        roles = ("architect", "critic", "security") if is_security else ("architect", "critic", "pragmatist")
+    else:
+        roles = ("architect", "security") if is_security else ("architect", "critic")
+
+    participants: list[dict[str, Any]] = []
+    for idx, (aid, mid) in enumerate(chosen[:target]):
+        role = roles[idx % len(roles)]
+        preset = PLANNING_ROLE_PRESETS[role]
+        participants.append(
+            {
+                "id": f"agent_{idx + 1}",
+                "name": preset["name"],
+                "role": role,
+                "persona": preset["persona"],
+                "adapter_id": aid,
+                "model": mid,
+                "is_lead": idx == 0,
+            }
+        )
+    return participants
+
+
 _GOVERNING_PRINCIPLES_BLOCK = "\n".join(
     [
-        "## Two Governing Principles (MANDATORY)",
-        "Evaluate every proposal, critique, and trade-off strictly by these two principles:",
-        "1. **Nhu cầu người dùng (User Needs)**: Stay anchored to what the user actually wants to achieve, their workflow, UX expectations, and constraints. Never over-engineer or invent requirements that fight the user's goal.",
-        "2. **Logic kỹ thuật (Technical Logic)**: Ground every claim in the actual codebase, correctness, edge cases, maintainability, and system constraints.",
-        "- **Tie-breaker Rule**: If 2 or more approaches are **equally sound on Technical Logic** (Principle 2) and choosing between them depends on unclear user priorities/workflow (Principle 1), **DO NOT guess or argue endlessly**. Clearly present the competing options with their trade-offs, state 1–3 focused clarifying questions for the user, and end with `[VERDICT: NEED_USER_INPUT]`.",
+        "## Governing Principles (MANDATORY)",
+        "1. **Nhu cầu người dùng (User Needs)**: Match the user's actual goal, workflow, and constraints; avoid over-engineering.",
+        "2. **Logic kỹ thuật (Technical Logic)**: Ground claims in real code, edge cases, and system constraints.",
+        "- **Tie-breaker**: If 2+ options tie on Technical Logic and depend on unclear user preference, do NOT guess or loop — list options + 1–3 crisp questions and end with `[VERDICT: NEED_USER_INPUT]`.",
     ]
 )
 
@@ -416,8 +670,12 @@ def normalize_planning_config(
     *,
     verified_adapters: list[dict[str, Any]],
     allowed_adapters: list[str] | None = None,
+    adapter_catalog: list[dict[str, Any]] | None = None,
+    cooldown_adapters: set[str] | None = None,
+    cooldown_pairs: set[tuple[str, str]] | None = None,
+    user_goal: str = "",
 ) -> dict[str, Any]:
-    """Validate and normalize a sequential consensus Planning Group Chat roster."""
+    """Validate and normalize a Planning Group Chat roster (auto-assembling when `team_mode == 'auto'` or empty)."""
     cfg = raw_config if isinstance(raw_config, dict) else {}
     verified_map = {
         str(a["adapter_id"]): a
@@ -433,14 +691,26 @@ def normalize_planning_config(
             "Không có CLI adapter nào đã verify và được phép sử dụng cho project này."
         )
 
+    raw_team_mode = str(cfg.get("team_mode") or "").strip().lower()
     raw_participants = cfg.get("participants")
-    if not isinstance(raw_participants, list) or len(raw_participants) == 0:
+    auto_assembled = False
+    if raw_participants is None or (isinstance(raw_participants, list) and len(raw_participants) == 0):
+        raw_participants = auto_resolve_planning_participants(
+            verified_map=verified_map,
+            adapter_catalog=adapter_catalog,
+            cooldown_adapters=cooldown_adapters,
+            cooldown_pairs=cooldown_pairs,
+            user_goal=user_goal,
+        )
+        auto_assembled = True
+    elif not isinstance(raw_participants, list):
         raise ValueError("Chế độ Planning cần cấu hình từ 2 đến 3 agent tham gia thảo luận.")
     if len(raw_participants) < MIN_PLANNING_AGENTS or len(raw_participants) > MAX_PLANNING_AGENTS:
         raise ValueError(
             f"Chế độ Planning hỗ trợ từ {MIN_PLANNING_AGENTS} đến {MAX_PLANNING_AGENTS} agent "
             f"(đang nhận {len(raw_participants)})."
         )
+    team_mode = "auto" if (auto_assembled or raw_team_mode == "auto") else "custom"
 
     normalized: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -495,9 +765,10 @@ def normalize_planning_config(
         max_rounds = MAX_CONSENSUS_ROUNDS
     max_rounds = max(2, min(MAX_CONSENSUS_ROUNDS, max_rounds))
 
-    exec_mode = str(cfg.get("execution_mode") or "sequential").strip().lower()
+    default_exec_mode = "parallel_opening" if auto_assembled else "sequential"
+    exec_mode = str(cfg.get("execution_mode") or default_exec_mode).strip().lower()
     if exec_mode not in ("sequential", "parallel_opening"):
-        exec_mode = "sequential"
+        exec_mode = default_exec_mode
 
     auto_execute = bool(cfg.get("auto_execute", False))
     try:
@@ -537,46 +808,58 @@ def normalize_planning_config(
             "name": executor["name"],
         }
 
-    distinct_pairs = {(p["adapter_id"], p["model"]) for p in normalized}
-    return {
+    distinct_variants = {normalize_model_variant(p["adapter_id"], p["model"]) for p in normalized}
+    out_cfg: dict[str, Any] = {
+        "team_mode": team_mode,
         "participants": normalized,
         "execution_mode": exec_mode,
         "stop_policy": "consensus",
         "max_rounds": max_rounds,
-        "distinct_model_count": len(distinct_pairs),
+        "distinct_model_count": len(distinct_variants),
         "auto_execute": auto_execute,
         "executor": norm_executor,
         "executor_permission_mode": executor_permission_mode,
         "max_review_cycles": max_review_cycles,
     }
+    exec_plan_mid = str(cfg.get("execute_plan_message_id") or "").strip()[:80]
+    if exec_plan_mid:
+        out_cfg["execute_plan_message_id"] = exec_plan_mid
+    return out_cfg
 
 
 def _format_transcript(
     entries: list[dict[str, Any]],
     *,
-    max_chars_per_entry: int = 2400,
-    max_total_chars: int = 12_000,
+    max_chars_per_entry: int = 1400,
+    max_total_chars: int = 8000,
+    compact_agrees: bool = True,
 ) -> str:
     blocks: list[str] = []
     used = 0
     # Prioritize newest entries if transcript exceeds total budget so argv stays bounded
-    selected: list[dict[str, Any]] = []
+    selected: list[tuple[dict[str, Any], str]] = []
     for entry in reversed(entries):
-        est = min(len(str(entry.get("content") or "")), max_chars_per_entry) + 80
+        verdict = str(entry.get("verdict") or entry.get("phase") or "").strip().upper()
+        raw_text = str(entry.get("content") or "").strip()
+        if compact_agrees and verdict == VERDICT_AGREE and len(raw_text) > 220:
+            first_line = " ".join(raw_text.splitlines())[:200].rstrip()
+            text = f"{first_line}… *(đồng thuận)*"
+        elif len(raw_text) > max_chars_per_entry:
+            text = raw_text[:max_chars_per_entry] + "\n... [truncated]"
+        else:
+            text = raw_text
+        est = len(text) + 72
         if selected and (used + est) > max_total_chars:
             break
-        selected.append(entry)
+        selected.append((entry, text))
         used += est
     selected.reverse()
     if len(selected) < len(entries):
         blocks.append(f"*({len(entries) - len(selected)} lượt đầu đã được nén để tối ưu token)*")
-    for entry in selected:
+    for entry, text in selected:
         p = entry["participant"]
         rnd = entry["round"]
         verdict = entry.get("verdict") or entry.get("phase") or ""
-        text = str(entry.get("content") or "").strip()
-        if len(text) > max_chars_per_entry:
-            text = text[:max_chars_per_entry] + "\n... [truncated]"
         blocks.append(
             f"### [Vòng {rnd} · {verdict}] {_participant_tag(p)}\n{text}"
         )
@@ -591,20 +874,26 @@ def build_opening_prompt(
     all_participants: list[dict[str, Any]],
     compiled_prompt_context: str,
     user_goal: str,
+    is_parallel: bool = False,
 ) -> str:
     teammates = ", ".join(
         _participant_tag(p) for p in all_participants if p["id"] != participant["id"]
     )
     scope = f"project `{project_slug}`" + (f" (feature `{feature_id}`)" if feature_id else "")
+    turn_intro = (
+        f"You are **{participant['name']}** (`{participant['role']}`) in Round 1 (independent parallel opening) of a Multi-Agent Planning session for {scope}."
+        if is_parallel
+        else f"You are **{participant['name']}** (`{participant['role']}`) speaking FIRST in a Multi-Agent Planning session for {scope}."
+    )
     sections = [
         "\n".join(
             [
-                f"You are **{participant['name']}** (role: `{participant['role']}`) speaking FIRST in a sequential Multi-Agent Planning Group Chat for {scope}.",
-                f"Your perspective: {participant['persona'] or 'Provide a rigorous engineering plan.'}",
-                f"Teammates who will read your message and respond next: {teammates}.",
-                "Mode: STRICTLY READ-ONLY planning & codebase inspection. You MAY inspect at most 3–5 targeted source files in the workspace to ground your plan in real code (avoid scanning the entire repo), and DO NOT edit, create, or delete any repository files.",
+                turn_intro,
+                f"Perspective: {participant['persona'] or 'Provide a rigorous engineering plan.'}",
+                f"Teammates: {teammates}.",
+                "Mode: STRICTLY READ-ONLY. Inspect at most 3–5 targeted source files if needed (no full-repo scans); DO NOT edit, create, or delete files.",
                 _readonly_tool_instruction(participant.get("adapter_id", "")),
-                "Reply in the SAME language as the user using concise, high-signal Markdown.",
+                "Output audience: **internal agent-to-agent brief** (collapsed from the user by default). Think deeply before writing, then emit ONLY dense, decision-grade bullets in the user's language — no greetings, no restating the goal, no filler prose, no pasted code blocks (cite `path:line`).",
             ]
         ),
         _GOVERNING_PRINCIPLES_BLOCK,
@@ -616,15 +905,11 @@ def build_opening_prompt(
         "\n".join(
             [
                 "## Your Turn — Opening Proposal (Round 1)",
-                "Inspect the codebase as needed and open the group discussion with a concrete proposal:",
-                "1. **Hiểu nhu cầu người dùng & Phạm vi**: Clarify the core user need and concrete scope.",
-                "2. **Đề xuất phương án & Thiết kế**: Concrete architecture, files/APIs/components affected, and logical rationale.",
-                "3. **Rủi ro, Giả định hoặc Điểm cần làm rõ**: Call out edge cases or any genuinely equal trade-offs where user preference matters.",
-                "",
-                "End your message on the FINAL line with EXACTLY one verdict tag:",
-                "- `[VERDICT: REVISE]` — if you are proposing a concrete plan for teammates to review/critique (normal opening turn).",
-                "- `[VERDICT: NEED_USER_INPUT]` — ONLY if there are 2+ equally logical approaches and you cannot pick without clarifying the user's need first (list the options & 1–3 focused questions).",
-                "Keep your response sharp and well-structured (~350–650 words).",
+                "Return 3 compact bullet groups (**<= 220 words total**, keep exact `path:line` and concrete contracts):",
+                "- **Phạm vi**: core user need & scope boundary.",
+                "- **Thiết kế**: architecture, affected files/APIs, key rationale.",
+                "- **Rủi ro / Mở**: edge cases or true logic ties needing user input.",
+                "Final line: EXACTLY one tag — `[VERDICT: REVISE]` (normal proposal) or `[VERDICT: NEED_USER_INPUT]` (only if 2+ options tie on logic; include 1–3 crisp questions).",
             ]
         )
     )
@@ -651,12 +936,12 @@ def build_sequential_turn_prompt(
     sections = [
         "\n".join(
             [
-                f"You are **{participant['name']}** (role: `{participant['role']}`) in a sequential Multi-Agent Planning Group Chat for {scope}.",
-                f"Your perspective: {participant['persona'] or 'Provide rigorous engineering critique and synthesis.'}",
-                f"Other agents in the room: {teammates}.",
-                "Mode: STRICTLY READ-ONLY debate & codebase inspection. Verify specific claims in at most 1–2 specific files if needed (do NOT re-scan the whole repo), and NEVER edit or create files.",
+                f"You are **{participant['name']}** (`{participant['role']}`) in a Multi-Agent Planning session for {scope}.",
+                f"Perspective: {participant['persona'] or 'Provide rigorous engineering critique and synthesis.'}",
+                f"Teammates: {teammates}.",
+                "Mode: STRICTLY READ-ONLY. Verify specific claims in at most 1–2 specific files if needed (no full-repo scans); NEVER edit or create files.",
                 _readonly_tool_instruction(participant.get("adapter_id", "")),
-                "Reply in the SAME language as the user using concise, direct Markdown.",
+                "Output audience: **internal agent-to-agent brief** (collapsed by default). Think deeply, then write ONLY the delta in the user's language — no greetings, no praise, no repeating agreed points.",
             ]
         ),
         _GOVERNING_PRINCIPLES_BLOCK,
@@ -664,21 +949,15 @@ def build_sequential_turn_prompt(
     if compiled_prompt_context:
         sections.append(f"## Compiled Project & Thread Context\n{compiled_prompt_context}")
     sections.append(f"## User Planning Goal\n{user_goal}")
-    sections.append(f"## Group Chat So Far (Sequential History)\n{transcript}")
+    sections.append(f"## Group Chat So Far\n{transcript}")
     sections.append(
         "\n".join(
             [
                 f"## Your Turn — Sequential Critique & Convergence (Round {round_num}/{max_rounds})",
-                "You have read everything your teammates wrote above. Respond directly to them by name:",
-                "- **Do NOT blindly agree or give generic praise.** Challenge real logical flaws, missing edge cases, codebase mismatches, or deviations from the user's need.",
-                "- **Do NOT invent nitpicks just to disagree.** If the latest proposed direction satisfies BOTH User Needs and Technical Logic with all important objections resolved, accept it cleanly so the group can finalize.",
-                "- If a previous agent flagged `NEED_USER_INPUT`, check whether **Technical Logic / codebase evidence** actually resolves the tie. If yes, explain why and propose the winner (`[VERDICT: REVISE]`). If the options truly tie on logic and depend on user preference, confirm `[VERDICT: NEED_USER_INPUT]` and sharpen the clarifying question.",
-                "",
-                "End your message on the FINAL line with EXACTLY ONE verdict tag:",
-                "- `[VERDICT: AGREE]` — You fully endorse the latest proposed plan/adjustments; ready to finalize.",
-                "- `[VERDICT: REVISE]` — You are raising an unresolved logical/user-need objection or proposing a concrete revision that teammates must evaluate.",
-                "- `[VERDICT: NEED_USER_INPUT]` — 2+ approaches are equally sound on logic and we need to clarify the user's preference before locking the plan.",
-                "Keep it focused and direct (~200–500 words).",
+                "- Challenge only real logical flaws, missing edge cases, codebase mismatches (`path:line`), or deviations from user needs. Do NOT invent nitpicks.",
+                "- If a peer flagged `NEED_USER_INPUT`, resolve it with Technical Logic if possible (`[VERDICT: REVISE]`); otherwise sharpen 1–3 crisp questions (`[VERDICT: NEED_USER_INPUT]`).",
+                "- Length budget: **`<= 30 words`** (1 short line) if `[VERDICT: AGREE]`; **`<= 160 words`** (delta bullets only) if `[VERDICT: REVISE]` or `[VERDICT: NEED_USER_INPUT]`.",
+                "Final line: EXACTLY one tag — `[VERDICT: AGREE]`, `[VERDICT: REVISE]`, or `[VERDICT: NEED_USER_INPUT]`.",
             ]
         )
     )
@@ -696,20 +975,19 @@ def build_synthesis_prompt(
     reached_consensus: bool = True,
 ) -> str:
     scope = f"project `{project_slug}`" + (f" (feature `{feature_id}`)" if feature_id else "")
-    transcript = _format_transcript(all_entries, max_chars_per_entry=2200)
+    transcript = _format_transcript(all_entries, max_chars_per_entry=1600, max_total_chars=9000)
     consensus_note = (
-        "All participating agents have reached unanimous consensus on the plan."
+        "All participating agents reached unanimous consensus."
         if reached_consensus
-        else "The group reached the maximum discussion rounds with minor remaining trade-offs — synthesize the strongest consensus plan and explicitly highlight any remaining trade-off for the user."
+        else "Max discussion rounds reached — synthesize the strongest consensus plan and highlight any remaining trade-off."
     )
     sections = [
         "\n".join(
             [
-                f"You are **{lead['name']}** acting as the **Lead Synthesizer** of this Multi-Agent Planning Group Chat for {scope}.",
-                consensus_note,
+                f"You are **{lead['name']}**, **Lead Synthesizer** for {scope}. {consensus_note}",
                 "Mode: STRICTLY READ-ONLY. Synthesize strictly from the discussion above and avoid extra codebase scans. DO NOT edit or create repository files.",
                 _readonly_tool_instruction(lead.get("adapter_id", "")),
-                "Reply in the SAME language as the user using clean, execution-ready Markdown.",
+                "This is the ONLY message the user reads by default (debate turns stay collapsed). Reply in the user's language with dense, concrete, execution-ready Markdown — no filler prose or debate pleasantries.",
             ]
         ),
         _GOVERNING_PRINCIPLES_BLOCK,
@@ -717,17 +995,16 @@ def build_synthesis_prompt(
     if compiled_prompt_context:
         sections.append(f"## Compiled Project & Thread Context\n{compiled_prompt_context}")
     sections.append(f"## User Planning Goal\n{user_goal}")
-    sections.append(f"## Full Sequential Discussion\n{transcript}")
+    sections.append(f"## Group Discussion\n{transcript}")
     sections.append(
         "\n".join(
             [
                 "## Final Task — Final Consensus Plan",
-                "Synthesize the group's agreed design into ONE authoritative, execution-ready plan:",
-                "1. **Tóm tắt phương án chốt** (how it best satisfies User Needs + Technical Logic)",
-                "2. **Tổng hợp phản biện & Quyết định chốt** (Markdown table: `Vấn đề tranh luận | Góc nhìn các Agent | Quyết định chốt & Lý do`)",
-                "3. **Kế hoạch triển khai chi tiết** (ordered concrete steps, exact file paths, contracts, edge-case handling)",
-                "4. **Rủi ro còn lại & Checklist kiểm chứng** (specific tests, verification checks, rollback notes)",
-                "Do NOT include a `[VERDICT: ...]` tag in this final synthesis.",
+                "1. **Tóm tắt phương án chốt** (2–4 crisp lines tying User Needs + Technical Logic)",
+                "2. **Quyết định chốt** (compact Markdown table: `Vấn đề | Quyết định & Lý do` — include only real trade-offs resolved)",
+                "3. **Kế hoạch triển khai** (ordered concrete steps, exact file paths, contracts, edge cases)",
+                "4. **Rủi ro & Checklist kiểm chứng** (tests, verification checks, rollback note)",
+                "Do NOT include a `[VERDICT: ...]` tag.",
             ]
         )
     )
@@ -744,13 +1021,13 @@ def build_clarification_prompt(
     all_entries: list[dict[str, Any]],
 ) -> str:
     scope = f"project `{project_slug}`" + (f" (feature `{feature_id}`)" if feature_id else "")
-    transcript = _format_transcript(all_entries, max_chars_per_entry=2200)
+    transcript = _format_transcript(all_entries, max_chars_per_entry=1600, max_total_chars=8000)
     sections = [
         "\n".join(
             [
-                f"You are **{lead['name']}** summarizing a pause-for-clarification point in this Multi-Agent Planning Group Chat for {scope}.",
-                "The group found 2+ logically sound approaches whose choice depends on the user's real needs/preferences (Principle 1 vs Principle 2 tie-breaker).",
-                "Mode: STRICTLY READ-ONLY. Reply in the SAME language as the user using concise Markdown.",
+                f"You are **{lead['name']}** summarizing a clarification pause for {scope}.",
+                "2+ options tie on Technical Logic and depend on user preference.",
+                "Mode: STRICTLY READ-ONLY. Reply in the user's language with crisp, concise Markdown (avoid extra codebase scans).",
                 _readonly_tool_instruction(lead.get("adapter_id", "")),
             ]
         ),
@@ -763,12 +1040,10 @@ def build_clarification_prompt(
         "\n".join(
             [
                 "## Task — Clarify User Needs Before Finalizing Plan",
-                "Present a clear, concise briefing so the user can decide in one reply:",
-                "1. **Điểm nhóm đã thống nhất** (brief bullets of what is already settled)",
-                "2. **Các phương án cân bằng về logic** (concise comparison of Option A vs Option B: pros, cons, fit)",
-                "3. **Câu hỏi cần bạn xác nhận** (1–3 crisp, direct questions — include a recommended default if helpful)",
-                "End with a short note inviting the user to reply right here so the group can lock in the Final Consensus Plan.",
-                "Do NOT include a `[VERDICT: ...]` tag.",
+                "1. **Đã thống nhất** (brief bullets)",
+                "2. **Phương án cân bằng** (compact Option A vs B: pros/cons)",
+                "3. **Câu hỏi cần xác nhận** (1–3 direct questions with a recommended default)",
+                "Invite the user to reply right here to lock the plan. Do NOT include a `[VERDICT: ...]` tag.",
             ]
         )
     )
@@ -1104,6 +1379,7 @@ def build_exec_review_prompt(
                 "3. **Kiểm chứng thực tế**: Verify from the execution report and code changes that tests/checks actually passed and match the implementation (do NOT execute shell test commands in read-only review).",
                 "4. **Công tâm & Thực tế**: Ignore unrelated pre-existing uncommitted files and minor style preferences. Return `NEEDS_FIX` ONLY for real defects, missing plan items, failing/missing verification, or genuine risks.",
                 "",
+                "Output audience: **internal verification brief** (collapsed from the user by default). Be concise: `<= 90 words` (short checklist) if `PASS`; numbered defects with exact `path:line` & required fix only if `NEEDS_FIX`.",
                 "End your message on the FINAL line with EXACTLY ONE review verdict tag:",
                 "- `[REVIEW_VERDICT: PASS]` — Implementation is **100% OK** (complete, correct, verified, ready to report to the user).",
                 "- `[REVIEW_VERDICT: NEEDS_FIX]` — Concrete defect(s) or gap(s) remain; provide a numbered list with exact file paths and required fixes so the Execution Agent can immediately fix them.",
@@ -1338,6 +1614,18 @@ def _participant_info(participant: dict[str, Any], *, with_role: bool = False) -
     return {key: participant[key] for key in keys}
 
 
+def _safe_load_adapter_catalog() -> list[dict[str, Any]]:
+    """Load cached adapter model catalog (no network/CLI refresh) for auto-roster diversity."""
+    try:
+        import cli_adapters as _ca  # type: ignore
+        res = _ca.list_adapters(refresh_models=False, include_runs=False)
+        if isinstance(res, dict) and isinstance(res.get("adapters"), list):
+            return res["adapters"]
+    except Exception:
+        pass
+    return []
+
+
 def run_planning_discussion(
     *,
     chat_service: Any,
@@ -1352,8 +1640,9 @@ def run_planning_discussion(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     governor: Any = None,
     deadline_mono: float | None = None,
+    adapter_catalog: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Execute a sequential debate-until-consensus Planning Group Chat turn."""
+    """Execute a debate-until-consensus Planning Group Chat turn (or execute an already-approved plan)."""
     detail = chat_service.get_conversation_detail(conversation_id)
     if not detail:
         raise ValueError(f"Conversation not found: {conversation_id}")
@@ -1369,11 +1658,44 @@ def run_planning_discussion(
     verified = chat_service.db.list_adapter_capabilities()
 
     effective_raw_cfg = planning_config if planning_config is not None else conv.get("planning_config")
+    # If caller sends team_mode='auto' without participants on a thread that already ran planning,
+    # reuse the conversation's persisted roster so follow-up debates keep team continuity.
+    if (
+        isinstance(effective_raw_cfg, dict)
+        and not effective_raw_cfg.get("participants")
+        and isinstance(conv.get("planning_config"), dict)
+        and conv["planning_config"].get("participants")
+    ):
+        effective_raw_cfg = {
+            **conv["planning_config"],
+            **{k: v for k, v in effective_raw_cfg.items() if k != "participants"},
+        }
+
+    needs_auto_roster = not (isinstance(effective_raw_cfg, dict) and effective_raw_cfg.get("participants"))
+    cooled_a, cooled_p = _read_active_cooldowns(chat_service.db) if needs_auto_roster else (set(), set())
+    eff_catalog = adapter_catalog if adapter_catalog is not None else (_safe_load_adapter_catalog() if needs_auto_roster else None)
     config = normalize_planning_config(
         effective_raw_cfg,
         verified_adapters=verified,
         allowed_adapters=policy.get("allowed_adapters") or None,
+        adapter_catalog=eff_catalog,
+        cooldown_adapters=cooled_a,
+        cooldown_pairs=cooled_p,
+        user_goal=content,
     )
+    execute_plan_message_id = str(config.pop("execute_plan_message_id", "") or "").strip()
+    is_execute_only = bool(execute_plan_message_id)
+    approved_plan_msg: dict[str, Any] | None = None
+    if is_execute_only:
+        for m in reversed(detail.get("messages") or []):
+            if str(m.get("id") or "") == execute_plan_message_id:
+                md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
+                if m.get("sender") == "agent" and (md.get("is_final_plan") or md.get("phase") == "synthesis"):
+                    approved_plan_msg = m
+                break
+        if approved_plan_msg is None or not str(approved_plan_msg.get("content") or "").strip():
+            raise ValueError("Không tìm thấy kế hoạch đã chốt để triển khai trong cuộc hội thoại này.")
+
     participants: list[dict[str, Any]] = config["participants"]
     max_rounds: int = int(config["max_rounds"])
     eff_feature_id = feature_id if feature_id is not None else conv.get("feature_id")
@@ -1382,84 +1704,118 @@ def run_planning_discussion(
         if int(1 if a.get("supports_native_resume") is None else a.get("supports_native_resume")) != 0
     }
 
-    turn_id = new_id("plan")
+    approved_md = (approved_plan_msg.get("metadata") if isinstance(approved_plan_msg, dict) and isinstance(approved_plan_msg.get("metadata"), dict) else {})
+    turn_id = (
+        str(approved_md.get("planning_turn_id") or "").strip() or new_id("plan")
+        if is_execute_only
+        else new_id("plan")
+    )
     lead = next((p for p in participants if p.get("is_lead")), participants[0])
 
     # Persist conversation mode & roster config so reopening the thread restores Planning Group Chat
+    # (for on-demand execute_plan runs, keep the conversation's saved auto_execute preference intact).
+    persist_cfg = dict(config)
+    if is_execute_only:
+        saved_auto = bool((conv.get("planning_config") or {}).get("auto_execute", False)) if isinstance(conv.get("planning_config"), dict) else False
+        persist_cfg["auto_execute"] = saved_auto
     chat_service.update_conversation_planning_config(
         conversation_id,
         session_mode="planning",
-        planning_config=config,
+        planning_config=persist_cfg,
     )
 
-    # Auto-title new conversations with default placeholder title
-    cur_title = str(conv.get("title") or "").strip()
-    if (
-        not cur_title
-        or cur_title in ("Project Agent Chat", "New Conversation", "Planning Group Chat")
-        or cur_title.startswith("Engineering Thread")
-    ):
-        first_line = " ".join((content or "").strip().splitlines()[:1]).strip()
-        if first_line:
-            chat_service.rename_conversation(conversation_id, first_line[:68])
-
-    # Persist human message first
-    human_msg = chat_service.append_message(
-        conversation_id=conversation_id,
-        sender="human",
-        content=content,
-        adapter_id=lead["adapter_id"],
-        model=lead["model"],
-        metadata={
-            "mode": "planning",
-            "planning_turn_id": turn_id,
-        },
-    )
-
-    # Compile shared project + conversation history ONCE (read-only, strictly budgeted)
-    updated_detail = chat_service.get_conversation_detail(conversation_id)
-    all_messages = updated_detail["messages"] if updated_detail else [human_msg]
-    compiled = chat_service.compiler.compile_context(
-        project_dir=proj["canonical_path"],
-        project_slug=proj["slug"],
-        feature_id=eff_feature_id,
-        execution_profile="investigate",
-        conversation_history=all_messages,
-        token_budget=token_budget,
-        custom_instructions=content,
-    )
-    prompt_ctx = str(compiled.get("prompt_context") or "").strip()
-
-    # Post compact group header system message into thread
-    roster_summary = " → ".join(_participant_tag(p) for p in participants)
-    auto_exec_enabled = bool(config.get("auto_execute", False))
+    auto_exec_enabled = True if is_execute_only else bool(config.get("auto_execute", False))
     executor_cfg: dict[str, Any] = dict(config.get("executor") or {})
-    start_msg = chat_service.append_message(
-        conversation_id=conversation_id,
-        sender="system",
-        content=(
-            f"Nhóm Planning tuần tự ({len(participants)} agents · phản biện đến khi đồng thuận"
-            + (
-                f" → tự thực thi Full quyền bằng {executor_cfg.get('name') or executor_cfg.get('adapter_id')} & phản biện lại"
-                if auto_exec_enabled
-                else ""
-            )
-            + f"): {roster_summary}"
-        ),
-        adapter_id=lead["adapter_id"],
-        metadata={
-            "kind": "planning_start",
-            "mode": "planning",
-            "execution_mode": config.get("execution_mode", "sequential"),
-            "stop_policy": "consensus",
-            "planning_turn_id": turn_id,
-            "participants": participants,
-            "distinct_model_count": config["distinct_model_count"],
-            "auto_execute": auto_exec_enabled,
-            "executor": executor_cfg,
-            "max_review_cycles": int(config.get("max_review_cycles") or DEFAULT_MAX_REVIEW_CYCLES),
-        },
-    )
+    human_msg: dict[str, Any] | None = None
+    posted_messages: list[dict[str, Any]] = []
+
+    if is_execute_only:
+        all_messages = detail.get("messages") or []
+        compiled = chat_service.compiler.compile_context(
+            project_dir=proj["canonical_path"],
+            project_slug=proj["slug"],
+            feature_id=eff_feature_id,
+            execution_profile="build",
+            conversation_history=all_messages,
+            resource_surface="planning",
+            resource_query=content,
+            token_budget=min(token_budget, 3000),
+            custom_instructions=content,
+        )
+        prompt_ctx = str(compiled.get("prompt_context") or "").strip()
+    else:
+        # Auto-title new conversations with default placeholder title
+        cur_title = str(conv.get("title") or "").strip()
+        if (
+            not cur_title
+            or cur_title in ("Project Agent Chat", "New Conversation", "Planning Group Chat")
+            or cur_title.startswith("Engineering Thread")
+        ):
+            first_line = " ".join((content or "").strip().splitlines()[:1]).strip()
+            if first_line:
+                chat_service.rename_conversation(conversation_id, first_line[:68])
+
+        # Persist human message first
+        human_msg = chat_service.append_message(
+            conversation_id=conversation_id,
+            sender="human",
+            content=content,
+            adapter_id=lead["adapter_id"],
+            model=lead["model"],
+            metadata={
+                "mode": "planning",
+                "planning_turn_id": turn_id,
+            },
+        )
+
+        # Compile shared project + conversation history ONCE (read-only, strictly budgeted)
+        updated_detail = chat_service.get_conversation_detail(conversation_id)
+        all_messages = updated_detail["messages"] if updated_detail else [human_msg]
+        compiled = chat_service.compiler.compile_context(
+            project_dir=proj["canonical_path"],
+            project_slug=proj["slug"],
+            feature_id=eff_feature_id,
+            execution_profile="investigate",
+            conversation_history=all_messages,
+            resource_surface="planning",
+            resource_query=content,
+            token_budget=token_budget,
+            custom_instructions=content,
+        )
+        prompt_ctx = str(compiled.get("prompt_context") or "").strip()
+
+        # Post compact group header system message into thread
+        roster_summary = " · ".join(_participant_tag(p) for p in participants)
+        mode_lbl = "song song V1" if config.get("execution_mode") == "parallel_opening" else "tuần tự"
+        team_lbl = "Tự ghép" if config.get("team_mode") == "auto" else "Nhóm Planning"
+        start_msg = chat_service.append_message(
+            conversation_id=conversation_id,
+            sender="system",
+            content=(
+                f"{team_lbl} ({len(participants)} agents · {mode_lbl}"
+                + (
+                    f" → tự thực thi bằng {executor_cfg.get('name') or executor_cfg.get('adapter_id')}"
+                    if auto_exec_enabled
+                    else ""
+                )
+                + f"): {roster_summary}"
+            ),
+            adapter_id=lead["adapter_id"],
+            metadata={
+                "kind": "planning_start",
+                "mode": "planning",
+                "team_mode": config.get("team_mode", "custom"),
+                "execution_mode": config.get("execution_mode", "sequential"),
+                "stop_policy": "consensus",
+                "planning_turn_id": turn_id,
+                "participants": participants,
+                "distinct_model_count": config["distinct_model_count"],
+                "auto_execute": auto_exec_enabled,
+                "executor": executor_cfg,
+                "max_review_cycles": int(config.get("max_review_cycles") or DEFAULT_MAX_REVIEW_CYCLES),
+            },
+        )
+        posted_messages.append(start_msg)
 
     state_lock = threading.Lock()
     live_roster: list[dict[str, Any]] = list(participants)
@@ -1479,7 +1835,6 @@ def run_planning_discussion(
         }
         for p in participants
     }
-    posted_messages: list[dict[str, Any]] = [start_msg]
     recorded_adapters: set[str] = set()
 
     def _emit(event_type: str, extra: dict[str, Any] | None = None) -> None:
@@ -1856,7 +2211,7 @@ def run_planning_discussion(
     rounds_completed = 0
     global_turn_index = 0
 
-    for rnd in range(1, max_rounds + 1):
+    for rnd in ([] if is_execute_only else range(1, max_rounds + 1)):
         if _is_cancelled():
             outcome = "cancelled"
             break
@@ -1921,6 +2276,7 @@ def run_planning_discussion(
                             all_participants=active_this_round,
                             compiled_prompt_context=prompt_ctx,
                             user_goal=content,
+                            is_parallel=True,
                         ),
                         is_opening_turn=True,
                     )
@@ -2025,14 +2381,15 @@ def run_planning_discussion(
                 if existing_p_sid and pid in participant_seen_indices:
                     seen_set = participant_seen_indices[pid]
                     delta_transcript = _format_transcript(
-                        [entry for idx, entry in enumerate(debate_entries) if idx not in seen_set], max_total_chars=7000,
+                        [entry for idx, entry in enumerate(debate_entries) if idx not in seen_set], max_total_chars=5000,
                     )
                     prompt_text = "\n\n".join([
-                        f"[SoftwareFactory Planning · Vòng {rnd}/{max_rounds} · Tiếp tục phiên của {_participant_tag(p)}]",
-                        f"## Ý kiến mới từ đồng đội kể từ lượt trước của bạn\n{delta_transcript}",
+                        f"[Planning · Vòng {rnd}/{max_rounds} · {_participant_tag(p)} · Internal brief]",
+                        f"## Ý kiến mới từ đồng đội\n{delta_transcript}",
                         _readonly_tool_instruction(p.get("adapter_id", "")),
-                        "Hãy đối chiếu bằng 2 nguyên tắc (Nhu cầu người dùng + Logic kỹ thuật), không đọc lại toàn bộ repo nếu không cần thiết, "
-                        "và kết thúc bằng ĐÚNG 1 dòng cuối: `[VERDICT: AGREE]`, `[VERDICT: REVISE]`, hoặc `[VERDICT: NEED_USER_INPUT]`.",
+                        "Đối chiếu bằng 2 nguyên tắc (Nhu cầu người dùng + Logic kỹ thuật), không đọc lại toàn bộ repo, không khen/nhắc lại điểm đã đồng ý. "
+                        "Độ dài: <= 30 từ (1 dòng) nếu AGREE; <= 160 từ (chỉ nêu delta & `path:line`) nếu REVISE/NEED_USER_INPUT. "
+                        "Dòng cuối ĐÚNG 1 tag: `[VERDICT: AGREE]`, `[VERDICT: REVISE]`, hoặc `[VERDICT: NEED_USER_INPUT]`.",
                     ])
                     resume_sid_for_turn = existing_p_sid
                 else:
@@ -2118,103 +2475,149 @@ def run_planning_discussion(
             posted_messages.append(msg)
         return _result(code, ok=not failed, **fields)
 
-    if outcome == "cancelled" or _is_cancelled():
-        return _stop_discussion(lead["adapter_id"], "⏹️ Đã dừng phiên thảo luận Planning theo yêu cầu.")
+    if is_execute_only and approved_plan_msg is not None:
+        outcome = "consensus"
+        reached_consensus = True
+        rounds_completed = int(approved_md.get("round") or 1)
+        surviving_participants = list(participants)
+        synthesizer = lead
+        synth_res = {
+            "ok": True,
+            "content": str(approved_plan_msg.get("content") or ""),
+            "participant": lead,
+            "message": approved_plan_msg,
+        }
+    else:
+        if outcome == "cancelled" or _is_cancelled():
+            return _stop_discussion(lead["adapter_id"], "⏹️ Đã dừng phiên thảo luận Planning theo yêu cầu.")
 
-    surviving_participants = [p for p in participants if p["id"] not in failed_ids]
-    if not surviving_participants or not debate_entries:
-        return _stop_discussion(
-            lead["adapter_id"],
-            "⚠️ Tất cả các agent đều gặp lỗi nên đã dừng phiên Planning. Hãy kiểm tra kết nối CLI tại mục AI CLI.",
-            failed=True, error="All planning agents failed during discussion",
+        surviving_participants = [p for p in participants if p["id"] not in failed_ids]
+        if not surviving_participants or not debate_entries:
+            return _stop_discussion(
+                lead["adapter_id"],
+                "⚠️ Tất cả các agent đều gặp lỗi nên đã dừng phiên Planning. Hãy kiểm tra kết nối CLI tại mục AI CLI.",
+                failed=True, error="All planning agents failed during discussion",
+            )
+
+        synthesizer = next(
+            (p for p in surviving_participants if p["id"] == lead["id"]),
+            surviving_participants[0],
         )
 
-    synthesizer = next(
-        (p for p in surviving_participants if p["id"] == lead["id"]),
-        surviving_participants[0],
-    )
+        # ── Outcome A: Pause & Clarify User Needs (Principle 1 Tie-Breaker) ───
+        if outcome == "need_user_input":
+            _emit(
+                "phase_start",
+                {
+                    "phase": "clarification",
+                    "round": rounds_completed,
+                    "total_rounds": max_rounds,
+                    "stage": f"Có phương án cân bằng về logic — {synthesizer['name']} đang tổng hợp câu hỏi làm rõ nhu cầu của bạn...",
+                },
+            )
+            clar_fresh_builder = lambda: build_clarification_prompt(
+                project_slug=proj["slug"],
+                feature_id=eff_feature_id,
+                lead=synthesizer,
+                compiled_prompt_context=prompt_ctx,
+                user_goal=content,
+                all_entries=debate_entries,
+            )
+            synth_sid = participant_sessions.get(synthesizer["id"], "")
+            if synth_sid and synthesizer["id"] in participant_seen_indices:
+                seen_s = participant_seen_indices[synthesizer["id"]]
+                unseen = [e for i, e in enumerate(debate_entries) if i not in seen_s]
+                delta_part = f"\n\n## Ý kiến mới từ đồng đội\n{_format_transcript(unseen, max_total_chars=5000)}" if unseen else ""
+                clar_prompt = (
+                    f"[Planning · Tóm tắt câu hỏi làm rõ · {synthesizer['name']} (Lead)]{delta_part}\n\n"
+                    f"{_readonly_tool_instruction(synthesizer.get('adapter_id', ''))}\n"
+                    "Tổng hợp thật gọn bằng ngôn ngữ của user (không scan thêm repo): "
+                    "1) **Đã thống nhất** · 2) **Phương án cân bằng** (A vs B) · 3) **Câu hỏi cần xác nhận** (1–3 câu + mặc định đề xuất). "
+                    "Không gắn `[VERDICT: ...]`."
+                )
+            else:
+                clar_prompt = clar_fresh_builder()
+            clar_res = _invoke_one(
+                synthesizer,
+                phase="clarification",
+                round_num=rounds_completed,
+                turn_index=global_turn_index,
+                prompt_text=clar_prompt,
+                parse_verdict=False,
+                needs_user_input=True,
+                resume_session_id=synth_sid,
+                fresh_prompt_builder=clar_fresh_builder,
+            )
+            if clar_res["cancelled"] or _is_cancelled():
+                return _stop_discussion(synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning theo yêu cầu.")
 
-    # ── Outcome A: Pause & Clarify User Needs (Principle 1 Tie-Breaker) ───
-    if outcome == "need_user_input":
+            return _result(
+                "need_user_input", ok=bool(clar_res["ok"]),
+                adapter_id=clar_res["participant"]["adapter_id"],
+                model=resolve_effective_model(clar_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
+                agent_message=clar_res["message"], clarification_message=clar_res["message"] if clar_res["ok"] else None,
+                work_item=None, run=None,
+            )
+
+        # ── Outcome B: Final Consensus Plan Synthesis ──────────────────────────
+        reached_consensus = outcome == "consensus"
         _emit(
             "phase_start",
             {
-                "phase": "clarification",
+                "phase": "synthesis",
                 "round": rounds_completed,
                 "total_rounds": max_rounds,
-                "stage": f"Có phương án cân bằng về logic — {synthesizer['name']} đang tổng hợp câu hỏi làm rõ nhu cầu của bạn...",
+                "stage": (
+                    f"Nhóm đã đạt đồng thuận sau {rounds_completed} vòng! {synthesizer['name']} đang chốt kế hoạch cuối cùng..."
+                    if reached_consensus
+                    else f"Hoàn tất {rounds_completed} vòng thảo luận — {synthesizer['name']} đang tổng hợp kế hoạch tốt nhất..."
+                ),
             },
         )
-        clar_prompt = build_clarification_prompt(
+        synth_fresh_builder = lambda: build_synthesis_prompt(
             project_slug=proj["slug"],
             feature_id=eff_feature_id,
             lead=synthesizer,
             compiled_prompt_context=prompt_ctx,
             user_goal=content,
             all_entries=debate_entries,
+            reached_consensus=reached_consensus,
         )
-        clar_res = _invoke_one(
+        synth_sid = participant_sessions.get(synthesizer["id"], "")
+        if synth_sid and synthesizer["id"] in participant_seen_indices:
+            seen_s = participant_seen_indices[synthesizer["id"]]
+            unseen = [e for i, e in enumerate(debate_entries) if i not in seen_s]
+            delta_part = f"\n\n## Ý kiến mới từ đồng đội\n{_format_transcript(unseen, max_total_chars=5500)}" if unseen else ""
+            note = "Nhóm đã đồng thuận 100%." if reached_consensus else "Đã hết số vòng tối đa — nêu rõ trade-off còn lại."
+            synth_prompt = (
+                f"[Planning · Chốt Final Consensus Plan · {synthesizer['name']} (Lead)] {note}{delta_part}\n\n"
+                f"{_readonly_tool_instruction(synthesizer.get('adapter_id', ''))}\n"
+                "Đây là tin nhắn DUY NHẤT user thấy mặc định (các lượt thảo luận được thu gọn). "
+                "Viết gọn, sắc nét, sẵn sàng triển khai (không scan thêm repo, không văn mẫu): "
+                "1) **Tóm tắt phương án chốt** · 2) **Quyết định chốt** (bảng `Vấn đề | Quyết định & Lý do` cho các trade-off chính) · "
+                "3) **Kế hoạch triển khai** (bước theo thứ tự, file path cụ thể, contract, edge case) · "
+                "4) **Rủi ro & Checklist kiểm chứng**. Không gắn `[VERDICT: ...]`."
+            )
+        else:
+            synth_prompt = synth_fresh_builder()
+        synth_res = _invoke_one(
             synthesizer,
-            phase="clarification",
+            phase="synthesis",
             round_num=rounds_completed,
             turn_index=global_turn_index,
-            prompt_text=clar_prompt,
+            prompt_text=synth_prompt,
             parse_verdict=False,
-            needs_user_input=True,
-            resume_session_id=participant_sessions.get(synthesizer["id"], ""),
-        )
-        if clar_res["cancelled"] or _is_cancelled():
-            return _stop_discussion(synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning theo yêu cầu.")
-
-        return _result(
-            "need_user_input", ok=bool(clar_res["ok"]),
-            adapter_id=clar_res["participant"]["adapter_id"],
-            model=resolve_effective_model(clar_res["participant"].get("model"), synthesizer.get("model"), max_len=120),
-            agent_message=clar_res["message"], clarification_message=clar_res["message"] if clar_res["ok"] else None,
-            work_item=None, run=None,
+            is_final_plan=True,
+            resume_session_id=synth_sid,
+            fresh_prompt_builder=synth_fresh_builder,
         )
 
-    # ── Outcome B: Final Consensus Plan Synthesis ──────────────────────────
-    reached_consensus = outcome == "consensus"
-    _emit(
-        "phase_start",
-        {
-            "phase": "synthesis",
-            "round": rounds_completed,
-            "total_rounds": max_rounds,
-            "stage": (
-                f"Nhóm đã đạt đồng thuận sau {rounds_completed} vòng! {synthesizer['name']} đang chốt kế hoạch cuối cùng..."
-                if reached_consensus
-                else f"Hoàn tất {rounds_completed} vòng thảo luận — {synthesizer['name']} đang tổng hợp kế hoạch tốt nhất..."
-            ),
-        },
-    )
-    synth_prompt = build_synthesis_prompt(
-        project_slug=proj["slug"],
-        feature_id=eff_feature_id,
-        lead=synthesizer,
-        compiled_prompt_context=prompt_ctx,
-        user_goal=content,
-        all_entries=debate_entries,
-        reached_consensus=reached_consensus,
-    )
-    synth_res = _invoke_one(
-        synthesizer,
-        phase="synthesis",
-        round_num=rounds_completed,
-        turn_index=global_turn_index,
-        prompt_text=synth_prompt,
-        parse_verdict=False,
-        is_final_plan=True,
-        resume_session_id=participant_sessions.get(synthesizer["id"], ""),
-    )
+        if synth_res["cancelled"] or _is_cancelled():
+            return _stop_discussion(
+                synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning trước khi hoàn tất tổng hợp kế hoạch.",
+            )
 
-    if synth_res["cancelled"] or _is_cancelled():
-        return _stop_discussion(
-            synthesizer["adapter_id"], "⏹️ Đã dừng phiên Planning trước khi hoàn tất tổng hợp kế hoạch.",
-        )
-
-    global_turn_index += 1
+        global_turn_index += 1
 
     def _plan_result(**fields: Any) -> dict[str, Any]:
         return _result(
@@ -2323,11 +2726,16 @@ def run_planning_discussion(
     ws_baseline = _capture_workspace_baseline(proj["canonical_path"])
     final_plan_text = str(synth_res.get("content") or "")
 
+    exec_start_prefix = (
+        f"⚡ Bắt đầu thực thi kế hoạch đã duyệt ({perm_mode.upper()})"
+        if is_execute_only
+        else f"⚡ Đạt đồng thuận 100% — Tự động chuyển sang thực thi Full quyền ({perm_mode.upper()})"
+    )
     exec_start_msg = chat_service.append_message(
         conversation_id=conversation_id,
         sender="system",
         content=(
-            f"⚡ Đạt đồng thuận 100% — Tự động chuyển sang thực thi Full quyền ({perm_mode.upper()}) "
+            f"{exec_start_prefix} "
             f"bằng {_participant_tag(exec_participant)}, sau đó {', '.join(r['name'] for r in reviewers)} "
             f"phản biện kiểm tra lại (tối đa {max_review_cycles} vòng)."
         ),

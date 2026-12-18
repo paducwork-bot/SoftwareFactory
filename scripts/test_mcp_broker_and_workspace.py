@@ -54,7 +54,8 @@ def _http_json(url: str, *, method: str = "GET", headers: dict[str, str] | None 
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else "{}"
+        with exc:
+            raw = exc.read().decode("utf-8", errors="replace") if exc.fp else "{}"
         try:
             return exc.code, json.loads(raw)
         except Exception:
@@ -124,6 +125,17 @@ class TestMcpBrokerAndWorkspace(unittest.TestCase):
         })
         tc.save_connector_config({"connector_id": "gmail_mcp", "enabled": True})
         tc.save_connector_config({"connector_id": "google_workspace", "enabled": True})
+
+    def test_chat_broker_respects_project_and_adapter_scope(self) -> None:
+        config = {"connector_id": "sf_tool_broker", "enabled": True, "scope": "projects",
+                  "projects": ["feedcontrolbot"], "bound_adapters": ["codex_local"]}
+        with mock.patch.object(mcp_broker, "get_running_broker", return_value=object()) as running:
+            tc.save_connector_config(config)
+            self.assertIs(mcp_broker.get_enabled_broker("codex_local", "feedcontrolbot"), running.return_value)
+            self.assertIsNone(mcp_broker.get_enabled_broker("agy_local", "feedcontrolbot"))
+            self.assertIsNone(mcp_broker.get_enabled_broker("codex_local", "onlydict"))
+            tc.save_connector_config({**config, "enabled": False})
+            self.assertIsNone(mcp_broker.get_enabled_broker("codex_local", "feedcontrolbot"))
 
     def test_01_sandbox_broker_port_policy(self) -> None:
         args = dict(adapter_id="codex_local", execution_cwd=SF_ROOT, run_scratch_dir=str(self.root))
@@ -425,9 +437,17 @@ class TestMcpBrokerAndWorkspace(unittest.TestCase):
         self.assertEqual(parsed["mcp_servers"]["sf-tool-broker"]["url"], "http://127.0.0.1:3459/mcp")
         self.assertEqual(parsed["mcp_servers"]["sf-tool-broker"]["bearer_token_env_var"], "SF_MCP_BROKER_TOKEN")
 
+        agy_config = self.fake_home / ".gemini/config/mcp_config.json"
+        agy_config.parent.mkdir(parents=True, exist_ok=True)
+        external = self.fake_wd / "Environments/antigravity/mcp_config.json"
+        external.parent.mkdir(parents=True)
+        external.write_text('{"mcpServers":{"existing":{}}}', encoding="utf-8")
+        agy_config.symlink_to(external)
         r_agy = tc.sync_connector_to_agent({"connector_id": "sf_tool_broker", "target_agent": "agy_local", "action": "add"})
         self.assertTrue(r_agy["ok"], r_agy)
-        agy_cfg = json.loads((self.fake_home / ".gemini/antigravity/mcp_config.json").read_text(encoding="utf-8"))
+        self.assertTrue(agy_config.is_symlink())
+        agy_cfg = json.loads(external.read_text(encoding="utf-8"))
+        self.assertIn("existing", agy_cfg["mcpServers"])
         self.assertIn("mcp_broker_bridge.py", agy_cfg["mcpServers"]["sf-tool-broker"]["args"][0])
 
 

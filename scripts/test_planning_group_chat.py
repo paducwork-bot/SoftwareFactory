@@ -807,6 +807,212 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
         finally:
             cp.shutdown()
 
+    def test_12_auto_roster_cross_family_cooldown_and_security_role(self) -> None:
+        from control_plane.planning_chat import normalize_model_variant
+
+        self.assertEqual(
+            normalize_model_variant("codex_local", "gpt-6.3-astra"),
+            normalize_model_variant("custom_api_9router", "cx/gpt-6.3-astra"),
+        )
+        self.assertNotEqual(
+            normalize_model_variant("agy_local", "gemini-4-carbon-high"),
+            normalize_model_variant("agy_local", "gemini-4-neon-high"),
+        )
+
+        verified = [
+            {"adapter_id": "agy_local", "production_enabled": 1, "supports_readonly": 1, "supports_structured_out": 1, "supports_native_resume": 1},
+            {"adapter_id": "codex_local", "production_enabled": 1, "supports_readonly": 1, "supports_structured_out": 1, "supports_native_resume": 1},
+            {"adapter_id": "custom_api_9router", "production_enabled": 1, "supports_readonly": 1, "supports_structured_out": 0, "supports_native_resume": 0},
+        ]
+        catalog = [
+            {"id": "agy_local", "available_models": ["gemini-4-neon-high", "gemini-4-carbon-high"], "cli_default_model": "gemini-4-neon-high"},
+            {"id": "codex_local", "available_models": ["gpt-6.3-astra"], "cli_default_model": "gpt-6.3-astra"},
+            {"id": "custom_api_9router", "available_models": ["cx/gpt-6.3-astra"], "cli_default_model": "cx/gpt-6.3-astra"},
+        ]
+
+        norm = normalize_planning_config(
+            {"team_mode": "auto"},
+            verified_adapters=verified,
+            adapter_catalog=catalog,
+            user_goal="Thiết kế lại kiến trúc module chat",
+        )
+        self.assertEqual(norm["team_mode"], "auto")
+        self.assertEqual(norm["execution_mode"], "parallel_opening")
+        self.assertFalse(norm["auto_execute"])
+        self.assertEqual(len(norm["participants"]), 3)
+        self.assertEqual(norm["distinct_model_count"], 3)
+        self.assertEqual(norm["participants"][0]["role"], "architect")
+        self.assertTrue(norm["participants"][0]["is_lead"])
+        self.assertEqual([p["role"] for p in norm["participants"]], ["architect", "critic", "pragmatist"])
+        # Must NOT pick both codex_local/gpt-6.3-astra and custom_api_9router/cx/gpt-6.3-astra
+        variants = [normalize_model_variant(p["adapter_id"], p["model"]) for p in norm["participants"]]
+        self.assertEqual(len(set(variants)), 3)
+
+        # Security goal swaps Pragmatist -> Security & Ops
+        sec = normalize_planning_config(
+            {},
+            verified_adapters=verified,
+            adapter_catalog=catalog,
+            user_goal="Nâng cấp OAuth auth, phân quyền RBAC và bảo mật API",
+        )
+        self.assertEqual([p["role"] for p in sec["participants"]], ["architect", "critic", "security"])
+
+        # Cooldown skips codex_local and falls back to healthy custom_api_9router for OpenAI variant
+        cd = normalize_planning_config(
+            {"team_mode": "auto"},
+            verified_adapters=verified,
+            adapter_catalog=catalog,
+            cooldown_adapters={"codex_local"},
+        )
+        self.assertNotIn("codex_local", [p["adapter_id"] for p in cd["participants"]])
+        self.assertIn("custom_api_9router", [p["adapter_id"] for p in cd["participants"]])
+
+        # When only 2 distinct model variants exist across adapters, stop at 2 instead of duplicating a 3rd
+        two_only_catalog = [
+            {"id": "agy_local", "available_models": ["gemini-4-neon-high"], "cli_default_model": "gemini-4-neon-high"},
+            {"id": "codex_local", "available_models": ["gpt-6.3-astra"], "cli_default_model": "gpt-6.3-astra"},
+            {"id": "custom_api_9router", "available_models": ["cx/gpt-6.3-astra"], "cli_default_model": "cx/gpt-6.3-astra"},
+        ]
+        two = normalize_planning_config(
+            {"team_mode": "auto"},
+            verified_adapters=verified,
+            adapter_catalog=two_only_catalog,
+        )
+        self.assertEqual(len(two["participants"]), 2)
+        self.assertEqual([p["role"] for p in two["participants"]], ["architect", "critic"])
+
+        # Explicit alias duplicates count as 1 distinct variant
+        dup = normalize_planning_config(
+            {
+                "participants": [
+                    {"id": "a1", "adapter_id": "codex_local", "role": "architect", "model": "gpt-6.3-astra"},
+                    {"id": "a2", "adapter_id": "custom_api_9router", "role": "critic", "model": "cx/gpt-6.3-astra"},
+                ]
+            },
+            verified_adapters=verified,
+        )
+        self.assertEqual(dup["distinct_model_count"], 1)
+
+    def test_13_token_lean_prompts_and_warm_synthesis_delta(self) -> None:
+        from control_plane.planning_chat import _format_transcript, build_opening_prompt, build_sequential_turn_prompt
+
+        p1 = {"id": "a1", "name": "Architect", "role": "architect", "persona": "Arch", "adapter_id": "agy_local", "model": "gemini-4-carbon-high"}
+        p2 = {"id": "a2", "name": "Critic", "role": "critic", "persona": "Crit", "adapter_id": "codex_local", "model": "gpt-6.3-astra"}
+        open_p = build_opening_prompt(project_slug="alpha", feature_id=None, participant=p1, all_participants=[p1, p2], compiled_prompt_context="ctx", user_goal="goal", is_parallel=True)
+        self.assertIn("<= 220 words", open_p)
+        self.assertIn("parallel opening", open_p)
+        seq_p = build_sequential_turn_prompt(project_slug="alpha", feature_id=None, participant=p2, all_participants=[p1, p2], round_num=2, max_rounds=4, compiled_prompt_context="ctx", user_goal="goal", prior_entries=[])
+        self.assertIn("<= 30 words", seq_p)
+        self.assertIn("<= 160 words", seq_p)
+
+        long_agree = "Tôi hoàn toàn đồng ý với phương án này vì " + ("rất rõ ràng và hợp lý " * 30)
+        tr = _format_transcript([
+            {"participant": p1, "round": 1, "verdict": "REVISE", "content": "Key proposal"},
+            {"participant": p2, "round": 1, "verdict": "AGREE", "content": long_agree},
+        ])
+        self.assertIn("*(đồng thuận)*", tr)
+        self.assertLess(len(tr), len(long_agree))
+
+        # Warm native session on synthesizer sends compact delta prompt (no duplicate Compiled Project header)
+        conv = self.chat.create_conversation(project_id="proj_alpha", title="Warm synth", session_mode="planning", planning_config=self._three_agent_config())
+        seen_prompts: dict[str, str] = {}
+
+        def responder(ctx: dict) -> dict:
+            pid = ctx["participant"]["id"]
+            phase = ctx["phase"]
+            seen_prompts[f"{phase}:{ctx['round']}:{pid}"] = ctx["prompt"]
+            sid = f"cli_real_{pid}_99"
+            if phase == "opening":
+                return {"ok": True, "reply": "Arch v1.\n[VERDICT: REVISE]", "session_id": sid, "model": ctx["model"]}
+            if phase == "debate":
+                return {"ok": True, "reply": f"{pid} agrees.\n[VERDICT: AGREE]", "session_id": sid, "model": ctx["model"]}
+            return {"ok": True, "reply": "## Final Plan\nDone.", "session_id": sid, "model": ctx["model"]}
+
+        res = self.chat.send_message(
+            conversation_id=conv["id"],
+            content="Test warm synth",
+            mode="planning",
+            planning_config={
+                "participants": self._three_agent_config()["participants"][:2],
+            },
+            planning_responder=responder,
+        )
+        self.assertTrue(res["ok"])
+        synth_prompt = seen_prompts.get("synthesis:1:agent_1", "")
+        self.assertIn("agent_2 agrees.", synth_prompt)
+        self.assertNotIn("## Compiled Project & Thread Context", synth_prompt)
+
+    def test_14_on_demand_execute_plan_runs_review_loop_without_redebating(self) -> None:
+        conv = self.chat.create_conversation(project_id="proj_alpha", title="Plan then exec", session_mode="planning")
+        cfg = {
+            "team_mode": "custom",
+            "auto_execute": False,
+            "participants": self._three_agent_config()["participants"][:2],
+        }
+        plan_calls: list[str] = []
+
+        def plan_resp(ctx: dict) -> dict:
+            plan_calls.append(ctx["phase"])
+            if ctx["phase"] == "opening":
+                return {"ok": True, "reply": "Prop.\n[VERDICT: REVISE]", "model": ctx["model"]}
+            if ctx["phase"] == "debate":
+                return {"ok": True, "reply": "OK.\n[VERDICT: AGREE]", "model": ctx["model"]}
+            return {"ok": True, "reply": "## Final Plan\n1. Update `app.py`.", "model": ctx["model"]}
+
+        r1 = self.chat.send_message(
+            conversation_id=conv["id"],
+            content="Cập nhật app.py",
+            mode="planning",
+            planning_config=cfg,
+            planning_responder=plan_resp,
+        )
+        self.assertTrue(r1["ok"])
+        self.assertEqual(plan_calls, ["opening", "debate", "synthesis"])
+        plan_msg_id = r1["final_plan_message"]["id"]
+        plan_turn_id = r1["planning_turn_id"]
+        humans_before = sum(1 for m in self.chat.get_conversation_detail(conv["id"])["messages"] if m["sender"] == "human")
+
+        # Execute the approved plan on demand (skips debate, runs execution + exec_review, preserves auto_execute=False)
+        exec_calls: list[tuple[str, bool, str]] = []
+
+        def exec_resp(ctx: dict) -> dict:
+            exec_calls.append((ctx["phase"], bool(ctx["readonly"]), str(ctx["execution_mode"])))
+            if ctx["phase"] == "execution":
+                self.assertIn("Update `app.py`", ctx["prompt"])
+                return {"ok": True, "reply": "Updated app.py & tests pass.", "model": ctx["model"]}
+            return {"ok": True, "reply": "Verified OK.\n[REVIEW_VERDICT: PASS]", "model": ctx["model"]}
+
+        r2 = self.chat.send_message(
+            conversation_id=conv["id"],
+            content="Cập nhật app.py",
+            mode="planning",
+            planning_config={**cfg, "execute_plan_message_id": plan_msg_id},
+            planning_responder=exec_resp,
+            execution_responder=exec_resp,
+        )
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["verified_ok"])
+        self.assertEqual(r2["outcome"], "executed_verified")
+        self.assertEqual(r2["planning_turn_id"], plan_turn_id)
+        self.assertEqual(exec_calls, [("execution", False, "turbo"), ("exec_review", True, "review")])
+
+        det = self.chat.get_conversation_detail(conv["id"])
+        humans_after = sum(1 for m in det["messages"] if m["sender"] == "human")
+        self.assertEqual(humans_after, humans_before)
+        # Persisted conversation planning_config must stay auto_execute=False and omit transient execute_plan_message_id
+        self.assertFalse(det["conversation"]["planning_config"]["auto_execute"])
+        self.assertNotIn("execute_plan_message_id", det["conversation"]["planning_config"])
+
+        # Missing plan ID rejected cleanly
+        with self.assertRaises(ValueError):
+            self.chat.send_message(
+                conversation_id=conv["id"],
+                content="nope",
+                mode="planning",
+                planning_config={**cfg, "execute_plan_message_id": "msg_does_not_exist"},
+                planning_responder=exec_resp,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

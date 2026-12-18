@@ -313,6 +313,20 @@ def _make_test_mode_responder(
     return _respond
 
 
+def _start_chat_broker():
+    """A detached process cannot use the dashboard's in-memory token registry."""
+    from control_plane import mcp_broker
+
+    for port in mcp_broker.MCP_BROKER_PORTS:
+        if port == mcp_broker.MCP_BROKER_DEFAULT_PORT:
+            continue
+        try:
+            return mcp_broker.start_broker(port)
+        except OSError:
+            continue
+    return None
+
+
 def run_worker(spec_path: Path) -> int:
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     job_id = str(spec["job_id"])
@@ -439,7 +453,12 @@ def run_worker(spec_path: Path) -> int:
     policy = cp.gov.get_or_create_project_policy(proj["project_id"]) if proj else {}
 
     final_exit: dict[str, Any] | None = None
+    chat_broker = None
     try:
+        if use_real_cli and not use_test_responder:
+            chat_broker = _start_chat_broker()
+            if chat_broker is None:
+                _on_progress({"stage": "MCP Factory đang hết cổng khả dụng. Tiếp tục bằng công cụ của model."})
         while True:
             if cancel_ev.is_set():
                 res: dict[str, Any] = {"ok": False, "cancelled": True}
@@ -491,7 +510,7 @@ def run_worker(spec_path: Path) -> int:
                 )
 
             turn_cancelled = bool(cancel_ev.is_set() or res.get("cancelled"))
-            turn_failed = (not turn_cancelled) and cur_is_planning and not res.get("ok", True)
+            turn_failed = (not turn_cancelled) and not res.get("ok", True)
             decision = pop_followup_or_finalize_locked(
                 work_dir,
                 is_cancelled=turn_cancelled,
@@ -522,14 +541,23 @@ def run_worker(spec_path: Path) -> int:
                 if next_is_planning:
                     if next_plan_cfg is None or mode_switched or next_q.get("planning_config") is not None:
                         raw_cfg = next_q.get("planning_config")
-                        if raw_cfg is None:
-                            latest_det = cp.chat.get_conversation_detail(conversation_id)
-                            raw_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
-                        next_plan_cfg = normalize_planning_config(
-                            raw_cfg,
-                            verified_adapters=cp.db.list_adapter_capabilities(),
-                            allowed_adapters=policy.get("allowed_adapters") or None,
-                        )
+                        latest_det = cp.chat.get_conversation_detail(conversation_id)
+                        saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
+                        if hasattr(dash_server, "_resolve_planning_config_for_request"):
+                            next_plan_cfg = dash_server._resolve_planning_config_for_request(
+                                cp,
+                                raw_cfg if isinstance(raw_cfg, dict) else None,
+                                allowed_adapters=policy.get("allowed_adapters") or None,
+                                user_goal=next_content,
+                                conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
+                            )
+                        else:
+                            next_plan_cfg = normalize_planning_config(
+                                raw_cfg if raw_cfg is not None else saved_cfg,
+                                verified_adapters=cp.db.list_adapter_capabilities(),
+                                allowed_adapters=policy.get("allowed_adapters") or None,
+                                user_goal=next_content,
+                            )
                         lead_p = next(
                             (p for p in next_plan_cfg["participants"] if p.get("is_lead")),
                             next_plan_cfg["participants"][0],
@@ -633,7 +661,7 @@ def run_worker(spec_path: Path) -> int:
                 fin_reason = "cancelled_by_user"
             elif turn_failed:
                 fin_status = "failed"
-                fin_err = str(res.get("error") or "Phiên Planning thất bại")[:300]
+                fin_err = str(res.get("error") or ("Phiên Planning thất bại" if cur_is_planning else "Phiên chat thất bại"))[:300]
                 fin_stage = "Lỗi xử lý"
                 fin_reason = fin_err
             else:
@@ -747,6 +775,9 @@ def run_worker(spec_path: Path) -> int:
             cli_adapters.shutdown_persistent_sessions()
         except Exception:
             pass
+        if chat_broker is not None:
+            from control_plane import mcp_broker
+            mcp_broker.stop_broker()
         try:
             cp.db.close_all_connections()
         except Exception:

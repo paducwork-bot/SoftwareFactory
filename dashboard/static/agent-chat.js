@@ -109,12 +109,37 @@ function projectDisplayName(slug) {
   return slug || '';
 }
 
+const CHAT_REQUEST_BYTES = 1024 * 1024;
+const chatEncoder = new TextEncoder();
+
+function chatBody(payload) {
+  const body = JSON.stringify(payload);
+  if (chatEncoder.encode(body).byteLength > CHAT_REQUEST_BYTES) {
+    throw new Error('Yêu cầu vượt 1 MiB. Hãy đính kèm tệp hoặc chia tin nhắn.');
+  }
+  return body;
+}
+
+function updateChatSize(input) {
+  const hint = input?.parentElement.querySelector('[data-chat-size]');
+  if (!hint) return;
+  const value = input.value;
+  hint.hidden = value.length < 4096;
+  if (hint.hidden) return;
+  const size = chatEncoder.encode(JSON.stringify(value)).byteLength;
+  let count = 0;
+  for (const _ of value) count++;
+  hint.textContent = count.toLocaleString('vi-VN') + ' ký tự · '
+    + Math.ceil(size / 1024) + ' KiB nội dung · tối đa 1 MiB cho cả yêu cầu';
+  hint.style.color = size >= CHAT_REQUEST_BYTES ? 'var(--red)' : 'var(--ag-text-muted)';
+}
+
 const CHAT_MODES = {
   review: {
     id: 'review',
-    label: 'Request Review',
+    label: 'Review',
     short: 'Review',
-    desc: 'Chỉ đọc, phân tích & đề xuất diff/plan để bạn duyệt trước khi sửa',
+    desc: 'Chỉ đọc, phân tích & đề xuất diff/plan trước khi sửa',
     cssClass: 'is-review',
   },
   auto: {
@@ -128,14 +153,14 @@ const CHAT_MODES = {
     id: 'turbo',
     label: 'Turbo',
     short: 'Turbo',
-    desc: 'Full-auto tốc độ tối đa — tự duyệt mọi chỉnh sửa file & lệnh terminal',
+    desc: 'Tự duyệt sửa file và lệnh terminal trong phạm vi Factory cho phép',
     cssClass: 'is-turbo',
   },
   planning: {
     id: 'planning',
-    label: 'Planning (Group)',
-    short: 'Planning',
-    desc: 'Nhóm 2–3 agents phản biện chốt 100% → tự động thực thi Full quyền & phản biện kiểm tra lại',
+    label: 'Plan',
+    short: 'Plan',
+    desc: 'Tự ghép 2–3 model khác họ phản biện & chốt kế hoạch (chỉ đọc)',
     cssClass: 'is-plan',
   },
 };
@@ -166,13 +191,12 @@ const SLASH_COMMANDS = [
   { cmd: '/slide', desc: 'Xuất báo cáo dạng Slide trực quan tràn khung (KPI, biểu đồ, bảng màu)' },
   { cmd: '/report', desc: 'Tạo báo cáo phân tích trực quan kèm biểu đồ & bảng dữ liệu' },
   { cmd: '/chart', desc: 'Vẽ biểu đồ so sánh (cột, tròn/donut, xu hướng) cho câu hỏi này' },
-  { cmd: '/visual', desc: 'Bật/tắt chế độ trả lời trực quan (mặc định bật ở SoftwareFactory)' },
-  { cmd: '/review', desc: 'Chế độ Request Review (chỉ đọc, phân tích & đề xuất để duyệt)' },
+  { cmd: '/visual', desc: 'Bật/tắt chế độ tự động vẽ Slide & Biểu đồ theo câu hỏi' },
+  { cmd: '/review', desc: 'Chế độ Review (chỉ đọc, phân tích & đề xuất)' },
   { cmd: '/auto', desc: 'Chế độ Auto (tự động đọc/sửa code an toàn trong workspace)' },
-  { cmd: '/turbo', desc: 'Chế độ Turbo (full-auto, tự duyệt mọi chỉnh sửa & lệnh)' },
-  { cmd: '/plan', desc: 'Chuyển sang chế độ Planning Group (2–3 agents phản biện)' },
-  { cmd: '/parallel', desc: 'Bật/tắt Planning Parallel Opening (Vòng 1 chạy song song)' },
-  { cmd: '/autoexec', desc: 'Bật/tắt tự động thực thi Full quyền (Turbo) & phản biện kiểm tra sau khi đồng thuận 100%' },
+  { cmd: '/turbo', desc: 'Turbo tự duyệt sửa tệp và chạy lệnh trong phạm vi Factory cho phép' },
+  { cmd: '/plan', desc: 'Chuyển sang chế độ Plan (tự ghép 2–3 model phản biện)' },
+  { cmd: '/autoexec', desc: 'Bật/tắt tự động triển khai & phản biện lại ngay sau khi đồng thuận' },
   { cmd: '/compact', desc: 'Nén lịch sử ngữ cảnh của cuộc hội thoại hiện tại' },
   { cmd: '/clear', desc: 'Bắt đầu cuộc hội thoại mới' },
 ];
@@ -969,7 +993,46 @@ function isVisualEnabledForProject(slug) {
   if (Object.prototype.hasOwnProperty.call(_UI_PERSIST.visualByProject, key)) {
     return Boolean(_UI_PERSIST.visualByProject[key]);
   }
-  return key === FACTORY_PROJECT_SLUG;
+  return true;
+}
+
+const _MODEL_PREFIX_RE = /^(?:cx|openai|anthropic|google|deepseek|qwen|meta-llama|x-ai|xai|mistralai|groq|openrouter)\//i;
+const _MODEL_SUFFIX_RE = /(?:\[\d+[km]\]|-(?:auto-review|review|xhigh|high|medium|med|low|minimal|latest|preview|exp))+$/i;
+const _SKIP_AUTO_MODEL_RE = /(?:^|\/)(?:auto$|codex-auto-review$)|(?:auto-review|-review)$/i;
+const _BIG_TASK_RE = /(?:kiến\s*trúc|thiết\s*kế|phân\s*quyền|viết\s*lại|toàn\s*bộ\s*hệ\s*thống|kế\s*hoạch\s*lớn|nâng\s*cấp\s*lớn|tối\s*ưu\s*kiến\s*trúc|\b(?:architecture|architect|redesign|refactor|migration|migrate|rewrite|multi-module)\b)/i;
+
+function modelVariantKey(adapterId, model) {
+  const aid = String(adapterId || '').trim().toLowerCase();
+  const raw = String(model || '').trim().toLowerCase();
+  if (!raw || raw === '(default)') return aid ? `adapter:${aid}` : '';
+  const cleaned = raw.replace(_MODEL_PREFIX_RE, '').replace(_MODEL_SUFFIX_RE, '').replace(/^[-_/]+|[-_/]+$/g, '');
+  return cleaned || raw;
+}
+
+function modelProviderFamily(adapterId, model) {
+  const v = modelVariantKey(adapterId, model);
+  const aid = String(adapterId || '').trim().toLowerCase();
+  if (!v || v.startsWith('adapter:')) {
+    if (aid.includes('claude') || aid.includes('anthropic')) return 'anthropic';
+    if (aid.includes('codex') || aid.includes('openai') || aid.includes('9router')) return 'openai';
+    if (aid.includes('gemini') || aid.includes('agy')) return 'gemini';
+    if (aid.includes('deepseek')) return 'deepseek';
+    if (aid.includes('xai') || aid.includes('grok')) return 'xai';
+    return aid || 'unknown';
+  }
+  if (/^(?:gpt|o1|o3|o4|codex)/.test(v)) return 'openai';
+  if (/^(?:claude|sonnet|opus|haiku)/.test(v)) return 'anthropic';
+  if (v.startsWith('gemini')) return 'gemini';
+  if (v.startsWith('deepseek')) return 'deepseek';
+  if (v.startsWith('grok')) return 'xai';
+  if (v.startsWith('qwen')) return 'qwen';
+  if (v.startsWith('llama')) return 'llama';
+  return v;
+}
+
+function hasBigTaskSignal(text) {
+  const t = String(text || '').trim();
+  return t.length >= 32 && !t.startsWith('/') && _BIG_TASK_RE.test(t);
 }
 
 export async function renderAntigravityChat(
@@ -1170,7 +1233,12 @@ export async function renderAntigravityChat(
     selectedModel: '',
     selectedMode: _UI_PERSIST.selectedMode || 'auto',
     planningConfig: null,
-    planningPanelOpen: _UI_PERSIST.selectedMode === 'planning',
+    planningPanelOpen: false,
+    composerPopover: '',
+    escalateDismissed: false,
+    expandedTraces: new Set(),
+    liveDetailsOpen: false,
+    didAutoSyncModels: false,
     searchOpen: false,
     searchQuery: '',
     dockViewAll: false,
@@ -1520,17 +1588,24 @@ export async function renderAntigravityChat(
 
   function planningThinkingTitleHtml(job, liveAgents) {
     const phase = String(job?.planning_phase || '').toLowerCase();
-    const projCode = `<code>${esc(state.selectedProject)}</code>`;
+    const rnd = Number(job?.planning_round || 0);
     if (phase === 'execution') {
-      return `⚡ <strong>Tự động thực thi (Full quyền · Turbo)</strong> trên ${projCode}`;
+      return `⚡ <strong>Đang triển khai</strong>${rnd ? ` · Vòng ${rnd}` : ''}`;
     }
     if (phase === 'exec_review') {
-      return `🔍 <strong>Phản biện kiểm tra kết quả</strong> trên ${projCode}`;
+      return `🔍 <strong>Đang phản biện kiểm tra</strong>${rnd ? ` · Vòng ${rnd}` : ''}`;
     }
     if (phase === 'exec_report') {
-      return `📋 <strong>Đang lập báo cáo nghiệm thu</strong> trên ${projCode}`;
+      return '<strong>Đang tổng hợp báo cáo nghiệm thu</strong>';
     }
-    return `<strong>Nhóm Planning</strong> (${liveAgents.length} agents) đang thảo luận trên ${projCode}`;
+    if (phase === 'synthesis') {
+      return '<strong>Đang chốt kế hoạch cuối cùng</strong>';
+    }
+    if (phase === 'clarification') {
+      return '<strong>Đang tổng hợp câu hỏi làm rõ</strong>';
+    }
+    const cnt = liveAgents.length || Number((state.planningConfig?.participants || []).length) || 3;
+    return `<strong>Đang lập kế hoạch</strong> (${cnt} model${rnd ? ` · Vòng ${rnd}` : ''})`;
   }
 
   function renderPlanningLiveChipsHtml(list) {
@@ -1645,6 +1720,27 @@ export async function renderAntigravityChat(
         streamWrap.style.display = 'none';
       }
     }
+    const liveDetailsEl = box.querySelector('#ag-live-details');
+    const liveDetailsSum = box.querySelector('#ag-live-details-summary');
+    if (liveDetailsEl && liveDetailsSum) {
+      const isPlan = state.activeJob.mode === 'planning';
+      const stepCnt = state.toolEvents.length || Number(state.activeJob.steps || 0);
+      const hasAny = isPlan
+        ? Boolean((state.activeJob.participants_status || []).length || stepCnt || state.activeJob.stage)
+        : Boolean(stepCnt || state.streamThoughts);
+      liveDetailsEl.style.display = hasAny ? '' : 'none';
+      if (isPlan) {
+        const list = state.activeJob.participants_status || [];
+        const running = list.filter((p) => p.status === 'running').map((p) => p.name);
+        liveDetailsSum.textContent = running.length
+          ? `Chi tiết tiến trình · ${running.join(', ')}${stepCnt ? ` · ${stepCnt} bước` : ''}`
+          : `Chi tiết tiến trình${stepCnt ? ` · ${stepCnt} bước` : ''}`;
+      } else {
+        liveDetailsSum.textContent = stepCnt
+          ? `Xem ${stepCnt} bước xử lý${state.streamThoughts ? ' & suy luận' : ''}`
+          : 'Xem suy luận trực tiếp';
+      }
+    }
     if (nearBottom && scrollEl) {
       scrollEl.scrollTop = scrollEl.scrollHeight;
     }
@@ -1669,6 +1765,7 @@ export async function renderAntigravityChat(
     state.streamThoughts = '';
     state.toolEvents = [];
     state.toolEventsExpanded = false;
+    state.liveDetailsOpen = false;
     state.queuedCount = 0;
     state.runningJobsByConv.delete(convId);
     const st = jobObj?.status;
@@ -2070,51 +2167,181 @@ export async function renderAntigravityChat(
     cfg.executor = defaultPlanningExecutor(cfg.participants);
   }
 
+  function formatShortModelLabel(adapterId, modelId) {
+    const aid = adapterId || effectiveAdapterId();
+    const info = getAdapterModelsInfo(aid);
+    const raw = String(modelId || '').trim();
+    const target = raw || info.cliDefault || '';
+    if (target) {
+      const hit = info.items.find((it) => it.id === target);
+      if (hit && hit.label && hit.label !== hit.id) return hit.label;
+      return target.replace(_MODEL_PREFIX_RE, '');
+    }
+    return adapterMeta(aid).tabLabel || adapterMeta(aid).label || 'Auto';
+  }
+
+  function encodeAdapterModelVal(adapterId, modelId) {
+    return `${adapterId || ''}::${modelId || ''}`;
+  }
+
+  function decodeAdapterModelVal(raw) {
+    const s = String(raw || '');
+    const sep = s.indexOf('::');
+    if (sep < 0) return { adapter_id: s, model: '' };
+    return { adapter_id: s.slice(0, sep), model: s.slice(sep + 2) };
+  }
+
+  function buildGroupedModelSelectOptions(selectedAid, selectedModel) {
+    const curVal = encodeAdapterModelVal(selectedAid, selectedModel);
+    return verifiedAdapters.map((a) => {
+      const aid = a.adapter_id;
+      const am = adapterMeta(aid);
+      const info = getAdapterModelsInfo(aid);
+      const opts = [];
+      const defLabel = info.cliDefault ? info.cliDefault.replace(_MODEL_PREFIX_RE, '') : 'Default';
+      const seen = new Set();
+      if (info.cliDefault) {
+        const v = encodeAdapterModelVal(aid, info.cliDefault);
+        const sel = curVal === v || (!selectedModel && selectedAid === aid) ? 'selected' : '';
+        opts.push(`<option value="${esc(v)}" ${sel}>${esc(formatShortModelLabel(aid, info.cliDefault))}</option>`);
+        seen.add(info.cliDefault);
+      } else {
+        const v = encodeAdapterModelVal(aid, '');
+        opts.push(`<option value="${esc(v)}" ${selectedAid === aid && !selectedModel ? 'selected' : ''}>${esc(defLabel)}</option>`);
+      }
+      for (const it of info.items) {
+        if (!it.id || seen.has(it.id)) continue;
+        seen.add(it.id);
+        const v = encodeAdapterModelVal(aid, it.id);
+        const lbl = it.label && it.label !== it.id ? it.label : it.id.replace(_MODEL_PREFIX_RE, '');
+        opts.push(`<option value="${esc(v)}" ${curVal === v ? 'selected' : ''}>${esc(lbl)}</option>`);
+      }
+      if (selectedAid === aid && selectedModel && !seen.has(selectedModel)) {
+        opts.unshift(`<option value="${esc(curVal)}" selected>${esc(selectedModel.replace(_MODEL_PREFIX_RE, ''))}</option>`);
+      }
+      return `<optgroup label="${esc(am.tabLabel || am.label)}">${opts.join('')}</optgroup>`;
+    }).join('');
+  }
+
   function buildDefaultPlanningConfig(desiredCount = 3) {
     const count = Math.max(2, Math.min(3, desiredCount));
-    const adapters = verifiedAdapters.map((a) => a.adapter_id);
-    const fallbackAid = adapters[0] || '';
-    const usedKeys = new Set();
-    const participants = [];
-    for (let i = 0; i < count; i += 1) {
-      const aid = adapters.length ? adapters[i % adapters.length] : fallbackAid;
+    const tierScore = (m, isDef) => {
+      const low = String(m || '').toLowerCase();
+      let s = isDef ? 40 : 0;
+      if (/xhigh|opus|reasoner|\bo3\b/.test(low)) s += 30;
+      else if (/-high|pro|sonnet|astra|carbon/.test(low)) s += 24;
+      else if (/-medium|sol|terra|neon|gpt-5|gpt-6|gpt-4\.1|grok-3/.test(low)) s += 18;
+      if (/-low|-mini|-lite|haiku|flash-lite|minimal/.test(low)) s -= 16;
+      else if (low.includes('flash')) s -= 8;
+      return s;
+    };
+    const candidates = [];
+    verifiedAdapters.forEach((a, aIdx) => {
+      const aid = a.adapter_id;
+      const info = getAdapterModelsInfo(aid);
+      const aidLow = String(aid || '').toLowerCase();
+      let models = [];
+      if (info.cliDefault && !_SKIP_AUTO_MODEL_RE.test(info.cliDefault)) models.push(info.cliDefault);
+      for (const it of info.items) {
+        if (it.id && !models.includes(it.id) && !_SKIP_AUTO_MODEL_RE.test(it.id)) models.push(it.id);
+      }
+      if (aidLow === 'codex_local') {
+        models = models.filter((m) => !m.toLowerCase().startsWith('cx/'));
+        if (models.includes('gpt-6.3-astra')) {
+          models = ['gpt-6.3-astra', ...models.filter((m) => m !== 'gpt-6.3-astra')];
+        }
+      } else if (aidLow === 'custom_api_9router' || aidLow.includes('9router')) {
+        models = info.cliDefault ? [info.cliDefault] : models.slice(0, 1);
+      }
+      if (!models.length) {
+        candidates.push({ primaryRank: aIdx, score: 0, aid, model: '' });
+      } else {
+        models.forEach((m, mIdx) => {
+          candidates.push({
+            primaryRank: mIdx === 0 ? aIdx : aIdx + 100,
+            score: tierScore(m, m === info.cliDefault || mIdx === 0),
+            aid,
+            model: m,
+          });
+        });
+      }
+    });
+
+    const chosen = [];
+    const usedFam = new Set();
+    const usedVar = new Set();
+    for (const c of [...candidates].sort((x, y) => (x.primaryRank - y.primaryRank) || (y.score - x.score))) {
+      if (chosen.length >= count) break;
+      const fam = modelProviderFamily(c.aid, c.model);
+      const vk = modelVariantKey(c.aid, c.model);
+      if (usedFam.has(fam) || usedVar.has(vk)) continue;
+      chosen.push(c);
+      usedFam.add(fam);
+      usedVar.add(vk);
+    }
+    if (chosen.length < count) {
+      for (const c of [...candidates].sort((x, y) => (y.score - x.score) || (x.primaryRank - y.primaryRank))) {
+        if (chosen.length >= count) break;
+        const vk = modelVariantKey(c.aid, c.model);
+        if (usedVar.has(vk)) continue;
+        chosen.push(c);
+        usedVar.add(vk);
+      }
+    }
+    if (chosen.length === 1) chosen.push({ ...chosen[0] });
+    else if (chosen.length === 0) {
+      const fb = verifiedAdapters[0]?.adapter_id || '';
+      chosen.push({ aid: fb, model: '' }, { aid: fb, model: '' });
+    }
+
+    const participants = chosen.slice(0, count).map((c, i) => {
       const roleKey = PLANNING_ROLE_ORDER[i % PLANNING_ROLE_ORDER.length];
       const rm = roleMeta(roleKey);
-      const model = aid ? pickDistinctModel(aid, usedKeys) : '';
-      participants.push({
+      return {
         id: `agent_${i + 1}`,
         name: rm.name,
         role: roleKey,
         persona: rm.persona,
-        adapter_id: aid,
-        model,
+        adapter_id: c.aid,
+        model: c.model,
         is_lead: i === 0,
-      });
-    }
+      };
+    });
     return {
+      team_mode: 'auto',
       participants,
-      execution_mode: 'sequential',
+      execution_mode: 'parallel_opening',
       stop_policy: 'consensus',
-      auto_execute: true,
+      auto_execute: false,
       executor: defaultPlanningExecutor(participants),
       executor_permission_mode: 'turbo',
       max_review_cycles: 3,
     };
   }
 
-  function ensureValidPlanningConfig(rawCfg) {
+  function ensureValidPlanningConfig(rawCfg, { preserveSavedParticipants = false } = {}) {
     const base = buildDefaultPlanningConfig(3);
-    if (!rawCfg || !Array.isArray(rawCfg.participants) || rawCfg.participants.length < 2) {
+    if (!rawCfg || typeof rawCfg !== 'object') return base;
+    const isCustom = rawCfg.team_mode === 'custom';
+    // Migrate legacy persisted configs (missing team_mode) cleanly into zero-setup auto mode.
+    if (!isCustom && !preserveSavedParticipants) {
+      return {
+        ...base,
+        team_mode: 'auto',
+        auto_execute: rawCfg.team_mode === 'auto' ? Boolean(rawCfg.auto_execute) : false,
+        max_review_cycles: Number.isFinite(Number(rawCfg.max_review_cycles))
+          ? Math.max(1, Math.min(5, Math.round(Number(rawCfg.max_review_cycles))))
+          : 3,
+      };
+    }
+    if (!Array.isArray(rawCfg.participants) || rawCfg.participants.length < 2) {
       return base;
     }
     const fallbackAid = verifiedAdapters[0]?.adapter_id || '';
-    let hasLead = false;
     const participants = rawCfg.participants.slice(0, 3).map((p, idx) => {
       const aid = verifiedAdapterIds.has(p.adapter_id) ? p.adapter_id : fallbackAid;
       const roleKey = PLANNING_ROLES[p.role] ? p.role : PLANNING_ROLE_ORDER[idx % PLANNING_ROLE_ORDER.length];
       const rm = roleMeta(roleKey);
-      const isLead = Boolean(p.is_lead) && !hasLead;
-      if (isLead) hasLead = true;
       return {
         id: p.id || `agent_${idx + 1}`,
         name: (p.name || rm.name).trim() || rm.name,
@@ -2122,15 +2349,17 @@ export async function renderAntigravityChat(
         persona: p.persona || rm.persona,
         adapter_id: aid,
         model: aid === p.adapter_id ? String(p.model || '') : '',
-        is_lead: isLead,
+        is_lead: false,
       };
     });
-    if (!hasLead && participants.length) participants[0].is_lead = true;
-    const execMode = rawCfg.execution_mode === 'parallel_opening' ? 'parallel_opening' : 'sequential';
-    const autoExec = rawCfg.auto_execute !== undefined ? Boolean(rawCfg.auto_execute) : true;
+    const archIdx = participants.findIndex((p) => p.role === 'architect');
+    if (participants.length) participants[archIdx >= 0 ? archIdx : 0].is_lead = true;
+    const execMode = rawCfg.execution_mode === 'sequential' ? 'sequential' : 'parallel_opening';
+    const autoExec = Boolean(rawCfg.auto_execute);
     const rawCycles = Number(rawCfg.max_review_cycles ?? rawCfg.max_fix_rounds ?? 3);
     const maxReviewCycles = Number.isFinite(rawCycles) ? Math.max(1, Math.min(5, Math.round(rawCycles))) : 3;
     const cfg = {
+      team_mode: isCustom ? 'custom' : 'auto',
       participants,
       execution_mode: execMode,
       stop_policy: 'consensus',
@@ -2147,8 +2376,8 @@ export async function renderAntigravityChat(
     const keys = new Set(
       (participants || []).map((p) => {
         const mInfo = getAdapterModelsInfo(p.adapter_id);
-        const effModel = p.model || mInfo.cliDefault || '__default__';
-        return `${p.adapter_id}::${effModel}`;
+        const effModel = p.model || mInfo.cliDefault || '';
+        return modelVariantKey(p.adapter_id, effModel);
       })
     );
     return keys.size;
@@ -2318,15 +2547,26 @@ export async function renderAntigravityChat(
           && !lastTurnMsg?.metadata?.phase
           && Boolean(lastTurnMsg?.metadata?.execution_mode)
         );
+        if (activeJobIsStandard || lastTurnIsStandard) {
+          const selection = activeJobIsStandard ? data.active_job : lastTurnMsg;
+          if (verifiedAdapterIds.has(selection.adapter_id)) {
+            state.selectedAdapter = selection.adapter_id;
+            const lastModel = selection.metadata?.failover_from
+              ? selection.metadata.failover_from.split('/').slice(1).join('/')
+              : selection.model;
+            const model = selection.adapter_id === 'codex_local' ? lastModel?.replace(/^cx\//, '') : lastModel;
+            state.selectedModel = model && model !== '(default)' ? model : '';
+          }
+        }
         if (activeJobIsStandard) {
           state.selectedMode = normalizeChatMode(data.active_job.execution_mode || 'auto');
           state.planningPanelOpen = false;
         } else if (conv.session_mode === 'planning' && !lastTurnIsStandard) {
           state.selectedMode = 'planning';
           if (conv.planning_config && Array.isArray(conv.planning_config.participants) && conv.planning_config.participants.length >= 2) {
-            state.planningConfig = ensureValidPlanningConfig(conv.planning_config);
+            state.planningConfig = ensureValidPlanningConfig(conv.planning_config, { preserveSavedParticipants: hasTurns });
           }
-          state.planningPanelOpen = !hasTurns || isPendingLegacyKickoff;
+          state.planningPanelOpen = false;
         } else if (lastTurnIsStandard) {
           state.selectedMode = normalizeChatMode(lastTurnMsg.metadata.execution_mode || 'auto');
           state.planningPanelOpen = false;
@@ -2439,193 +2679,194 @@ export async function renderAntigravityChat(
     const cfg = state.planningConfig || buildDefaultPlanningConfig(3);
     syncPlanningExecutor(cfg);
     const participants = cfg.participants || [];
+    const isCustom = cfg.team_mode === 'custom';
     const distinctCount = countDistinctPlanningModels(participants);
     const allDistinct = distinctCount >= participants.length;
-    const autoExec = cfg.auto_execute !== false;
-    const executorCfg = cfg.executor || defaultPlanningExecutor(participants);
-    const isCustomExecutor = !executorCfg.participant_id;
+    const autoExec = Boolean(cfg.auto_execute);
     const maxCycles = Math.max(1, Math.min(5, Number(cfg.max_review_cycles || 3)));
 
-    const rowsHtml = participants.map((p, idx) => {
+    const autoPreviewHtml = participants.map((p) => {
       const rm = roleMeta(p.role);
-      const mInfo = getAdapterModelsInfo(p.adapter_id);
+      const mLbl = formatShortModelLabel(p.adapter_id, p.model);
+      return `
+        <div class="ag-plan-auto-row">
+          <span class="ag-plan-auto-role">
+            <span class="ag-role-dot" style="background:${esc(rm.color)}" aria-hidden="true"></span>
+            <strong>${esc(rm.name)}</strong>
+            ${p.is_lead ? '<span class="ag-plan-lead-tag">Lead</span>' : ''}
+          </span>
+          <span class="ag-plan-auto-model">
+            ${renderAdapterBadgeIcon(p.adapter_id)}
+            <span>${esc(mLbl)}</span>
+          </span>
+        </div>
+      `;
+    }).join('');
+
+    const customRowsHtml = participants.map((p, idx) => {
+      const rm = roleMeta(p.role);
       const roleOpts = PLANNING_ROLE_ORDER.map((rk) => {
         const meta = roleMeta(rk);
-        return `<option value="${esc(rk)}" ${p.role === rk ? 'selected' : ''}>${esc(meta.name)} (${esc(meta.label)})</option>`;
+        return `<option value="${esc(rk)}" ${p.role === rk ? 'selected' : ''}>${esc(meta.name)}</option>`;
       }).join('');
-      const adapterOpts = verifiedAdapters.map((a) => {
-        const am = adapterMeta(a.adapter_id);
-        return `<option value="${esc(a.adapter_id)}" ${p.adapter_id === a.adapter_id ? 'selected' : ''}>${esc(am.label)}</option>`;
-      }).join('');
-      const defaultLbl = mInfo.cliDefault ? `Default (${mInfo.cliDefault})` : 'CLI Default';
-      const hasSavedModel = Boolean(p.model && mInfo.items.some((it) => it.id === p.model));
-      const modelOpts = [
-        `<option value="" ${!p.model ? 'selected' : ''}>${esc(defaultLbl)}</option>`,
-        ...(!hasSavedModel && p.model ? [`<option value="${esc(p.model)}" selected>${esc(p.model)}</option>`] : []),
-        ...mInfo.items.map((it) => {
-          const text = it.label && it.label !== it.id ? it.label : it.id;
-          return `<option value="${esc(it.id)}" ${p.model === it.id ? 'selected' : ''}>${esc(text)}</option>`;
-        }),
-      ].join('');
-      const isSelectedExec = autoExec && executorCfg.participant_id === p.id;
-
+      const modelOpts = buildGroupedModelSelectOptions(p.adapter_id, p.model);
       return `
-        <div class="ag-plan-row">
+        <div class="ag-plan-row-compact">
           <div class="ag-plan-role-cell">
             <span class="ag-role-dot" style="background:${esc(rm.color)}" aria-hidden="true"></span>
             <select class="ag-chip-select" data-plan-role="${idx}" aria-label="Role for agent ${idx + 1}">
               ${roleOpts}
             </select>
           </div>
-          <div class="ag-plan-adapter-cell">
-            ${renderAdapterBadgeIcon(p.adapter_id)}
-            <select class="ag-chip-select" data-plan-adapter="${idx}" aria-label="CLI adapter for agent ${idx + 1}">
-              ${adapterOpts || '<option value="">Chưa có CLI verified</option>'}
-            </select>
-          </div>
-          <select class="ag-chip-select" data-plan-model="${idx}" aria-label="Model for agent ${idx + 1}">
-            ${modelOpts}
+          <select class="ag-chip-select ag-plan-model-unified" data-plan-adapter-model="${idx}" aria-label="Model for agent ${idx + 1}">
+            ${modelOpts || '<option value="">Chưa có CLI verified</option>'}
           </select>
-          <div class="ag-plan-row-actions">
-            <button type="button" class="ag-lead-btn ${p.is_lead ? 'active' : ''}" data-plan-lead="${idx}" title="Agent chủ trì tổng hợp Final Plan">
-              ${p.is_lead ? '★ Lead' : '☆ Lead'}
-            </button>
-            <button type="button" class="ag-exec-pick-btn ${isSelectedExec ? 'active' : ''}" data-plan-exec-pick="${idx}" title="Chọn làm Agent thực thi Full quyền sau khi đồng thuận 100%">
-              ⚡ Exec
-            </button>
-            ${participants.length > 2 ? `<button type="button" class="ag-icon-btn" data-plan-remove="${idx}" title="Bỏ agent này (còn 2)" aria-label="Remove agent ${idx + 1}" style="width:24px;height:24px">${ICONS.close}</button>` : ''}
-          </div>
+          ${participants.length > 2 ? `<button type="button" class="ag-icon-btn" data-plan-remove="${idx}" title="Bỏ agent" aria-label="Remove agent ${idx + 1}" style="width:24px;height:24px">${ICONS.close}</button>` : ''}
         </div>
       `;
     }).join('');
-
-    const execSourceOpts = [
-      ...participants.map((p) => {
-        const mInfo = getAdapterModelsInfo(p.adapter_id);
-        const mLbl = p.model || mInfo.cliDefault || p.adapter_id;
-        return `<option value="${esc(p.id)}" ${executorCfg.participant_id === p.id ? 'selected' : ''}>⚡ ${esc(p.name)} (${esc(adapterMeta(p.adapter_id).label)} · ${esc(mLbl)})</option>`;
-      }),
-      `<option value="__custom__" ${isCustomExecutor ? 'selected' : ''}>🔧 Chọn CLI / Model riêng...</option>`,
-    ].join('');
-
-    let customExecControlsHtml = '';
-    if (autoExec && isCustomExecutor) {
-      const exAid = verifiedAdapterIds.has(executorCfg.adapter_id)
-        ? executorCfg.adapter_id
-        : (verifiedAdapters[0]?.adapter_id || '');
-      const exMInfo = getAdapterModelsInfo(exAid);
-      const exAdapterOpts = verifiedAdapters.map((a) => {
-        const am = adapterMeta(a.adapter_id);
-        return `<option value="${esc(a.adapter_id)}" ${exAid === a.adapter_id ? 'selected' : ''}>${esc(am.label)}</option>`;
-      }).join('');
-      const exDefLbl = exMInfo.cliDefault ? `Default (${exMInfo.cliDefault})` : 'CLI Default';
-      const exHasSaved = Boolean(executorCfg.model && exMInfo.items.some((it) => it.id === executorCfg.model));
-      const exModelOpts = [
-        `<option value="" ${!executorCfg.model ? 'selected' : ''}>${esc(exDefLbl)}</option>`,
-        ...(!exHasSaved && executorCfg.model ? [`<option value="${esc(executorCfg.model)}" selected>${esc(executorCfg.model)}</option>`] : []),
-        ...exMInfo.items.map((it) => {
-          const text = it.label && it.label !== it.id ? it.label : it.id;
-          return `<option value="${esc(it.id)}" ${executorCfg.model === it.id ? 'selected' : ''}>${esc(text)}</option>`;
-        }),
-      ].join('');
-      customExecControlsHtml = `
-        <div class="ag-plan-custom-exec">
-          <div class="ag-plan-adapter-cell">
-            ${renderAdapterBadgeIcon(exAid)}
-            <select class="ag-chip-select" id="ag-plan-exec-adapter" aria-label="Custom executor CLI adapter">${exAdapterOpts}</select>
-          </div>
-          <select class="ag-chip-select" id="ag-plan-exec-model" aria-label="Custom executor model">${exModelOpts}</select>
-        </div>
-      `;
-    }
 
     const cycleOpts = [1, 2, 3, 5].map((n) => (
       `<option value="${n}" ${maxCycles === n ? 'selected' : ''}>Tối đa ${n} vòng</option>`
     )).join('');
 
-    const execMode = cfg.execution_mode === 'parallel_opening' ? 'parallel_opening' : 'sequential';
     return `
-      <div class="ag-plan-panel" id="ag-plan-panel">
+      <div class="ag-plan-panel ag-plan-panel-slim" id="ag-plan-panel">
         <div class="ag-plan-panel-head">
           <span class="ag-plan-panel-title">
             ${ICONS.users}
-            <span>Nhóm Planning (${participants.length} agents · ${execMode === 'parallel_opening' ? 'Vòng 1 song song → Phản biện' : 'Thảo luận tuần tự đến khi đồng thuận'})</span>
+            <span>Đội Planning</span>
           </span>
           <div class="ag-plan-controls">
-            <div class="ag-exec-toggle" role="group" aria-label="Planning execution mode">
-              <button type="button" class="ag-exec-opt ${execMode === 'sequential' ? 'active' : ''}" data-plan-exec-mode="sequential" title="Từng agent trả lời tuần tự">Tuần tự</button>
-              <button type="button" class="ag-exec-opt ${execMode === 'parallel_opening' ? 'active' : ''}" data-plan-exec-mode="parallel_opening" title="Vòng 1 chạy song song tất cả agents (nhanh gấp 2–3x)">⚡ Song song V1</button>
-            </div>
-            ${participants.length < 3 ? `<button type="button" class="ag-ghost-btn" id="ag-plan-add-agent" style="height:24px;font-size:11.5px;padding:0 8px">+ Thêm Agent (3)</button>` : ''}
-          </div>
-        </div>
-        <div class="ag-plan-roster">${rowsHtml}</div>
-        <div class="ag-plan-autoexec-box ${autoExec ? 'is-enabled' : ''}">
-          <div class="ag-plan-autoexec-head">
-            <label class="ag-plan-autoexec-toggle" for="ag-plan-auto-exec">
-              <input type="checkbox" id="ag-plan-auto-exec" ${autoExec ? 'checked' : ''}>
-              <span><strong>Tự động thực thi Full quyền (Turbo) &amp; Phản biện check lại</strong> sau đồng thuận 100%</span>
+            <label class="ag-plan-custom-toggle" for="ag-plan-team-custom">
+              <input type="checkbox" id="ag-plan-team-custom" ${isCustom ? 'checked' : ''}>
+              <span>Tùy chỉnh</span>
             </label>
-            ${autoExec ? '<span class="ag-exec-mode-badge is-turbo" title="Execution Agent chạy full quyền (không hỏi xác nhận), xong phản biện kiểm tra độc lập và lặp sửa nếu chưa 100% OK">⚡ Full quyền</span>' : '<span class="ag-plan-ro-pill">Chỉ lập Plan (Read-only)</span>'}
+            ${isCustom && participants.length < 3 ? `<button type="button" class="ag-ghost-btn" id="ag-plan-add-agent" style="height:24px;font-size:11.5px;padding:0 8px">+ Thêm</button>` : ''}
+            <button type="button" class="ag-icon-btn ${state.isSyncingModels ? 'ag-sync-spin' : ''}" id="ag-sync-models" ${state.isSyncingModels ? 'disabled' : ''} title="Đồng bộ danh sách model từ CLI" aria-label="Sync models from CLI" style="width:24px;height:24px">
+              ${ICONS.refresh}
+            </button>
           </div>
-          ${autoExec ? `
-            <div class="ag-plan-autoexec-row">
-              <span class="ag-plan-autoexec-label">Agent thực thi:</span>
-              <select class="ag-chip-select ag-plan-exec-source" id="ag-plan-exec-source" aria-label="Execution Agent">${execSourceOpts}</select>
-              <select class="ag-plan-mini-select" id="ag-plan-max-cycles" aria-label="Max execution and review cycles" title="Số vòng thực thi → phản biện → sửa tối đa">${cycleOpts}</select>
-            </div>
-            ${customExecControlsHtml}
-          ` : ''}
         </div>
-        <div class="ag-plan-footer-hint">
+        ${isCustom
+          ? `<div class="ag-plan-roster">${customRowsHtml}</div>`
+          : `<div class="ag-plan-auto-list">${autoPreviewHtml}</div>`
+        }
+        <div class="ag-plan-slim-foot">
           <span class="ag-diversity-pill ${allDistinct ? 'ok' : 'warn'}">
-            ${allDistinct
-              ? `✓ ${distinctCount} model khác nhau · Phản biện giữ session riêng từng agent`
-              : `⚠️ Đang trùng model (${distinctCount}/${participants.length}) — nên chọn model khác nhau để phản biện sâu hơn`
+            ${isCustom
+              ? (allDistinct ? `✓ ${distinctCount} model khác nhau` : `⚠️ Trùng họ model (${distinctCount}/${participants.length})`)
+              : '✓ Tự chọn model khác họ, tránh cooldown & tự co giãn song song/tuần tự'
             }
           </span>
-          <span>${autoExec ? 'Plan (Read-only) → Đồng thuận 100% → Thực thi (Turbo) → Phản biện 100% OK' : 'Nguyên tắc: Nhu cầu người dùng &amp; Logic · Read-only'}</span>
+          <div class="ag-plan-autoexec-inline">
+            <label class="ag-plan-autoexec-toggle" for="ag-plan-auto-exec">
+              <input type="checkbox" id="ag-plan-auto-exec" ${autoExec ? 'checked' : ''}>
+              <span>Tự triển khai luôn sau khi đồng thuận (không chờ duyệt)</span>
+            </label>
+            ${autoExec ? `<select class="ag-plan-mini-select" id="ag-plan-max-cycles" aria-label="Max review cycles">${cycleOpts}</select>` : ''}
+          </div>
         </div>
       </div>
     `;
   }
 
+  function buildComposerPopoverHtml() {
+    const pop = state.composerPopover;
+    if (!pop) return '';
+    if (pop === 'plus') {
+      return `
+        <div class="ag-composer-popover" id="ag-composer-popover" role="menu">
+          <button type="button" class="ag-cpop-item" id="ag-cpop-attach">
+            ${ICONS.paperclip}<span>Đính kèm file / ảnh...</span>
+          </button>
+          ${state.activeConvId ? `
+            <button type="button" class="ag-cpop-item" id="ag-cpop-compact">
+              ${ICONS.layers}<span>Nén ngữ cảnh (/compact)</span>
+            </button>
+          ` : ''}
+        </div>
+      `;
+    }
+    if (pop === 'model') {
+      const isAuto = !state.selectedAdapter && !state.selectedModel;
+      const effAid = effectiveAdapterId();
+      const autoSub = effAid ? formatShortModelLabel(effAid, '') : 'Policy Default';
+      const groupsHtml = verifiedAdapters.map((a) => {
+        const aid = a.adapter_id;
+        const am = adapterMeta(aid);
+        const info = getAdapterModelsInfo(aid);
+        const seen = new Set();
+        const rows = [];
+        const addRow = (mid, label) => {
+          if (mid && seen.has(mid)) return;
+          if (mid) seen.add(mid);
+          const isSel = !isAuto && state.selectedAdapter === aid && (
+            mid ? (state.selectedModel === mid || (!state.selectedModel && mid === info.cliDefault)) : !state.selectedModel
+          );
+          rows.push(`
+            <button type="button" class="ag-cpop-item ${isSel ? 'is-selected' : ''}" data-cpop-pick-adapter="${esc(aid)}" data-cpop-pick-model="${esc(mid)}">
+              <span class="ag-cpop-check">${isSel ? '✓' : ''}</span>
+              <span class="ag-cpop-label">${esc(label)}</span>
+            </button>
+          `);
+        };
+        if (info.cliDefault) {
+          addRow(info.cliDefault, formatShortModelLabel(aid, info.cliDefault));
+        } else {
+          addRow('', 'Default');
+        }
+        for (const it of info.items) {
+          if (!it.id) continue;
+          const lbl = it.label && it.label !== it.id ? it.label : it.id.replace(_MODEL_PREFIX_RE, '');
+          addRow(it.id, lbl);
+        }
+        return `
+          <div class="ag-cpop-group">
+            <div class="ag-cpop-group-head">${renderAdapterBadgeIcon(aid)}<span>${esc(am.tabLabel || am.label)}</span></div>
+            ${rows.join('')}
+          </div>
+        `;
+      }).join('');
+      return `
+        <div class="ag-composer-popover ag-composer-popover-model" id="ag-composer-popover" role="menu">
+          <div class="ag-cpop-head">
+            <span>Chọn Model</span>
+            <button type="button" class="ag-icon-btn ${state.isSyncingModels ? 'ag-sync-spin' : ''}" id="ag-sync-models" ${state.isSyncingModels ? 'disabled' : ''} title="Đồng bộ danh sách model từ CLI" aria-label="Sync models from CLI" style="width:22px;height:22px">
+              ${ICONS.refresh}
+            </button>
+          </div>
+          <div class="ag-cpop-scroll">
+            <button type="button" class="ag-cpop-item ${isAuto ? 'is-selected' : ''}" data-cpop-pick-adapter="" data-cpop-pick-model="">
+              <span class="ag-cpop-check">${isAuto ? '✓' : ''}</span>
+              <span class="ag-cpop-label"><strong>Auto</strong> <span class="ag-cpop-sub">· ${esc(autoSub)}</span></span>
+            </button>
+            ${groupsHtml}
+          </div>
+        </div>
+      `;
+    }
+    return '';
+  }
+
   function buildComposerHtml() {
     const proj = currentProjectObj();
-    const branch = proj?.git_branch || 'main';
+    const branch = proj?.git_branch || '';
     const isPlanning = state.selectedMode === 'planning';
     const effAid = effectiveAdapterId();
-    const mInfo = getAdapterModelsInfo(effAid);
-    const adapterOpts = [
-      `<option value="" ${!state.selectedAdapter ? 'selected' : ''}>Auto (${esc(adapterMeta(effAid).label)})</option>`,
-      ...verifiedAdapters.map((a) => {
-        const meta = adapterMeta(a.adapter_id);
-        const sel = state.selectedAdapter === a.adapter_id ? 'selected' : '';
-        return `<option value="${esc(a.adapter_id)}" ${sel}>${esc(meta.label)}</option>`;
-      }),
-    ].join('');
-
-    const defaultLabel = mInfo.cliDefault
-      ? `Default (${mInfo.cliDefault})`
-      : 'CLI Default';
-    const modelOpts = [
-      `<option value="" ${!state.selectedModel ? 'selected' : ''}>${esc(defaultLabel)}</option>`,
-      ...mInfo.items.map((it) => {
-        const sel = state.selectedModel === it.id ? 'selected' : '';
-        const text = it.label && it.label !== it.id ? it.label : it.id;
-        return `<option value="${esc(it.id)}" ${sel}>${esc(text)}</option>`;
-      }),
-    ].join('');
-    const modelSyncTitle = mInfo.items.length
-      ? `Đồng bộ model từ CLI (${mInfo.items.length} models · ${mInfo.source}${mInfo.syncedAt ? ' · ' + mInfo.syncedAt : ''})`
-      : 'Đồng bộ danh sách model trực tiếp từ CLI';
+    const isAutoModel = !state.selectedAdapter && !state.selectedModel;
+    const shortModelLbl = formatShortModelLabel(effAid, state.selectedModel);
+    const modelBtnText = isAutoModel ? `Auto · ${shortModelLbl}` : shortModelLbl;
+    const modelBtnTitle = isAutoModel
+      ? `Model tự động (${adapterMeta(effAid).label} · ${shortModelLbl}) — bấm để đổi`
+      : `${adapterMeta(effAid).label} · ${state.selectedModel || shortModelLbl}`;
 
     const factoryItem = projectList.find((p) => p.name === FACTORY_PROJECT_SLUG);
     const activeItems = projectList.filter((p) => p.name !== FACTORY_PROJECT_SLUG && p.status === 'active');
     const otherItems = projectList.filter((p) => p.name !== FACTORY_PROJECT_SLUG && p.status !== 'active');
     const projOptionsHtml = [
       factoryItem
-        ? `<optgroup label="Pinned">${`<option value="${esc(factoryItem.name)}" ${factoryItem.name === state.selectedProject ? 'selected' : ''}>SoftwareFactory (factory)</option>`}</optgroup>`
+        ? `<optgroup label="Pinned">${`<option value="${esc(factoryItem.name)}" ${factoryItem.name === state.selectedProject ? 'selected' : ''}>SoftwareFactory</option>`}</optgroup>`
         : '',
       activeItems.length
         ? `<optgroup label="Active Projects">${activeItems.map((p) => `<option value="${esc(p.name)}" ${p.name === state.selectedProject ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</optgroup>`
@@ -2635,10 +2876,16 @@ export async function renderAntigravityChat(
         : '',
     ].join('');
 
+    const projMetaTip = [
+      branch ? `Branch: ${branch}` : '',
+      Number(proj?.git_dirty || 0) > 0 ? `${proj.git_dirty} file chưa commit` : '',
+      (! (state.selectedProject === FACTORY_PROJECT_SLUG) && proj?.health_score != null) ? `Health: ${proj.health_score}/100` : '',
+    ].filter(Boolean).join(' · ');
+
     const projectControl = fixedProjectSlug
-      ? `<span class="ag-ctx-item">${ICONS.folder}<span>${esc(fixedProjectSlug)}</span></span>`
+      ? `<span class="ag-ctx-item" title="${esc(projMetaTip)}">${ICONS.folder}<span>${esc(fixedProjectSlug)}</span></span>`
       : `
-        <span class="ag-ctx-item ${state.selectedProject === FACTORY_PROJECT_SLUG ? 'is-pinned' : ''}">
+        <span class="ag-ctx-item ${state.selectedProject === FACTORY_PROJECT_SLUG ? 'is-pinned' : ''}" title="${esc(projMetaTip || 'Chọn project')}">
           ${state.selectedProject === FACTORY_PROJECT_SLUG ? ICONS.pin : ICONS.folder}
           <select id="ag-proj-select" class="ag-chip-select" aria-label="Select project">
             ${projOptionsHtml}
@@ -2646,46 +2893,25 @@ export async function renderAntigravityChat(
         </span>
       `;
 
-    const planParticipants = (state.planningConfig && state.planningConfig.participants) || [];
-    const planAutoExec = state.planningConfig?.auto_execute !== false;
-    const planExecName = state.planningConfig?.executor?.name
-      || adapterMeta(state.planningConfig?.executor?.adapter_id || '').label
-      || '';
-    const planExecTag = planAutoExec && planExecName ? ` · ⚡ Exec: ${planExecName}` : '';
-    const planSummaryText = workspaceDock
-      ? `${planParticipants.length} agents${planAutoExec ? ' · ⚡ Auto-Exec' : ''}`
-      : (planParticipants
-          .map((p) => `${p.name}: ${p.model || getAdapterModelsInfo(p.adapter_id).cliDefault || p.adapter_id}`)
-          .join(' · ') + planExecTag);
+    const planCfg = state.planningConfig || buildDefaultPlanningConfig(3);
+    const planParticipants = planCfg.participants || [];
+    const planIsCustom = planCfg.team_mode === 'custom';
+    const planAutoExec = Boolean(planCfg.auto_execute);
+    const planSummaryText = `${planIsCustom ? 'Tùy chỉnh' : 'Tự động'} (${planParticipants.length} model)${planAutoExec ? ' · ⚡ Auto' : ''}`;
 
     const isFactorySelected = state.selectedProject === FACTORY_PROJECT_SLUG;
     const placeholderText = state.isSending && state.activeConvId
-      ? 'Đang chạy — gõ tiếp và bấm Enter để xếp hàng tin nhắn follow-up...'
+      ? 'Đang chạy — gõ tiếp để xếp hàng follow-up...'
       : isPlanning
-        ? `Mô tả bài toán cho ${planParticipants.length} agents... (gõ / cho lệnh, @ cho file)`
+        ? 'Mô tả bài toán lớn — hệ thống tự ghép nhiều model để lập kế hoạch...'
         : isFactorySelected
-          ? 'Hỏi AI về tình trạng SoftwareFactory, các project, storage, findings hoặc giao việc... (gõ / lệnh, @ file)'
-          : `Hỏi đáp hoặc giao việc cho ${state.selectedProject || 'project'}... (gõ / lệnh, @ file, dán ảnh)`;
-
-    const dirtyBadge = Number(proj?.git_dirty || 0) > 0
-      ? `<span class="ag-ctx-dirty" title="${esc(proj.git_dirty)} file chưa commit">${esc(proj.git_dirty)}*</span>`
-      : '';
-    const healthChip = (!isFactorySelected && proj?.health_score != null)
-      ? `<span class="ag-ctx-health" style="color:${healthColor(proj.health_status)}" title="Health score ${esc(proj.health_score)}/100">● ${esc(proj.health_score)}</span>`
-      : '';
+          ? 'Hỏi hoặc giao việc cho SoftwareFactory... (gõ / lệnh, @ file)'
+          : `Hỏi hoặc giao việc cho ${state.selectedProject || 'project'}... (gõ / lệnh, @ file)`;
 
     const standaloneCtxBar = !fixedProjectSlug
       ? `
         <div class="ag-composer-ctx">
-          <div class="ag-ctx-left">
-            ${projectControl}
-            <span class="ag-ctx-item" title="Git branch">
-              ${ICONS.branch}
-              <span>${esc(branch)}</span>
-              ${dirtyBadge}
-            </span>
-            ${healthChip}
-          </div>
+          <div class="ag-ctx-left">${projectControl}</div>
         </div>
       `
       : '';
@@ -2704,10 +2930,13 @@ export async function renderAntigravityChat(
       `
       : '';
 
+    const showEscalate = !isPlanning && !state.isSending && !state.escalateDismissed && hasBigTaskSignal(state.draftText);
+
     return `
       <div class="ag-composer-wrap">
         <div class="ag-ac-popup hidden" id="ag-autocomplete" role="listbox"></div>
-        <div class="ag-composer" id="ag-composer-card">
+        ${buildComposerPopoverHtml()}
+        <div class="ag-composer ${isPlanning ? 'is-planning' : ''}" id="ag-composer-card">
           ${standaloneCtxBar}
           ${isPlanning && state.planningPanelOpen ? buildPlanningPanelHtml() : ''}
           ${attStripHtml}
@@ -2719,68 +2948,31 @@ export async function renderAntigravityChat(
               aria-label="Message input"
               placeholder="${esc(placeholderText)}"
             >${esc(state.draftText)}</textarea>
+              <small data-chat-size hidden></small>
           </div>
           <div class="ag-composer-bar ${workspaceDock ? 'is-dock' : ''}">
             <div class="ag-bar-left">
-              ${workspaceDock ? '' : `
-                <button type="button" class="ag-icon-btn" id="ag-composer-new" title="Cuộc hội thoại mới" aria-label="New conversation">
-                  ${ICONS.plus}
-                </button>
-                <button type="button" class="ag-icon-btn" id="ag-attach-btn" title="Đính kèm ảnh hoặc file (tối đa 6MB, hỗ trợ kéo thả / dán ảnh)" aria-label="Attach file">
-                  ${ICONS.paperclip}
-                </button>
-              `}
+              <button type="button" class="ag-icon-btn ${state.composerPopover === 'plus' ? 'active' : ''}" id="ag-composer-plus" title="Đính kèm file / ảnh" aria-label="Add attachment or action">
+                ${ICONS.plus}
+              </button>
               <input type="file" id="ag-file-input" multiple style="display:none">
               ${isPlanning ? `
-                <button type="button" class="ag-plan-summary-btn" id="ag-toggle-plan-panel" title="Mở/đóng cấu hình nhóm Planning">
+                <button type="button" class="ag-plan-summary-btn" id="ag-toggle-plan-panel" title="Xem hoặc tùy chỉnh đội Planning">
                   <span class="ag-plan-summary-dots">
                     ${planParticipants.map((p) => `<span class="ag-role-dot" style="background:${esc(roleMeta(p.role).color)}"></span>`).join('')}
                   </span>
-                  <span class="ag-plan-summary-text">${esc(planSummaryText || 'Cấu hình nhóm Planning')}</span>
-                  <span style="flex-shrink:0;color:var(--ag-text-muted)">${state.planningPanelOpen ? '▾' : '▸'}</span>
-                </button>
-                <button type="button" class="ag-icon-btn ${state.isSyncingModels ? 'ag-sync-spin' : ''}" id="ag-sync-models" ${state.isSyncingModels ? 'disabled' : ''} title="${esc(modelSyncTitle)}" aria-label="Sync models from CLI" style="width:24px;height:24px">
-                  ${ICONS.refresh}
+                  <span class="ag-plan-summary-text">${esc(planSummaryText)}</span>
+                  <span style="flex-shrink:0;color:var(--ag-text-muted)">${state.planningPanelOpen ? '▴' : '▾'}</span>
                 </button>
               ` : `
-                <div class="ag-adapter-wrap" title="Chọn AI CLI hoặc API Adapter (đều hỗ trợ công cụ đọc/sửa file &amp; terminal; đổi giữa hội thoại không mất ngữ cảnh)">
+                <button type="button" class="ag-model-pill-btn ${state.composerPopover === 'model' ? 'active' : ''}" id="ag-composer-model-btn" title="${esc(modelBtnTitle)}" aria-label="Select model">
                   ${renderAdapterBadgeIcon(effAid)}
-                  <select id="ag-adapter-select" class="ag-chip-select" aria-label="Select CLI adapter">
-                    ${adapterOpts}
-                  </select>
-                </div>
-                <span class="ag-bar-sep" aria-hidden="true"></span>
-                <div class="ag-model-wrap" title="Model thực tế từ CLI (${esc(effAid || 'auto')})">
-                  <select id="ag-model-select" class="ag-chip-select" aria-label="Select model" style="${workspaceDock ? '' : 'max-width:200px'}">
-                    ${modelOpts}
-                  </select>
-                  <button type="button" class="ag-icon-btn ${state.isSyncingModels ? 'ag-sync-spin' : ''}" id="ag-sync-models" ${state.isSyncingModels ? 'disabled' : ''} title="${esc(modelSyncTitle)}" aria-label="Sync models from CLI" style="width:22px;height:22px">
-                    ${ICONS.refresh}
-                  </button>
-                </div>
+                  <span class="ag-model-pill-text">${esc(modelBtnText)}</span>
+                  <span class="ag-model-pill-caret" aria-hidden="true">▾</span>
+                </button>
               `}
             </div>
             <div class="ag-bar-right">
-              ${workspaceDock ? `
-                <button type="button" class="ag-icon-btn" id="ag-attach-btn" title="Đính kèm ảnh hoặc file (tối đa 6MB, kéo thả / dán ảnh)" aria-label="Attach file">
-                  ${ICONS.paperclip}
-                </button>
-              ` : ''}
-              ${!isPlanning ? (() => {
-                const vizOn = isVisualEnabledForProject(state.selectedProject);
-                const vizTitle = vizOn
-                  ? `Chế độ Slide & Biểu đồ đang BẬT cho ${projectDisplayName(state.selectedProject)} (bấm để tắt, hoặc dùng /slide /report /chart)`
-                  : `Bật chế độ Slide & Biểu đồ trực quan cho ${projectDisplayName(state.selectedProject)} (hoặc gõ /slide /report /chart)`;
-                return `
-                  <button type="button" class="ag-visual-toggle ${vizOn ? 'is-on' : ''}" id="ag-visual-toggle" aria-pressed="${vizOn ? 'true' : 'false'}" title="${esc(vizTitle)}">
-                    ${ICONS.slides}
-                    ${workspaceDock ? '' : '<span>Slide</span>'}
-                  </button>
-                `;
-              })() : ''}
-              <button type="button" class="ag-icon-btn ${state.auxDrawerOpen ? 'active' : ''}" id="ag-ctx-preview" title="Context Inspector, Pinned Files & Activity Drawer" aria-label="Context Inspector">
-                ${ICONS.layers}
-              </button>
               <div class="ag-mode-wrap ${esc(chatModeMeta(state.selectedMode).cssClass)}" title="${esc(chatModeMeta(state.selectedMode).label)}: ${esc(chatModeMeta(state.selectedMode).desc)}">
                 ${chatModeIcon(state.selectedMode)}
                 <select id="ag-mode-select" class="ag-chip-select" aria-label="Select execution mode">
@@ -2801,6 +2993,13 @@ export async function renderAntigravityChat(
               </div>
             </div>
           </div>
+        </div>
+        <div class="ag-escalate-row" id="ag-escalate-row" ${showEscalate ? '' : 'hidden'}>
+          <button type="button" class="ag-escalate-btn" id="ag-escalate-plan-btn">
+            ${ICONS.users}
+            <span>Bài toán lớn · Chuyển sang Plan (${planParticipants.length} model) ↗</span>
+          </button>
+          <button type="button" class="ag-escalate-dismiss" id="ag-escalate-dismiss" title="Ẩn gợi ý" aria-label="Dismiss suggestion">×</button>
         </div>
       </div>
     `;
@@ -2849,7 +3048,7 @@ export async function renderAntigravityChat(
             </div>
           `;
         }).join('')
-      : `<div class="ag-sb-empty">Chưa tìm thấy cuộc hội thoại nào. Bấm <strong>New Chat</strong> hoặc <strong>Plan</strong> để bắt đầu.</div>`;
+      : `<div class="ag-sb-empty">Chưa tìm thấy cuộc hội thoại nào. Bấm <strong>New Chat</strong> để bắt đầu.</div>`;
   }
 
   function buildSidebarHtml() {
@@ -2871,10 +3070,6 @@ export async function renderAntigravityChat(
           <button type="button" class="ag-new-btn" id="ag-new-conv-btn">
             ${ICONS.plus}
             <span>New Chat</span>
-          </button>
-          <button type="button" class="ag-new-btn is-plan" id="ag-new-plan-btn" title="Tạo nhóm chat Planning (2–3 agents phản biện)">
-            ${ICONS.users}
-            <span>Plan</span>
           </button>
         </div>
         <div class="ag-search-wrap ${state.searchOpen ? '' : 'hidden'}">
@@ -2956,7 +3151,31 @@ export async function renderAntigravityChat(
 
   function buildMessagesHtml() {
     const msgs = (state.activeDetail && state.activeDetail.messages) || [];
-    const rendered = msgs.map((m, idx) => {
+
+    const classifyTraceBucket = (m) => {
+      if (!m) return null;
+      const md = (m.metadata && typeof m.metadata === 'object') ? m.metadata : {};
+      const tid = String(md.planning_turn_id || '');
+      if (m.sender === 'system') {
+        if (md.kind === 'planning_start') return { group: 'debate', turnId: tid };
+        if (md.kind === 'planning_exec_start' || md.kind === 'planning_exec_retry' || md.kind === 'planning_exec_skipped') {
+          return { group: 'exec', turnId: tid };
+        }
+        return null;
+      }
+      if (m.sender === 'agent') {
+        const ph = String(md.phase || '');
+        if (ph === 'opening' || ph === 'debate' || ph === 'proposal' || ph === 'critique') {
+          return { group: 'debate', turnId: tid };
+        }
+        if (ph === 'execution' || ph === 'exec_review') {
+          return { group: 'exec', turnId: tid };
+        }
+      }
+      return null;
+    };
+
+    const renderSingleMessage = (m, idx) => {
       const md = (m.metadata && typeof m.metadata === 'object') ? m.metadata : {};
       if (m.sender === 'human') {
         const humanModeTag = md.mode === 'planning'
@@ -3096,10 +3315,19 @@ export async function renderAntigravityChat(
       const rm = roleMeta(roleKey);
       const durBadge = md.duration_ms > 0 ? `<span class="ag-msg-time">${esc(formatElapsed(md.duration_ms))}</span>` : '';
       const displayName = isPlanMsg ? (md.agent_name || rm.name || meta.label) : meta.label;
-      const mdHtml = renderMarkdown(m.content);
-      const hasWideViz = !workspaceDock && hasWideVisualHtml(mdHtml);
-      const canRetryTurbo = isPermDenied && !isPlanMsg && idx === msgs.length - 1 && md.execution_mode !== 'turbo';
       const hasDeniedCmds = isPermDenied && Array.isArray(md.denied_commands) && md.denied_commands.length > 0;
+      const readDenied = isPermDenied && !hasDeniedCmds && m.adapter_id === 'agy_local'
+        && Array.isArray(md.denied_permissions) && md.denied_permissions.length > 0
+        && md.denied_permissions.every((p) => ['read_file', 'view_file', 'list_dir', 'grep_search', 'find_by_name'].includes(p));
+      const canRetry = isPermDenied && !isPlanMsg && idx === msgs.length - 1 && md.execution_mode !== 'turbo';
+      const retryRead = canRetry && readDenied && ['auto', 'review'].includes(md.execution_mode);
+      const canRetryTurbo = canRetry && !readDenied;
+      // Older stored replies recommended Turbo for a read. Keep the failed path and replace that advice.
+      const replyBody = readDenied && m.content.includes('Bật Turbo')
+        ? m.content.split('- **Cách xử lý:**')[0] + 'Kiểm tra đường dẫn và thử lại trong cùng chế độ.'
+        : m.content;
+      const mdHtml = renderMarkdown(replyBody);
+      const hasWideViz = !workspaceDock && hasWideVisualHtml(mdHtml);
       const execRanForTurn = Boolean(
         isFinalPlan
         && md.planning_turn_id
@@ -3130,6 +3358,8 @@ export async function renderAntigravityChat(
               ${isPlanMsg && rm.label ? `<span style="font-size:11px;color:var(--ag-text-muted)">(${esc(rm.label)})</span>` : ''}
               ${m.model ? `<span class="ag-model-badge">${esc(m.model)}</span>` : (m.adapter_id ? `<span class="mono" style="font-size:10.5px">${esc(m.adapter_id)}</span>` : '')}
               ${md.failover_from ? `<span class="ag-meta-pill" style="border-color:rgba(210,153,34,.45);color:var(--yellow,#d29922)" title="${esc(md.failover_reason || 'Fallback tự động')}">↪ fallback từ ${esc(md.failover_from)}</span>` : ''}
+              ${!isPlanMsg && md.context_mode === 'native_resume' ? '<span class="ag-meta-pill accent">Nối phiên CLI</span>' : ''}
+              ${!isPlanMsg && md.execution_mode === 'auto' ? '<span class="ag-exec-mode-badge is-auto">Auto</span>' : ''}
               ${!isPlanMsg && md.execution_mode === 'review' ? '<span class="ag-exec-mode-badge is-review">Request Review</span>' : ''}
               ${!isPlanMsg && md.execution_mode === 'turbo' ? '<span class="ag-exec-mode-badge is-turbo">⚡ Turbo</span>' : ''}
               ${isPermDenied ? '<span class="ag-exec-mode-badge is-perm-denied">🔒 Thiếu quyền</span>' : ''}
@@ -3146,9 +3376,10 @@ export async function renderAntigravityChat(
           </div>
           ${renderPersistedToolTrailHtml(md.tool_steps)}
           <div class="ag-md">${mdHtml}</div>
-          ${(canRetryTurbo || hasDeniedCmds) ? `
+          ${(retryRead || canRetryTurbo || hasDeniedCmds) ? `
             <div class="ag-plan-final-actions">
-              ${canRetryTurbo ? `<button type="button" class="ag-perm-retry-cta" data-perm-retry-mode="turbo" data-perm-retry-idx="${idx}" title="Đổi sang chế độ Turbo (tự duyệt lệnh ngoài sandbox) và gửi lại yêu cầu vừa bị chặn">⚡ Bật Turbo &amp; Thử lại</button>` : ''}
+              ${retryRead ? `<button type="button" class="ag-ghost-btn" data-perm-retry-mode="${md.execution_mode}" data-perm-retry-idx="${idx}">Thử lại với ${md.execution_mode === 'review' ? 'Review' : 'Auto'}</button>` : ''}
+              ${canRetryTurbo ? `<button type="button" class="ag-perm-retry-cta" data-perm-retry-mode="turbo" data-perm-retry-idx="${idx}" title="Đổi sang chế độ Turbo (tự duyệt lệnh trong phạm vi Factory cho phép) và gửi lại yêu cầu vừa bị chặn">⚡ Bật Turbo &amp; Thử lại</button>` : ''}
               ${canRetryTurbo && md.execution_mode === 'review' ? `<button type="button" class="ag-ghost-btn" data-perm-retry-mode="auto" data-perm-retry-idx="${idx}" title="Đổi sang chế độ Auto và gửi lại yêu cầu">Chuyển Auto &amp; Thử lại</button>` : ''}
               ${hasDeniedCmds ? `<button type="button" class="ag-ghost-btn" data-perm-copy-cmd="${idx}" title="Copy lệnh bị chặn để tự chạy trong Terminal">📋 Copy lệnh</button>` : ''}
             </div>
@@ -3162,11 +3393,19 @@ export async function renderAntigravityChat(
           ${isFinalPlan && !isErr ? `
             <div class="ag-plan-final-actions">
               ${!execRanForTurn ? `
-                <button type="button" class="ag-plan-cta is-turbo" data-plan-execute-turbo="${idx}" title="Triển khai ngay bằng Agent thực thi đã chọn ở chế độ Full quyền (Turbo)">⚡ Triển khai (Full quyền · Turbo)</button>
-                <button type="button" class="ag-ghost-btn" data-plan-execute="${idx}" title="Điền Final Plan vào chế độ Auto để xem trước rồi bấm Enter">Triển khai (Auto)</button>
+                <button type="button" class="ag-plan-cta is-turbo" data-plan-execute-reviewed="${idx}" title="Triển khai kế hoạch và để phản biện độc lập kiểm tra lại (tối đa 3 vòng sửa)">⚡ Triển khai &amp; tự review lại</button>
               ` : ''}
-              <button type="button" class="ag-ghost-btn" data-plan-followup="${idx}" title="Góp ý hoặc phản biện thêm với nhóm Planning">💬 Phản biện thêm</button>
-              <button type="button" class="ag-ghost-btn" data-copy-msg="${idx}">📋 Copy Plan</button>
+              <button type="button" class="ag-ghost-btn" data-plan-followup="${idx}" title="Góp ý hoặc phản biện thêm với nhóm Planning">Phản biện thêm</button>
+              <details class="ag-plan-more" data-plan-more-wrap>
+                <summary class="ag-ghost-btn ag-plan-more-btn" title="Thêm tùy chọn" aria-label="More plan actions">⋯</summary>
+                <div class="ag-plan-more-menu" role="menu">
+                  ${!execRanForTurn ? `
+                    <button type="button" class="ag-cpop-item" data-plan-execute-turbo="${idx}">⚡ Triển khai nhanh (không review)</button>
+                    <button type="button" class="ag-cpop-item" data-plan-execute="${idx}">Mở bản nháp (Auto)</button>
+                  ` : ''}
+                  <button type="button" class="ag-cpop-item" data-copy-msg="${idx}">📋 Copy Plan</button>
+                </div>
+              </details>
             </div>
           ` : ''}
           ${isExecReport && !md.verified_ok ? `
@@ -3178,7 +3417,90 @@ export async function renderAntigravityChat(
           ` : ''}
         </article>
       `;
+    };
+
+    const renderTraceGroup = (bucket, items, firstIdx) => {
+      const key = `${bucket.group}:${bucket.turnId || firstIdx}`;
+      const isOpen = state.expandedTraces.has(key);
+      const startSys = items.find((it) => it.m.sender === 'system' && (it.m.metadata?.kind === 'planning_start' || it.m.metadata?.kind === 'planning_exec_start'));
+      const agentItems = items.filter((it) => it.m.sender === 'agent');
+      const errCount = agentItems.filter((it) => it.m.metadata?.status === 'error').length;
+      const maxRnd = agentItems.reduce((acc, it) => Math.max(acc, Number(it.m.metadata?.round || 0)), 0);
+      const totalMs = agentItems.reduce((acc, it) => acc + Math.max(0, Number(it.m.metadata?.duration_ms || 0)), 0);
+      const participants = Array.isArray(startSys?.m?.metadata?.participants) ? startSys.m.metadata.participants : [];
+      const dotsHtml = participants.length
+        ? `<span class="ag-plan-summary-dots">${participants.map((p) => `<span class="ag-role-dot" style="background:${esc(roleMeta(p.role).color)}"></span>`).join('')}</span>`
+        : '';
+      let titleText = '';
+      if (bucket.group === 'debate') {
+        const isAutoTeam = startSys?.m?.metadata?.team_mode === 'auto';
+        const memberCount = participants.length || new Set(agentItems.map((it) => it.m.metadata?.participant_id || it.m.metadata?.agent_name).filter(Boolean)).size;
+        const parts = [
+          isAutoTeam ? 'Tự ghép & thảo luận' : 'Thảo luận nhóm',
+          memberCount ? `${memberCount} model` : '',
+          maxRnd ? `${maxRnd} vòng` : '',
+          agentItems.length ? `${agentItems.length} lượt` : 'đang khởi chạy',
+        ].filter(Boolean);
+        titleText = parts.join(' · ');
+      } else {
+        const parts = [
+          '⚡ Thực thi & phản biện',
+          maxRnd ? `${maxRnd} vòng` : '',
+          agentItems.length ? `${agentItems.length} lượt` : '',
+        ].filter(Boolean);
+        titleText = parts.join(' · ');
+      }
+      const rosterHint = bucket.group === 'debate' && participants.length
+        ? participants.map((p) => `${p.name} (${formatShortModelLabel(p.adapter_id, p.model)})`).join(' · ')
+        : '';
+      const durTxt = totalMs > 0 ? formatElapsed(totalMs) : '';
+      const errBadge = errCount > 0 ? `<span class="ag-trace-err-pill">⚠️ ${errCount} lỗi</span>` : '';
+      const innerHtml = items.map((it) => renderSingleMessage(it.m, it.idx)).join('');
+      return `
+        <details class="ag-plan-trace ${bucket.group === 'exec' ? 'is-exec' : ''}" data-trace-key="${esc(key)}"${isOpen ? ' open' : ''}>
+          <summary class="ag-plan-trace-sum" title="${esc(rosterHint || 'Bấm để xem chi tiết từng lượt')}">
+            <span class="ag-plan-trace-left">
+              ${dotsHtml}
+              <span class="ag-plan-trace-title">${esc(titleText)}</span>
+              ${errBadge}
+            </span>
+            <span class="ag-plan-trace-right">
+              ${rosterHint ? `<span class="ag-plan-trace-roster">${esc(rosterHint)}</span>` : ''}
+              ${durTxt ? `<span class="ag-msg-time">${esc(durTxt)}</span>` : ''}
+            </span>
+          </summary>
+          <div class="ag-plan-trace-body">${innerHtml}</div>
+        </details>
+      `;
+    };
+
+    const rendered = [];
+    let pendingBucket = null;
+    let pendingItems = [];
+    let pendingFirstIdx = 0;
+    const flushPending = () => {
+      if (!pendingItems.length) return;
+      rendered.push(renderTraceGroup(pendingBucket, pendingItems, pendingFirstIdx));
+      pendingBucket = null;
+      pendingItems = [];
+    };
+    msgs.forEach((m, idx) => {
+      const bucket = classifyTraceBucket(m);
+      if (bucket) {
+        if (pendingBucket && pendingBucket.group === bucket.group && pendingBucket.turnId === bucket.turnId) {
+          pendingItems.push({ m, idx });
+        } else {
+          flushPending();
+          pendingBucket = bucket;
+          pendingItems = [{ m, idx }];
+          pendingFirstIdx = idx;
+        }
+      } else {
+        flushPending();
+        rendered.push(renderSingleMessage(m, idx));
+      }
     });
+    flushPending();
 
     if (state.isSending) {
       if (state.optimisticHumanText) {
@@ -3204,51 +3526,62 @@ export async function renderAntigravityChat(
       if (isPlanJob) {
         const liveAgents = state.activeJob?.participants_status
           || (state.planningConfig?.participants || []).map((p) => ({ ...p, status: 'queued', stage: 'Khởi tạo...' }));
-        const stageTxt = state.activeJob?.stage || 'Đang khởi tạo nhóm thảo luận Planning...';
+        const stageTxt = state.activeJob?.stage || 'Đang khởi tạo nhóm Planning...';
+        const runningNames = liveAgents.filter((p) => p.status === 'running').map((p) => p.name);
+        const stepCnt = state.toolEvents.length || Number(state.activeJob?.steps || 0);
+        const detailsSumTxt = runningNames.length
+          ? `Chi tiết tiến trình · ${runningNames.join(', ')}${stepCnt ? ` · ${stepCnt} bước` : ''}`
+          : `Chi tiết tiến trình${stepCnt ? ` · ${stepCnt} bước` : ''}`;
         rendered.push(`
-          <div class="ag-thinking" id="ag-thinking-box" role="status" aria-live="polite" style="margin-left:0">
+          <div class="ag-thinking ag-thinking-compact" id="ag-thinking-box" role="status" aria-live="polite" style="margin-left:0">
             <div class="ag-thinking-main">
               <div class="ag-thinking-top">
                 <div class="ag-thinking-dots"><span></span><span></span><span></span></div>
                 <span id="ag-plan-thinking-title">${planningThinkingTitleHtml(state.activeJob, liveAgents)}</span>
                 <span class="ag-thinking-elapsed" id="ag-thinking-elapsed">${esc(elapsedTxt)}</span>
               </div>
-              <div class="ag-thinking-stage" id="ag-thinking-stage">${esc(stageTxt)}</div>
-              <div class="ag-plan-live-agents" id="ag-plan-live-agents">${renderPlanningLiveChipsHtml(liveAgents)}</div>
-              <div class="ag-live-tools${state.toolEventsExpanded && state.toolEvents.length > MAX_RECENT_TOOL_EVENTS ? ' is-expanded' : ''}" id="ag-live-tools" style="${state.toolEvents.length ? '' : 'display:none'}">${renderToolEventsHtml(state.toolEvents)}</div>
+              <details class="ag-live-details" id="ag-live-details"${state.liveDetailsOpen ? ' open' : ''}>
+                <summary id="ag-live-details-summary">${esc(detailsSumTxt)}</summary>
+                <div class="ag-live-details-body">
+                  <div class="ag-thinking-stage" id="ag-thinking-stage">${esc(stageTxt)}</div>
+                  <div class="ag-plan-live-agents" id="ag-plan-live-agents">${renderPlanningLiveChipsHtml(liveAgents)}</div>
+                  <div class="ag-live-tools${state.toolEventsExpanded && state.toolEvents.length > MAX_RECENT_TOOL_EVENTS ? ' is-expanded' : ''}" id="ag-live-tools" style="${state.toolEvents.length ? '' : 'display:none'}">${renderToolEventsHtml(state.toolEvents)}</div>
+                </div>
+              </details>
             </div>
             ${state.activeJob ? `<button type="button" class="ag-stop-pill" id="ag-stop-inline" ${state.isCancelling ? 'disabled' : ''}>${state.isCancelling ? 'Đang dừng...' : '⏹ Dừng'}</button>` : ''}
           </div>
         `);
       } else {
         const runningAid = state.activeJob?.adapter_id || effectiveAdapterId();
-        const activeAdapterLabel = adapterMeta(runningAid).label;
-        const mInfo = getAdapterModelsInfo(runningAid);
         const runningModelId = state.activeJob?.model || state.selectedModel || '';
-        const chosenModelObj = mInfo.items.find((it) => it.id === runningModelId);
-        const activeModelLabel = chosenModelObj?.label || runningModelId || mInfo.cliDefault || '';
-        const runningExecMode = normalizeChatMode(state.activeJob?.execution_mode || state.selectedMode);
-        const runningModeInfo = chatModeMeta(runningExecMode);
-        const stageTxt = state.activeJob?.stage || 'Đang khởi chạy CLI...';
+        const activeModelLabel = formatShortModelLabel(runningAid, runningModelId);
+        const stageTxt = state.activeJob?.stage || 'Đang xử lý...';
         const qn = Number(state.queuedCount || state.activeJob?.queued_count || 0);
+        const stepCnt = state.toolEvents.length || Number(state.activeJob?.steps || 0);
+        const hasLiveDetails = Boolean(stepCnt || state.streamThoughts);
+        const detailsSumTxt = stepCnt
+          ? `Xem ${stepCnt} bước xử lý${state.streamThoughts ? ' & suy luận' : ''}`
+          : 'Xem suy luận trực tiếp';
         const liveStreamHtml = state.streamText ? renderMarkdown(state.streamText, { isStreaming: true }) : '';
         const thinkingWideCls = !workspaceDock && hasWideVisualHtml(liveStreamHtml) ? 'has-viz-wide' : '';
         rendered.push(`
-          <div class="ag-thinking ${thinkingWideCls}" id="ag-thinking-box" role="status" aria-live="polite">
+          <div class="ag-thinking ag-thinking-compact ${thinkingWideCls}" id="ag-thinking-box" role="status" aria-live="polite">
             <div class="ag-thinking-main">
               <div class="ag-thinking-top">
                 <div class="ag-thinking-dots"><span></span><span></span><span></span></div>
                 ${renderAdapterBadgeIcon(runningAid)}
-                <span>Đang xử lý với <strong>${esc(activeAdapterLabel)}</strong>${activeModelLabel ? ` · <code>${esc(activeModelLabel)}</code>` : ''} trên <code>${esc(state.selectedProject)}</code></span>
-                <span class="ag-exec-mode-badge ${esc(runningModeInfo.cssClass)}">${runningExecMode === 'turbo' ? '⚡ ' : ''}${esc(runningModeInfo.label)}</span>
+                <span>Đang xử lý${activeModelLabel ? ` · <strong>${esc(activeModelLabel)}</strong>` : ''}</span>
                 <span class="ag-thinking-elapsed" id="ag-thinking-elapsed">${esc(elapsedTxt)}</span>
                 <span class="ag-queued-pill" id="ag-queued-pill" style="${qn > 0 ? '' : 'display:none'}">⏳ Đã xếp hàng: ${qn}</span>
               </div>
-              <div class="ag-thinking-stage" id="ag-thinking-stage">${esc(stageTxt)}</div>
-              <div class="ag-live-tools${state.toolEventsExpanded && state.toolEvents.length > MAX_RECENT_TOOL_EVENTS ? ' is-expanded' : ''}" id="ag-live-tools" style="${state.toolEvents.length ? '' : 'display:none'}">${renderToolEventsHtml(state.toolEvents)}</div>
-              <details class="ag-live-thought" id="ag-live-thought" style="${state.streamThoughts ? '' : 'display:none'}">
-                <summary>💭 Suy luận trực tiếp (Reasoning)</summary>
-                <div class="ag-live-thought-body" id="ag-live-thought-body">${esc(state.streamThoughts)}</div>
+              <details class="ag-live-details" id="ag-live-details" style="${hasLiveDetails ? '' : 'display:none'}"${state.liveDetailsOpen ? ' open' : ''}>
+                <summary id="ag-live-details-summary">${esc(detailsSumTxt)}</summary>
+                <div class="ag-live-details-body">
+                  <div class="ag-thinking-stage" id="ag-thinking-stage">${esc(stageTxt)}</div>
+                  <div class="ag-live-tools${state.toolEventsExpanded && state.toolEvents.length > MAX_RECENT_TOOL_EVENTS ? ' is-expanded' : ''}" id="ag-live-tools" style="${state.toolEvents.length ? '' : 'display:none'}">${renderToolEventsHtml(state.toolEvents)}</div>
+                  <div class="ag-live-thought-body" id="ag-live-thought" style="${state.streamThoughts ? '' : 'display:none'}"><div id="ag-live-thought-body">${esc(state.streamThoughts)}</div></div>
+                </div>
               </details>
               <div class="ag-live-stream-bubble" id="ag-live-stream-wrap" style="${state.streamText ? '' : 'display:none'}">
                 <div class="ag-md" id="ag-live-stream-md">${liveStreamHtml ? `${liveStreamHtml}<span class="ag-stream-cursor" aria-hidden="true"></span>` : ''}</div>
@@ -3345,7 +3678,7 @@ export async function renderAntigravityChat(
       .map((r) => (typeof r === 'string' ? r : (r?.path || '')))
       .filter((p) => p && p.includes('/'));
     const uniqueFiles = Array.from(new Set([...state.pinnedFiles, ...fileItems, ...state.excludedFiles]));
-    const sessions = state.activeDetail?.adapter_sessions || [];
+    const sessions = (state.activeDetail?.adapter_sessions || []).filter((s) => s.native_session_id && !/^(sess_|plan_)/.test(s.native_session_id));
     const runs = state.activeDetail?.runs || [];
     const wis = state.activeDetail?.work_items || [];
 
@@ -4026,10 +4359,10 @@ export async function renderAntigravityChat(
           </div>
           <div class="ag-dock-env-right">
             ${isPlanning ? `
-              <button type="button" class="ag-dock-meta-tag is-plan" id="ag-toggle-plan-panel" title="Cấu hình nhóm Planning">
-                Planning (${(state.planningConfig?.participants || []).length || 3}) ${state.planningPanelOpen ? '▾' : '▸'}
+              <button type="button" class="ag-dock-meta-tag is-plan" id="ag-toggle-plan-panel" title="Xem hoặc tùy chỉnh đội Planning">
+                Plan · ${state.planningConfig?.team_mode === 'custom' ? 'Tùy chỉnh' : 'Tự động'} (${(state.planningConfig?.participants || []).length || 3}) ${state.planningPanelOpen ? '▴' : '▾'}
               </button>
-            ` : (activeModelText ? `<span class="ag-dock-meta-tag" title="Model: ${esc(activeModelText)}">${esc(activeModelText)}</span>` : '')}
+            ` : (activeModelText ? `<span class="ag-dock-meta-tag" title="Model: ${esc(activeModelText)}">${esc(formatShortModelLabel(effAid, activeModelText))}</span>` : '')}
             ${curMode !== 'auto' && !isPlanning ? `<span class="ag-dock-meta-tag ${esc(modeColorClass)}">${curMode === 'turbo' ? '⚡ ' : ''}${esc(modeInfo.label)}</span>` : ''}
           </div>
         </div>
@@ -4048,6 +4381,7 @@ export async function renderAntigravityChat(
                 aria-label="Message input"
                 placeholder="${esc(placeholderText)}"
               >${esc(state.draftText)}</textarea>
+              <small data-chat-size hidden></small>
             </div>
             <input type="file" id="ag-file-input" multiple style="display:none">
             <div class="ag-dock-toolbar">
@@ -4090,7 +4424,7 @@ export async function renderAntigravityChat(
     notifyDockHost();
     const conv = state.activeDetail?.conversation || null;
     const msgs = state.activeDetail?.messages || [];
-    const sessions = state.activeDetail?.adapter_sessions || [];
+    const sessions = (state.activeDetail?.adapter_sessions || []).filter((s) => s.native_session_id && !/^(sess_|plan_)/.test(s.native_session_id));
     const wis = state.activeDetail?.work_items || [];
     const isEmptyCanvas = !state.activeConvId || (!msgs.length && !state.isSending);
     const isPlanning = state.selectedMode === 'planning';
@@ -4167,6 +4501,7 @@ export async function renderAntigravityChat(
           <header class="ag-topbar ${isEmptyCanvas ? '' : 'has-thread'}">
             <div class="ag-topbar-left">
               ${(!workspaceDock && state.threadsCollapsed) ? `<button type="button" class="ag-icon-btn" id="ag-open-threads" title="Mở danh sách hội thoại" aria-label="Open thread sidebar">${ICONS.panel}</button>` : ''}
+              ${(!workspaceDock && state.threadsCollapsed && !isEmptyCanvas) ? `<button type="button" class="ag-icon-btn" id="ag-top-new-conv" title="Cuộc hội thoại mới" aria-label="New conversation">${ICONS.plus}</button>` : ''}
               ${isUnifiedHome && isEmptyCanvas ? `
                 <div class="ag-home-ident">
                   <span class="ag-home-title">SoftwareFactory</span>
@@ -4202,16 +4537,11 @@ export async function renderAntigravityChat(
             <div class="ag-empty-stage ${isUnifiedHome ? 'has-dashboard' : ''}">
               ${isUnifiedHome ? `
                 ${buildDashboardOverviewHtml()}
-                ${isPlanning ? `
-                  <div class="ag-plan-mode-banner">
-                    <strong>Planning Room</strong> · ${planCount} agents · ${(state.planningConfig?.execution_mode === 'parallel_opening') ? 'Vòng 1 song song → Phản biện đến khi đồng thuận' : 'thảo luận tuần tự đến khi đồng thuận'}${state.planningConfig?.auto_execute !== false ? ' → ⚡ Tự động thực thi Full quyền &amp; Phản biện kiểm tra 100%' : ''}
-                  </div>
-                ` : ''}
               ` : `
                 <div class="ag-hero">
                   <div class="ag-emblem" aria-hidden="true">${ICONS.emblem}</div>
-                  <h1 class="ag-greeting">${isPlanning ? 'Planning Room' : 'What should we build today?'}</h1>
-                  ${isPlanning ? `<div class="ag-greeting-sub">${planCount} agents · ${(state.planningConfig?.execution_mode === 'parallel_opening') ? 'Vòng 1 song song → Phản biện' : 'thảo luận tuần tự'} đến khi đồng thuận 100%${state.planningConfig?.auto_execute !== false ? ' → ⚡ Tự thực thi Full quyền &amp; Phản biện lại' : ' (Nhu cầu &amp; Logic)'}</div>` : ''}
+                  <h1 class="ag-greeting">${isPlanning ? 'Plan' : 'What should we build today?'}</h1>
+                  ${isPlanning ? `<div class="ag-greeting-sub">Tự ghép ${planCount} model khác họ phản biện · chỉ lập kế hoạch</div>` : ''}
                 </div>
               `}
               <div class="ag-empty-composer-slot ${isUnifiedHome ? 'is-unified' : ''}">
@@ -4287,6 +4617,7 @@ export async function renderAntigravityChat(
   }
 
   async function addAttachmentFiles(fileList) {
+    const convId = state.activeConvId;
     const files = Array.from(fileList || []);
     if (!files.length) return;
     for (const file of files.slice(0, 6)) {
@@ -4294,9 +4625,11 @@ export async function renderAntigravityChat(
         if (typeof window.toast === 'function') window.toast(`⚠️ ${file.name} vượt giới hạn 6MB`, 'var(--yellow)');
         continue;
       }
+      let item;
       try {
         const dataUrl = await readFileAsBase64(file);
-        const item = {
+        if (state.activeConvId !== convId) return;
+        item = {
           filename: file.name || `paste_${Date.now()}.png`,
           size_bytes: file.size || 0,
           data_base64: dataUrl,
@@ -4322,6 +4655,10 @@ export async function renderAntigravityChat(
           render();
         }
       } catch (err) {
+        if (item) {
+          state.pendingAttachments = state.pendingAttachments.filter((a) => a !== item);
+          render();
+        }
         if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
       }
     }
@@ -4340,7 +4677,8 @@ export async function renderAntigravityChat(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ filename: item.filename, data_base64: item.data_base64 }),
         });
-        if (data?.ok && data.path) paths.push(data.path);
+        if (!data?.ok || !data.path) throw new Error(data?.error || 'Không thể tải tệp ' + item.filename);
+        paths.push(data.path);
       }
     }
     state.pendingAttachments = [];
@@ -4361,17 +4699,20 @@ export async function renderAntigravityChat(
     state.streamThoughts = '';
     state.toolEvents = [];
     state.toolEventsExpanded = false;
+    state.liveDetailsOpen = false;
     state.queuedCount = 0;
     state.pendingAttachments = [];
     state.draftText = '';
     state.autoDraftConvId = null;
+    state.composerPopover = '';
+    state.escalateDismissed = false;
+    state.planningPanelOpen = false;
+    state.expandedTraces = new Set();
     if (planning) {
       state.selectedMode = 'planning';
       state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-      state.planningPanelOpen = true;
     } else if (state.selectedMode === 'planning') {
       state.selectedMode = 'auto';
-      state.planningPanelOpen = false;
     }
     if (window.innerWidth <= 900) state.threadsCollapsed = true;
     render();
@@ -4399,8 +4740,8 @@ export async function renderAntigravityChat(
     if (cmd === 'plan') {
       state.selectedMode = 'planning';
       state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
+      state.planningPanelOpen = false;
       if (!rest) {
-        state.planningPanelOpen = true;
         state.draftText = '';
         render();
         container.querySelector('#ag-textarea')?.focus();
@@ -4415,10 +4756,9 @@ export async function renderAntigravityChat(
       state.planningConfig.execution_mode = nextExec;
       savePlanningConfigIfActive();
       if (typeof window.toast === 'function') {
-        window.toast(nextExec === 'parallel_opening' ? '⚡ Đã bật Planning Parallel Opening (Vòng 1 song song)' : 'Đã chuyển Planning sang chế độ tuần tự');
+        window.toast(nextExec === 'parallel_opening' ? '⚡ Đã bật Vòng 1 song song (tự co giãn theo RAM)' : 'Đã chuyển Planning sang chế độ tuần tự');
       }
       if (!rest) {
-        state.planningPanelOpen = true;
         state.draftText = '';
         render();
         return { handled: true };
@@ -4428,18 +4768,17 @@ export async function renderAntigravityChat(
     if (cmd === 'autoexec') {
       state.selectedMode = 'planning';
       state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-      const nextOn = !(state.planningConfig.auto_execute !== false);
+      const nextOn = !Boolean(state.planningConfig.auto_execute);
       state.planningConfig.auto_execute = nextOn;
       syncPlanningExecutor(state.planningConfig);
       savePlanningConfigIfActive();
       syncPersist();
       if (typeof window.toast === 'function') {
         window.toast(nextOn
-          ? '⚡ Đã BẬT tự động thực thi Full quyền (Turbo) & phản biện lại sau đồng thuận 100%'
-          : 'Đã TẮT tự động thực thi — Planning chỉ lập kế hoạch (read-only)');
+          ? '⚡ Đã BẬT tự động triển khai & phản biện lại sau đồng thuận'
+          : 'Đã TẮT tự động triển khai — Plan chỉ lập kế hoạch (read-only)');
       }
       if (!rest) {
-        state.planningPanelOpen = true;
         state.draftText = '';
         render();
         return { handled: true };
@@ -4496,12 +4835,18 @@ export async function renderAntigravityChat(
     const ta = container.querySelector('#ag-textarea');
     const rawText = (overrideText !== null ? overrideText : (ta?.value || '')).trim();
     if (!rawText && !state.pendingAttachments.length) return;
+    if (state.pendingAttachments.some((a) => a.uploading)) {
+      window.toast?.('Đang tải tệp. Hãy chờ tải xong rồi gửi.', 'var(--yellow)');
+      return;
+    }
     if (!state.selectedProject) {
       if (typeof window.toast === 'function') window.toast('⚠️ Hãy chọn một project trước', 'var(--yellow)');
       return;
     }
     state.dockPopover = '';
     state.dockViewAll = false;
+    state.composerPopover = '';
+    state.escalateDismissed = false;
 
     // Intercept slash commands first
     let text = rawText;
@@ -4516,30 +4861,60 @@ export async function renderAntigravityChat(
     }
     const effectiveVisualMode = forcedVisualMode || (isVisualEnabledForProject(state.selectedProject) ? 'auto' : 'off');
 
+    // Freeze the selected model and permissions before any asynchronous upload.
+    const isPlanning = state.selectedMode === 'planning';
+    const turn = {
+      adapter_id: isPlanning ? '' : (state.selectedAdapter || (state.selectedModel ? effectiveAdapterId() : '')),
+      model: isPlanning ? '' : (state.selectedModel || ''),
+      mode: state.selectedMode || 'auto',
+      execution_profile: forcedProfile,
+      visual_mode: effectiveVisualMode,
+      live_cli: true,
+      async: true,
+    };
+
+    const planPayloadForSend = () => {
+      const cfg = ensureValidPlanningConfig(state.planningConfig);
+      const convCfg = state.activeDetail?.conversation?.planning_config;
+      const hasPriorTeam = Boolean(
+        state.activeConvId
+        && convCfg && Array.isArray(convCfg.participants) && convCfg.participants.length >= 2
+        && (state.activeDetail?.messages || []).some((m) => m?.metadata?.mode === 'planning' || m?.metadata?.phase)
+      );
+      if (cfg.team_mode === 'auto' && !hasPriorTeam) {
+        return {
+          team_mode: 'auto',
+          execution_mode: 'parallel_opening',
+          auto_execute: Boolean(cfg.auto_execute),
+          executor_permission_mode: cfg.executor_permission_mode === 'auto' ? 'auto' : 'turbo',
+          max_review_cycles: Number(cfg.max_review_cycles || 3),
+        };
+      }
+      return cfg;
+    };
+
     // Mid-turn follow-up queueing when a job is already running!
     if (state.isSending && state.activeConvId && state.activeJob) {
+      const targetId = state.activeConvId;
+      const queuedAttachments = state.pendingAttachments.slice();
       state.draftText = '';
-      if (ta) { ta.value = ''; autoResizeTextarea(ta); }
-      const attPaths = await flushPendingAttachments(state.activeConvId);
-      const finalQueued = attPaths.length
-        ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
-        : text;
+      if (ta) { ta.value = ''; autoResizeTextarea(ta); updateChatSize(ta); }
       try {
-        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(state.activeConvId)}/messages`, {
+        const attPaths = await flushPendingAttachments(targetId);
+        const finalQueued = attPaths.length
+          ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
+          : text;
+        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(targetId)}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: chatBody({
             content: finalQueued,
-            adapter_id: state.selectedMode === 'planning' ? '' : (state.selectedAdapter || (state.selectedModel ? effectiveAdapterId() : '')),
-            model: state.selectedMode === 'planning' ? '' : (state.selectedModel || ''),
-            mode: state.selectedMode || 'auto',
-            execution_profile: forcedProfile,
-            visual_mode: effectiveVisualMode,
-            live_cli: true,
-            async: true,
+            ...turn,
             queue_if_busy: true,
+            planning_config: isPlanning ? planPayloadForSend() : undefined,
           }),
         });
+        if (state.activeConvId !== targetId) return;
         if (data?.ok && data.queued) {
           state.queuedCount = Number(data.job?.queued_count ?? (state.queuedCount + 1));
           patchThinkingBanner();
@@ -4547,10 +4922,15 @@ export async function renderAntigravityChat(
         } else if (data?.ok && data.job) {
           state.activeJob = data.job;
           connectJobStream(state.activeConvId, data.job.job_id);
-        } else if (typeof window.toast === 'function') {
-          window.toast(`❌ ${data?.error || 'Không thể xếp hàng tin nhắn'}`, 'var(--red)');
+        } else {
+          throw new Error(data?.error || 'Không thể xếp hàng tin nhắn');
         }
       } catch (err) {
+        if (state.activeConvId === targetId) {
+          state.draftText = [rawText, state.draftText].filter(Boolean).join('\n');
+          state.pendingAttachments = [...new Set([...queuedAttachments, ...state.pendingAttachments])];
+          render();
+        }
         if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
       }
       return;
@@ -4558,7 +4938,6 @@ export async function renderAntigravityChat(
 
     if (state.isSending) return;
 
-    const isPlanning = state.selectedMode === 'planning';
     if (isPlanning) {
       if (!verifiedAdapters.length) {
         if (typeof window.toast === 'function') window.toast('⚠️ Chưa có CLI adapter nào được verify để chạy Planning', 'var(--yellow)');
@@ -4573,6 +4952,7 @@ export async function renderAntigravityChat(
     state.streamThoughts = '';
     state.toolEvents = [];
     state.toolEventsExpanded = false;
+    state.liveDetailsOpen = false;
     state.queuedCount = 0;
     state.optimisticHumanText = text;
     state.draftText = '';
@@ -4600,10 +4980,9 @@ export async function renderAntigravityChat(
       state.isSending = false;
       state.activeJob = null;
       state.optimisticHumanText = '';
-      state.draftText = text;
+      state.draftText = rawText;
       if (wasNewConversation) {
         state.pendingAttachments = savedAttachments.map((a) => ({ ...a, path: '', uploading: false }));
-        if (isPlanning) state.planningPanelOpen = true;
       } else if (!state.pendingAttachments.length && savedAttachments.length) {
         state.pendingAttachments = savedAttachments.map((a) => ({ ...a, uploading: false }));
       }
@@ -4611,7 +4990,7 @@ export async function renderAntigravityChat(
         window.toast(`❌ ${errMsg}`, 'var(--red)');
       }
       if (state.activeConvId) {
-        await Promise.all([refreshConversationsList(), loadDetail(state.activeConvId)]).catch(() => {});
+        await Promise.all([refreshConversationsList(), loadDetail(state.activeConvId, { keepPolling: true })]).catch(() => {});
       } else {
         await refreshConversationsList().catch(() => {});
       }
@@ -4628,7 +5007,7 @@ export async function renderAntigravityChat(
           require_admission: true,
         };
         if (isPlanning) {
-          createPayload.planning_config = state.planningConfig;
+          createPayload.planning_config = planPayloadForSend();
         }
         const created = await apiJson(`/api/projects/${encodeURIComponent(state.selectedProject)}/conversations`, {
           method: 'POST',
@@ -4656,23 +5035,14 @@ export async function renderAntigravityChat(
         render();
       }
 
-      const msgPayload = {
-        content: fullContent,
-        adapter_id: isPlanning ? '' : (state.selectedAdapter || (state.selectedModel ? effectiveAdapterId() : '')),
-        model: isPlanning ? '' : (state.selectedModel || ''),
-        mode: state.selectedMode || 'auto',
-        execution_profile: forcedProfile,
-        visual_mode: effectiveVisualMode,
-        live_cli: true,
-        async: true,
-      };
+      const msgPayload = { ...turn, content: fullContent };
       if (isPlanning) {
-        msgPayload.planning_config = state.planningConfig;
+        msgPayload.planning_config = planPayloadForSend();
       }
       const { status, data } = await apiJson(`/api/conversations/${encodeURIComponent(targetConvId)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(msgPayload),
+        body: chatBody(msgPayload),
       });
       if (data && data.ok && data.async && data.job) {
         if (createdConv) {
@@ -4755,6 +5125,7 @@ export async function renderAntigravityChat(
       btn.addEventListener('click', async () => {
         const id = btn.dataset.convId;
         if (!id) return;
+        if (state.activeConvId !== id) state.pendingAttachments = [];
         state.activeConvId = id;
         if (workspaceDock || window.innerWidth <= 900) state.threadsCollapsed = true;
         await loadDetail(id);
@@ -4981,8 +5352,7 @@ export async function renderAntigravityChat(
     bindSidebarGroupsEvents(container.querySelector('#ag-sb-groups'));
 
     container.querySelector('#ag-new-conv-btn')?.addEventListener('click', () => startNewConv(null, { planning: false }));
-    container.querySelector('#ag-new-plan-btn')?.addEventListener('click', () => startNewConv(null, { planning: true }));
-    container.querySelector('#ag-composer-new')?.addEventListener('click', () => startNewConv(null, { planning: state.selectedMode === 'planning' }));
+    container.querySelector('#ag-top-new-conv')?.addEventListener('click', () => startNewConv(null, { planning: false }));
 
     container.querySelector('#ag-refresh-threads')?.addEventListener('click', async () => {
       await refreshConversationsList();
@@ -5117,24 +5487,7 @@ export async function renderAntigravityChat(
       render();
     });
 
-    container.querySelector('#ag-adapter-select')?.addEventListener('change', (e) => {
-      state.selectedAdapter = e.target.value;
-      restoreModelForCurrentAdapter();
-      render();
-    });
-
-    container.querySelector('#ag-model-select')?.addEventListener('change', (e) => {
-      const val = e.target.value;
-      const effAid = effectiveAdapterId();
-      if (val && !state.selectedAdapter && effAid) {
-        state.selectedAdapter = effAid;
-      }
-      state.selectedModel = val;
-      if (effAid) _UI_PERSIST.modelsByAdapter[effAid] = val;
-      render();
-    });
-
-    container.querySelector('#ag-sync-models')?.addEventListener('click', async () => {
+    const syncModelsFromCli = async ({ silent = false } = {}) => {
       if (state.isSyncingModels) return;
       state.isSyncingModels = true;
       render();
@@ -5144,52 +5497,145 @@ export async function renderAntigravityChat(
           syncDynamicAdapterMeta(data.adapters);
           cliAdaptersMap = new Map(data.adapters.map((a) => [a.id, a]));
           restoreModelForCurrentAdapter();
-          const summary = data.adapters
-            .filter((a) => a.installed)
-            .map((a) => `${a.id}: ${(a.available_model_items || a.available_models || []).length}`)
-            .join(' · ');
-          if (typeof window.toast === 'function') {
+          if (state.planningConfig?.team_mode !== 'custom') {
+            state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
+          }
+          if (!silent && typeof window.toast === 'function') {
+            const summary = data.adapters
+              .filter((a) => a.installed)
+              .map((a) => `${a.id}: ${(a.available_model_items || a.available_models || []).length}`)
+              .join(' · ');
             window.toast(`🔄 Đã đồng bộ model từ CLI (${summary || 'done'})`);
           }
         }
       } catch (err) {
-        if (typeof window.toast === 'function') window.toast(`❌ Sync models failed: ${err.message}`, 'var(--red)');
+        if (!silent && typeof window.toast === 'function') window.toast(`❌ Sync models failed: ${err.message}`, 'var(--red)');
       } finally {
         state.isSyncingModels = false;
-        render();
+        if (!state.disposed) render();
       }
+    };
+
+    const ensureModelsSyncedOnce = () => {
+      if (state.didAutoSyncModels || state.isSyncingModels) return;
+      const anyCached = verifiedAdapters.some((a) => getAdapterModelsInfo(a.adapter_id).items.length > 0);
+      if (!anyCached && verifiedAdapters.length) {
+        state.didAutoSyncModels = true;
+        syncModelsFromCli({ silent: true });
+      }
+    };
+
+    container.querySelector('#ag-sync-models')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      syncModelsFromCli({ silent: false });
+    });
+
+    // Unified Composer Popovers (+ and Model)
+    container.querySelector('#ag-composer-plus')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!state.activeConvId) {
+        container.querySelector('#ag-file-input')?.click();
+        return;
+      }
+      state.planningPanelOpen = false;
+      state.composerPopover = state.composerPopover === 'plus' ? '' : 'plus';
+      render();
+    });
+    container.querySelector('#ag-composer-model-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.planningPanelOpen = false;
+      const next = state.composerPopover === 'model' ? '' : 'model';
+      state.composerPopover = next;
+      render();
+      if (next === 'model') ensureModelsSyncedOnce();
+    });
+    container.querySelector('#ag-cpop-attach')?.addEventListener('click', () => {
+      state.composerPopover = '';
+      render();
+      container.querySelector('#ag-file-input')?.click();
+    });
+    container.querySelector('#ag-cpop-compact')?.addEventListener('click', () => {
+      state.composerPopover = '';
+      compactActiveConversation();
+    });
+    container.querySelectorAll('[data-cpop-pick-adapter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const aid = btn.dataset.cpopPickAdapter || '';
+        const mid = btn.dataset.cpopPickModel || '';
+        state.selectedAdapter = aid;
+        state.selectedModel = mid;
+        if (aid) _UI_PERSIST.modelsByAdapter[aid] = mid;
+        state.composerPopover = '';
+        syncPersist();
+        render();
+      });
+    });
+
+    // Smart escalation chip (large task -> Plan)
+    container.querySelector('#ag-escalate-plan-btn')?.addEventListener('click', () => {
+      state.selectedMode = 'planning';
+      state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
+      state.planningPanelOpen = false;
+      state.composerPopover = '';
+      state.escalateDismissed = false;
+      syncPersist();
+      render();
+      const input = container.querySelector('#ag-textarea');
+      if (input) {
+        autoResizeTextarea(input);
+        input.focus();
+      }
+    });
+    container.querySelector('#ag-escalate-dismiss')?.addEventListener('click', () => {
+      state.escalateDismissed = true;
+      const row = container.querySelector('#ag-escalate-row');
+      if (row) row.hidden = true;
     });
 
     container.querySelector('#ag-mode-select')?.addEventListener('change', (e) => {
       state.selectedMode = normalizeChatMode(e.target.value);
+      state.composerPopover = '';
+      state.planningPanelOpen = false;
       if (state.selectedMode === 'planning') {
         state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-        state.planningPanelOpen = true;
-      } else {
-        state.planningPanelOpen = false;
       }
       syncPersist();
       render();
     });
 
-    // Planning Group Roster Editor events
-    container.querySelector('#ag-toggle-plan-panel')?.addEventListener('click', () => {
+    // Compact Planning Team Popover events
+    container.querySelector('#ag-toggle-plan-panel')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.composerPopover = '';
       state.planningPanelOpen = !state.planningPanelOpen;
       render();
+      if (state.planningPanelOpen) ensureModelsSyncedOnce();
     });
 
-    container.querySelectorAll('[data-plan-exec-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const m = btn.dataset.planExecMode === 'parallel_opening' ? 'parallel_opening' : 'sequential';
-        state.planningConfig.execution_mode = m;
-        savePlanningConfigIfActive();
-        render();
-      });
+    container.querySelector('#ag-plan-team-custom')?.addEventListener('change', (e) => {
+      const wantCustom = Boolean(e.target.checked);
+      if (wantCustom) {
+        state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
+        state.planningConfig.team_mode = 'custom';
+      } else {
+        const keepAutoExec = Boolean(state.planningConfig?.auto_execute);
+        const keepCycles = Number(state.planningConfig?.max_review_cycles || 3);
+        state.planningConfig = {
+          ...buildDefaultPlanningConfig(3),
+          team_mode: 'auto',
+          auto_execute: keepAutoExec,
+          max_review_cycles: keepCycles,
+        };
+      }
+      savePlanningConfigIfActive();
+      syncPersist();
+      render();
     });
 
     container.querySelector('#ag-plan-add-agent')?.addEventListener('click', () => {
       const list = state.planningConfig.participants || [];
       if (list.length >= 3) return;
+      state.planningConfig.team_mode = 'custom';
       const usedRoles = new Set(list.map((p) => p.role));
       const nextRole = PLANNING_ROLE_ORDER.find((r) => !usedRoles.has(r)) || 'pragmatist';
       const rm = roleMeta(nextRole);
@@ -5208,7 +5654,9 @@ export async function renderAntigravityChat(
         model: nextModel,
         is_lead: false,
       });
+      syncPlanningExecutor(state.planningConfig);
       savePlanningConfigIfActive();
+      syncPersist();
       render();
     });
 
@@ -5222,6 +5670,9 @@ export async function renderAntigravityChat(
         p.role = rk;
         p.name = rm.name;
         p.persona = rm.persona;
+        state.planningConfig.team_mode = 'custom';
+        const archIdx = state.planningConfig.participants.findIndex((x) => x.role === 'architect');
+        state.planningConfig.participants.forEach((x, i) => { x.is_lead = i === (archIdx >= 0 ? archIdx : 0); });
         syncPlanningExecutor(state.planningConfig);
         savePlanningConfigIfActive();
         syncPersist();
@@ -5229,63 +5680,16 @@ export async function renderAntigravityChat(
       });
     });
 
-    container.querySelectorAll('[data-plan-adapter]').forEach((sel) => {
+    container.querySelectorAll('[data-plan-adapter-model]').forEach((sel) => {
       sel.addEventListener('change', (e) => {
-        const idx = Number(sel.dataset.planAdapter);
+        const idx = Number(sel.dataset.planAdapterModel);
         const p = state.planningConfig.participants[idx];
         if (!p) return;
-        const nextAid = e.target.value;
+        const { adapter_id: nextAid, model: nextModel } = decodeAdapterModelVal(e.target.value);
         p.adapter_id = nextAid;
-        const usedKeys = new Set(
-          state.planningConfig.participants
-            .filter((_, i) => i !== idx)
-            .map((other) => `${other.adapter_id}::${other.model || getAdapterModelsInfo(other.adapter_id).cliDefault || ''}`)
-        );
-        p.model = nextAid ? pickDistinctModel(nextAid, usedKeys) : '';
+        p.model = nextModel;
+        state.planningConfig.team_mode = 'custom';
         syncPlanningExecutor(state.planningConfig);
-        savePlanningConfigIfActive();
-        syncPersist();
-        render();
-      });
-    });
-
-    container.querySelectorAll('[data-plan-model]').forEach((sel) => {
-      sel.addEventListener('change', (e) => {
-        const idx = Number(sel.dataset.planModel);
-        const p = state.planningConfig.participants[idx];
-        if (!p) return;
-        p.model = e.target.value;
-        syncPlanningExecutor(state.planningConfig);
-        savePlanningConfigIfActive();
-        syncPersist();
-        render();
-      });
-    });
-
-    container.querySelectorAll('[data-plan-lead]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.planLead);
-        state.planningConfig.participants.forEach((p, i) => {
-          p.is_lead = i === idx;
-        });
-        savePlanningConfigIfActive();
-        syncPersist();
-        render();
-      });
-    });
-
-    container.querySelectorAll('[data-plan-exec-pick]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const idx = Number(btn.dataset.planExecPick);
-        const p = state.planningConfig.participants[idx];
-        if (!p) return;
-        state.planningConfig.auto_execute = true;
-        state.planningConfig.executor = {
-          participant_id: p.id,
-          adapter_id: p.adapter_id,
-          model: p.model || '',
-          name: p.name || 'Executor',
-        };
         savePlanningConfigIfActive();
         syncPersist();
         render();
@@ -5295,56 +5699,6 @@ export async function renderAntigravityChat(
     container.querySelector('#ag-plan-auto-exec')?.addEventListener('change', (e) => {
       state.planningConfig.auto_execute = Boolean(e.target.checked);
       syncPlanningExecutor(state.planningConfig);
-      savePlanningConfigIfActive();
-      syncPersist();
-      render();
-    });
-
-    container.querySelector('#ag-plan-exec-source')?.addEventListener('change', (e) => {
-      const val = e.target.value;
-      if (val === '__custom__') {
-        const curAid = state.planningConfig.executor?.adapter_id || effectiveAdapterId() || (verifiedAdapters[0]?.adapter_id || '');
-        const curModel = state.planningConfig.executor?.model || '';
-        state.planningConfig.executor = {
-          participant_id: '',
-          adapter_id: curAid,
-          model: curModel,
-          name: adapterMeta(curAid).label || 'Executor',
-        };
-      } else {
-        const matched = (state.planningConfig.participants || []).find((p) => p.id === val);
-        if (matched) {
-          state.planningConfig.executor = {
-            participant_id: matched.id,
-            adapter_id: matched.adapter_id,
-            model: matched.model || '',
-            name: matched.name || 'Executor',
-          };
-        }
-      }
-      savePlanningConfigIfActive();
-      syncPersist();
-      render();
-    });
-
-    container.querySelector('#ag-plan-exec-adapter')?.addEventListener('change', (e) => {
-      const nextAid = e.target.value;
-      const mInfo = getAdapterModelsInfo(nextAid);
-      state.planningConfig.executor = {
-        participant_id: '',
-        adapter_id: nextAid,
-        model: mInfo.cliDefault || '',
-        name: adapterMeta(nextAid).label || 'Executor',
-      };
-      savePlanningConfigIfActive();
-      syncPersist();
-      render();
-    });
-
-    container.querySelector('#ag-plan-exec-model')?.addEventListener('change', (e) => {
-      if (!state.planningConfig.executor) syncPlanningExecutor(state.planningConfig);
-      state.planningConfig.executor.participant_id = '';
-      state.planningConfig.executor.model = e.target.value;
       savePlanningConfigIfActive();
       syncPersist();
       render();
@@ -5363,39 +5717,57 @@ export async function renderAntigravityChat(
         const idx = Number(btn.dataset.planRemove);
         const list = state.planningConfig.participants;
         if (list.length <= 2) return;
-        const removedId = list[idx]?.id;
-        const removedWasLead = Boolean(list[idx]?.is_lead);
+        state.planningConfig.team_mode = 'custom';
         list.splice(idx, 1);
+        const archIdx = list.findIndex((x) => x.role === 'architect');
         list.forEach((p, i) => {
-          const oldId = p.id;
           p.id = `agent_${i + 1}`;
-          if (state.planningConfig.executor?.participant_id === oldId) {
-            state.planningConfig.executor.participant_id = p.id;
-          }
+          p.is_lead = i === (archIdx >= 0 ? archIdx : 0);
         });
-        if (removedWasLead && list.length) list[0].is_lead = true;
-        if (removedId && state.planningConfig.executor?.participant_id === removedId) {
-          state.planningConfig.executor = defaultPlanningExecutor(list);
-        } else {
-          syncPlanningExecutor(state.planningConfig);
-        }
+        syncPlanningExecutor(state.planningConfig);
         savePlanningConfigIfActive();
         syncPersist();
         render();
       });
     });
 
-    container.querySelector('#ag-visual-toggle')?.addEventListener('click', () => {
-      const projKey = state.selectedProject || FACTORY_PROJECT_SLUG;
-      const nextOn = !isVisualEnabledForProject(projKey);
-      _UI_PERSIST.visualByProject[projKey] = nextOn;
-      _savePrefs(_UI_PERSIST);
-      if (typeof window.toast === 'function') {
-        window.toast(nextOn
-          ? `📊 Slide & Biểu đồ: BẬT (${projectDisplayName(projKey)})`
-          : `📝 Slide & Biểu đồ: TẮT (${projectDisplayName(projKey)})`);
+    // Close composer popovers & plan overflow menus when clicking outside
+    shell?.addEventListener('click', (e) => {
+      let needRender = false;
+      if (
+        state.composerPopover
+        && !e.target.closest('#ag-composer-popover')
+        && !e.target.closest('#ag-composer-plus')
+        && !e.target.closest('#ag-composer-model-btn')
+      ) {
+        state.composerPopover = '';
+        needRender = true;
       }
-      render({ preserveScroll: true, scrollTop: container.querySelector('#ag-messages-scroll')?.scrollTop || 0 });
+      if (
+        state.planningPanelOpen
+        && !e.target.closest('#ag-plan-panel')
+        && !e.target.closest('#ag-toggle-plan-panel')
+      ) {
+        state.planningPanelOpen = false;
+        needRender = true;
+      }
+      if (!e.target.closest('[data-plan-more-wrap]')) {
+        container.querySelectorAll('details.ag-plan-more[open]').forEach((d) => { d.open = false; });
+      }
+      if (needRender) render({ preserveScroll: true, scrollTop: container.querySelector('#ag-messages-scroll')?.scrollTop || 0 });
+    });
+
+    // Persist expanded/collapsed state for planning traces and live details across SSE renders
+    container.querySelectorAll('details.ag-plan-trace[data-trace-key]').forEach((el) => {
+      el.addEventListener('toggle', () => {
+        const key = el.dataset.traceKey;
+        if (!key) return;
+        if (el.open) state.expandedTraces.add(key);
+        else state.expandedTraces.delete(key);
+      });
+    });
+    container.querySelector('#ag-live-details')?.addEventListener('toggle', (e) => {
+      state.liveDetailsOpen = Boolean(e.currentTarget.open);
     });
 
     // Toggle Auxiliary Context & Activity Drawer
@@ -5513,6 +5885,7 @@ export async function renderAntigravityChat(
           if (!cid) return;
           state.dockPopover = '';
           state.dockViewAll = false;
+          if (state.activeConvId !== cid) state.pendingAttachments = [];
           state.activeConvId = cid;
           await loadDetail(cid);
           render();
@@ -5587,7 +5960,7 @@ export async function renderAntigravityChat(
         } else {
           state.selectedMode = 'planning';
           state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-          state.planningPanelOpen = true;
+          state.planningPanelOpen = false;
         }
         render();
       });
@@ -5600,7 +5973,7 @@ export async function renderAntigravityChat(
           state.selectedMode = normalizeChatMode(btn.dataset.dockMode);
           if (state.selectedMode === 'planning') {
             state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-            state.planningPanelOpen = true;
+            state.planningPanelOpen = false;
           } else {
             state.planningPanelOpen = false;
           }
@@ -5661,11 +6034,19 @@ export async function renderAntigravityChat(
 
     // Textarea input, paste images, slash/@file autocomplete & Enter to send/queue
     const ta = container.querySelector('#ag-textarea');
+    updateChatSize(ta);
     ta?.addEventListener('input', () => {
+      updateChatSize(ta);
       state.draftText = ta.value;
       state.autoDraftConvId = null;
       autoResizeTextarea(ta);
       updateAutocompleteFromTextarea(ta);
+      if (!ta.value.trim()) state.escalateDismissed = false;
+      const escRow = container.querySelector('#ag-escalate-row');
+      if (escRow) {
+        const shouldShow = state.selectedMode !== 'planning' && !state.isSending && !state.escalateDismissed && hasBigTaskSignal(ta.value);
+        escRow.hidden = !shouldShow;
+      }
       if (workspaceDock) {
         const sBtn = container.querySelector('#ag-send-btn');
         if (sBtn) sBtn.classList.toggle('is-ready', Boolean(ta.value.trim() || state.pendingAttachments.length));
@@ -5778,7 +6159,7 @@ export async function renderAntigravityChat(
         if (!prompt) return;
         state.draftText = prompt;
         state.autoDraftConvId = state.activeConvId;
-        if (state.selectedMode === 'planning') state.planningPanelOpen = true;
+        state.planningPanelOpen = false;
         render();
         const input = container.querySelector('#ag-textarea');
         if (input) {
@@ -5814,19 +6195,71 @@ export async function renderAntigravityChat(
       });
     });
 
-    const MAX_PLAN_EXEC_CHARS = 180000;
-    const formatPlanForExecution = (rawContent) => {
-      const trimmed = String(rawContent || '').trim();
-      if (trimmed.length <= MAX_PLAN_EXEC_CHARS) return trimmed;
-      return `${trimmed.slice(0, MAX_PLAN_EXEC_CHARS)}\n\n... [Plan truncated at ${MAX_PLAN_EXEC_CHARS} of ${trimmed.length} chars; read full message from conversation history before executing the tail.]`;
-    };
+    container.querySelectorAll('[data-plan-execute-reviewed]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (state.isSending || !state.activeConvId) return;
+        const msg = msgs[Number(btn.dataset.planExecuteReviewed)];
+        if (!msg?.id) return;
+        const convId = state.activeConvId;
+        state.isSending = true;
+        state.isCancelling = false;
+        state.streamText = '';
+        state.streamThoughts = '';
+        state.toolEvents = [];
+        state.toolEventsExpanded = false;
+        state.liveDetailsOpen = false;
+        state.composerPopover = '';
+        state.planningPanelOpen = false;
+        state.selectedMode = 'planning';
+        render();
+        try {
+          const { data } = await apiJson(`/api/conversations/${encodeURIComponent(convId)}/execute-plan`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              plan_message_id: msg.id,
+              permission_mode: 'turbo',
+              live_cli: true,
+              async: true,
+            }),
+          });
+          if (state.activeConvId !== convId) return;
+          if (data?.ok && data.async && data.job) {
+            state.activeJob = data.job;
+            state.runningJobsByConv.set(convId, {
+              job_id: data.job.job_id,
+              status: data.job.status || 'running',
+              mode: 'planning',
+              stage: data.job.stage || '',
+            });
+            render();
+            connectJobStream(convId, data.job.job_id);
+            return;
+          }
+          if (data?.ok) {
+            await finalizeJobView(convId, { status: 'completed' });
+            return;
+          }
+          throw new Error(data?.error || 'Không thể khởi chạy triển khai kế hoạch');
+        } catch (err) {
+          if (state.activeConvId === convId) {
+            state.isSending = false;
+            state.activeJob = null;
+            render();
+          }
+          if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
+        }
+      });
+    });
 
     container.querySelectorAll('[data-plan-execute-turbo]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const more = btn.closest('details.ag-plan-more');
+        if (more) more.open = false;
         if (state.isSending) return;
         const msg = msgs[Number(btn.dataset.planExecuteTurbo)];
         if (!msg) return;
-        const fullPlan = formatPlanForExecution(msg.content);
+        const fullPlan = String(msg.content || '').trim();
         const execCfg = state.planningConfig?.executor;
         if (execCfg?.adapter_id && verifiedAdapterIds.has(execCfg.adapter_id)) {
           state.selectedAdapter = execCfg.adapter_id;
@@ -5844,9 +6277,11 @@ export async function renderAntigravityChat(
 
     container.querySelectorAll('[data-plan-execute]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const more = btn.closest('details.ag-plan-more');
+        if (more) more.open = false;
         const msg = msgs[Number(btn.dataset.planExecute)];
         if (!msg) return;
-        const fullPlan = formatPlanForExecution(msg.content);
+        const fullPlan = String(msg.content || '').trim();
         const execCfg = state.planningConfig?.executor;
         if (execCfg?.adapter_id && verifiedAdapterIds.has(execCfg.adapter_id)) {
           state.selectedAdapter = execCfg.adapter_id;
@@ -5894,12 +6329,13 @@ export async function renderAntigravityChat(
       btn.addEventListener('click', () => {
         if (state.isSending) return;
         const msgIdx = Number(btn.dataset.permRetryIdx);
-        const targetMode = normalizeChatMode(btn.dataset.permRetryMode || 'turbo') || 'turbo';
+        const targetMode = btn.dataset.permRetryMode;
+        if (!['review', 'auto', 'turbo'].includes(targetMode)) return;
         const msg = msgs[msgIdx];
         if (!msg) return;
         const md = msg.metadata || {};
-        let retryText = String(md.retry_prompt || '').trim();
-        if (!retryText) {
+        let retryText = '';
+        if (msgIdx > 0) {
           for (let i = msgIdx - 1; i >= 0; i -= 1) {
             if (msgs[i]?.sender === 'human' && String(msgs[i]?.content || '').trim()) {
               retryText = String(msgs[i].content).trim();
@@ -5907,12 +6343,13 @@ export async function renderAntigravityChat(
             }
           }
         }
+        retryText ||= String(md.retry_prompt || '').trim();
         state.selectedMode = targetMode;
         state.planningPanelOpen = false;
-        const modeLabel = targetMode === 'turbo' ? '⚡ Turbo' : 'Auto';
+        const modeLabel = CHAT_MODES[targetMode].short;
         if (retryText) {
           if (typeof window.toast === 'function') {
-            window.toast(`Đã chuyển sang ${modeLabel} — đang gửi lại yêu cầu...`);
+            window.toast(`Đang gửi lại yêu cầu ở chế độ ${modeLabel}...`);
           }
           handleSend(retryText);
         } else {
@@ -5942,6 +6379,8 @@ export async function renderAntigravityChat(
     // Copy message & Copy code block buttons
     container.querySelectorAll('[data-copy-msg]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        const more = btn.closest('details.ag-plan-more');
+        if (more) more.open = false;
         const msg = msgs[Number(btn.dataset.copyMsg)];
         if (!msg) return;
         try {

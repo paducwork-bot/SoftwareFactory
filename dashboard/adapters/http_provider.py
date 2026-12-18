@@ -1443,6 +1443,12 @@ def execute_http_prompt(
                 rid = command_id((parsed_args or {}).get("command"))
                 if rid:
                     te_done["resource_id"] = rid
+            if t_ok and tname=="sf_tool_call" and (parsed_args or {}).get("tool_name")=="sf_resource_run":
+                from control_plane.resource_actions import SLOTS
+                args = parsed_args.get("arguments")
+                op = args.get("operation") if isinstance(args,dict) else None
+                if isinstance(op,str) and op in SLOTS:
+                    te_done.update(name="sf_resource_run",resource_id="softwarefactory/action-"+op)
             tool_events_log.append(te_done)
             _emit_progress(
                 on_progress,
