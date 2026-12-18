@@ -133,6 +133,17 @@ def _walk_project_files(proj_dir: Path, max_files: int = 4000) -> list[Path]:
     files: list[Path] = []
     if not proj_dir.is_dir():
         return files
+    root_ignore: set[str] = set()
+    ign_file = proj_dir / ".sfignore"
+    if ign_file.is_file():
+        try:
+            for raw in ign_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip().strip("/")
+                if line and not line.startswith("#") and "/" not in line and "\\" not in line:
+                    root_ignore.add(line)
+        except OSError:
+            pass
+    root_str = str(proj_dir)
 
     def _walk(cur_path: str) -> None:
         if len(files) >= max_files:
@@ -147,7 +158,7 @@ def _walk_project_files(proj_dir: Path, max_files: int = 4000) -> list[Path]:
                         if de.is_symlink():
                             continue
                         if de.is_dir(follow_symlinks=False):
-                            if not _should_skip_dir(name) and not name.startswith((".venv", "venv-")):
+                            if not _should_skip_dir(name) and not name.startswith((".venv", "venv-")) and not (cur_path == root_str and name in root_ignore):
                                 dirs.append((name, de.path))
                         elif de.is_file(follow_symlinks=False):
                             local_files.append((name, de.path))

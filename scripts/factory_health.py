@@ -309,8 +309,163 @@ def disk_size_human_cached(sf_root: Path, path: Path, *, ttl: float = 300.0, tim
     return "?"
 
 
+_EXTERNAL_ROOTS_CACHE_LOCK = threading.Lock()
+_EXTERNAL_ROOTS_CACHE: dict[str, tuple[tuple[int, int, str], dict[str, Path]]] = {}
+_FORBIDDEN_SYSTEM_ROOTS = (
+    "/etc",
+    "/System",
+    "/Library",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/private/etc",
+    "/private/var/db",
+)
+_FORBIDDEN_VOLUME_DIRS = ("System", "DockerData", ".pnpm-store", "tmp")
+
+
+def load_project_ignore_dirs(project_dir: Path) -> set[str]:
+    """Read optional root-level `.sfignore` directory names to skip during scans."""
+    ign_path = project_dir / ".sfignore"
+    if not ign_path.is_file():
+        return set()
+    ignored: set[str] = set()
+    try:
+        for raw in ign_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip().strip("/")
+            if line and not line.startswith("#") and "/" not in line and "\\" not in line:
+                ignored.add(line)
+    except OSError:
+        pass
+    return ignored
+
+
+def resolve_manifest_project_path(
+    sf_root: Path,
+    declared_path: str,
+    *,
+    require_exists: bool = True,
+) -> tuple[Path | None, bool]:
+    """Resolve a `factory.yaml` project `path` safely.
+
+    Returns `(resolved_path, is_external)`.
+    External paths must be explicitly declared as absolute non-symlink directories
+    strictly outside `sf_root`, never an ancestor of `sf_root`, never inside `$HOME`
+    or OS system roots, and staying inside `SF_STORAGE_VOLUME` (excluding internal
+    volume dirs like `System/` and `DockerData/`) whenever `sf_root` is on it.
+    """
+    raw_str = str(declared_path or "").strip()
+    if not raw_str or "\x00" in raw_str:
+        return None, False
+
+    raw_obj = Path(raw_str)
+    if ".." in raw_obj.parts:
+        return None, False
+
+    sf_root_res = sf_root.resolve(strict=False)
+    if not raw_obj.is_absolute():
+        cand = sf_root / raw_obj
+        try:
+            if cand.is_symlink():
+                return None, False
+            resolved = cand.resolve(strict=require_exists)
+        except OSError:
+            return None, False
+        if resolved == sf_root_res or not resolved.is_relative_to(sf_root_res):
+            return None, False
+        if require_exists and not resolved.is_dir():
+            return None, False
+        return resolved, False
+
+    try:
+        if raw_obj.is_symlink():
+            return None, False
+        resolved = raw_obj.resolve(strict=require_exists)
+    except OSError:
+        return None, False
+
+    if require_exists and not resolved.is_dir():
+        return None, False
+
+    # Reject sf_root itself, anything inside sf_root, and any ancestor (e.g. `/` or `/Volumes/WD_BLACK/Documents`).
+    if resolved == sf_root_res or resolved.is_relative_to(sf_root_res) or sf_root_res.is_relative_to(resolved):
+        return None, False
+
+    home_res = Path.home().resolve(strict=False)
+    if resolved == home_res or resolved.is_relative_to(home_res):
+        return None, False
+
+    for sys_root_str in _FORBIDDEN_SYSTEM_ROOTS:
+        sys_root = Path(sys_root_str).resolve(strict=False)
+        if resolved == sys_root or resolved.is_relative_to(sys_root):
+            return None, False
+
+    vol_env = os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK").strip() or "/Volumes/WD_BLACK"
+    vol_root = Path(vol_env).resolve(strict=False)
+    if sf_root_res.is_relative_to(vol_root):
+        if resolved == vol_root or not resolved.is_relative_to(vol_root):
+            return None, False
+        for forbidden in _FORBIDDEN_VOLUME_DIRS:
+            f_dir = vol_root / forbidden
+            if resolved == f_dir or resolved.is_relative_to(f_dir):
+                return None, False
+
+    return resolved, True
+
+
+def get_external_project_roots(sf_root: Path) -> dict[str, Path]:
+    """Return `{slug: resolved_dir}` for all valid, existing external projects in `factory.yaml`."""
+    fy = sf_root / "factory.yaml"
+    if not fy.is_file():
+        return {}
+    try:
+        st = fy.stat()
+    except OSError:
+        return {}
+    vol_env = os.environ.get("SF_STORAGE_VOLUME", "/Volumes/WD_BLACK").strip() or "/Volumes/WD_BLACK"
+    root_key = str(sf_root.resolve(strict=False))
+    sig = (st.st_mtime_ns, st.st_size, vol_env)
+    with _EXTERNAL_ROOTS_CACHE_LOCK:
+        hit = _EXTERNAL_ROOTS_CACHE.get(root_key)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[1])
+
+    roots: dict[str, Path] = {}
+    manifest_projects = parse_factory_manifest(sf_root).get("projects") or {}
+    for slug, meta in manifest_projects.items():
+        declared = str(meta.get("path") or "").strip()
+        if not declared or not Path(declared).is_absolute():
+            continue
+        resolved, is_ext = resolve_manifest_project_path(sf_root, declared, require_exists=True)
+        if resolved is not None and is_ext:
+            roots[slug] = resolved
+
+    with _EXTERNAL_ROOTS_CACHE_LOCK:
+        _EXTERNAL_ROOTS_CACHE[root_key] = (sig, dict(roots))
+    return roots
+
+
+def resolve_registered_external_project(sf_root: Path, slug: str) -> Path | None:
+    """Resolve an explicitly registered external project slug from `factory.yaml`."""
+    if not slug or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+        return None
+    return get_external_project_roots(sf_root).get(slug)
+
+
+def find_project_slug_for_path(sf_root: Path, target_path: Path) -> str:
+    """Return the registered external project slug owning `target_path`, or empty string."""
+    try:
+        resolved = target_path.resolve(strict=False)
+    except OSError:
+        return ""
+    for slug, ext_root in get_external_project_roots(sf_root).items():
+        if resolved == ext_root or resolved.is_relative_to(ext_root):
+            return slug
+    return ""
+
+
 def resolve_project_dir(sf_root: Path, target: str) -> Path | None:
-    """Resolve either a filesystem path or a project name in projects/ or archive/."""
+    """Resolve a filesystem path or a project name in projects/, archive/, or external manifest entries."""
     p = Path(target)
     if p.is_dir():
         return p.resolve()
@@ -333,6 +488,10 @@ def resolve_project_dir(sf_root: Path, target: str) -> Path | None:
                 cand = q_dir / target
                 if cand.is_dir():
                     return cand.resolve()
+
+    ext = resolve_registered_external_project(sf_root, target)
+    if ext is not None:
+        return ext
     return None
 
 
@@ -1125,9 +1284,12 @@ def inspect_engineering_signals(project_dir: Path) -> dict[str, Any]:
     if (project_dir / ".github" / "workflows").is_dir():
         has_deploy_config = True
 
+    root_ignore_dirs = load_project_ignore_dirs(project_dir)
     base_depth = len(project_dir.parts)
     for root, dnames, fnames in os.walk(project_dir):
         rel_depth = len(Path(root).parts) - base_depth
+        if rel_depth == 0 and root_ignore_dirs:
+            dnames[:] = [d for d in dnames if d not in root_ignore_dirs]
         # Check child names even at the boundary, without opening depth-four directories.
         for d in dnames:
             if d.lower() in TEST_DIR_NAMES:
@@ -1195,13 +1357,22 @@ def evaluate_project(
     category_hint: str = "",
     status_override: str = "",
     include_disk: bool = True,
+    project_name: str = "",
 ) -> dict[str, Any]:
     """Evaluate a single project across Quality Gates G0-G4 and compute its 0-100 Health Score."""
     if manifest_projects is None:
         manifest_projects = parse_factory_manifest(sf_root)["projects"]
 
     real = project_dir.resolve()
-    name = real.name
+    is_external = not real.is_relative_to(sf_root.resolve(strict=False))
+    name = project_name.strip()
+    if not name and is_external:
+        for slug, ext_root in get_external_project_roots(sf_root).items():
+            if ext_root == real:
+                name = slug
+                break
+    if not name:
+        name = real.name
     fm = manifest_projects.get(name)
     registered = fm is not None
     status = status_override or (fm.get("status") if fm else "paused") or "paused"
@@ -1468,6 +1639,7 @@ def evaluate_project(
         "status": status,
         "category": category,
         "path": str(real),
+        "external": is_external,
         "description": description,
         "tech": list(fm.get("tech", [])) if fm else [],
         "registered": registered,
@@ -1583,8 +1755,8 @@ def evaluate_factory_health(
     disk_project_names: set[str] = set()
     disk_project_relpaths: dict[str, str] = {}
 
-    # Collect canonical projects/<category>/<name> and archive/<quarter>/<name> targets first
-    eval_specs: list[tuple[Path, str, str, str | None]] = []
+    # Collect canonical projects/<category>/<name>, archive/<quarter>/<name>, and external manifest targets
+    eval_specs: list[tuple[Path, str, str, str | None, str]] = []
 
     projects_dir = sf_root / "projects"
     if projects_dir.is_dir():
@@ -1598,7 +1770,7 @@ def evaluate_factory_health(
                     continue
                 disk_project_names.add(d.name)
                 disk_project_relpaths[d.name] = f"projects/{cat_dir.name}/{d.name}"
-                eval_specs.append((d, cat_dir.name, "", None))
+                eval_specs.append((d, cat_dir.name, "", None, d.name))
 
     archive_dir = sf_root / "archive"
     if archive_dir.is_dir():
@@ -1612,10 +1784,24 @@ def evaluate_factory_health(
                     continue
                 disk_project_names.add(d.name)
                 disk_project_relpaths[d.name] = f"archive/{q_dir.name}/{d.name}"
-                eval_specs.append((d, "archive", "archived", q_dir.name))
+                eval_specs.append((d, "archive", "archived", q_dir.name, d.name))
 
-    def _eval_one(spec: tuple[Path, str, str, str | None]) -> dict[str, Any]:
-        d, cat_hint, status_ov, quarter = spec
+    for m_name, m_entry in sorted(manifest_projects.items()):
+        if m_name in disk_project_names:
+            continue
+        declared_path = str(m_entry.get("path") or "").strip()
+        if not declared_path or not Path(declared_path).is_absolute():
+            continue
+        ext_dir, is_ext = resolve_manifest_project_path(sf_root, declared_path, require_exists=True)
+        if ext_dir is not None and is_ext:
+            disk_project_names.add(m_name)
+            disk_project_relpaths[m_name] = str(ext_dir)
+            eval_specs.append(
+                (ext_dir, str(m_entry.get("category") or "other"), str(m_entry.get("status") or ""), None, m_name)
+            )
+
+    def _eval_one(spec: tuple[Path, str, str, str | None, str]) -> dict[str, Any]:
+        d, cat_hint, status_ov, quarter, p_name = spec
         entry = evaluate_project(
             sf_root,
             d,
@@ -1623,6 +1809,7 @@ def evaluate_factory_health(
             category_hint=cat_hint,
             status_override=status_ov,
             include_disk=False,
+            project_name=p_name,
         )
         if quarter:
             entry["quarter"] = quarter
@@ -1651,14 +1838,21 @@ def evaluate_factory_health(
                     "declared_path": declared_path,
                 }
             )
-        elif declared_path and disk_project_relpaths.get(m_name) != declared_path:
-            path_mismatch.append(
-                {
-                    "name": m_name,
-                    "declared_path": declared_path,
-                    "actual_path": disk_project_relpaths[m_name],
-                }
+        elif declared_path:
+            actual_path = disk_project_relpaths.get(m_name, "")
+            norm_declared = (
+                str(Path(declared_path).resolve(strict=False))
+                if Path(declared_path).is_absolute()
+                else declared_path
             )
+            if actual_path != declared_path and actual_path != norm_declared:
+                path_mismatch.append(
+                    {
+                        "name": m_name,
+                        "declared_path": declared_path,
+                        "actual_path": actual_path,
+                    }
+                )
 
     unregistered = [
         {"name": p["name"], "path": disk_project_relpaths.get(p["name"], p["path"])}
@@ -1930,12 +2124,15 @@ def evaluate_factory_health(
             other_futs = [pool.submit(_measure_cached_kb, child) for child in other_targets]
 
             projects_kb = 0
+            external_proj_kb = 0
             archive_proj_kb = 0
             for p, fut in proj_futs:
                 kb = fut.result()
                 p["size"] = _fmt_kb_human(kb)
                 if kb > 0:
-                    if p.get("status") == "archived":
+                    if p.get("external"):
+                        external_proj_kb += kb
+                    elif p.get("status") == "archived":
                         archive_proj_kb += kb
                     else:
                         projects_kb += kb
@@ -1948,6 +2145,8 @@ def evaluate_factory_health(
             "projects": _fmt_kb_human(projects_kb),
             "shared": _fmt_kb_human(shared_kb) if shared_dir.is_dir() else "0B",
         }
+        if external_proj_kb > 0 or any(p.get("external") for p in projects):
+            disk_info["external_projects"] = _fmt_kb_human(external_proj_kb)
         if cache_dirty:
             _save_disk_size_cache(sf_root, disk_cache)
 
@@ -2322,6 +2521,15 @@ def _cmd_register(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def _cmd_resolve_path(args: argparse.Namespace) -> int:
+    sf_root = get_sf_root(args.root)
+    p = resolve_project_dir(sf_root, args.project)
+    if p is None:
+        return 1
+    print(str(p))
+    return 0
+
+
 def _cmd_templates(args: argparse.Namespace) -> int:
     sf_root = get_sf_root(args.root)
     templates = list_templates(sf_root)
@@ -2390,6 +2598,10 @@ def main() -> int:
     p_reg.add_argument("--description", "-d", default="")
     p_reg.add_argument("--json", action="store_true")
     p_reg.set_defaults(func=_cmd_register)
+
+    p_res = sub.add_parser("resolve-path", help="Print resolved path for a project slug or path")
+    p_res.add_argument("project")
+    p_res.set_defaults(func=_cmd_resolve_path)
 
     p_tpl = sub.add_parser("templates", help="List available starter templates")
     p_tpl.add_argument("--json", action="store_true")

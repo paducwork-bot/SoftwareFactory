@@ -36,6 +36,16 @@ def _list_project_files_cached(slug: str, proj_dir: Path, *, include_env: bool) 
             return hit[1]
     skip_dirs = _BASE_SKIP_DIRS | ({"projects", "archive", "releases", "sandbox"} if slug == "factory" else set())
     root_resolved = proj_dir.resolve()
+    root_ignore: set[str] = set()
+    ign_file = root_resolved / ".sfignore"
+    if ign_file.is_file():
+        try:
+            for raw in ign_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip().strip("/")
+                if line and not line.startswith("#") and "/" not in line and "\\" not in line:
+                    root_ignore.add(line)
+        except OSError:
+            pass
     entries: list[tuple[str, str]] = []
 
     def _walk(cur_path: str, rel_prefix: str) -> None:
@@ -51,7 +61,7 @@ def _list_project_files_cached(slug: str, proj_dir: Path, *, include_env: bool) 
                         if de.is_symlink():
                             continue
                         if de.is_dir(follow_symlinks=False):
-                            if name not in skip_dirs and not name.startswith((".chrome-", ".venv")):
+                            if name not in skip_dirs and not name.startswith((".chrome-", ".venv")) and not (rel_prefix == "" and name in root_ignore):
                                 dirs.append((name, de.path))
                         elif de.is_file(follow_symlinks=False):
                             if (
@@ -295,11 +305,11 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
             handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
     if path == "/api/resources/compare":
-        handler._json_response(srv.api_resource_compare(params))
+        handler._json_response(srv.api_resource_compare(params, cp=handler._cp()))
         return True
     if path == "/api/resources/top":
         try:
-            handler._json_response(srv.api_top_resources(params))
+            handler._json_response(srv.api_top_resources(params, cp=handler._cp()))
         except ValueError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=400)
         return True
@@ -355,7 +365,7 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         handler._json_response(srv.api_resource_add(body))
         return True
     if path == "/api/resources/rate":
-        handler._json_response(srv.api_resource_rate(body))
+        handler._json_response(srv.api_resource_rate(body, cp=handler._cp()))
         return True
     if path == "/api/resources/tier":
         res = srv.api_resource_set_tier(body)
@@ -401,7 +411,7 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
     if path == "/api/resources/trial":
-        handler._json_response(srv.api_resource_trial(body))
+        handler._json_response(srv.api_resource_trial(body, cp=handler._cp()))
         return True
     if path == "/api/resources/rescan":
         res = srv.api_rescan(body.get("mode", "full"))
