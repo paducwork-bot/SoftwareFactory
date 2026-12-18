@@ -253,7 +253,7 @@ function renderLauncherHtml() {
               </label>
               ${state.supportsProjectAI ? `<label class="mc-opt-group">
                 <input id="mc-project-ai" type="checkbox" />
-                <span>Kiểm thử AI qua Factory (tối đa 4 yêu cầu mỗi phiên, có thể tính phí)</span>
+                <span>Kiểm thử AI qua Factory (tối đa 6 yêu cầu mỗi phiên, có thể tính phí)</span>
               </label>` : ''}
               <label class="mc-opt-group">
                 <input id="mc-evaluate-updates" type="checkbox" />
@@ -396,9 +396,10 @@ function renderBackendDecision(plan) {
   const runtimes = {node:'Node', go:'Go', java:'Java', fastapi:'FastAPI', django:'Django'};
   const strategies = {custom:'Tự xây', hybrid:'Kết hợp', reuse:'Tái sử dụng', multi_repo:'Nhiều repo'};
   const roles = {champion:'Được chọn',fallback:'Dự phòng'};
+  const trial = plan.collection_trial;
   const candidates = plan.candidates || [];
   const selected = plan.selected || [];
-  const topics = {ai_turn:'Chat AI', site_audit:'Đo website', tracking:'Tracking', social_oauth:'OAuth mạng xã hội', automation_effect:'Worker tự động hóa'};
+  const topics = {brand_profile:'Thương hiệu',library_item:'Thư viện',media_asset:'Kho ảnh',content_plan:'Kế hoạch AI',crm_lead:'CRM',chatbot_reply:'Chatbot',content_schedule:'Lịch nội dung',ai_turn:'Chat AI', site_audit:'Đo website', tracking:'Tracking', social_oauth:'OAuth mạng xã hội', automation_effect:'Worker tự động hóa'};
   const refs = candidates.filter(r => r.reference_for && r.decision === 'reference');
   const repoLink = r => /^[\w.-]+\/[\w.-]+$/.test(r.repo) && /^[a-f0-9]{40}$/.test(r.sha)
     ? `<a href="https://github.com/${esc(r.repo)}/tree/${r.sha}" target="_blank" rel="noopener noreferrer">${esc(r.repo)}@${r.sha.slice(0,8)}</a>`
@@ -409,7 +410,10 @@ function renderBackendDecision(plan) {
     <strong>Backend</strong> · ${esc(label)}
     ${plan.terms?.length ? '<div>GitHub · ' + esc(plan.terms.join(', ')) + '</div>' : ''}
     ${refs.length ? '<div><strong>Tham khảo kiến trúc · chưa duyệt nhập mã</strong></div>' : ''}
-    ${refs.map(r => `<div>${esc(topics[r.reference_for] || r.reference_for)} · ${repoLink(r)} · ${esc(r.license)}</div>`).join('')}
+    ${refs.map(r => `<div>${esc((r.reference_flows || [r.reference_for]).map(key => topics[key] || key).join(', '))} · ${repoLink(r)} · ${esc(r.license)}</div>`).join('')}
+    ${trial ? `<div>API tự xây · ${esc(trial.path)} · Docker và PostgreSQL · ${trial.passed ?
+      Number(trial.cases) + ' ca đạt, đã kiểm tra sau khởi động lại' : 'chưa đạt'} · ${esc((trial.attempts || []).join(', '))}
+      · Cần kiểm tra tích hợp riêng</div>` : ''}
     ${plan.fixture?.http ? '<div>API mẫu trong sandbox · ' + (plan.fixture.http.passed ? Number(plan.fixture.http.cases) + ' ca đạt' : 'chưa đạt') + '</div>' : ''}
     ${plan.estimate ? `<div>Điểm công sức ước tính · Tự xây ${Number(plan.estimate.build)} · Tích hợp ${Number(plan.estimate.reuse)} · Đã thử ${Number(plan.covered_count)}/${Number(plan.required_count)} yêu cầu</div>` : ''}
     ${plan.planning_ms != null ? `<div>Khảo sát ${(Number(plan.planning_ms)/1000).toFixed(1)} giây · ${plan.contract_tokens ? Number(plan.contract_tokens) + ' token thiết kế ca thử' : 'Chưa có số token'}${plan.verify_rounds ? ' · Đã tích hợp ' + Number(plan.integrated_count) + '/' + Number(plan.required_count) + ' yêu cầu · ' + Number(plan.failed_rounds) + ' lượt kiểm tra lỗi' : ''}</div>` : ''}
@@ -527,6 +531,16 @@ function renderTabOverviewHtml(detail) {
   const target = Number(m.target_parity_pct || 99);
   const overall = Number(m.current_overall_parity || 0);
   const last = detail.iterations?.find(it => ['approved', 'rejected'].includes(it.status));
+  const checks = last?.artifacts?.checks || {};
+  const expected = (sum.backend_flows || detail.backend_replay?.backend_flows || []).filter(k => !['duration','browser_tracking','browser_tasks'].includes(k));
+  const confirmedFlows = expected.filter(k => checks.flow_passed?.[k] === true && checks.probes?.[k] === 'pass').length;
+  const contracts = m.config?.acceptance_spec?.requires_backend === false ? {} : sum.discovery?.response_contracts || {};
+  const expectedReads = Object.keys(contracts);
+  const needsIdentity = expected.length > 0 && (sum.blackbox_auth || pf.blackbox_login)?.authenticated === true;
+  const missingConsent = (sum.backend_flows || []).includes('browser_tracking') && checks.browser_tracking !== 'pass';
+  const missingTasks = (sum.backend_flows || []).includes('browser_tasks') && checks.browser_tasks !== 'pass';
+  const failedBackend = missingTasks || missingConsent || (needsIdentity && checks.identity !== 'pass') || confirmedFlows < expected.length ||
+    expectedReads.some(k => checks.response_contracts?.[k] !== 'pass');
   const unconfirmed = last?.artifacts?.fast_gate_failed || (last?.e2e_total > 0 && !last.e2e_passed);
   const funcPct = Number(m.current_functional_parity || 0);
   const uxPct = Number(m.current_ux_parity || 0);
@@ -550,13 +564,41 @@ function renderTabOverviewHtml(detail) {
   return `
     ${renderDeploymentBarHtml(detail)}
     ${raBanner}
+    ${expected.length ? `<p>Luồng backend đã xác minh · ${confirmedFlows}/${expected.length}</p>` : ''}
+    ${failedBackend ? '<p style="color:var(--yellow)">Chưa đủ bằng chứng backend. Điểm tổng thể chỉ để tham khảo.</p>' : ''}
+    ${checks.browser_tasks ? '<p>Chat trên điện thoại · ' + (checks.browser_tasks === 'pass' ? 'Hai lượt và lịch sử sau tải lại đã qua' : 'Chưa đạt · ' + esc(checks.browser_tasks)) + '</p>' : ''}
+    ${checks.browser_tracking ? '<p>Thẻ theo dõi trên trình duyệt · ' + (checks.browser_tracking === 'pass' ? 'Đã kiểm tra đồng ý, từ chối và đếm phiên' : 'Chưa đạt · ' + esc(checks.browser_tracking)) + '</p>' : ''}
     ${sum.docker_probe ? '<p>Kiểm thử Docker · ' + (sum.docker_probe.passed ? 'API và PostgreSQL đã qua' : 'Chưa đạt · ' + esc(sum.docker_probe.reason)) + '</p>' : ''}
     ${m.config?.project_ai ? '<p>AI ứng dụng · ' + Number(last?.artifacts?.checks?.ai_calls || 0) + ' phản hồi qua Factory trong vòng gần nhất · ' + esc(String(last?.artifacts?.checks?.ai_provider_tokens ?? 'chưa rõ')) + ' token</p>' : ''}
+    ${needsIdentity || checks.identity ? `<span class="mc-tool-pill ${checks.identity === 'pass' ? '' : 'is-warn'}">Phiên tài khoản · ${checks.identity === 'pass' ? 'Đã xác minh' : esc(checks.identity || 'Chưa kiểm tra')}</span>` : ''}
+    ${Object.entries(last?.artifacts?.checks?.probes || {}).map(([key, result]) => {
+      const confirmed = last.artifacts.checks.flow_passed?.[key] === true;
+      const label = confirmed ? 'Đã xác minh' : result === 'pass' ? 'Đã qua API, chờ nghiệm thu' :
+        ({needs_auth: 'Chờ cấp quyền', needs_ai: 'Chờ cấp AI', needs_ai_budget: 'Thiếu lượt AI'})[result] || result;
+      return `<span class="mc-tool-pill ${confirmed ? '' : 'is-warn'}">${esc(key)} · ${esc(label)}</span>`;
+    }).join(' ')}
+    ${[...new Set([...expectedReads, ...Object.keys(checks.response_contracts || {})])].map(path => {
+      const result = checks.response_contracts?.[path] || 'not_checked';
+      const write = !!contracts[path]?.create;
+      const methods = [write ? 'POST + GET' : 'GET', ...(contracts[path]?.patch ? ['PATCH'] : []),
+        ...(contracts[path]?.delete ? ['DELETE'] : [])].join(' + ');
+      const label = ({pass: contracts[path]?.patch || contracts[path]?.delete ? 'Đã đối chiếu thay đổi qua API và SQLite' : write ? 'Đã tạo và đọc lại qua API và SQLite' :
+          (contracts[path]?.transport_only || contracts[path]?.empty_sample) ? 'HTTP JSON và kiểm thử nghiệp vụ đã qua' : 'Đúng cấu trúc JSON',
+        needs_behavior_check: 'Thiếu kiểm thử nghiệp vụ', page_size_ignored: 'Sai kích thước trang',
+        page_position_ignored: 'Sai vị trí trang', search_filter_ignored: 'Lọc tìm kiếm chưa đúng',
+        needs_search_samples: 'Cần hai tên khác nhau để kiểm tra tìm kiếm',
+        tenant_isolation_unverified: 'Chưa xác minh cách ly tài khoản',
+        needs_test_session: 'Thiếu phiên thử', needs_query_context: 'Thiếu tham số thử',
+        not_checked: 'Chưa kiểm tra', insufficient_shape: 'Thiếu mẫu dữ liệu',
+        create_not_visible: 'Đã gửi nhưng chưa đọc lại được', create_not_persisted: 'Chưa tìm thấy bản ghi trong SQLite'
+      })[result] || result;
+      return `<span class="mc-tool-pill ${result === 'pass' ? '' : 'is-warn'}">${methods} ${esc(path)} · ${esc(label)}</span>`;
+    }).join(' ')}
     ${unconfirmed ? `<p style="color:var(--yellow)">Vòng #${Number(last.iteration_number)} · ${last.artifacts?.fast_gate_failed ? 'Kiểm thử thất bại' : 'E2E 0/' + Number(last.e2e_total)}. Điểm hiển thị chưa được xác nhận lại.</p>` : ''}
     <div class="mc-parity-strip">
       <div class="mc-parity-cell">
         <div class="mc-parity-label">Tổng thể / ${target}%</div>
-        <div class="mc-parity-val" style="color:${overall >= target ? 'var(--green)' : 'var(--accent)'}">${overall.toFixed(2)}%</div>
+        <div class="mc-parity-val" style="color:${overall >= target && !failedBackend && !unconfirmed ? 'var(--green)' : 'var(--accent)'}">${overall.toFixed(2)}%</div>
         <div class="mc-parity-sub mono">Cao nhất đã ghi nhận ${Number(m.best_overall_parity ?? overall).toFixed(2)}%</div>
         <div class="mc-progress-track">
           <div class="mc-progress-fill" style="width:${Math.min(100, overall)}%"></div>
@@ -855,6 +897,9 @@ function renderSelectedMissionHtml() {
   const isAwaiting = m.status === 'awaiting_resources';
   const showHeaderAuthBtn = !isTerminal && !hasPendingAuthRequest(detail);
   const raFailed = Boolean(m.summary?.reality_audit && !m.summary.reality_audit.passed);
+  const canEnableAI = state.supportsProjectAI &&
+    (m.status === 'completed' || (isPaused && m.current_phase === 'build_loop')) &&
+    (!m.config?.project_ai || Number(m.config.project_ai_calls || 4) < 6);
   const showHeaderReauditBtn = m.status === 'completed' && !(state.activeTab === 'overview' && raFailed);
 
   let tabBody = '';
@@ -897,6 +942,10 @@ function renderSelectedMissionHtml() {
         <div class="mc-detail-actions">
           ${!isTerminal && !isPaused && !isAwaiting ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-step" ${m.worker_active ? 'disabled' : ''}>Chạy 1 vòng</button>` : ''}
           ${showHeaderAuthBtn ? `<button type="button" class="btn btn-xs" id="mc-act-blackbox-login" ${m.worker_active ? 'disabled' : ''}>Blackbox Login</button>` : ''}
+          ${canEnableAI ? `<label class="mc-opt-group">
+            <input id="mc-enable-project-ai" type="checkbox" autocomplete="off" />
+            <span>${m.config?.project_ai ? 'Tăng hạn mức AI' : 'Bật AI khi chạy lại'} · 6 lượt mỗi vòng, có thể tính phí</span>
+          </label>` : ''}
           ${showHeaderReauditBtn ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-reaudit-rerun">Kiểm toán &amp; Chạy lại</button>` : ''}
           ${isPaused ? `<button type="button" class="btn btn-xs btn-primary" id="mc-act-resume">${extendOnResume ? '▶ Tiếp tục (+100 vòng)' : '▶ Tiếp tục'}</button>` : ''}
           ${!isTerminal && !isPaused ? `<button type="button" class="btn btn-xs" id="mc-act-pause">Tạm dừng</button>` : ''}
@@ -971,6 +1020,7 @@ function bindEvents() {
       btn.textContent = 'Đang quét...';
     }
     const authConfig = {
+      project_ai_calls: 6,
       project_ai: root.querySelector('#mc-project-ai')?.checked === true,
       repository_discovery: {
         docker_trials: root.querySelector('#mc-docker-trials')?.checked ?? true,
@@ -1146,7 +1196,7 @@ function bindEvents() {
     const { data } = await mcApi(`/api/missions/${encodeURIComponent(mid)}/resume`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ auto_step: true }),
+      body: JSON.stringify({ auto_step: true, enable_project_ai: root.querySelector('#mc-enable-project-ai')?.checked === true }),
     });
     const nextMax = Number(data?.mission?.max_iterations || 0);
     const extNote = nextMax > prevMax ? ` (đã nới trần lên ${nextMax} vòng)` : '';
@@ -1205,7 +1255,7 @@ function bindEvents() {
       const { data } = await mcApi(`/api/missions/${encodeURIComponent(mid)}/reopen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ feedback: '', auto_step: true }),
+        body: JSON.stringify({ feedback: '', auto_step: true, enable_project_ai: root.querySelector('#mc-enable-project-ai')?.checked === true }),
       });
       window.toast?.(
         data?.ok
@@ -1239,7 +1289,7 @@ function bindEvents() {
       const { data } = await mcApi(`/api/missions/${encodeURIComponent(mid)}/reopen`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ feedback, auto_step: true }),
+        body: JSON.stringify({ feedback, auto_step: true, enable_project_ai: root.querySelector('#mc-enable-project-ai')?.checked === true }),
       });
       if (data?.ok) {
         if (inp) inp.value = '';

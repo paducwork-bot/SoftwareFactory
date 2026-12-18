@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 DOCKER_APP_PATH = Path("/Applications/Docker.app")
-DOCKER_DESKTOP_PLUGIN = DOCKER_APP_PATH / "Contents/Resources/cli-plugins/docker-desktop"
+DOCKER_DESKTOP_CLI = DOCKER_APP_PATH / "Contents/Resources/bin/docker"
 DOCKER_FALLBACK_BINS: tuple[str, ...] = (
     "/opt/homebrew/bin/docker",
     "/usr/local/bin/docker",
@@ -298,6 +298,14 @@ def _default_probe_docker_procs(current_user: str) -> list[dict[str, Any]]:
     return procs
 
 
+def _desktop_command(binary, *args, timeout):
+    """Target the same local socket as Mission trials even when shell context points elsewhere."""
+    env = {key:os.environ[key] for key in ("HOME","USER","LANG","PATH","TMPDIR") if key in os.environ}
+    endpoint = "unix://" + str(Path.home()/".docker/run/docker.sock")
+    return subprocess.run([binary,"--host",endpoint,*args], env=env, capture_output=True,
+                          text=True, timeout=timeout)
+
+
 def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
     if not docker_bin:
         return {
@@ -310,12 +318,7 @@ def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
         }
     info_res: subprocess.CompletedProcess[str] | None = None
     try:
-        info_res = subprocess.run(
-            [docker_bin, "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
+        info_res = _desktop_command(docker_bin, "info", "--format", "{{.ServerVersion}}", timeout=4)
     except Exception as exc:
         return {
             "daemon_ready": False,
@@ -338,13 +341,10 @@ def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
 
     version = (info_res.stdout or "").strip().splitlines()[-1].strip() if (info_res.stdout or "").strip() else ""
     containers: list[dict[str, Any]] = []
+    ps_res = None
     try:
-        ps_res = subprocess.run(
-            [docker_bin, "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}"],
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
+        ps_res = _desktop_command(docker_bin, "ps", "-a", "--format",
+                                  "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}", timeout=4)
         if ps_res.returncode == 0:
             for ln in (ps_res.stdout or "").splitlines():
                 if not ln.strip():
@@ -367,10 +367,13 @@ def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
     except Exception:
         pass
 
+    inventory_verified = bool(ps_res is not None and ps_res.returncode == 0 and
+                              len(containers) == len(ps_res.stdout.strip().splitlines()))
     running_cnt = sum(1 for c in containers if c.get("running"))
     return {
         "daemon_ready": True,
         "server_version": version,
+        "inventory_verified": inventory_verified,
         "containers_running": running_cnt,
         "containers_total": len(containers),
         "containers": containers,
@@ -378,7 +381,22 @@ def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
     }
 
 
-def _default_probe_storage(volume_root: Path, home_dir: Path) -> dict[str, Any]:
+def _active_vm_disk(raw: Path) -> bool:
+    """A running VM can be verified even when Desktop settings require macOS consent."""
+    try:
+        if not raw.is_file() or raw.resolve() != raw:
+            return False
+        probe = subprocess.run(["/usr/sbin/lsof", "-nP", "-Fpcn", str(raw)],
+                               timeout=3, capture_output=True, text=True)
+        return probe.returncode == 0 and any(
+            line.startswith(("ccom.apple.Virtualization.", "ccom.docker.virtualization", "ccom.docker.backend"))
+            for line in probe.stdout.splitlines()
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def _default_probe_storage(volume_root: Path, home_dir: Path, *, running=False) -> dict[str, Any]:
     sys_dir = volume_root / "System"
     docker_data = volume_root / "DockerData"
     wd_mounted = sys_dir.is_dir()
@@ -399,40 +417,58 @@ def _default_probe_storage(volume_root: Path, home_dir: Path) -> dict[str, Any]:
     tcc_blocked = False
     setting_verified = False
     setting_note = ""
-    try:
-        if cfg_path.is_file():
-            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
-            data_folder_setting = str(parsed.get("DataFolder") or "").strip()
-            setting_verified = True
-    except PermissionError:
-        tcc_blocked = True
-        setting_note = "macOS TCC blocked reading Docker settings-store.json"
-    except OSError as exc:
-        if getattr(exc, "errno", None) in (1, 13):
-            tcc_blocked = True
-            setting_note = "macOS TCC blocked reading Docker settings-store.json"
-        else:
-            setting_note = str(exc)[:120]
-    except Exception as exc:
-        setting_note = str(exc)[:120]
+    # macOS can block open() indefinitely while a privacy prompt is outstanding.
+    # Keep the read interruptible and return only DataFolder, never the full Desktop config.
+    reader = """
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as stream:
+        folder = json.loads(stream.read(2097152)).get("DataFolder")
+    if not isinstance(folder, str) or not folder or len(folder) > 4096:
+        sys.exit(3)
+    print(json.dumps(folder))
+except PermissionError:
+    sys.exit(2)
+except (OSError, ValueError, AttributeError):
+    sys.exit(3)
+"""
+    active_disk = running and _active_vm_disk(raw_path)
+    if running:
+        setting_note = ("Verified active Docker.raw on WD_BLACK" if active_disk else
+                        "Docker.raw not currently open by the VM. Check again after wake.")
+    else:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-IBS", "-c", reader, str(cfg_path)], timeout=2,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                env={"PATH":"/usr/bin:/bin", "TMPDIR":str(volume_root / "System/Temp")},
+            )
+            if result.returncode == 0:
+                data_folder_setting = json.loads(result.stdout)
+                setting_verified = True
+            elif result.returncode == 2:
+                tcc_blocked = True
+                setting_note = "macOS TCC blocked reading Docker settings-store.json"
+            else:
+                setting_note = "Docker DataFolder is unavailable"
+        except subprocess.TimeoutExpired:
+            setting_note = "Docker DataFolder read timed out after 2s"
+        except (ValueError, OSError):
+            setting_note = "Docker DataFolder probe failed"
 
     vol_prefix = str(volume_root)
-    setting_on_wd_black = True
-    if setting_verified and data_folder_setting:
-        setting_on_wd_black = (
-            data_folder_setting == vol_prefix
-            or data_folder_setting.startswith(vol_prefix + "/")
-        )
-
-    safe_to_start = wd_mounted and data_dir_ready and setting_on_wd_black
+    setting_on_wd_black = (setting_verified and Path(os.path.normpath(data_folder_setting)) == docker_data
+                           and docker_data.resolve() == docker_data)
+    safe_to_start = wd_mounted and data_dir_ready and (active_disk if running else setting_on_wd_black)
     return {
         "volume_root": vol_prefix,
         "wd_black_mounted": wd_mounted,
         "docker_data_dir": str(docker_data),
         "docker_data_ready": data_dir_ready,
         "docker_raw_exists": raw_exists,
+        "active_disk_verified": active_disk,
         "docker_raw_size_gb": raw_size_gb,
-        "data_folder_setting": data_folder_setting or (str(docker_data) if data_dir_ready else ""),
+        "data_folder_setting": data_folder_setting,
         "setting_verified": setting_verified,
         "setting_on_wd_black": setting_on_wd_black,
         "tcc_blocked": tcc_blocked,
@@ -446,6 +482,23 @@ def _default_launch_docker(app_path: Path) -> tuple[bool, str]:
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG") if k in os.environ}
     env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR="/Volumes/WD_BLACK/System/Temp")
     errors: list[str] = []
+    # LaunchServices may report success before Electron exits with unexpected EOF.
+    # Prefer the Desktop CLI and let the Manager poll the daemon as usual.
+    if app_path == DOCKER_APP_PATH and DOCKER_DESKTOP_CLI.is_file():
+        try:
+            r2 = subprocess.run(
+                [str(DOCKER_DESKTOP_CLI), "desktop", "start", "--detach"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if r2.returncode == 0:
+                return True, "Started via docker desktop start"
+            errors.append((r2.stderr or r2.stdout or f"docker-desktop exit={r2.returncode}").strip()[:180])
+        except Exception as exc:
+            errors.append(f"docker-desktop: {exc}"[:180])
+
     if app_path.exists():
         try:
             r = subprocess.run(
@@ -461,21 +514,6 @@ def _default_launch_docker(app_path: Path) -> tuple[bool, str]:
         except Exception as exc:
             errors.append(f"open: {exc}"[:180])
 
-    if DOCKER_DESKTOP_PLUGIN.is_file():
-        try:
-            r2 = subprocess.run(
-                [str(DOCKER_DESKTOP_PLUGIN), "start"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if r2.returncode == 0:
-                return True, "Started via docker desktop start"
-            errors.append((r2.stderr or r2.stdout or f"docker-desktop exit={r2.returncode}").strip()[:180])
-        except Exception as exc:
-            errors.append(f"docker-desktop: {exc}"[:180])
-
     return False, "; ".join(e for e in errors if e) or "Docker Desktop application not found"
 
 
@@ -485,12 +523,7 @@ def _default_stop_containers(docker_bin: str | None, container_ids: list[str]) -
     if not docker_bin:
         return False, "docker binary not found"
     try:
-        r = subprocess.run(
-            [docker_bin, "stop", "-t", "10", *container_ids],
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
+        r = _desktop_command(docker_bin, "stop", "-t", "10", *container_ids, timeout=45)
         if r.returncode == 0:
             return True, f"Stopped {len(container_ids)} container(s)"
         return False, (r.stderr or r.stdout or f"docker stop exit={r.returncode}").strip()[:200]
@@ -500,10 +533,10 @@ def _default_stop_containers(docker_bin: str | None, container_ids: list[str]) -
 
 def _default_quit_docker() -> tuple[bool, str]:
     errors: list[str] = []
-    if DOCKER_DESKTOP_PLUGIN.is_file():
+    if DOCKER_DESKTOP_CLI.is_file():
         try:
             r = subprocess.run(
-                [str(DOCKER_DESKTOP_PLUGIN), "stop"],
+                [str(DOCKER_DESKTOP_CLI), "desktop", "stop"],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -576,7 +609,7 @@ class DockerEngineManager:
         self._docker_bin_finder = docker_bin_finder or find_docker_binary
         self._procs_probe = procs_probe or (lambda: _default_probe_docker_procs(self._current_user))
         self._daemon_probe = daemon_probe or _default_probe_daemon
-        self._storage_probe = storage_probe or (lambda: _default_probe_storage(self.volume_root, self.home_dir))
+        self._storage_probe = storage_probe
         self._ram_probe = ram_probe
         self._launch_fn = launch_fn or (lambda: _default_launch_docker(self.app_path))
         self._stop_containers_fn = stop_containers_fn or (
@@ -742,7 +775,7 @@ class DockerEngineManager:
             "containers": [],
             "error": "" if not app_running else "docker binary not found",
         }
-        # If app_running is False (e.g., Colima/OrbStack/non-Docker.app daemon), still check daemon if docker_bin exists
+        # Verify the Desktop socket even if process enumeration omitted the VM.
         if not app_running and docker_bin and app_installed:
             probe_try = self._daemon_probe(docker_bin)
             if probe_try.get("daemon_ready"):
@@ -762,7 +795,8 @@ class DockerEngineManager:
         else:
             state = "stopped"
 
-        storage = self._storage_probe()
+        storage = (self._storage_probe() if self._storage_probe else
+                   _default_probe_storage(self.volume_root, self.home_dir, running=daemon_ready))
         ram = self._probe_ram()
         policy = self.get_policy()
 
@@ -787,6 +821,7 @@ class DockerEngineManager:
             "docker_bin": docker_bin or "",
             "app_running": app_running,
             "daemon_ready": daemon_ready,
+            "inventory_verified": bool(daemon.get("inventory_verified",daemon_ready)),
             "desktop_socket_present": (self.home_dir / ".docker/run/docker.sock").is_socket(),
             "server_version": str(daemon.get("server_version") or ""),
             "daemon_error": str(daemon.get("error") or "") if not daemon_ready and app_running else "",
@@ -865,7 +900,14 @@ class DockerEngineManager:
                         ),
                         "status": cur,
                     }
-                if st["setting_verified"] and not st["setting_on_wd_black"]:
+                if not st["setting_verified"]:
+                    return {
+                        "ok": False,
+                        "code": "docker_storage_unverified",
+                        "error": "Chưa xác minh được Docker DataFolder trên WD_BLACK. " + st.get("note", ""),
+                        "status": cur,
+                    }
+                if not st["setting_on_wd_black"]:
                     return {
                         "ok": False,
                         "code": "docker_data_not_on_wd_black",
@@ -1019,6 +1061,9 @@ class DockerEngineManager:
                     "status": cur,
                 }
 
+            if not cur.get("inventory_verified") and not force:
+                return {"ok":False, "code":"docker_inventory_unverified", "status":cur,
+                        "error":"Chưa xác minh được danh sách container đang chạy. Giữ Docker hoạt động."}
             running_ctrs = [c for c in (cur.get("containers") or []) if c.get("running")]
             if running_ctrs and not stop_containers:
                 names = ", ".join(c.get("name") or c.get("id") for c in running_ctrs[:6])
@@ -1230,6 +1275,8 @@ class DockerEngineManager:
         cur = self.status(force=True)
         if cur["state"] != "running":
             return {"ok": True, "skipped": True, "reason": f"state_{cur['state']}"}
+        if not cur.get("inventory_verified"):
+            return {"ok":True, "skipped":True, "reason":"docker_inventory_unverified"}
         if cur["containers_running"] > 0:
             return {"ok": True, "skipped": True, "reason": "containers_running"}
         if cur["active_leases"]:

@@ -255,6 +255,16 @@ class TestMissionFinalizeLeaseAtomicity(unittest.TestCase):
             )
         return mid, ws, fp
 
+    def test_stale_backend_proof_cannot_complete_release_ready(self):
+        mid, _, _ = self._seed_release_ready_mission("stale-api")
+        summary = self.engine_a.get_mission_detail(mid)["mission"]["summary"]
+        summary["backend_flows"] = ["tracking"]
+        self.engine_a._update_mission(mid, summary_json=summary)
+        result = self.engine_a._finalize_release_ready(mid, threading.Event())
+        self.assertFalse(result["delivery_verified"])
+        self.assertEqual(result["reason"], "backend_evidence_stale")
+        self.assertEqual(result["detail"]["mission"]["current_phase"],"build_loop")
+
     def test_01_verify_execution_leases_conn_equivalence_and_no_nested_connect(self) -> None:
         """Shared verifier on existing conn matches standalone call across all cases and opens no nested connection."""
         keys = ["global:heavy_slot", "project:eq-proj"]

@@ -18,8 +18,8 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import mission_flows
+from . import mission_flows, mission_schema
 from .contracts import MISSION_ITERATION_BATCH
 from .mission_blackbox_auth import (
     build_mission_auth_instructions,
@@ -164,6 +164,32 @@ def slugify_mission_project(url: str, title: str = "") -> str:
     return f"{clean[:28]}-clone"
 
 
+def _chrome_library():
+    # Resolve trusted factory code independently of the mission workspace.
+    root = Path(__file__).resolve().parents[2]
+    for path in (root / "scripts", root / "shared/libs/chrome-manager"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    import chrome_session
+    return chrome_session
+
+
+def mission_profile_port(sf_root: Path, profile: str, fallback: int) -> tuple[int, bool]:
+    manager = _chrome_library().cp
+    meta = manager.parse_chrome_profiles_manifest(sf_root)["profiles"].get(profile) or {}
+    live = manager.live_profile_port(sf_root, profile)
+    return int(live or meta.get("debug_port") or fallback), bool(live)
+
+
+def mission_capture_lease(sf_root: Path, profile: str, port: int):
+    from contextlib import nullcontext
+    library = _chrome_library()
+    if not library.cp.parse_chrome_profiles_manifest(sf_root)["profiles"]:
+        # Standalone fixtures supply a disposable debugger. Missing production config fails closed.
+        return nullcontext(None if sf_root.resolve() == Path(__file__).resolve().parents[2] else port)
+    return library.borrow_live_profile(sf_root, profile)
+
+
 _TOOLCHAIN_CACHE_LOCK = __import__("threading").Lock()
 _TOOLCHAIN_CACHE: dict[tuple, tuple[float, dict[str, Any]]] = {}
 _TOOLCHAIN_CACHE_TTL_SECONDS = 300.0
@@ -196,13 +222,7 @@ def inspect_toolchain_status(sf_root: Path, *, force: bool = False, blocked: dic
     chrome_profiles: list[dict[str, Any]] = []
     default_chrome_profile = "shared"
     try:
-        import sys
-        scripts_dir = str(sf_root / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import chrome_profiles as cp_mod  # noqa: E402
-
-        manifest = cp_mod.parse_chrome_profiles_manifest(sf_root)
+        manifest = _chrome_library().cp.parse_chrome_profiles_manifest(sf_root)
         default_chrome_profile = str(manifest.get("default_profile") or "shared").strip() or "shared"
         for name, cfg in (manifest.get("profiles") or {}).items():
             chrome_profiles.append({
@@ -449,14 +469,7 @@ def run_website_preflight(
             chosen_profile = pref or next(iter(available_profiles.keys()), default_factory_profile or "shared")
     profile_info = available_profiles.get(chosen_profile, {"name": chosen_profile, "debug_port": 9222})
 
-    # Check whether Chrome CDP port for chosen profile is already live
-    cdp_port = int(profile_info.get("debug_port") or 9222)
-    cdp_live = False
-    try:
-        with socket.create_connection(("127.0.0.1", cdp_port), timeout=0.6):
-            cdp_live = True
-    except OSError:
-        cdp_live = False
+    cdp_port, cdp_live = mission_profile_port(sf_root, chosen_profile, int(profile_info.get("debug_port") or 9222))
 
     resource_requests: list[dict[str, Any]] = []
     bb_cfg = dict(blackbox_auth_config or {})
@@ -498,8 +511,6 @@ def run_website_preflight(
                 keep_open=bool(bb_cfg.get("blackbox_keep_open", True)),
             )
             if bb_result.get("ok"):
-                if bb_result.get("live_tab_ready"):
-                    cdp_live = True
                 bb_live_url = str(bb_result.get("final_url") or "").strip()
                 if bb_live_url.startswith(("http://", "https://")) and not is_auth_or_onboarding_url(bb_live_url):
                     resolved_url = bb_live_url
@@ -507,6 +518,8 @@ def run_website_preflight(
                 acct_em = str(bb_result.get("account_email") or "").strip()
                 used_prof = str(bb_result.get("chrome_profile") or chosen_profile)
                 chosen_profile = used_prof
+                cdp_port, verified = mission_profile_port(sf_root, chosen_profile, cdp_port)
+                cdp_live = verified or bool(bb_result.get("live_tab_ready"))
                 if bb_result.get("auth_outcome") == "public_no_auth_needed":
                     sat_from = f"Blackbox Live Recon ({used_prof} · trang công khai không khóa đăng nhập)"
                     desc = "Blackbox Chrome đã kiểm tra DOM thật và xác nhận trang công khai, mở sẵn tab sống cho REA."
@@ -847,8 +860,8 @@ def build_initial_obligations(
             "status": "discovered",
         })
 
-    for route in (discovered_routes or [])[:25]:
-        clean = "/" + str(route).strip().lstrip("/")
+    for route in (discovered_routes or [])[:120]:
+        clean = "/" + str(route).strip().lstrip("/").partition("?")[0].partition("#")[0][:511]
         okey = f"route:{clean}"
         if not any(o["obligation_key"] == okey for o in obligations):
             obligations.append({
@@ -1548,15 +1561,19 @@ def extract_interactive_surface_from_scripts(exported_scripts_dir: Path) -> dict
     detected_capabilities: list[dict[str, str]] = []
     combined_chunks: list[str] = []
 
-    if exported_scripts_dir.is_dir():
-        for fp in sorted(exported_scripts_dir.glob("*.js"))[:30]:
+    budget = 24 * 1024 * 1024
+    if exported_scripts_dir.is_dir() and exported_scripts_dir.resolve() == exported_scripts_dir.absolute():
+        for fp in sorted(exported_scripts_dir.glob("*.js"))[:100]:
             try:
+                if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > min(2_000_000, budget):
+                    continue
+                budget -= fp.stat().st_size
                 txt = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             combined_chunks.append(txt)
             for m in re.findall(r"[\"'`](/api/[a-zA-Z0-9_./:?=&${}-]+)[\"'`]", txt):
-                api_paths.add(m)
+                api_paths.add(m.partition("?")[0][:512])
             for m in re.findall(r"(?:dialog|openModal|showModal|openDialog)\s*\(\s*[\"'`]([^\"'`]{2,80})[\"'`]", txt):
                 modals.add(m.strip())
             for m in re.findall(r"function\s+([a-zA-Z0-9_]*(?:Menu|Modal|Dialog|Box|Settings|Manager)[a-zA-Z0-9_]*)\s*\(", txt):
@@ -1682,6 +1699,16 @@ def audit_parity_reality(workspace_path: Path, artifacts_dir: Path | None = None
     return report
 
 
+def _rea_origin(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme in ("http", "https") and p.hostname and p.username is None:
+            return p.scheme, p.hostname, p.port if p.port is not None else (443 if p.scheme == "https" else 80)
+    except ValueError:
+        pass
+    return None
+
+
 def run_rea_discovery_step(
     *,
     resolved_url: str,
@@ -1711,7 +1738,8 @@ def run_rea_discovery_step(
     if _WRAPPER_REPOS[REA_WRAPPER] not in blocked and REA_WRAPPER.is_file():
         cdp_url = f"http://127.0.0.1:{int(chrome_debug_port)}"
         matched_target_id = ""
-        target_host = _extract_host(resolved_url)
+        target_origin = _rea_origin(resolved_url)
+        summary["capture_status"] = "no_target"
         try:
             res = subprocess.run(
                 [str(REA_WRAPPER), "list-browser-targets", cdp_url, "--json"],
@@ -1720,17 +1748,17 @@ def run_rea_discovery_step(
                 timeout=12,
             )
             if res.returncode == 0 and res.stdout.strip():
-                (artifacts_dir / "rea-browser-targets.json").write_text(res.stdout, encoding="utf-8")
                 parsed = json.loads(res.stdout)
-                summary["rea_targets"] = parsed if isinstance(parsed, list) else [parsed]
                 summary["notes"].append(f"REA attached to Chrome CDP port {chrome_debug_port}.")
                 targets = ((parsed.get("normalized_result") or {}).get("targets") or []) if isinstance(parsed, dict) else []
                 resolved_path = (urllib.parse.urlparse(resolved_url).path or "/").rstrip("/")
                 best_score = -1
                 for t in targets:
                     t_url = str(t.get("url") or "")
-                    if not (target_host and target_host in t_url.lower()):
+                    if not target_origin or _rea_origin(t_url) != target_origin:
                         continue
+                    # Keep unrelated browser tabs, URL parameters and titles out of the project.
+                    summary["rea_targets"].append({"path":urllib.parse.urlsplit(t_url).path[:512]})
                     t_path = (urllib.parse.urlparse(t_url).path or "/").rstrip("/")
                     score = 1
                     if not is_auth_or_onboarding_url(t_url):
@@ -1747,6 +1775,7 @@ def run_rea_discovery_step(
 
         # 1b. If a live tab for target_url is open in Chrome CDP, capture full DOM/scripts/screenshot automatically!
         if matched_target_id:
+            summary["capture_status"] = "inspection_failed"
             inspect_out = artifacts_dir / "rea-full-inspect.json"
             if force_refresh or not inspect_out.exists():
                 if force_refresh and inspect_out.exists():
@@ -1755,7 +1784,7 @@ def run_rea_discovery_step(
                     except OSError:
                         pass
                 try:
-                    subprocess.run(
+                    inspected = subprocess.run(
                         [
                             str(REA_WRAPPER),
                             "inspect-web-page",
@@ -1776,7 +1805,9 @@ def run_rea_discovery_step(
                         text=True,
                         timeout=25,
                     )
-                    if inspect_out.is_file():
+                    if inspected.returncode != 0:
+                        summary["notes"].append("REA inspection did not complete.")
+                    elif inspect_out.is_file() and inspect_out.resolve() == inspect_out.absolute():
                         summary["notes"].append(f"REA captured full page inspection ({inspect_out.stat().st_size} bytes).")
                         # Extract scripts & API paths into exported-scripts/ and site-recon-summary.md
                         try:
@@ -1784,17 +1815,26 @@ def run_rea_discovery_step(
                             nr = (bundle.get("records") or [{}])[0].get("normalized_result") or {}
                             exp_dir = artifacts_dir / "exported-scripts"
                             exp_dir.mkdir(parents=True, exist_ok=True)
-                            api_paths: set[str] = set()
+                            contracts = mission_schema.capture(nr, resolved_url)
+                            if not nr or _rea_origin((nr.get("target") or {}).get("url", "")) != target_origin:
+                                raise ValueError("unexpected target")
+                            summary["response_contracts"] = contracts
+                            api_paths: set[str] = set(contracts)
                             for idx, s_item in enumerate((nr.get("scripts") or {}).get("items") or []):
                                 s_url = str(s_item.get("url") or f"script_{idx}.js")
                                 s_txt = ((s_item.get("source") or {}).get("artifact") or {}).get("text") or ""
                                 if s_txt:
                                     fn = re.sub(r"[^a-zA-Z0-9._-]+", "_", s_url.split("/")[-1].split("?")[0] or f"script_{idx}.js")
-                                    (exp_dir / fn).write_text(s_txt, encoding="utf-8")
+                                    if exp_dir.resolve() != exp_dir.absolute() or not isinstance(s_txt, str):
+                                        continue
+                                    output = exp_dir / (f"{idx:04}_" + fn[:145] + ("" if fn[:145].endswith(".js") else ".js"))
+                                    if output.is_symlink() or (output.exists() and output.stat().st_nlink != 1):
+                                        continue
+                                    output.write_text(s_txt, encoding="utf-8")
                                     for mp in re.findall(r"[\"'`](/api/[a-zA-Z0-9_./:?=&${}-]+)[\"'`]", s_txt):
-                                        api_paths.add(mp)
+                                        api_paths.add(mp.partition("?")[0][:512])
                             if api_paths:
-                                summary["discovered_routes"] = sorted(api_paths)[:25]
+                                summary["discovered_routes"] = sorted(api_paths)[:100]
                             surface = extract_interactive_surface_from_scripts(exp_dir)
                             summary["interactive_surface"] = surface
                             (artifacts_dir / "interactive-surface-map.json").write_text(
@@ -1817,10 +1857,22 @@ def run_rea_discovery_step(
                                     f"- Observed External Hosts ({len(surface['observed_external_hosts'])}): {', '.join(surface['observed_external_hosts'][:15]) or 'none'}\n",
                                     encoding="utf-8",
                                 )
-                        except Exception:
-                            pass
+                            summary["capture_status"] = "captured"
+                        except Exception as exc:
+                            summary["notes"].append("REA evidence could not be processed · " + type(exc).__name__)
                 except Exception as exc:
-                    summary["notes"].append(f"REA full page inspect skipped: {str(exc)[:120]}")
+                    summary["notes"].append("REA inspection failed · " + type(exc).__name__)
+            elif inspect_out.is_file() and inspect_out.resolve() == inspect_out.absolute():
+                try:
+                    bundle = json.loads(inspect_out.read_text(encoding="utf-8"))
+                    nr = bundle["records"][0]["normalized_result"]
+                    if _rea_origin(nr["target"]["url"]) == target_origin:
+                        contracts = mission_schema.capture(nr, resolved_url)
+                        surface = extract_interactive_surface_from_scripts(artifacts_dir / "exported-scripts")
+                        summary.update(response_contracts=contracts, interactive_surface=surface, capture_status="cached",
+                                       discovered_routes=sorted(set(contracts) | set(surface.get("api_paths", [])))[:100])
+                except (OSError, TypeError, KeyError, ValueError, IndexError, RecursionError):
+                    summary["notes"].append("Invalid cached inspection.")
 
             shot_png = artifacts_dir / "reference-live.png"
             if force_refresh or not shot_png.exists():
@@ -2817,8 +2869,37 @@ def evaluate_website_acceptance_gates(
     g5_reason = ""
     inter_results = ce.get("interaction_results") if isinstance(ce.get("interaction_results"), dict) else {}
     has_required_interactions = bool(spec["required_interactions"] or spec["required_modals"] or inter_results)
-    for key in mission_flows.missing(mission, wsev.get("checks"), inter_results):
-        g5_issues.append(f"Backend flow {key} requires smoke readback and independent verification")
+    evidence = wsev.get("checks")
+    proofs = evidence.get("response_contracts") if isinstance(evidence, dict) else None
+    for path, contract in mission_schema.required(mission).items():
+        has_required_interactions = True
+        reason = proofs.get(path) if isinstance(proofs, dict) else None
+        if reason == "pass" and any(inter_results.get(key) is not True for key in mission_schema.reviews(path, contract)):
+            reason = "needs_behavior_check"
+        methods = "+".join(["GET", *[verb for k, verb in (
+            ("create","POST"), ("patch","PATCH"), ("delete","DELETE")) if contract.get(k)]])
+        criteria_results.append({"id": f"api:{methods} {path}", "category": "interaction", "required": True,
+                                 "status": "passed" if reason == "pass" else "failed",
+                                 "evidence": str(reason or "no_probe")[:96]})
+        if reason != "pass":
+            g5_issues.append(f"{methods} {path} response contract not verified")
+    if mission_flows.requires_identity(mission):
+        identity = evidence.get("identity") if isinstance(evidence, dict) else None
+        criteria_results.append({"id":"multiuser:session", "category":"interaction", "required":True,
+                                 "status":"passed" if identity == "pass" else "failed",
+                                 "evidence":str(identity or "no_probe")[:64]})
+        if identity != "pass":
+            g5_issues.append("Account session and persistence checks failed")
+    missing_flows = mission_flows.missing(mission, wsev.get("checks"), inter_results)
+    for key in mission_flows.keys(mission):
+        evidence = wsev.get("checks")
+        probes = evidence.get("probes") if isinstance(evidence, dict) else None
+        reason = probes.get(key) if isinstance(probes, dict) else None
+        criteria_results.append({"id": "api:" + key, "category":"interaction", "required":True,
+                                 "status": "failed" if key in missing_flows else "passed",
+                                 "evidence": str(reason or "no_probe")[:64]})
+        if key in missing_flows:
+            g5_issues.append(f"Backend flow {key} requires a Factory probe, smoke readback and independent verification")
     if (mission.get("config") or {}).get("project_ai") is True:
         has_required_interactions = True
         checks = wsev.get("checks")

@@ -130,11 +130,18 @@ class AuditSite(BaseHTTPRequestHandler):
 
     def do_GET(self):
         html = "<html><body>Minimal</body></html>"
-        if self.path.startswith("/complete/"):
+        known = getattr(self.server, "pages", {}).get(self.path)
+        if known is not None:
+            known["requests"] += 1
+        if (known and known["rich"]) or self.path.startswith("/complete/"):
             html = ('<html lang="vi"><head><title>Factory test</title><meta name="description" content="Example page">'
                     '<meta name="viewport" content="width=device-width"><link rel="canonical" href="/test">'
                     '<script type="application/ld+json">{"@type":"Article"}</script></head>'
                     '<body><main><h1>Example</h1><article>Verified</article></main></body></html>')
+        if known and self.path in ("/no","/yes") and re.fullmatch(
+                r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", known.get("tracking_app","")):
+            consent = "granted" if self.path == "/yes" else "denied"
+            html = f'<script src="{known["tracking_app"]}/visits.js" data-consent="{consent}"></script>'
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
@@ -142,9 +149,10 @@ class AuditSite(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def audit_fixture():
+def audit_fixture(pages=None):
     """Only synthetic HTML served on a fresh random local port, never the captured site."""
     with HTTPServer(("127.0.0.1", 0), AuditSite) as site:
+        site.pages = {} if pages is None else pages
         thread = threading.Thread(target=site.serve_forever, daemon=True)
         thread.start()
         try:
@@ -154,17 +162,51 @@ def audit_fixture():
             thread.join()
 
 
-def smoke_test(script: Path, url: str, *, challenges=None, audit_origin="", ai_enabled=False) -> str:
-    """Pass the local port and optional synthetic markers, never the DB path or credentials."""
+def tasks_browser(url, prompts, expected, origin, pages):
+    """Use the normal product UI and account API. Only synthetic values cross stdin."""
+    import os
+    import secrets
+    python = "/Volumes/WD_BLACK/System/Environments/factory_env/bin/python"
+    script = Path(__file__).resolve().parents[2] / "scripts/check_mission_tasks.py"
+    env = {k:os.environ[k] for k in ("PATH","TMPDIR","LANG") if k in os.environ}
+    audits = []
+    if origin:
+        for rich in (True,False):
+            path = "/" + secrets.token_hex(13)
+            pages[path] = dict(rich=rich,requests=0)
+            audits.append((origin+path,100 if rich else 0))
+    data = dict(url=url,prompts=prompts,expected=expected,audits=audits)
+    try:
+        result = subprocess.run([python,"-IB",str(script)], env=env, timeout=145,
+                                input=json.dumps(data).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            return "tasks_browser_failed"
+        if any(pages[target[len(origin):]]["requests"] != 1 for target, _ in audits):
+            return "tasks_audit_not_measured"
+        return "pass"
+    except (OSError, subprocess.TimeoutExpired):
+        return "tasks_browser_unavailable"
+
+
+def tracking_browser(url, origin, slug):
+    """Only pass synthetic origins. Never forward the AI grant, operator session or DB location."""
+    import os
+    python = "/Volumes/WD_BLACK/System/Environments/factory_env/bin/python"
+    script = Path(__file__).resolve().parents[2] / "scripts/check_mission_tracking.py"
+    env = {k:os.environ[k] for k in ("PATH","TMPDIR","LANG") if k in os.environ}
+    try:
+        result = subprocess.run([python,"-IB",str(script),url,origin,slug], env=env, timeout=45,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return "pass" if result.returncode == 0 else "tracking_browser_failed"
+    except (OSError, subprocess.TimeoutExpired):
+        return "tracking_browser_unavailable"
+
+
+def smoke_test(script: Path, url: str) -> str:
+    """Pass only the local port and runtime paths."""
     import os
     python = "/Volumes/WD_BLACK/System/Environments/factory_env/bin/python"
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH", "LANG") if k in os.environ}
-    if audit_origin:
-        env["SF_MISSION_AUDIT_ORIGIN"] = audit_origin
-    if ai_enabled:
-        env["SF_MISSION_CHAT"] = "1"
-    if challenges:
-        env["SF_MISSION_CHALLENGES"] = json.dumps(challenges)
     if not env.get("PLAYWRIGHT_BROWSERS_PATH", "").strip():
         env["PLAYWRIGHT_BROWSERS_PATH"] = "/Volumes/WD_BLACK/System/Caches/playwright"
     result = subprocess.run([python, "-I", "-B", str(script), url.rsplit(":", 1)[-1]],

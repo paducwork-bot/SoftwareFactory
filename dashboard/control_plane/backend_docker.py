@@ -155,7 +155,7 @@ class Trial:
         self.names.append(name)
         return ["run", "--pull=never", "--name", name, "--rm", "--label", "sf.mission.trial=" + self.prefix,
                 "--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                "--cpus", "1", "--memory", f"{memory}m", "--memory-swap", f"{memory}m", "--pids-limit", "192" if role == "probe" else "96",
+                "--cpus", "1", "--memory", f"{memory}m", "--memory-swap", f"{memory}m", "--pids-limit", "192" if role in ("probe", "recheck") else "96",
                 "--ulimit", "nofile=512:512", "--log-driver", "none",
                 "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=32m"]
 
@@ -319,15 +319,41 @@ class Trial:
         variable = service.get("env", "SF_BACKEND_0000000000_URL")
         js, public = adapter(variable, cases, service.get("target_path", ""), service.get("fields"))
         browser = service.get("browser", False)
-        inputs = [{k: v for k, v in c.items() if k != "expected"} for c in public]
-        response = self.command(*self.container("probe", network="container:" + (anchor or api), memory=512 if browser else 192),
-                                "-i", "--user", "1000:1000", "-e", variable + "=http://127.0.0.1:8080",
-                                "--entrypoint", "node", NODE, "-e", _PROBE,
-                                stdin=json.dumps({"cases":inputs, "adapter": js, "browser":browser}).encode(),
-                                timeout=50, reason="service_unreachable")
-        actual = json.loads(response)
-        if len(actual) != len(cases) or not all(matches(a, c["expected"]) for a, c in zip(actual, cases)):
-            raise ValueError("service_contract_mismatch")
+        def probe(role, batch):
+            inputs = [{k: v for k, v in c.items() if k != "expected"} for c in batch]
+            response = self.command(*self.container(role, network="container:" + (anchor or api),
+                                                    memory=512 if browser else 192),
+                                    "-i", "--user", "1000:1000", "-e", variable + "=http://127.0.0.1:8080",
+                                    "--entrypoint", "node", NODE, "-e", _PROBE,
+                                    stdin=json.dumps({"cases":inputs, "adapter": js, "browser":browser}).encode(),
+                                    timeout=50, reason="service_unreachable")
+            actual = json.loads(response)
+            if not isinstance(actual, list) or len(actual) != len(batch):
+                raise ValueError("service_contract_mismatch")
+            for index, (result, case) in enumerate(zip(actual, batch), 1):
+                if not matches(result, case["expected"]):
+                    if service.get("collection_trial"):
+                        status = result.get("status") if isinstance(result, dict) else None
+                        reason = "body" if status == case["expected"]["status"] else "status"
+                        raise ValueError(f"{role}_case_{index}_{reason}")
+                    raise ValueError("service_contract_mismatch")
+
+        if service.get("collection_trial"):
+            # Only the Factory collection generator sets this flag. The final read must survive a cold API process.
+            if not db or len(public) < 3 or public[-1]["method"] != "GET":
+                raise ValueError("invalid_collection_trial")
+            probe("probe", public[:-1])
+            self.command("stop", "-t", "2", api, reason="service_stop_failed")
+            saved = self.command("exec", db, "psql", "-X", "-U", "mission", "-d", "mission", "-Atc",
+                                 "SELECT json_agg(payload ORDER BY id DESC) FROM "
+                                 "(SELECT id,payload FROM public.records ORDER BY id DESC LIMIT 3) r",
+                                 reason="collection_schema_mismatch")
+            if not matches(json.loads(saved), public[-1]["expected"]["body"]):
+                raise ValueError("collection_readback_failed")
+            self.command("start", api, reason="service_start_failed")
+            probe("recheck", public[-1:])
+        else:
+            probe("probe", public)
         columns, relations, rollback = [], [], False
         if db:
             columns, relations, rollback = self.check_schema(db, service.get("schema", {}))

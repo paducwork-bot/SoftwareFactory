@@ -184,6 +184,66 @@ class DockerManagerTestSuite(unittest.TestCase):
         with self.assertRaises(ValueError):
             sanitize_project_docker_policy({"access": "root_everywhere"}, strict=True)
 
+    def test_desktop_cli_and_clean_environment(self):
+        from control_plane import docker_manager as manager
+        with mock.patch.object(Path, "is_file", return_value=True), \
+             mock.patch.dict(manager.os.environ, {"SF_AI_API_KEY": "private"}), \
+             mock.patch.object(manager.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(manager._default_launch_docker(manager.DOCKER_APP_PATH)[0])
+            self.assertEqual(run.call_args.args[0][1:], ["desktop", "start", "--detach"])
+            self.assertNotIn("SF_AI_API_KEY", run.call_args.kwargs["env"])
+            self.assertTrue(manager._default_quit_docker()[0])
+            self.assertEqual(run.call_args.args[0][1:], ["desktop", "stop"])
+
+    def test_local_socket_only_and_no_stop_when_container_inventory_fails(self):
+        from control_plane import docker_manager as manager
+        info = mock.Mock(returncode=0,stdout="29.5.3")
+        failed = mock.Mock(returncode=1,stdout="")
+        with mock.patch.dict(manager.os.environ, {"DOCKER_HOST":"tcp://wrong.invalid","DOCKER_CONTEXT":"remote",
+                                                   "SF_AI_API_KEY":"private"}), mock.patch.object(
+                manager.subprocess,"run",side_effect=[info,failed,info]) as run:
+            report = manager._default_probe_daemon("docker")
+            self.assertTrue(report["daemon_ready"])
+            self.assertFalse(report["inventory_verified"])
+            self.assertTrue(manager._default_stop_containers("docker",["demo"])[0])
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0][1:3],["--host", "unix://"+str(Path.home()/".docker/run/docker.sock")])
+                self.assertFalse(set(call.kwargs["env"]) & {"DOCKER_HOST","DOCKER_CONTEXT","SF_AI_API_KEY"})
+        with mock.patch.object(self.mgr,"status",return_value=dict(report,state="running",active_leases=[])):
+            self.assertEqual(self.mgr.maybe_auto_stop_idle()["reason"],"docker_inventory_unverified")
+            self.assertEqual(self.mgr.stop()["code"],"docker_inventory_unverified")
+
+    def test_storage_probe_is_bounded_and_missing_settings_do_not_authorize_start(self):
+        from control_plane import docker_manager as manager
+        for name in ("System","DockerData"):
+            (self.root/name).mkdir()
+        settings = self.root/"Library/Group Containers/group.com.docker/settings-store.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps(dict(DataFolder=str(self.root/"DockerData"),other="not-reported")))
+        status = manager._default_probe_storage(self.root,self.root)
+        self.assertTrue(status["safe_to_start"])
+        self.assertNotIn("not-reported",json.dumps(status))
+        settings.write_text(json.dumps(dict(DataFolder=str(self.root/"../outside"))))
+        self.assertFalse(manager._default_probe_storage(self.root,self.root)["safe_to_start"])
+        with mock.patch.object(manager.subprocess,"run",side_effect=manager.subprocess.TimeoutExpired("reader",2)) as run:
+            status = manager._default_probe_storage(self.root,self.root)
+            self.assertEqual(run.call_args.kwargs["timeout"],2)
+            self.assertFalse(status["setting_verified"])
+            self.assertFalse(status["safe_to_start"])
+            self.assertIn("timed out",status["note"])
+        (self.root/"DockerData/Docker.raw").touch()
+        for process, expected in (("python",False),("com.apple.Virtualization.Virtua",True)):
+            with mock.patch.object(manager.subprocess,"run",return_value=mock.Mock(
+                    returncode=0,stdout="p42\nc"+process+"\n")) as run:
+                live = manager._default_probe_storage(self.root,self.root,running=True)
+                self.assertEqual(live["active_disk_verified"],expected)
+                self.assertFalse(live["setting_verified"])
+                self.assertEqual(run.call_count,1)
+                self.assertEqual(run.call_args.args[0][0],"/usr/sbin/lsof")
+        self.storage_state = status
+        self.assertEqual(self.mgr.start(reason="test")["code"],"docker_storage_unverified")
+        self.assertEqual(self.launch_calls,0)
+
     def test_02_start_guards_wd_black_and_ram(self) -> None:
         # 1) Block when WD_BLACK/DockerData is unmounted
         self.storage_state["wd_black_mounted"] = False

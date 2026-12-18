@@ -212,3 +212,90 @@ test('timeline explains test selection and escapes diagnostic data', t => {
   assert.match(html, /Tái hiện lỗi lặp.*28 tệp liên quan.*\+4 dòng trùng.*Cần rà soát/);
   assert.doesNotMatch(html, /<img>/);
 });
+
+test('backend status distinguishes API evidence, pending consent and JSON shape', t => {
+  const panel = missionPanel(t);
+  const html = panel.renderTabOverviewHtml({
+    mission: { summary: {} }, iterations: [{ status: 'rejected', artifacts: { checks: {
+      probes: {tracking: 'pass', social_oauth: 'needs_auth', ai_turn: 'pass'},
+      flow_passed: {tracking: true}, response_contracts: {'/api/catalog': 'pass', '/api/<img>': '<svg>'}
+    } } }]
+  });
+  for (const text of ['Đã xác minh', 'Chờ cấp quyền', 'chờ nghiệm thu', 'Đúng cấu trúc JSON']) {
+    assert.ok(html.includes(text));
+  }
+  assert.doesNotMatch(html, /<img>|<svg>/);
+});
+
+test('authenticated product still needs a fresh identity test', t => {
+  const panel = missionPanel(t);
+  const overview = identity => panel.renderTabOverviewHtml({
+    mission: {summary: {backend_flows: ['tracking'], blackbox_auth: {authenticated: true}}},
+    iterations: [{status: 'approved', artifacts: {checks: {identity, probes: {tracking:'pass'}, flow_passed:{tracking:true}}}}]
+  });
+  assert.match(overview(undefined), /Phiên tài khoản · Chưa kiểm tra/);
+  assert.match(overview('session_still_active'), /Chưa đủ bằng chứng backend/);
+  assert.doesNotMatch(overview('pass'), /Chưa đủ bằng chứng backend/);
+});
+
+test('creation needs current readback before showing a verified write', t => {
+  const panel = missionPanel(t);
+  const contracts = {'/api/catalog': {create: {status: 201}}};
+  const render = result => panel.renderTabOverviewHtml({
+    mission: {summary: {discovery: {response_contracts: contracts}}},
+    iterations: [{status: 'approved', artifacts: {checks: {response_contracts: {'/api/catalog': result}}}}]
+  });
+  assert.match(render(null), /POST . GET .api.catalog · Chưa kiểm tra/);
+  assert.match(render('create_not_persisted'), /Chưa tìm thấy bản ghi trong SQLite/);
+  assert.match(render('pass'), /Đã tạo và đọc lại qua API và SQLite/);
+});
+
+test('older Missions can opt in on reopen or paused build, never during a vote', t => {
+  const panel = missionPanel(t);
+  panel.state.supportsProjectAI = true;
+  const m = {status: 'completed', config: {}};
+  panel.state.selectedDetail = {mission: m};
+  const offer = () => panel.renderSelectedMissionHtml().includes('id="mc-enable-project-ai" type="checkbox" autocomplete="off" />');
+  assert.equal(offer(), true);
+  Object.assign(m, {status:'paused', current_phase:'consensus_gate'});
+  assert.equal(offer(), false);
+  m.current_phase = 'build_loop';
+  assert.equal(offer(), true);
+  Object.assign(m.config, {project_ai:true, project_ai_calls:6});
+  assert.equal(offer(), false);
+});
+
+test('legacy parity cannot greenlight a Mission missing backend evidence', t => {
+  const html = missionPanel(t).renderTabOverviewHtml({
+    mission: { current_overall_parity: 99.29, summary: {backend_flows:['ai_turn','tracking']} }
+  });
+  assert.match(html, /Luồng backend đã xác minh · 0\/2/);
+  assert.match(html, /Chưa đủ bằng chứng backend/);
+  assert.doesNotMatch(html, /color:var\(--green\)">99.29%/);
+});
+
+test('a generated Docker service is separate from live project proof', t => {
+  const panel = missionPanel(t);
+  const trial = {path:'/api/<bad>', cases:7, passed:true, attempts:['probe_case_4_status','pass']};
+  const summary = {backend_reuse:{collection_trial:trial, reason:'no_verified_fit'},
+    discovery:{response_contracts:{'/api/items':{create:{},patch:{},delete:{}}}}};
+  const html = panel.renderTabOverviewHtml({mission:{summary}});
+  assert.match(html, /7 ca đạt, đã kiểm tra sau khởi động lại/);
+  assert.match(html, /Cần kiểm tra tích hợp riêng/);
+  assert.match(html, /POST \+ GET \+ PATCH \+ DELETE .*Chưa kiểm tra/);
+  assert.doesNotMatch(html, /<bad>/);
+});
+
+test('browser requirements need evidence without inflating the feature count', t => {
+  const panel = missionPanel(t);
+  const summary = {backend_flows:['ai_turn','tracking','browser_tasks','browser_tracking']};
+  const checks = {flow_passed:{ai_turn:true,tracking:true},probes:{ai_turn:'pass',tracking:'pass'}};
+  const render = () => panel.renderTabOverviewHtml({mission:{summary},
+    iterations:[{status:'approved',artifacts:{checks}}]});
+  assert.match(render(),/Chưa đủ bằng chứng backend/);
+  checks.browser_tasks = checks.browser_tracking = 'pass';
+  assert.doesNotMatch(render(),/Chưa đủ bằng chứng backend/);
+  assert.match(render(),/đã xác minh · 2\/2/);
+  assert.match(render(),/Chat trên điện thoại/);
+  assert.match(render(),/Thẻ theo dõi trên trình duyệt/);
+});

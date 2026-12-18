@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dashboard"))
-from control_plane import mission_backend as backend, mission_flows as flows, project_ai
+from control_plane import mission_backend as backend, mission_flows as flows, project_ai, mission_schema
 from control_plane.storage_guard import StorageGuard
 from control_plane.contracts import DiskHeadroomMode
 
@@ -49,11 +49,16 @@ def read_scan(slug, db):
     if not root.is_relative_to(ROOT / "projects") or root.resolve() != root:
         raise ValueError("Invalid workspace")
     routes = list(mission["summary"]["discovery"].get("discovered_routes") or [])
+    routes.extend((mission["summary"]["discovery"].get("interactive_surface") or {}).get("api_paths") or [])
     routes += [o["obligation_key"][6:] for o in obs if o["obligation_key"].startswith("route:")]
+    discovery = mission["summary"]["discovery"]
+    discovery.setdefault("response_contracts", mission_schema.saved(root, mission["resolved_url"]))
+    schemas = mission_schema.required(mission)
+    routes.extend(schemas)
     found = flows.detect(routes, mission["config"], root / ".mission-artifacts")
     mission["summary"]["backend_flows"] = found
     current = {o["obligation_key"] for o in obs}
-    obs.extend(o for o in flows.obligations(found) if o["obligation_key"] not in current)
+    obs.extend(o for o in mission_schema.obligations(schemas) + flows.obligations(found) if o["obligation_key"] not in current)
     return mission, obs
 
 
@@ -115,7 +120,7 @@ def replay(slug, use_ai=False):
                               lambda event, message: events.append(dict(event=event, message=message)))
         result.update(mission_id=mission["id"], mode="isolated_replay", events=events,
                       checked_at=datetime.datetime.now().astimezone().isoformat(),
-                      github_requests=scout._http_stats, backend_flows=mission["summary"]["backend_flows"])
+                      github_requests=scout._http_stats, response_contract_count=len(mission_schema.required(mission)), backend_flows=mission["summary"]["backend_flows"])
         if result["selected"]:
             # Rehearse integration on generated synthetic fixture only. No application writes.
             root = Path(temp)

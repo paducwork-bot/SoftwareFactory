@@ -33,7 +33,7 @@ for _p in (str(SF_ROOT / "dashboard"), str(SF_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 import server as dash_server  # noqa: E402
-from test_control_plane_cp1 import _make_test_guard  # noqa: E402
+from test_control_plane_cp1 import _inside_benchmark_sandbox, _make_test_guard  # noqa: E402
 from test_control_plane_phase4 import _dispatch_handler  # noqa: E402
 from control_plane.contracts import utc_now_iso  # noqa: E402
 from control_plane.db import ControlPlaneDB  # noqa: E402
@@ -47,6 +47,7 @@ from control_plane.mission_playbooks import (  # noqa: E402
 from control_plane.resource_governor import ResourceGovernor  # noqa: E402
 from control_plane.routines import TelegramExceptionNotifier  # noqa: E402
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
+from control_plane.storage_guard import wd_temp_root
 
 
 def _seed_verified_gateways(db: ControlPlaneDB, gateway_ids: list[str]) -> None:
@@ -104,7 +105,7 @@ class TestPhase8MissionControl(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(
             prefix="sf_mission_test_",
-            dir="/Volumes/WD_BLACK/System/Temp",
+            dir=wd_temp_root(),
         )
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)
@@ -1192,6 +1193,8 @@ class TestPhase8MissionControl(unittest.TestCase):
         (ws / ".mission-artifacts" / "interactive-surface-map.json").unlink(missing_ok=True)
 
         # 3. Iteration #1: enable external tools -> failing `npm test` MUST trip 0-Token Pre-Critic Fast Gate!
+        if _inside_benchmark_sandbox():
+            self.enterContext(mock.patch("control_plane.mission_checks.probe_loopback", return_value=None))
         engine._run_external_tools = True
         invocations.clear()
         r_fg = engine.execute_cycle(mid, force_resource=True)
@@ -1678,11 +1681,12 @@ class TestPhase8MissionControl(unittest.TestCase):
         self.assertNotIn("/projects/", bb_real_res["report_md"])
 
         # 2b. Real-data onboarding profile resolution (NEVER example.com, NEVER self-crawls target host!)
-        prof_digi = resolve_real_onboarding_profile(SF_ROOT, "https://app.digiagent.vn/")
+        (vault_file.parent / "web-qa-mail.json").write_text(json.dumps({"gmail_email": "qa@fixture.test"}))
+        prof_digi = resolve_real_onboarding_profile(self.tmp_root, "https://app.digiagent.vn/")
         self.assertEqual(prof_digi["website_url"], "https://onlydict.com")
         self.assertNotIn("example.com", prof_digi["website_url"])
-        self.assertEqual(prof_digi.get("email"), "paduc.work@gmail.com")
-        prof_self = resolve_real_onboarding_profile(SF_ROOT, "https://onlydict.com/")
+        self.assertEqual(prof_digi.get("email"), "qa@fixture.test")
+        prof_self = resolve_real_onboarding_profile(self.tmp_root, "https://onlydict.com/")
         self.assertNotEqual(prof_self["website_url"], "https://onlydict.com")
         self.assertIn("mexxai.com", prof_self["website_url"])
 
@@ -2792,9 +2796,7 @@ class TestZombieLiveTurnAndEpermRecovery(unittest.TestCase):
     """Regression suite for 3h+ zombie Active Runs entries caused by WD_BLACK EPERM & live-turn leaks."""
 
     def setUp(self) -> None:
-        sandbox_root = SF_ROOT / "sandbox"
-        sandbox_root.mkdir(parents=True, exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(prefix="sf_zombie_turn_", dir=str(sandbox_root))
+        self._tmp = tempfile.TemporaryDirectory(prefix="sf_zombie_turn_", dir=wd_temp_root())
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)
         (self.tmp_root / "shared" / "templates" / "web-app").mkdir(parents=True, exist_ok=True)
@@ -3094,7 +3096,7 @@ class TestMissionPreviewDeployReliability(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(
             prefix="sf_mission_deploy_rel_",
-            dir="/Volumes/WD_BLACK/System/Temp",
+            dir=wd_temp_root(),
         )
         self.tmp_root = Path(self._tmp.name)
         (self.tmp_root / "projects" / "products").mkdir(parents=True, exist_ok=True)

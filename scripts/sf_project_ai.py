@@ -9,8 +9,21 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 sys.path.insert(0, str(ROOT / "dashboard"))
+import factory_health  # noqa: E402
 from control_plane import project_ai as ai
+
+
+def is_allowed_project_dir(slug, path, root=ROOT):
+    if not (path.is_dir() and not path.is_symlink() and path == path.resolve() and ".." not in path.parts):
+        return False
+    if path.is_relative_to(root / "projects"):
+        return True
+    ext_root = factory_health.resolve_registered_external_project(root, slug)
+    return ext_root is not None and path == ext_root
 
 
 def project_path(slug, db=ai.DB, root=ROOT):
@@ -18,7 +31,7 @@ def project_path(slug, db=ai.DB, root=ROOT):
         row = conn.execute("SELECT canonical_path FROM projects_ref WHERE slug=? AND status='active'", (slug,)).fetchone()
     if row:
         path = root / row[0]
-        if path.is_dir() and path == path.resolve() and path.is_relative_to(root / "projects") and ".." not in path.parts:
+        if is_allowed_project_dir(slug, path, root):
             return path
     raise ValueError("inactive_project")
 

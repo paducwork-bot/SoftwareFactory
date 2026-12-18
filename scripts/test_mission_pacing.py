@@ -1,5 +1,6 @@
 """Reproduce long-horizon stalls with isolated mission DBs and simulated CLI turns."""
 import json
+from contextlib import nullcontext
 import sys
 import threading
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_factory_b_fixes as fixtures
+from test_control_plane_cp1 import _inside_benchmark_sandbox
 from control_plane import mission_engine as engine
 
 BUILD = {"ok": True, "reply": "Built", "parsed": {"work_summary": "Built", "implemented_obligations": ["route:/"]},
@@ -23,6 +25,9 @@ class MissionPacingTests(unittest.TestCase):
         f.setUp()
         self.addCleanup(f.tearDown)
         self.eng = f._make_engine()
+        if _inside_benchmark_sandbox():
+            # The test server is simulated. Don't bind a real port inside the offline verifier.
+            self.enterContext(patch.object(engine.mission_checks, "probe_loopback", return_value=None))
         f._seed_mission_and_agents(self.eng, "pacing")
 
     def step(self, *results):
@@ -33,6 +38,15 @@ class MissionPacingTests(unittest.TestCase):
 
     def detail(self):
         return self.eng.get_mission_detail("pacing")
+
+    def test_revoked_gateway_never_reappears_on_fallback(self):
+        caps = [dict(adapter_id="agy_local",production_enabled=0,verification_status="verified"),
+                dict(adapter_id="codex_local",production_enabled=1,verification_status="unverified"),
+                dict(adapter_id="custom_api_9router",production_enabled=1,verification_status="verified")]
+        with patch.object(self.eng.db,"list_adapter_capabilities",return_value=caps):
+            self.assertEqual(self.eng._build_gateway_fallback_chain("agy_local",readonly=False), ([],0))
+            chain,_ = self.eng._build_gateway_fallback_chain("codex_local",readonly=True)
+            self.assertEqual({g for g,_ in chain}, {"custom_api_9router"})
 
     def test_busy_critic_does_not_delete_completed_work(self):
         self.assertTrue(self.step(BUILD, BUSY)["deferred"])
@@ -219,6 +233,40 @@ class MissionPacingTests(unittest.TestCase):
         self.assertEqual(evaluated["visual_parity_desktop"], 97.4)
         self.assertEqual(self.detail()["iterations"][0]["artifacts"]["checks"]["strategy"], "repair")
 
+    def test_explicit_ai_upgrade_on_paused_mission_only(self):
+        self.eng._update_mission("pacing", status="paused", current_phase="build_loop")
+        with self.assertRaises(ValueError):
+            self.eng.resume_mission("pacing", enable_project_ai="false", auto_step=False)
+        self.assertFalse(self.detail()["mission"]["config"].get("project_ai"))
+        cfg = self.eng.resume_mission("pacing", enable_project_ai=True, auto_step=False)["mission"]["config"]
+        self.assertIs(cfg["project_ai"], True)
+        self.assertEqual(cfg["project_ai_calls"], 6)
+        with self.assertRaises(ValueError):
+            self.eng.resume_mission("pacing", enable_project_ai=True, auto_step=False)
+
+    def test_invalid_project_smoke_returns_to_builder(self):
+        self.eng._run_external_tools = True
+        with patch.object(engine.mission_checks, "registered_smoke", side_effect=ValueError("missing")):
+            result = self.step(BUILD)
+        self.assertTrue(result["fast_gate_failed"])
+        self.assertIn("missionSmoke", result["errors"][0])
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.calls[0]["readonly"])
+
+    def test_failed_inspection_retries_once_before_planning(self):
+        self.eng._run_external_tools = True
+        self.eng._update_mission("pacing", current_phase="discovery_rea", config_json={"auto_blackbox_login":False})
+        with (patch.object(engine, "mission_capture_lease", side_effect=lambda *args: nullcontext(9222)),
+              patch.object(engine, "run_rea_discovery_step", return_value={"capture_status":"inspection_failed"}) as run):
+            first = self.eng._step_discovery_rea("pacing", threading.Event())
+            self.assertTrue(first["deferred"])
+            self.assertFalse(run.call_args.kwargs["force_refresh"])
+            second = self.eng._step_discovery_rea("pacing", threading.Event())
+            self.assertTrue(second["paused"])
+            self.assertTrue(run.call_args.kwargs["force_refresh"])
+        m = self.detail()["mission"]
+        self.assertEqual((m["current_phase"],m["status"],m["iteration_count"]), ("discovery_rea","paused",0))
+
     def test_environment_check_does_not_reserve_round(self):
         self.eng._run_external_tools = True
         with patch.object(engine.mission_checks, "probe_loopback", side_effect=PermissionError("EPERM")):
@@ -285,6 +333,23 @@ class MissionPacingTests(unittest.TestCase):
         path.write_text("declare const something: string")
         self.step(CANCEL)
         self.assertFalse(self.calls[0]["readonly"])
+
+    def test_api_proof_rejected_when_source_changes_during_review(self):
+        self.eng._run_external_tools = True
+        self.eng._update_mission("pacing", summary_json={"discovery":{"response_contracts":{
+            "/api/catalog":{"root":"array","fields":{}}}}})
+        def smoke(*args):
+            (self.f.ws / "changed.js").write_text("export default 123")
+            return ""
+        with (patch.object(engine.mission_checks, "registered_smoke", return_value=(self.f.ws/"ui.py","DEMO_DB_PATH")),
+              patch.object(engine, "_start_ephemeral_verify_server", return_value=(None,"http://127.0.0.1:3308")),
+              patch.object(engine.mission_schema, "verify", return_value={"/api/catalog":"pass"}),
+              patch.object(engine.mission_checks,"smoke_test", side_effect=smoke),
+              patch.object(self.eng, "_run_consensus_council", side_effect=AssertionError("no vote"))):
+            report = {"functional_parity_pct": 100, "ux_parity_pct": 100, "gaps": 7}
+            result = self.step(BUILD, {"ok":True, "parsed":report})
+        self.assertTrue(result["fast_gate_failed"])
+        self.assertIn("Mã nguồn thay đổi", result["errors"][0])
 
     def test_full_suite_failure_vetoes_candidate_before_vote(self):
         self.eng._run_external_tools = True

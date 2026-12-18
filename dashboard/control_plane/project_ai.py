@@ -22,8 +22,8 @@ BRIEF = (
     "Ứng dụng cần AI thật. Backend dùng SF_AI_BASE_URL + /chat/completions, "
     "Bearer SF_AI_API_KEY và SF_AI_MODEL từ môi trường server. Gửi messages role/content dạng text, "
     "stream=false, max_tokens tối đa 1024. Không ghi khóa vào file, log, client hoặc prompt. "
-    "Thiếu API thì báo chưa cấu hình. Trong smoke test gọi qua tính năng ứng dụng với dữ liệu tổng hợp, "
-    "đối chiếu kết quả và lịch sử, không dùng câu trả lời mẫu.\n"
+    "Thiếu API thì báo chưa cấu hình. Factory kiểm thử AI qua API nghiệp vụ với dữ liệu tổng hợp. "
+    "Lưu kết quả và lịch sử, không dùng câu trả lời mẫu. Không tiêu hạn mức phiên trong smoke UI.\n"
 )
 
 
@@ -140,6 +140,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             if srv.revoked or time.monotonic() >= srv.expires:
                 return self.reply(401, {"error": "expired"})
             srv.successes += 1
+            if srv.observe is not None:
+                srv.observe(messages, answer)
         return self.reply(200, {"object": "chat.completion", "model": MODEL,
                                 "id": "chatcmpl-" + secrets.token_hex(12), "created": int(time.time()),
                                 "choices": [{"index": 0, "finish_reason": "stop",
@@ -161,6 +163,7 @@ def session(project, calls=4, ttl=900):
         srv.bearer = ("Bearer " + token).encode()
         srv.remaining, srv.successes = calls, 0
         srv.token_counts = []
+        srv.observe = None
         srv.busy = srv.revoked = False
         srv.expires = time.monotonic() + ttl
         srv.lock = threading.Lock()

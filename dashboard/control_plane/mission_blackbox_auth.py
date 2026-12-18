@@ -28,6 +28,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from . import mission_schema
+
 _VALID_AUTH_PROVIDERS = frozenset({"auto", "email", "google"})
 _VALID_MAIL_SOURCES = frozenset({"auto", "gmail-cli", "imap", "chrome-gmail", "none"})
 
@@ -707,6 +709,7 @@ def run_mission_blackbox_login(
         "chrome_profile": str(report.get("chrome_profile") or prof_arg or fallback_prof),
         "target_url": str(report.get("target_url") or target_url),
         "final_url": final_live_url,
+        "startup_apis": mission_schema.startup(report.get("telemetry"), final_live_url) if ok else {},
         "origin": str(report.get("origin") or ""),
         "account_email": str(summary.get("account_email") or ""),
         "auth_method": auth_method,
