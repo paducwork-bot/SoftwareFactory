@@ -32,6 +32,10 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/server.py" \
   "$SF_ROOT/dashboard/auth_store.py" \
   "$SF_ROOT/dashboard/ssrf_policy.py" \
+  "$SF_ROOT/scripts/dashboard_reload_guard.py" \
+  "$SF_ROOT/scripts/chrome_profiles.py" \
+  "$SF_ROOT/shared/libs/chrome-manager/chrome_session.py" \
+  "$SF_ROOT/shared/libs/web-qa/web_qa/cdp_driver.py" \
   "$SF_ROOT/dashboard/preview_browser.py" \
   "$SF_ROOT/dashboard/preview_router_store.py" \
   "$SF_ROOT/dashboard/workspace_api.py" \
@@ -54,8 +58,14 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/control_plane/factory_self_optimizer.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_benchmark.py" \
   "$SF_ROOT/dashboard/control_plane/kaizen_pareto.py" \
+  "$SF_ROOT/dashboard/control_plane/kaizen_workflows.py" \
+  "$SF_ROOT/dashboard/control_plane/kaizen_proposals.py" \
   "$SF_ROOT/dashboard/control_plane/github_scout.py" \
   "$SF_ROOT/dashboard/control_plane/resource_intelligence.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_components.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_actions.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_supply.py" \
+  "$SF_ROOT/dashboard/control_plane/resource_trials.py" \
   "$SF_ROOT/dashboard/control_plane/resource_feedback.py" \
   "$SF_ROOT/dashboard/control_plane/mission_backend.py" \
   "$SF_ROOT/dashboard/control_plane/backend_competition.py" \
@@ -73,6 +83,7 @@ python3 -m py_compile \
 if command -v node >/dev/null 2>&1; then
   node --check "$SF_ROOT/dashboard/preview_router.mjs"
   node --check "$SF_ROOT/dashboard/static/mission-control.js"
+  node --check "$SF_ROOT/dashboard/control_plane/resource_actions.mjs"
   node --check "$SF_ROOT/dashboard/static/resource-intelligence.js"
   node --check "$SF_ROOT/dashboard/static/kaizen-control.js"
   node --check "$SF_ROOT/dashboard/static/control-plane-pages.js"
@@ -144,6 +155,11 @@ PY
   while true; do
     BUSY=""
     for pid in $OLD_PIDS; do
+      # launchctl kickstart -k would interrupt a preview before Browser.close can flush it.
+      if pgrep -P "$pid" -f -- '--user-data-dir=/Volumes/WD_BLACK/System/(Chrome_Profiles|Temp)/sf-preview-' >/dev/null; then
+        BUSY="Chrome preview active"
+        break
+      fi
       CHILDREN=$(pgrep -P "$pid" -l 2>/dev/null | grep -Ei "agy|codex|claude|next|playwright|node|git|pytest" || true)
       if [[ -n "$CHILDREN" ]]; then
         BUSY="child_procs: $(echo "$CHILDREN" | tr '\n' '; ')"
@@ -151,10 +167,11 @@ PY
       fi
     done
     if [[ -z "$BUSY" ]]; then
-      DB_BUSY=$(python3 - "$FACTORY_DB" <<'PY' || echo "cannot verify active work"
+      DB_BUSY=$(python3 -B - "$FACTORY_DB" "$SF_ROOT" "$OLD_PIDS" <<'PY' || echo "cannot verify active work"
 import sqlite3, sys
-from datetime import datetime, timezone
-p = sys.argv[1]
+p, root, pids = sys.argv[1:]
+sys.path[:0] = [root+"/scripts",root+"/dashboard"]
+from dashboard_reload_guard import blocking_leases
 try:
     conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2.0)
     parts = []
@@ -164,8 +181,7 @@ try:
     cj = conn.execute("SELECT COUNT(*) FROM chat_jobs WHERE status IN ('running', 'cancelling')").fetchone()[0]
     if cj > 0:
         parts.append(f"chat_jobs={cj}")
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    el = conn.execute("SELECT COUNT(*) FROM factory_execution_leases WHERE expires_at > ?", (now,)).fetchone()[0]
+    el = blocking_leases(conn, {int(pid) for pid in pids.split()}, root)
     if el > 0:
         parts.append(f"factory_execution_leases={el}")
     runs = conn.execute("SELECT COUNT(*) FROM runs WHERE execution_status IN ('claimed','starting','running')").fetchone()[0]
@@ -245,9 +261,14 @@ fi
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:${PORT}/api/health" || echo "000")
   if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "401" ]]; then
+    LIVE_PID=$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true)
+    if [[ -z "$LIVE_PID" ]] || grep -qx "$LIVE_PID" <<< "$OLD_PIDS" ||
+       ! ps -p "$LIVE_PID" -o command= | grep -q 'dashboard/server\.py'; then
+      sleep 1
+      continue
+    fi
     WROTE_BARRIER=0
     trap - EXIT INT TERM
-    LIVE_PID=$(pgrep -f "Python.*dashboard/server\.py|python.*dashboard/server\.py" | head -n 1 || echo "?")
     echo "✅ SoftwareFactory Dashboard deployed & listening (PID: ${LIVE_PID}, HTTP ${HTTP_CODE})"
     exit 0
   fi

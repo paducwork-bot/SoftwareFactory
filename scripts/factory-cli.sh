@@ -122,6 +122,11 @@ _sf_help() {
     echo "  sf chrome doctor [--json]                            Run session-hygiene & stray-profile verification"
     echo "  sf ai test <project> | run <project> -- <command>    Private AI session for a local backend"
     echo "  sf repos <project> [--ai] [--save]                  Replay GitHub selection from a saved Mission scan"
+    echo "  sf resources supply|bench                           Verified operations, queues and benchmarks"
+    echo "  sf resources run OPERATION < input.json             Run an offline operation with automatic fallback"
+    echo "  sf resources find QUERY [--json]                       Find reviewed patterns locally"
+    echo "  sf resources review [OWNER/REPO] [--refresh] [--json]   Inspect queue or pinned review"
+    echo "  sf resources backfill [--limit N]                    Review queued repositories once"
     echo "  sf resources [--project SLUG] [--probe] [--json]    Audit grants, runtime evidence and redistribution"
     echo "  sf docker status|start|stop [--json]                 Manage Docker Desktop lifecycle (WD_BLACK + RAM guarded)"
     echo "  sf webqa discover|signup|login|explore|run <url>     URL-only black-box Chrome QA flow (zero project access)"
@@ -144,6 +149,7 @@ _sf_help() {
     echo "  sf dashboard                                         Start (if needed) & open http://127.0.0.1:3456"
     echo "  sf auth bootstrap|status|token ...                   Manage scrypt auth & scoped Bearer tokens"
     echo "  sf kaizen status|budget <project> ...                View/set Kaizen merge policy & optional token/cycle caps"
+    echo "  sf kaizen workflows                                 Preview workflow reviews and exclusions (read-only)"
     echo "  sf reload [--force]                                  Safe timed reload when active mission/agent turns finish"
     echo "  sf metrics [--json]                                  Show factory metrics summary"
     echo ""
@@ -283,6 +289,12 @@ _sf_find_project_dir() {
             return 0
         fi
     done
+    local ext_path
+    ext_path="$(SF_ROOT="$SF_ROOT" python3 -B "$SF_ROOT/scripts/factory_health.py" resolve-path "$project" 2>/dev/null || true)"
+    if [[ -n "$ext_path" && -d "$ext_path" ]]; then
+        echo "$ext_path"
+        return 0
+    fi
     return 1
 }
 
@@ -294,16 +306,26 @@ _sf_list() {
     local _status_map=""
     if [[ -f "$SF_ROOT/factory.yaml" ]]; then
         _status_map="$(awk '
+            function flush() {
+                if (cur != "") print cur "|" st "|" cat "|" pth
+            }
             /^projects:/ { in_p=1; next }
-            in_p && /^[^ #]/ { exit }
+            in_p && /^[^ #]/ { flush(); cur=""; exit }
             in_p && /^  [a-zA-Z0-9_-]+:[[:space:]]*$/ {
-                cur=$1; sub(/:$/, "", cur); next
+                flush()
+                cur=$1; sub(/:$/, "", cur); st="paused"; cat="other"; pth=""; next
             }
-            in_p && cur != "" && /^[[:space:]]+status:[[:space:]]*/ {
-                val=$0; sub(/^[[:space:]]+status:[[:space:]]*/, "", val)
-                sub(/[[:space:]]*#.*/, "", val); gsub(/["\047[:space:]]/, "", val)
-                print cur "=" val
+            in_p && cur != "" && /^[[:space:]]+(status|category|path):[[:space:]]*/ {
+                line=$0; sub(/^[[:space:]]+/, "", line)
+                k=line; sub(/:.*/, "", k)
+                val=line; sub(/^[^:]+:[[:space:]]*/, "", val)
+                if (substr(val,1,1) != "\"" && substr(val,1,1) != "\047") sub(/[[:space:]]*#.*/, "", val)
+                gsub(/^["\047[:space:]]+|["\047[:space:]]+$/, "", val)
+                if (k == "status") st=val
+                else if (k == "category") cat=val
+                else if (k == "path") pth=val
             }
+            END { if (in_p) flush() }
         ' "$SF_ROOT/factory.yaml")"
     fi
     local _act_lines=() _pau_lines=()
@@ -314,13 +336,23 @@ _sf_list() {
             for d in "$cat_dir"*/; do
                 [[ -d "$d" ]] || continue
                 local name="${d%/}"; name="${name##*/}"
-                if [[ $'\n'"${_status_map}"$'\n' == *$'\n'"${name}=active"$'\n'* ]]; then
+                if [[ $'\n'"${_status_map}"$'\n' == *$'\n'"${name}|active|"* ]]; then
                     _act_lines+=("$(printf "  ${_sf_green}●${_sf_reset} %-25s [%s]" "$name" "$cat")")
                 else
                     _pau_lines+=("$(printf "  ${_sf_yellow}○${_sf_reset} %-25s [%s]" "$name" "$cat")")
                 fi
             done
         done
+    fi
+    if [[ -n "$_status_map" ]]; then
+        while IFS='|' read -r _ename _est _ecat _epth; do
+            [[ -n "$_ename" && "$_epth" == /* && "$_epth" != "$SF_ROOT"/* && -d "$_epth" ]] || continue
+            if [[ "$_est" == "active" ]]; then
+                _act_lines+=("$(printf "  ${_sf_green}●${_sf_reset} %-25s [%s · external] → %s" "$_ename" "$_ecat" "$_epth")")
+            elif [[ "$_est" != "archived" ]]; then
+                _pau_lines+=("$(printf "  ${_sf_yellow}○${_sf_reset} %-25s [%s · external] → %s" "$_ename" "$_ecat" "$_epth")")
+            fi
+        done <<< "$_status_map"
     fi
 
     if [[ "$filter" == "--active" || "$filter" == "--all" ]]; then
@@ -370,13 +402,32 @@ _sf_activate() {
     fi
 
     local found=""
+    local is_external=0
     for d in "$SF_PROJECTS"/*/"$project"; do
         [[ -d "$d" ]] && found="$d" && break
     done
+    if [[ -z "$found" ]]; then
+        found="$(_sf_find_project_dir "$project" || true)"
+        if [[ -n "$found" && "$found" != "$SF_PROJECTS"/* && "$found" != "$SF_ARCHIVE"/* ]]; then
+            is_external=1
+        elif [[ "$found" == "$SF_ARCHIVE"/* ]]; then
+            found=""
+        fi
+    fi
 
     if [[ -z "$found" ]]; then
-        echo -e "${_sf_red}Project not found in projects/<category>/: $project${_sf_reset}"
+        echo -e "${_sf_red}Project not found in projects/<category>/ or external factory.yaml entries: $project${_sf_reset}"
         return 1
+    fi
+
+    if [[ "$is_external" -eq 1 ]]; then
+        if _sf_yaml_update_project "$project" "active" ""; then
+            echo -e "${_sf_green}✅ Activated external project: $project (status: active, path stays $found)${_sf_reset}"
+        else
+            echo -e "${_sf_yellow}⚠ External project '$project' not found in factory.yaml.${_sf_reset}"
+            return 1
+        fi
+        return 0
     fi
 
     local rel_path="${found#$SF_ROOT/}"
@@ -419,6 +470,13 @@ _sf_archive() {
     done
 
     if [[ -z "$found" ]]; then
+        local ext_found
+        ext_found="$(_sf_find_project_dir "$project" || true)"
+        if [[ -n "$ext_found" && "$ext_found" != "$SF_PROJECTS"/* && "$ext_found" != "$SF_ARCHIVE"/* ]]; then
+            echo -e "${_sf_yellow}⚠ Refusing to move external project '$project' ($ext_found) into archive/.${_sf_reset}"
+            echo "  Use 'sf pause $project' or set 'status: archived' in factory.yaml manually."
+            return 1
+        fi
         echo -e "${_sf_red}Project not found in projects/<category>/: $project${_sf_reset}"
         return 1
     fi

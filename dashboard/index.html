@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>SoftwareFactory</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234d9cff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z'/%3E%3Cpath d='M12 12 20 7.5'/%3E%3Cpath d='M12 12v9'/%3E%3Cpath d='M12 12 4 7.5'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/agent-chat.css?v=26">
+<link rel="stylesheet" href="/static/agent-chat.css?v=27">
 <link rel="stylesheet" href="/static/chat-visuals.css?v=1">
 <link rel="stylesheet" href="/static/vscode-workspace.css?v=10">
 <link rel="stylesheet" href="/static/tools-hub.css?v=7">
@@ -1701,7 +1701,7 @@ function renderProjectsTable(filter='all'){
   `;
   document.getElementById('projects-table').innerHTML=filtered.map(p=>`
     <tr class="clickable" data-sf-action="nav-project" data-project="${escapeHtml(p.name)}" title="Mở Project Dashboard của ${escapeHtml(p.name)}">
-      <td><strong>${escapeHtml(p.name)}</strong>${p.registered===false?' <span class="badge badge-paused" title="Not registered in factory.yaml">unregistered</span>':''}<br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
+      <td><strong>${escapeHtml(p.name)}</strong>${p.external?` <span class="tag" style="font-size:10px;opacity:.85" title="${escapeHtml(p.path||'')}">external</span>`:''}${p.registered===false?' <span class="badge badge-paused" title="Not registered in factory.yaml">unregistered</span>':''}<br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
       <td style="white-space:nowrap"><span class="tag">${escapeHtml(p.category||'—')}</span></td>
       <td style="white-space:nowrap"><span class="badge badge-${escapeHtml(p.status)}">${escapeHtml(p.status)}</span></td>
       <td style="white-space:nowrap">${renderHealthBadge(p.health_score,p.health_status)}</td>
@@ -1903,7 +1903,7 @@ function renderResources(){
       </td>
       <td style="text-align:right">
         <span class="badge ${verdictBadgeClass(res.verdict)}">${escapeHtml(res.verdict)}</span>
-        ${res.verdict_source==='trial'?'<div class="mono" style="font-size:10px;color:var(--cyan);margin-top:2px">arena verified</div>':''}
+        ${res.verdict_source==='trial'?'<div class="mono" style="font-size:10px;color:var(--cyan);margin-top:2px">Theo kết quả thử nghiệm</div>':''}
       </td>
     </tr>`;
   }).join('')||'<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px">Không tìm thấy tài nguyên phù hợp</td></tr>'}</tbody></table></div></div>`;
@@ -2005,6 +2005,7 @@ async function showResDetail(id){
             <div>📥 Install: <code style="background:var(--bg);padding:2px 6px;border-radius:4px;color:var(--text)">${escapeHtml(res.install_method||'—')}</code></div>
             ${validAlts.length?`<div>🔄 Alternatives: ${validAlts.map(a=>`<span class="tag">${escapeHtml(a)}</span>`).join(' ')}</div>`:''}
           </div>
+          <div id="ri-component-detail" data-repo-url="${escapeHtml(res.url||'')}"></div>
           ${res.lessons?`<div style="margin-top:12px;padding:10px 12px;background:var(--bg);border-left:3px solid var(--accent);border-radius:4px;font-size:12px"><strong>💡 Lessons:</strong> ${escapeHtml(res.lessons)}</div>`:''}
           ${res.blueprint?`<div style="margin-top:12px;padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-left:3px solid var(--cyan);border-radius:6px;font-size:12px">
             <div style="font-weight:700;margin-bottom:6px">🏛️ Architectural Blueprint (${escapeHtml(res.blueprint.reuse_mode||'blueprint')})</div>
@@ -2152,6 +2153,7 @@ async function showResDetail(id){
 
     <div class="card"><h3>📊 Usage & Footprint History (${(res.usage||[]).length})</h3>${usageHtml}</div>
   `;
+  window.sfResourceIntel?.updateComponentDetail?.();
 }
 
 // ── Head-to-Head Comparison View ──────────────────────────
@@ -2251,13 +2253,15 @@ async function showComparison(){
     `).join('')}</div>`:''}
 
     <div class="card">
-      <h3>🏆 Record Trial Protocol Result (auto-sets Winner → ⭐ Essential, Losers → 🔄 Replaced)</h3>
+      <h3>So sánh cùng tác vụ</h3>
+      <p>Chọn bên thắng để xếp hạng essential và đánh dấu các bên còn lại replaced. Bỏ trống để lưu nháp.</p>
       <div class="form-grid-2" style="margin-top:12px">
         <div class="form-group"><label>Standard Task / Scenario *</label><input id="trial-task" placeholder="VD: Tạo popup extension / Crawl Cloudflare site / Review PR"></div>
-        <div class="form-group"><label>Winner *</label><select id="trial-winner"><option value="">— Chọn Winner —</option>${resources.map(r=>`<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join('')}</select></div>
+        <div class="form-group"><label>Bên thắng</label><select id="trial-winner"><option value="">Lưu nháp</option>${resources.map(r=>`<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join('')}</select></div>
+        ${resources.map(r=>`<label class="form-group">${escapeHtml(r.name)} · thời gian chạy (ms)<input type="number" min="0" step="any" data-trial-id="${escapeHtml(r.id)}"></label>`).join('')}
       </div>
       <div class="form-group"><label>Evidence Notes (Setup min · Task LOC · Issues · Build sec)</label><input id="trial-notes" placeholder="VD: Winner setup 3m, 45 LOC, 0 bugs vs đối thủ 12m, 2 bugs"></div>
-      <div style="text-align:right"><button class="btn btn-primary" onclick="submitTrial()">💾 Save Trial & Update Verdicts</button></div>
+      <div style="text-align:right"><button class="btn btn-primary" onclick="submitTrial()">Lưu kết quả</button></div>
     </div>
   `;
 }
@@ -2266,11 +2270,16 @@ async function submitTrial(){
   const task=document.getElementById('trial-task').value.trim();
   const winner=document.getElementById('trial-winner').value;
   const notes=document.getElementById('trial-notes').value.trim();
-  if(!task||!winner){toast('Nhập Task và chọn Winner','var(--red)');return;}
-  const contenders=compareList.map(id=>({id}));
+  if(!task){toast('Nhập tác vụ cần so sánh','var(--red)');return;}
+  const contenders=Array.from(document.querySelectorAll('#res-compare [data-trial-id]'),el=>({
+    id:el.dataset.trialId,duration_ms:el.value===''?null:el.valueAsNumber
+  }));
+  if(winner&&(!notes||contenders.some(c=>!(c.duration_ms>0)))){
+    toast('Cần ghi chú và thời gian chạy dương của từng bên','var(--red)');return;
+  }
   const data=await api('/api/resources/trial',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({task,contenders,winner_id:winner,notes})});
   if(data.ok){
-    toast('✅ Trial saved! Winner → ⭐ essential, losers → 🔄 replaced');
+    toast(winner?'Đã lưu kết quả và cập nhật xếp loại':'Đã lưu nháp, giữ nguyên xếp loại');
     await loadResources();
     showComparison();
   } else toast('❌ '+data.error,'var(--red)');
@@ -3239,9 +3248,9 @@ function renderChromeOverview(data){
         : `<div style="font-size:11px;color:var(--muted);margin-top:8px">Chưa gắn dự án</div>`;
       const warnLine=(Array.isArray(p.warnings)&&p.warnings.length)?`<div style="font-size:11.5px;color:var(--yellow);margin-top:6px">⚠ ${escapeHtml(p.warnings.join(', '))}</div>`:'';
       const updatedLine=p.last_used?`<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px">${escapeHtml(p.last_used)}${p.orphaned_temp_files?` · crash_tmp:${escapeHtml(p.orphaned_temp_files)}`:''}</div>`:'';
-      const openLabel=p.running?'Đang chạy':'Mở Chrome';
-      const closeLabel=p.running?'Đóng êm':(p.has_stale_lock?'Dọn Lock':'Đóng êm');
-      const closeDisabled=(!p.running&&!p.has_stale_lock)?'disabled':'';
+      const openLabel=p.running?(p.active_leases?'Mở cửa sổ riêng':'Mở tab mới'):'Mở Chrome';
+      const closeLabel=p.active_leases?`Đang dùng (${Number(p.active_leases)})`:(p.has_stale_lock?'Dọn Lock':'Đóng êm');
+      const closeDisabled=(p.active_leases||(!p.running&&!p.has_stale_lock))?'disabled':'';
       return `<div class="card" style="display:flex;flex-direction:column;justify-content:space-between" title="${escapeHtml(p.path||'')}">
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">${escapeHtml(p.name)}</h3><div style="display:flex;gap:5px">${scopeBadge}${statusBadge}</div></div>
@@ -3411,7 +3420,9 @@ async function chromeCloseProfile(profile,triggerBtn){
       const r=res.result||{};
       const forced=r.method==='sigterm_main_pid'||r.method==='sigkill_main_pid';
       const normNote=r.normalized_exit_type?' · đã reset cờ Crash':'';
-      if(forced){
+      if(r.method==='not_running'||r.method==='already_closed'){
+        toast(`Chrome '${r.profile}' đã dừng · Dọn ${(r.cleaned_locks||[]).length} khóa`);
+      }else if(forced){
         toast(`⚠️ Đã đóng Chrome '${r.profile}' (${r.method} — buộc dừng)`,'#ffb74d');
       }else{
         toast(`✅ Đã đóng êm Chrome '${r.profile}' (${r.method||'ok'}${normNote})`);
@@ -3419,7 +3430,7 @@ async function chromeCloseProfile(profile,triggerBtn){
       if(res.overview){chromeOverviewData=res.overview;renderChromeOverview(res.overview);}
       else await loadChrome();
     }else{
-      toast('❌ '+((res&&res.error)||'Đóng Chrome thất bại'),'var(--red)');
+      toast('❌ '+((res&&(res.error||res.result?.error))||'Đóng Chrome thất bại'),'var(--red)');
     }
   }finally{
     if(triggerBtn&&document.body.contains(triggerBtn)){triggerBtn.disabled=false;triggerBtn.textContent=orig;}
@@ -7393,10 +7404,10 @@ document.addEventListener('keydown',e=>{
 })();
 </script>
 <script type="module" src="/static/control-plane.js?v=6"></script>
-<script type="module" src="/static/control-plane-pages.js?v=71"></script>
-<script type="module" src="/static/vscode-workspace.js?v=30"></script>
+<script type="module" src="/static/control-plane-pages.js?v=74"></script>
+<script type="module" src="/static/vscode-workspace.js?v=33"></script>
 <script type="module" src="/static/tools-hub.js?v=11"></script>
-<script type="module" src="/static/resource-intelligence.js?v=13"></script>
+<script type="module" src="/static/resource-intelligence.js?v=16"></script>
 <script type="module" src="/static/host-cleanup.js?v=4"></script>
 </body>
 </html>

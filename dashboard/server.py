@@ -81,10 +81,15 @@ from control_plane.chat_service import classify_chat_intent  # noqa: E402
 from control_plane.gateway_cooldowns import (  # noqa: E402
     GatewayCooldown, clear_gateway, read_gateway_cooldown, save_gateway,
 )
-from control_plane.planning_chat import normalize_planning_config  # noqa: E402
+from control_plane.planning_chat import (  # noqa: E402
+    _read_active_cooldowns as _cp_read_active_cooldowns,
+    _readonly_tool_instruction,
+    normalize_planning_config,
+)
 from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
 from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
 from control_plane import resource_feedback, finding_bridge, mcp_broker
+from control_plane.github_scout import REGISTRY_LOCK, _repo_key
 from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 from control_plane.telegram_agent import SoftwareFactoryTelegramAgent  # noqa: E402
 from routes import chat as chat_routes  # noqa: E402
@@ -1887,15 +1892,23 @@ def _format_permission_denied_reply(
     elif raw_msg:
         lines.append(f"- **Chi tiết từ CLI:**\n```text\n{raw_msg}\n```")
 
+    read_only_denial = (
+        adapter_id == "agy_local" and not blocked_cmds and bool(perms)
+        and set(perms) <= {"read_file", "view_file", "list_dir", "grep_search", "find_by_name"}
+    )
     tips: list[str] = []
-    if is_planning:
+    if read_only_denial:
+        tips.append("Kiểm tra đường dẫn và quyền đọc của dự án. Có thể thử lại trong cùng chế độ.")
+        if any("/.git/" in str(t.get("target") or "") for t in blocked_other):
+            tips.append("Dùng thông tin Git trong ngữ cảnh dự án. Kho mới có thể chưa có commit đầu tiên.")
+    elif is_planning:
         tips.append("Chế độ **Planning** là chỉ đọc để thảo luận; hãy chuyển sang **Auto** hoặc **⚡ Turbo** ở khung chat để thực thi lệnh.")
     elif mode_key == "review":
         tips.append("Chế độ **Request Review** là chỉ đọc; hãy chuyển sang **Auto** (lệnh trong workspace) hoặc **⚡ Turbo** (`/turbo`) rồi thử lại.")
     elif mode_key != "turbo":
-        tips.append("Bấm **⚡ Bật Turbo & Thử lại** bên dưới (hoặc đổi sang **Turbo** / gõ `/turbo`) để tự duyệt lệnh ngoài sandbox.")
+        tips.append("Bấm **⚡ Bật Turbo & Thử lại** bên dưới (hoặc đổi sang **Turbo** / gõ `/turbo`) để tự duyệt lệnh trong phạm vi Factory cho phép.")
 
-    if adapter_id == "agy_local":
+    if adapter_id == "agy_local" and not read_only_denial:
         rule_ex = f' (vd: `"{settings_hint}"`)' if settings_hint else ""
         if mode_key == "turbo":
             tips.append(f"Kiểm tra mục `permissions.deny` / `permissions.allow` trong `~/.gemini/antigravity-cli/settings.json`{rule_ex}.")
@@ -1917,10 +1930,67 @@ def _format_permission_denied_reply(
         "error_kind": "permission_denied",
         "denied_permissions": perms,
         "denied_commands": blocked_cmds,
-        "settings_hint": settings_hint,
-        "retry_prompt": retry_prompt[:4000] if retry_prompt else "",
+        "settings_hint": "" if read_only_denial else settings_hint,
+        "retry_prompt": retry_prompt if len(retry_prompt or "") <= 4000 else "",
     }
     return "\n".join(lines), meta
+
+
+_VISUAL_INTENT_RE = re.compile(
+    r"(?:\b(?:overview|summary|summarize|report|status|dashboard|health|metric|metrics|kpi|chart|graph|plot|slide|deck|slides|compare|comparison|benchmark|audit|breakdown|roadmap|timeline|ranking|trend|trends|analytics|stats|statistics|storage|table|diagram|visual|visualize)\b"
+    r"|tổng\s*quan|tóm\s*tắt|báo\s*cáo|tình\s*trạng|trạng\s*thái|sức\s*khỏe|chỉ\s*số|biểu\s*đồ|đồ\s*thị|slide|so\s*sánh|đánh\s*giá|thống\s*kê|phân\s*bổ|phân\s*tích\s*(?:số\s*liệu|chi\s*tiết|tổng)|lộ\s*trình|xếp\s*hạng|xu\s*hướng|lập\s*bảng|bảng\s*so\s*sánh|trực\s*quan|dữ\s*liệu\s*ổ|dung\s*lượng)",
+    re.I,
+)
+
+
+def _has_visual_intent(content: str) -> bool:
+    txt = str(content or "").strip()
+    if not txt:
+        return False
+    return bool(_VISUAL_INTENT_RE.search(txt))
+
+
+def _resolve_planning_config_for_request(
+    cp: Any,
+    raw_cfg: dict | None,
+    *,
+    allowed_adapters: list[str] | None = None,
+    user_goal: str = "",
+    conv_plan_cfg: dict | None = None,
+) -> dict:
+    """Normalize a planning config, auto-assembling a cooldown-aware diverse roster when omitted."""
+    eff_raw = raw_cfg if raw_cfg is not None else conv_plan_cfg
+    if (
+        isinstance(eff_raw, dict)
+        and not eff_raw.get("participants")
+        and isinstance(conv_plan_cfg, dict)
+        and conv_plan_cfg.get("participants")
+    ):
+        eff_raw = {
+            **conv_plan_cfg,
+            **{k: v for k, v in eff_raw.items() if k != "participants"},
+        }
+    needs_auto = not (isinstance(eff_raw, dict) and eff_raw.get("participants"))
+    cooled_a: set[str] = set()
+    cooled_p: set[tuple[str, str]] = set()
+    catalog: list[dict] | None = None
+    if needs_auto:
+        cooled_a, cooled_p = _cp_read_active_cooldowns(cp.db)
+        try:
+            listed = cli_adapters.list_adapters(refresh_models=False, include_runs=False)
+            if isinstance(listed, dict) and isinstance(listed.get("adapters"), list):
+                catalog = listed["adapters"]
+        except Exception:
+            catalog = None
+    return normalize_planning_config(
+        eff_raw,
+        verified_adapters=cp.db.list_adapter_capabilities(),
+        allowed_adapters=allowed_adapters,
+        adapter_catalog=catalog,
+        cooldown_adapters=cooled_a,
+        cooldown_pairs=cooled_p,
+        user_goal=user_goal,
+    )
 
 
 def normalize_visual_mode(raw: object, project_slug: str = "") -> str:
@@ -1942,10 +2012,17 @@ def build_visual_prompt_instruction(
     visual_mode: str,
     *,
     compact: bool = False,
+    content: str = "",
 ) -> str:
-    """Return token-efficient instructions for SoftwareFactory declarative visual blocks."""
+    """Return token-efficient instructions for SoftwareFactory declarative visual blocks.
+
+    In `auto` mode when `content` is supplied, inject visual schema only if the prompt expresses
+    reporting/overview/comparison/chart/slide intent so routine coding turns pay zero token overhead.
+    """
     mode = normalize_visual_mode(visual_mode, project_slug)
     if mode == "off":
+        return ""
+    if mode == "auto" and str(content or "").strip() and not _has_visual_intent(content):
         return ""
 
     if mode == "slide":
@@ -1999,7 +2076,8 @@ def build_visual_prompt_instruction(
 
 _STALE_SESSION_ERR_RE = re.compile(
     r"(?:conversation\s+[\"']?[^\s\"']+[\"']?\s+not\s+found"
-    r"|no\s+conversation\s+found"
+    r"|no\s+(?:conversation|rollout|session|thread)\s+found"
+    r"|thread\s+(?:id\s+)?[^\s]+\s+not\s+found"
     r"|session\s+(?:id\s+)?[\"']?[^\s\"']*[\"']?\s*not\s+found"
     r"|invalid\s+session\s+(?:id|identifier)"
     r"|error\s+resuming\s+session"
@@ -2012,7 +2090,9 @@ def _is_stale_session_error(run: dict) -> bool:
     """Return True when a CLI run failed specifically because the resumed session ID no longer exists."""
     if not isinstance(run, dict) or run.get("ok") or run.get("cancelled") or run.get("timed_out"):
         return False
-    haystack = "\n".join(str(run.get(k) or "") for k in ("error", "raw_stderr", "raw_stdout"))
+    if run.get("tool_events") or run.get("reply"):
+        return False
+    haystack = "\n".join(str(run.get(k) or "") for k in ("error", "raw_stderr"))
     return bool(_STALE_SESSION_ERR_RE.search(haystack))
 
 
@@ -2108,6 +2188,14 @@ def _make_chat_qa_responder(
 
         def _build_prompt(use_resume: bool, ctx_text: str) -> str:
             shown_ids.clear()
+            tool_note = ""
+            if adapter_id == "agy_local" and is_review:
+                tool_note = " " + _readonly_tool_instruction(adapter_id)
+            elif adapter_id == "agy_local" and exec_mode == "auto":
+                tool_note = (
+                    " For Git status prefer git status --short --branch. If HEAD has no commit yet, "
+                    "report that and inspect workspace files. Do not open protected Git internals."
+                )
             if use_resume:
                 if is_review:
                     mode_tag = "Mode: Request Review (read-only) — inspect, analyze, and propose changes/plan for user approval without modifying files"
@@ -2115,7 +2203,7 @@ def _make_chat_qa_responder(
                     mode_tag = "Mode: Turbo (full-auto) — execute end-to-end autonomously (edit files, run commands/tests, verify)"
                 else:
                     mode_tag = "Mode: Auto (workspace) — inspect, edit files, and run safe workspace commands as needed"
-                viz_instr = build_visual_prompt_instruction(slug, visual_mode, compact=True)
+                viz_instr = build_visual_prompt_instruction(slug, visual_mode, compact=True, content=content)
                 viz_block = f"\n\n{viz_instr}" if viz_instr else ""
                 res_delta_block = ""
                 if cp is not None and hasattr(cp, "scout") and content:
@@ -2135,7 +2223,7 @@ def _make_chat_qa_responder(
                         res_delta_block = ""
                 return (
                     f"[SoftwareFactory · project `{slug}` · {mode_tag}] "
-                    f"Respond in the user's language using concise Markdown.{viz_block}{res_delta_block}\n\n"
+                    f"Respond in the user's language using concise Markdown.{tool_note}{viz_block}{res_delta_block}\n\n"
                     f"{content}"
                 )
             shown_ids.extend(resource_feedback.from_refs(compiled, ctx_text))
@@ -2170,8 +2258,8 @@ def _make_chat_qa_responder(
                     + (f" (feature `{feature_id}`)" if feature_id else "") + ".",
                     mode_instruction,
                 ]
-            parts = ["\n".join(header_lines)]
-            viz_instr = build_visual_prompt_instruction(slug, visual_mode, compact=False)
+            parts = ["\n".join(header_lines) + tool_note]
+            viz_instr = build_visual_prompt_instruction(slug, visual_mode, compact=False, content=content)
             if viz_instr:
                 parts.append(f"## Visual Report & Slide Templates\n{viz_instr}")
             if ctx_text:
@@ -2202,32 +2290,28 @@ def _make_chat_qa_responder(
                 default_seconds=420 if is_review else 600,
             )
         )
-        can_codex_api_fb = bool(adapter_id == "codex_local")
-        observed, codex_cooled_reason = _observe_codex(cp, adapter_id, can_codex_api_fb)
-        http_fallback_prompt: str | None = None
-        if can_codex_api_fb:
-            fb_ctx_text = prompt_ctx
-            primary_ids, fb_compiled = list(shown_ids), compiled
-            if not fb_ctx_text and resume_sid and cp is not None and conv_id:
-                try:
-                    det = cp.chat.get_conversation_detail(conv_id)
-                    msgs = det["messages"] if det else []
-                    recompiled = cp.compiler.compile_context(
-                        project_dir=cwd,
-                        project_slug=slug,
-                        feature_id=feature_id,
-                        execution_profile=str(handoff_ctx.get("execution_profile") or "investigate"),
-                        conversation_history=msgs,
-                        token_budget=int(compiled.get("budget_tokens") or 6000),
-                        custom_instructions=content,
-                    )
-                    fb_compiled = recompiled
-                    fb_ctx_text = str(recompiled.get("prompt_context") or "").strip()
-                except Exception:
-                    fb_ctx_text = prompt_ctx
-            http_fallback_prompt = _build_prompt(False, fb_ctx_text)
-            shown_ids[:] = primary_ids
 
+        def _fresh_prompt() -> str:
+            """Rebuild history only when a stale session or API fallback needs it."""
+            nonlocal compiled
+            if not prompt_ctx and resume_sid and cp is not None and conv_id:
+                det = cp.chat.get_conversation_detail(conv_id)
+                msgs = det["messages"] if det else []
+                current_id = handoff_ctx.get("human_message_id")
+                compiled = cp.compiler.compile_context(
+                    project_dir=cwd,
+                    project_slug=slug,
+                    feature_id=feature_id,
+                    execution_profile=str(handoff_ctx.get("execution_profile") or "build"),
+                    conversation_history=[m for m in msgs if current_id is None or m.get("id") != current_id],
+                    token_budget=int(compiled.get("budget_tokens") or 6000),
+                    resource_query=content,
+                    resource_surface="chat",
+                )
+            return _build_prompt(False, str(compiled.get("prompt_context") or "").strip())
+
+        can_codex_api_fb = adapter_id == "codex_local"
+        observed, codex_cooled_reason = _observe_codex(cp, adapter_id, can_codex_api_fb)
         chat_http_note = (
             "HTTP API AGENT MODE (READ-ONLY WORKSPACE TOOLS): "
             "Use the attached read-only workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats) "
@@ -2259,7 +2343,7 @@ def _make_chat_qa_responder(
             allow_write_fallback=not is_review,
             skip_codex_cli=bool(codex_cooled_reason),
             skip_reason=codex_cooled_reason,
-            http_prompt=http_fallback_prompt,
+            http_prompt=_fresh_prompt if resume_sid else prompt,
             http_context_note=chat_http_note,
             cancel_event=cancel_event,
             on_progress=wrapped_progress,
@@ -2275,24 +2359,6 @@ def _make_chat_qa_responder(
                     cli_adapters._AGY_POOL.close_conversation(conv_id)
                 except Exception:
                     pass
-            fallback_ctx = prompt_ctx
-            if not fallback_ctx and cp is not None and conv_id:
-                try:
-                    det = cp.chat.get_conversation_detail(conv_id)
-                    msgs = det["messages"] if det else []
-                    recompiled = cp.compiler.compile_context(
-                        project_dir=cwd,
-                        project_slug=slug,
-                        feature_id=feature_id,
-                        execution_profile=str(handoff_ctx.get("execution_profile") or "build"),
-                        conversation_history=msgs,
-                        token_budget=int(compiled.get("budget_tokens") or 6000),
-                        custom_instructions=content,
-                    )
-                    compiled = recompiled
-                    fallback_ctx = str(recompiled.get("prompt_context") or "").strip()
-                except Exception:
-                    fallback_ctx = prompt_ctx
             if wrapped_progress is not None:
                 try:
                     wrapped_progress({
@@ -2301,7 +2367,7 @@ def _make_chat_qa_responder(
                     })
                 except Exception:
                     pass
-            retry_prompt = _build_prompt(False, fallback_ctx)
+            retry_prompt = _fresh_prompt()
             observed, codex_cooled_reason = _observe_codex(cp, adapter_id, allow_skip=False)
             run = cli_adapters.execute_prompt_with_codex_api_fallback(
                 {
@@ -2330,7 +2396,11 @@ def _make_chat_qa_responder(
 
         actual_adapter_id = str(run.get("adapter_id") or adapter_id).strip() or adapter_id
         run_sid = str(run.get("session_id") or "").strip()
-        if session_reset or run.get("failover_from"):
+        # An HTTP fallback did not advance the local thread. Reconstruct next turn.
+        if run.get("failover_from"):
+            session_reset = True
+            returned_sid = ""
+        elif session_reset:
             returned_sid = run_sid if (run.get("ok") and is_real_cli_session_id(run_sid)) else ""
         else:
             returned_sid = run_sid or raw_sid
@@ -2345,8 +2415,6 @@ def _make_chat_qa_responder(
             else {}
         )
 
-        if can_codex_api_fb and not session_reset and run.get("failover_from"):
-            shown_ids[:] = resource_feedback.from_refs(fb_compiled, fb_ctx_text)
         if conv_id and shown_ids:
             _record_conv_injected_resources(conv_id, list(shown_ids))
         # Record conversational turn into unified Control Plane `runs` ledger for KPI & daily budgets
@@ -2399,7 +2467,9 @@ def _make_chat_qa_responder(
                 "reset_session": session_reset,
             }
             tool_steps = finalize_tool_steps(run)
-            combined_meta: dict[str, Any] = {}
+            combined_meta: dict[str, Any] = {
+                "context_mode": "native_resume" if resume_sid and not session_reset else "context_compiler_reconstructed",
+            }
             if failover_meta:
                 combined_meta.update(failover_meta)
             if tool_steps:
@@ -2444,9 +2514,9 @@ def _make_chat_qa_responder(
         )
         return {
             "reply": err_md,
-            "native_session_id": returned_sid,
+            "native_session_id": "",
             "model": used_model,
-            "reset_session": session_reset,
+            "reset_session": True,
             "metadata": {
                 "status": "error",
                 "error_kind": "timeout" if run.get("timed_out") else "cli_error",
@@ -2859,16 +2929,18 @@ def _start_async_chat_job(
     norm_plan_cfg: dict | None = None
 
     if is_planning:
-        effective_raw_cfg = planning_config if planning_config is not None else conv.get("planning_config")
-        norm_plan_cfg = normalize_planning_config(
-            effective_raw_cfg,
-            verified_adapters=cp.db.list_adapter_capabilities(),
+        norm_plan_cfg = _resolve_planning_config_for_request(
+            cp,
+            planning_config,
             allowed_adapters=policy.get("allowed_adapters") or None,
+            user_goal=content,
+            conv_plan_cfg=conv.get("planning_config") if isinstance(conv.get("planning_config"), dict) else None,
         )
+        is_exec_only_plan = bool(norm_plan_cfg.get("execute_plan_message_id"))
         lead_p = next((p for p in norm_plan_cfg["participants"] if p.get("is_lead")), norm_plan_cfg["participants"][0])
         resolved_adapter = str(lead_p["adapter_id"])
         resolved_model = str(lead_p.get("model") or "")
-        exec_pid_init = str((norm_plan_cfg.get("executor") or {}).get("participant_id") or "") if norm_plan_cfg.get("auto_execute") else ""
+        exec_pid_init = str((norm_plan_cfg.get("executor") or {}).get("participant_id") or "") if (is_exec_only_plan or norm_plan_cfg.get("auto_execute")) else ""
         initial_participants_status = [
             {
                 "id": p["id"],
@@ -2885,8 +2957,9 @@ def _start_async_chat_job(
             }
             for p in norm_plan_cfg["participants"]
         ]
-        total_rounds = int(norm_plan_cfg.get("max_rounds") or 5)
+        total_rounds = int(norm_plan_cfg.get("max_review_cycles") or 3) if is_exec_only_plan else int(norm_plan_cfg.get("max_rounds") or 5)
     else:
+        is_exec_only_plan = False
         selected = cp_select_adapter(
             cp.db,
             project_default=str(policy.get("default_adapter") or ""),
@@ -2950,9 +3023,13 @@ def _start_async_chat_job(
                 "adapter_id": resolved_adapter,
                 "model": resolved_model,
                 "stage": (
-                    f"Khởi tạo nhóm Planning ({len(initial_participants_status)} agents)..."
-                    if is_planning
-                    else "Đang tổng hợp ngữ cảnh dự án..."
+                    "⚡ Đang khởi chạy thực thi & phản biện..."
+                    if is_exec_only_plan
+                    else (
+                        f"Khởi tạo nhóm Planning ({len(initial_participants_status)} agents)..."
+                        if is_planning
+                        else "Đang tổng hợp ngữ cảnh dự án..."
+                    )
                 ),
                 "steps": 0,
                 "preview": "",
@@ -2970,7 +3047,7 @@ def _start_async_chat_job(
                 "events": [],
                 "event_seq": 0,
                 "cond": threading.Condition(_CHAT_JOBS_LOCK),
-                "planning_phase": "opening" if is_planning else "",
+                "planning_phase": ("execution" if is_exec_only_plan else ("opening" if is_planning else "")),
                 "planning_round": 1 if is_planning else 0,
                 "planning_total_rounds": total_rounds,
                 "participants_status": initial_participants_status,
@@ -3252,7 +3329,7 @@ def _start_async_chat_job(
                             or bool(res.get("cancelled"))
                             or j.get("status") == "cancelling"
                         )
-                        is_failed = (not is_cancelled) and (not is_shutdown_interrupted) and cur_is_planning and not res.get("ok", True)
+                        is_failed = (not is_cancelled) and (not is_shutdown_interrupted) and not res.get("ok", True)
                         q_list = j.get("queued_followups") or []
                         if not is_cancelled and not is_shutdown_interrupted and not is_failed and q_list:
                             next_q = q_list.pop(0)
@@ -3340,7 +3417,7 @@ def _start_async_chat_job(
                                 j["interrupted_reason"] = j.get("error") or "cancelled_by_user"
                             elif is_failed:
                                 j["status"] = "failed"
-                                j["error"] = str(res.get("error") or "Phiên Planning thất bại")[:300]
+                                j["error"] = str(res.get("error") or ("Phiên Planning thất bại" if cur_is_planning else "Phiên chat thất bại"))[:300]
                                 j["stage"] = "Lỗi xử lý"
                                 j["interrupted_reason"] = j["error"]
                             else:
@@ -3377,13 +3454,14 @@ def _start_async_chat_job(
                     if next_is_planning:
                         raw_next_plan_cfg = next_q.get("planning_config")
                         if raw_next_plan_cfg is not None or not cur_is_planning or cur_plan_cfg is None:
-                            if raw_next_plan_cfg is None:
-                                latest_det = cp.chat.get_conversation_detail(conversation_id)
-                                raw_next_plan_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
-                            cur_plan_cfg = normalize_planning_config(
-                                raw_next_plan_cfg,
-                                verified_adapters=cp.db.list_adapter_capabilities(),
+                            latest_det = cp.chat.get_conversation_detail(conversation_id)
+                            saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
+                            cur_plan_cfg = _resolve_planning_config_for_request(
+                                cp,
+                                raw_next_plan_cfg if isinstance(raw_next_plan_cfg, dict) else None,
                                 allowed_adapters=policy.get("allowed_adapters") or None,
+                                user_goal=next_content,
+                                conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
                             )
                             lead_p = next(
                                 (p for p in cur_plan_cfg["participants"] if p.get("is_lead")),
@@ -3846,8 +3924,7 @@ def _clear_auth_failures(client_ip: str) -> None:
         _AUTH_FAILURES.pop(client_ip, None)
 
 # Concurrency guard for registry mutations / scans / enrichments
-REGISTRY_LOCK = threading.Lock()
-_REGISTRY_SCAN_LOCK = threading.Lock()
+_REGISTRY_SCAN_LOCK = REGISTRY_LOCK  # subprocesses also rewrite the entire registry
 STORAGE_LOCK = threading.Lock()
 _STORAGE_COND = threading.Condition(STORAGE_LOCK)
 _STORAGE_REFRESHING = False
@@ -4161,10 +4238,51 @@ def _is_significant(r: dict) -> bool:
 
 # ── Background Auto-Watcher (Read-Only) ────────────────────
 
-def _compute_projects_fingerprint() -> str:
-    """Fast read-only fingerprint of project manifests & git HEADs (~20ms)."""
-    sig_parts = []
-    seen = set()
+_WATCH_MANIFEST_NAMES: frozenset[str] = frozenset({
+    "package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb",
+    "requirements.txt", "pyproject.toml", "uv.lock", "poetry.lock",
+    "Cargo.toml", "go.mod", "wrangler.toml", "wrangler.jsonc", "wrangler.json",
+    "turbo.json", "biome.json", "biome.jsonc",
+})
+_WATCH_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git", "node_modules", ".next", ".turbo", ".nuxt", ".svelte-kit", ".venv", "venv",
+    "__pycache__", "dist", "build", "coverage", ".cache", ".pytest_cache", "target", "out",
+    "project-os", "tmp", ".plasmo", ".expo", ".wrangler",
+})
+_WATCH_GIT_REFS: tuple[str, ...] = (".git/HEAD", ".git/index", "app/.git/HEAD", ".gstack")
+
+
+def _iter_project_manifests(root: Path, *, max_depth: int = 3):
+    """Yield `(abs_path, mtime)` for manifest/lockfiles up to `max_depth` (catches monorepo sub-apps)."""
+    root_ignore = factory_health.load_project_ignore_dirs(root)
+    stack: list[tuple[str, int]] = [(str(root), 0)]
+    while stack:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in _WATCH_MANIFEST_NAMES:
+                        try:
+                            yield entry.path, entry.stat(follow_symlinks=True).st_mtime
+                        except OSError:
+                            pass
+                    elif depth < max_depth and name not in _WATCH_SKIP_DIRS and not name.startswith(".") and not (depth == 0 and name in root_ignore):
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((entry.path, depth + 1))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+
+def _compute_projects_fingerprint_with_mtime() -> tuple[str, float]:
+    """Fast read-only fingerprint of project manifests (incl. monorepo sub-apps & lockfiles) & git refs."""
+    sig_parts: list[str] = []
+    seen: set[str] = set()
+    max_manifest_mtime = 0.0
+    scan_dirs: list[Path] = []
     for base in [SF_ROOT / "projects", SF_ROOT / "archive"]:
         if not base.exists():
             continue
@@ -4172,27 +4290,51 @@ def _compute_projects_fingerprint() -> str:
         for sub in base.iterdir():
             if sub.is_dir() and not sub.name.startswith("."):
                 candidates.extend(sub.iterdir())
-        for d in sorted(candidates):
-            if not (d.is_dir() or d.is_symlink()):
-                continue
-            real = resolve_link(d)
-            rkey = str(real)
-            if rkey in seen or not real.is_dir():
-                continue
-            seen.add(rkey)
-            for rel in (
-                "package.json", "app/package.json", "requirements.txt", "pyproject.toml",
-                "wrangler.toml", "turbo.json", "biome.json", ".git/HEAD", ".git/index",
-                "app/.git/HEAD", ".gstack",
-            ):
-                p = real / rel
-                try:
-                    if p.exists():
-                        st = p.stat()
-                        sig_parts.append(f"{rkey}/{rel}:{int(st.st_mtime)}")
-                except Exception:
-                    pass
-    return "|".join(sorted(sig_parts))
+        scan_dirs.extend(sorted(candidates))
+    scan_dirs.extend(sorted(factory_health.get_external_project_roots(SF_ROOT).values()))
+    for d in scan_dirs:
+        if not (d.is_dir() or d.is_symlink()):
+            continue
+        real = resolve_link(d)
+        rkey = str(real)
+        if rkey in seen or not real.is_dir():
+            continue
+        seen.add(rkey)
+        for mpath, mtime in _iter_project_manifests(real, max_depth=3):
+            sig_parts.append(f"{mpath}:{int(mtime)}")
+            if mtime > max_manifest_mtime:
+                max_manifest_mtime = mtime
+        for rel in _WATCH_GIT_REFS:
+            p = real / rel
+            try:
+                if p.exists():
+                    st = p.stat()
+                    sig_parts.append(f"{rkey}/{rel}:{int(st.st_mtime)}")
+            except Exception:
+                pass
+    return "|".join(sorted(sig_parts)), max_manifest_mtime
+
+
+def _compute_projects_fingerprint() -> str:
+    """Fast read-only fingerprint of project manifests & git HEADs (~50ms across monorepos)."""
+    return _compute_projects_fingerprint_with_mtime()[0]
+
+
+def _is_scan_stale_for_manifests(reg: dict, max_manifest_mtime: float, *, now_ts: float | None = None) -> bool:
+    """Return True if any project manifest/lockfile is newer than `last_scan.date` (with 60s minute-rounding grace)."""
+    if max_manifest_mtime <= 0.0:
+        return False
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    if max_manifest_mtime > cur_ts + 60.0:
+        return False
+    last_date = str((reg.get("last_scan") or {}).get("date") or "").strip()
+    if not last_date:
+        return True
+    try:
+        scan_ts = datetime.strptime(last_date[:16], "%Y-%m-%d %H:%M").timestamp()
+    except ValueError:
+        return True
+    return max_manifest_mtime > (scan_ts + 60.0)
 
 
 def _is_full_enrich_stale(reg: dict, max_age_hours: float | None = None) -> bool:
@@ -4252,15 +4394,19 @@ def _auto_watcher_loop():
     while True:
         try:
             WATCHER_STATE["last_check"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            fp = _compute_projects_fingerprint()
+            fp, max_manifest_mtime = _compute_projects_fingerprint_with_mtime()
+            startup_stale = False
             if last_fp is None:
-                # Initial lightweight drift-count / findings sync on startup
+                # Initial lightweight drift-count / findings sync on startup; also catch manifests modified during downtime
                 reg0 = load_registry_data()
                 WATCHER_STATE["drift_alerts_count"] = len(_collect_resource_drift_alerts(reg0.get("resources", [])))
                 _safe_sync_drift_findings(trigger_source="schedule")
-            elif fp != last_fp:
+                startup_stale = _is_scan_stale_for_manifests(reg0, max_manifest_mtime)
+            needs_scan = startup_stale or (last_fp is not None and fp != last_fp)
+            if needs_scan:
                 # Project manifest or git commit changed -> auto re-scan + instant drift recompute!
-                print("  🔄 [Auto-Watcher] Detected project changes, running automatic resource scan...")
+                reason = "stale manifests on startup" if startup_stale else "project changes"
+                print(f"  🔄 [Auto-Watcher] Detected {reason}, running automatic resource scan...")
                 res = api_rescan(mode="full")
                 if res.get("ok"):
                     WATCHER_STATE["last_auto_scan"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -4276,8 +4422,10 @@ def _auto_watcher_loop():
                         api_enrich(only_missing=True)
                     _safe_sync_drift_findings(trigger_source="event")
                 else:
-                    WATCHER_STATE["last_error"] = res.get("error")
-            last_fp = fp
+                    WATCHER_STATE["last_error"] = res.get("error") or "Resource scan failed"
+            # A failed scan must retry even when no further files change.
+            if not needs_scan or res.get("ok"):
+                last_fp = fp
 
             # Periodic ETag-cached full GitHub/npm/PyPI drift & CVE refresh (uses 304 Not Modified -> ~0 quota)
             now_mono = time.monotonic()
@@ -5618,15 +5766,20 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
     if target_project not in ("__future__", "factory") and not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", target_project):
         return {"ok": False, "error": f"Invalid target_project slug: {target_project}"}
 
-    # Resolve resource metadata from registry.json and/or github_blueprints
-    reg_data = load_registry_data()
-    resource = next((r for r in reg_data.get("resources", []) if rid and r.get("id") == rid), None)
-    if resource is None and raw_repo:
-        norm_url = raw_repo.rstrip("/").lower()
-        resource = next(
-            (r for r in reg_data.get("resources", []) if (r.get("url") or "").rstrip("/").lower() == norm_url),
-            None,
-        )
+    resources = load_registry_data().get("resources", [])
+    key = _repo_key(raw_repo)
+    if raw_repo and not key:
+        return {"ok": False, "error": "Địa chỉ GitHub không hợp lệ."}
+    if rid:
+        resource = next((r for r in resources if r.get("id") == rid), None)
+    else:
+        resource = next((r for r in resources if _repo_key(r.get("url")) == key), None)
+    if not resource or (key and key != _repo_key(resource.get("url"))):
+        return {"ok": False, "error": "Không tìm thấy tài nguyên khớp trong registry."}
+    rid = resource["id"]
+    error = cp.scout.adoption_error(resource, mode=apply_mode)
+    if error:
+        return {"ok": False, "error": error}
 
     res_name = str((resource or {}).get("name") or raw_repo or rid).strip()
     res_url = str((resource or {}).get("url") or raw_repo).strip()
@@ -5651,6 +5804,8 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
     how = deep.get("how_to_apply") if isinstance(deep.get("how_to_apply"), dict) else {}
     quick_cmd = str(how.get("quick_start_cmd") or (resource or {}).get("install_method") or "").strip()
     steps = list(how.get("steps") or [])[:4]
+    if apply_mode == "adopt_pattern":
+        quick_cmd, steps = "", []
     fp = deep.get("code_footprint") if isinstance(deep.get("code_footprint"), dict) else {}
     kb_bp_path = str(bp.get("kb_doc_path") or "").strip()
 
@@ -5667,15 +5822,17 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
     proj_dir: Path | None = None
     if target_project not in ("__future__", "factory"):
         proj_record = cp.db.get_project_by_slug(target_project)
-        raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
-        if raw_proj_path:
-            cand_dir = Path(str(raw_proj_path)).resolve()
-            try:
-                cand_dir.relative_to(SF_ROOT.resolve())
-                if cand_dir.is_dir():
-                    proj_dir = cand_dir
-            except ValueError:
-                proj_dir = None
+        proj_dir = _resolve_safe_project(target_project)
+        if proj_dir is None:
+            raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
+            if raw_proj_path:
+                cand_dir = Path(str(raw_proj_path)).resolve()
+                try:
+                    cand_dir.relative_to(SF_ROOT.resolve())
+                    if cand_dir.is_dir():
+                        proj_dir = cand_dir
+                except ValueError:
+                    proj_dir = None
         if proj_dir is None:
             # Also check projects-registry.json fallback
             for p_item in _load_projects_registry_items():
@@ -5733,6 +5890,7 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
         playbook_lines.append("")
     playbook_lines.extend([
         "### Yêu cầu bắt buộc của SoftwareFactory",
+        *(["- Chỉ tham khảo kiến trúc. Không cài đặt hoặc chạy mã từ repo này."] if apply_mode == "adopt_pattern" else []),
         "- Toàn bộ cache, clone tạm, venv, dependencies PHẢI nằm trên `/Volumes/WD_BLACK` (tuyệt đối không ghi rác ra SSD nội bộ).",
         "- Không copy nguyên repo lớn hay install hook chưa audit — chỉ áp dụng phần cốt lõi và kèm test xác minh.",
         "",
@@ -5747,7 +5905,10 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
         pb_file = SF_ROOT / "knowledge-base" / "patterns" / "apply-playbooks" / f"{prefix}-{safe_res_slug}.md"
     pb_file.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(pb_file, playbook_md)
-    pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+    try:
+        pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+    except ValueError:
+        pb_rel = str(pb_file)
 
     apply_prompt = (
         f"Hãy lập kế hoạch chi tiết và triển khai áp dụng tài nguyên GitHub **{res_name}** ({res_url}) "
@@ -5843,7 +6004,7 @@ def _parse_optional_finite_number(val: Any, field: str) -> float | None:
     return num
 
 
-def api_resource_rate(body: dict):
+def api_resource_rate(body: dict, cp: Any = None):
     """Update manual evidence-based experience rating (supplements auto-experience)."""
     rid = str(body.get("id") or "").strip()
     if not rid:
@@ -5863,6 +6024,10 @@ def api_resource_rate(body: dict):
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         wua = exp.get("would_use_again")
+        if (any(x is not None and x < 0 for x in (st, loc, bugs, dlr))
+                or any(x is not None and not x.is_integer() for x in (loc, bugs))
+                or (dlr is not None and dlr > 1) or (wua is not None and not isinstance(wua, bool))):
+            return {"ok": False, "error": "Số liệu trải nghiệm không hợp lệ."}
         parsed_exp = {
             "setup_time_minutes": st,
             "integration_loc": loc,
@@ -5871,6 +6036,7 @@ def api_resource_rate(body: dict):
             "would_use_again": wua,
             "evidence_notes": str(exp.get("evidence_notes") or ""),
             "evaluated_date": datetime.now().strftime("%Y-%m-%d"),
+            "sha": exp.get("sha"),
             "experience_score": None,
         }
         scores = []
@@ -5897,9 +6063,21 @@ def api_resource_rate(body: dict):
             resource["experience"] = parsed_exp
             resource["combined_score"] = compute_combined_score(resource)
 
-        if "verdict" in body and body["verdict"]:
-            resource["verdict"] = str(body["verdict"]).strip()
+        verdict = str(body.get("verdict") or "").strip()
+        if verdict:
+            if verdict not in ("essential", "effective", "partial", "ineffective", "replaced", "not_tested"):
+                return {"ok": False, "error": "Xếp loại không hợp lệ."}
+            if verdict in ("essential", "effective"):
+                if not parsed_exp or not parsed_exp["evidence_notes"].strip() or all(
+                        parsed_exp[x] is None for x in ("setup_time_minutes", "integration_loc", "bugs_hit", "docs_lookup_ratio")):
+                    return {"ok": False, "error": "Cần số đo và ghi chú minh chứng để xếp loại."}
+                error = _validate_resource_evidence(cp, resource, parsed_exp)
+                if error:
+                    return {"ok": False, "error": error}
+            resource["verdict"] = verdict
             resource["verdict_source"] = "manual"
+            if parsed_exp and parsed_exp.get("sha"):
+                resource["verdict_sha"] = parsed_exp["sha"]
         if "lessons" in body:
             resource["lessons"] = str(body["lessons"] or "")
         if "usage" in body and body["usage"] is not None:
@@ -5907,26 +6085,62 @@ def api_resource_rate(body: dict):
 
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
         _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
-        _sync_ai_tooling_index_safe()
+        _sync_ai_tooling_index_safe(cp)
         return {"ok": True, "resource": resource}
 
 
-def api_resource_trial(body: dict):
-    """Record a head-to-head trial following the Trial Protocol."""
-    raw_contenders = body.get("contenders")
-    if raw_contenders is None:
-        raw_contenders = []
-    if not isinstance(raw_contenders, list):
-        return {"ok": False, "error": "contenders must be a list"}
-    contenders = [c for c in raw_contenders if isinstance(c, dict)]
-    winner_id = str(body.get("winner_id") or "").strip() or None
-    task = str(body.get("task") or "")
-    notes = str(body.get("notes") or "")
+def _validate_resource_evidence(cp, resource, evidence):
+    rt = cp or _CONTROL_PLANE
+    if rt is None:
+        return "Chưa thể kiểm tra chính sách tài nguyên."
+    repo = _repo_key(resource.get("url"))
+    if repo:
+        with rt.scout.db.connection() as conn:
+            row = conn.execute("SELECT sha FROM resource_reviews WHERE repo=? AND decision='screened'", (repo,)).fetchone()
+        if not row or not row[0] or evidence.get("sha") not in (None, "", row[0]):
+            return "Cần xác minh đúng phiên bản GitHub."
+        evidence["sha"] = row[0]
+    return rt.scout.adoption_error(resource, mode="evaluation", sha=evidence.get("sha", ""))
 
+
+def api_resource_trial(body: dict, cp: Any = None):
+    """Record a head-to-head trial following the Trial Protocol."""
+    raw = body.get("contenders")
+    winner_id = str(body.get("winner_id") or "").strip() or None
+    task = str(body.get("task") or "").strip()
+    notes = str(body.get("notes") or "").strip()
+    if not task or not isinstance(raw, list) or not 2 <= len(raw) <= 12 or not all(isinstance(c, dict) for c in raw):
+        return {"ok": False, "error": "Cần một tác vụ và 2–12 đối thủ."}
+    ids = [str(c.get("id") or "").strip() for c in raw]
+    if not all(ids) or len(set(ids)) != len(ids) or (winner_id and (winner_id not in ids or not notes)):
+        return {"ok": False, "error": "Kiểm tra danh sách đối thủ, người thắng và ghi chú minh chứng."}
     with REGISTRY_LOCK:
         data = load_registry_data()
+        catalog = {r["id"]: r for r in data.get("resources", [])}
+        contenders, seen = [], set()
+        for cid, entry in zip(ids, raw):
+            item = catalog.get(cid)
+            if not item:
+                return {"ok": False, "error": f"Không tìm thấy {cid}."}
+            url = str(item.get("url") or "").lower().rstrip("/")
+            key = _repo_key(url) or url or cid
+            if key in seen:
+                return {"ok": False, "error": "Các đối thủ trùng nguồn."}
+            seen.add(key)
+            try:
+                duration = _parse_optional_finite_number(entry.get("duration_ms"), "duration_ms")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if (winner_id and duration is None) or (duration is not None and duration <= 0):
+                return {"ok": False, "error": f"Cần thời gian chạy dương cho {cid}."}
+            contender = {"id": cid, "duration_ms": duration, "sha": entry.get("sha")}
+            if winner_id:
+                error = _validate_resource_evidence(cp, item, contender)
+                if error:
+                    return {"ok": False, "error": error}
+            contenders.append(contender)
         trial = {
-            "id": f"trial-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
+            "id": f"trial-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}",
             "date": datetime.now().strftime("%Y-%m-%d"),
             "task": task,
             "contenders": contenders,
@@ -5944,6 +6158,9 @@ def api_resource_trial(body: dict):
                 if r["id"] == trial["winner_id"]:
                     r["verdict"] = "essential"
                     r["verdict_source"] = "trial"
+                    winner = next(item for item in contenders if item["id"] == winner_id)
+                    if winner.get("sha"):
+                        r["verdict_sha"] = winner["sha"]
             for c in trial["contenders"]:
                 cid = c.get("id")
                 if cid and cid != trial["winner_id"]:
@@ -5957,14 +6174,18 @@ def api_resource_trial(body: dict):
 
         data["last_updated"] = datetime.now().strftime("%Y-%m-%d")
         _atomic_write_text(REGISTRY_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+        if winner_id:
+            _sync_ai_tooling_index_safe(cp)
         return {"ok": True, "trial": trial}
 
 
-def api_resource_compare(params: dict):
+def api_resource_compare(params: dict, cp: Any = None):
     data = load_registry_data()
     ids = [i.strip() for i in params.get("ids", [""])[0].split(",") if i.strip()]
     id_order = {i: idx for idx, i in enumerate(ids)}
     resources = [r for r in data.get("resources", []) if r["id"] in id_order]
+    rt = cp or _CONTROL_PLANE
+    resources = rt.scout.catalog_with_safety(resources) if rt else []
     resources.sort(key=lambda r: id_order[r["id"]])
     trials = [
         t for t in data.get("trials", [])
@@ -6359,15 +6580,17 @@ def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
     proj_record = None if target_project == "factory" else cp.db.get_project_by_slug(target_project)
     proj_dir: Path | None = None
     if target_project != "factory":
-        raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
-        if raw_proj_path:
-            cand_dir = Path(str(raw_proj_path)).resolve()
-            try:
-                cand_dir.relative_to(SF_ROOT.resolve())
-                if cand_dir.is_dir():
-                    proj_dir = cand_dir
-            except ValueError:
-                proj_dir = None
+        proj_dir = _resolve_safe_project(target_project)
+        if proj_dir is None:
+            raw_proj_path = (proj_record.get("canonical_path") or proj_record.get("path")) if proj_record else ""
+            if raw_proj_path:
+                cand_dir = Path(str(raw_proj_path)).resolve()
+                try:
+                    cand_dir.relative_to(SF_ROOT.resolve())
+                    if cand_dir.is_dir():
+                        proj_dir = cand_dir
+                except ValueError:
+                    proj_dir = None
         if proj_dir is None:
             for p_item in _load_projects_registry_items():
                 if p_item.get("name") == target_project and p_item.get("path"):
@@ -6445,7 +6668,10 @@ def api_resources_drift_remediate(cp: Any, body: dict) -> dict:
         pb_file = SF_ROOT / "knowledge-base" / "patterns" / "apply-playbooks" / f"factory-drift-fix-{safe_slug}.md"
     pb_file.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(pb_file, playbook_md)
-    pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+    try:
+        pb_rel = pb_file.relative_to(SF_ROOT).as_posix()
+    except ValueError:
+        pb_rel = str(pb_file)
 
     remediation_prompt = (
         f"Hãy lập kế hoạch và xử lý cảnh báo **{kind_label}** cho `{res_name}` trong dự án `{target_project}` "
@@ -6584,8 +6810,10 @@ def api_enrich(resource_id: str = "", enrich_all: bool = False, only_missing: bo
         if result.returncode == 0:
             _sync_ai_tooling_index_safe()
         reg = load_registry_data()
+        failed = (reg.get("last_enrich_stats") or {}).get("failed_ids", [])
         return {
-            "ok": result.returncode == 0,
+            "ok": result.returncode == 0 and not failed,
+            "error": f"{len(failed)} resources pending retry" if failed else "",
             "resource_id": resource_id or None,
             "last_enriched": reg.get("last_enriched"),
             "last_enrich_stats": reg.get("last_enrich_stats") or {},
@@ -6601,9 +6829,11 @@ def api_enrich(resource_id: str = "", enrich_all: bool = False, only_missing: bo
         _REGISTRY_SCAN_LOCK.release()
 
 
-def api_top_resources(params: dict = None):
+def api_top_resources(params: dict = None, cp: Any = None):
     data = load_registry_data()
-    significant = [r for r in data.get("resources", []) if _is_significant(r)]
+    rt = cp or _CONTROL_PLANE
+    catalog = rt.scout.catalog_with_safety(data.get("resources", [])) if rt else []
+    significant = [r for r in catalog if _is_significant(r) and r.get("verdict") in ("essential", "effective")]
     significant.sort(
         key=lambda r: (
             -_get_display_score(r),
@@ -6622,10 +6852,17 @@ def api_read_file(path: str):
     if not p.is_absolute():
         p = SF_ROOT / p
     root_resolved = SF_ROOT.resolve()
+    allowed_roots = [root_resolved, *factory_health.get_external_project_roots(SF_ROOT).values()]
+    owner_root: Path | None = None
     try:
         resolved = p.resolve(strict=False)
-        resolved.relative_to(root_resolved)
+        for cand_root in allowed_roots:
+            if resolved.is_relative_to(cand_root):
+                owner_root = cand_root
+                break
     except (OSError, ValueError):
+        return {"ok": False, "error": "Access denied"}
+    if owner_root is None:
         return {"ok": False, "error": "Access denied"}
     # Dashboard file previews must never expose credentials, runtime secret configs, backups, chrome profiles, or dependencies.
     blocked_parts = {
@@ -6650,7 +6887,7 @@ def api_read_file(path: str):
         return {"ok": False, "error": "File not found"}
     try:
         strict_resolved = resolved.resolve(strict=True)
-        strict_resolved.relative_to(root_resolved)
+        strict_resolved.relative_to(owner_root)
     except (OSError, ValueError):
         return {"ok": False, "error": "Access denied"}
     if (
@@ -6854,50 +7091,23 @@ def _check_storage_tools() -> list:
         bun_note = str(exc)[:120]
     add_tool("bun cache & global", bun_val, source="~/.bunfig.toml", verified=bun_verified, note=bun_note)
 
-    # Docker DataFolder
-    docker_cfg = HOME_DIR / "Library/Group Containers/group.com.docker/settings-store.json"
-    docker_val = ""
-    docker_source = "Docker settings"
-    docker_verified = True
-    docker_note = ""
-    tcc_blocked = False
-    try:
-        if docker_cfg.is_file():
-            docker_val = json.loads(docker_cfg.read_text()).get("DataFolder", "")
-        else:
-            try:
-                os.stat(docker_cfg)
-            except PermissionError:
-                tcc_blocked = True
-            except FileNotFoundError:
-                try:
-                    os.listdir(docker_cfg.parent)
-                except PermissionError:
-                    tcc_blocked = True
-                except OSError:
-                    pass
-            except OSError:
-                pass
-    except PermissionError:
-        tcc_blocked = True
-    except Exception as exc:
-        docker_verified = False
-        docker_note = str(exc)[:120]
-    if not docker_val and tcc_blocked:
-        wd_docker = WD_BLACK_ROOT / "DockerData"
-        docker_verified = False
-        if wd_docker.is_dir():
-            docker_val = str(wd_docker)
-            docker_source = "WD_BLACK/DockerData (launchd TCC — settings-store unreadable)"
-            has_raw = (wd_docker / "Docker.raw").is_file()
-            docker_note = (
-                "macOS TCC blocked reading Docker settings-store.json; WD_BLACK/DockerData/Docker.raw exists"
-                if has_raw
-                else "macOS TCC blocked reading Docker settings-store.json; WD_BLACK/DockerData directory exists"
-            )
-        else:
-            docker_note = "macOS TCC blocked reading Docker settings-store.json"
-    add_tool("Docker DataFolder", docker_val, source=docker_source, verified=docker_verified, note=docker_note)
+    # Reuse the manager's bounded reader. A pending macOS privacy decision must
+    # never block the dashboard or turn a directory's presence into proof.
+    from control_plane.docker_manager import _default_probe_storage
+    storage = _default_probe_storage(WD_BLACK_ROOT, HOME_DIR, running=True)
+    if not storage["active_disk_verified"]:
+        storage = _default_probe_storage(WD_BLACK_ROOT, HOME_DIR)
+    active = storage["active_disk_verified"]
+    verified = active or storage["setting_verified"]
+    ok = bool(active or storage["setting_on_wd_black"])
+    tools.append({
+        "name": "Docker DataFolder",
+        "value": storage["docker_data_dir"] if active else storage["data_folder_setting"] or "(unverified)",
+        "ok": ok, "verified": verified,
+        "status": "ok" if ok else ("leak" if verified else "unverified"),
+        "source": "Docker VM disk" if active else "Docker settings",
+        "note": storage["note"] or ("Verified on WD_BLACK" if ok else "Docker data directory mismatch"),
+    })
 
     # Shell env guard (~/.zshrc -> wd_black_env.sh)
     env_script = WD_BLACK_SYSTEM / "Scripts/wd_black_env.sh"
@@ -7776,6 +7986,9 @@ def _resolve_safe_project(project_name: str) -> Path | None:
                 except (OSError, ValueError):
                     return None
                 return cand_resolved
+    ext_root = factory_health.resolve_registered_external_project(SF_ROOT, project_name)
+    if ext_root is not None:
+        return ext_root
     return None
 
 
@@ -10669,6 +10882,8 @@ if __name__ == "__main__":
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer((BIND_HOST, PORT), DashboardHandler)
+    if "cp_init" in globals() and cp_init.get("ok"):
+        cp_rt.deploy_coord.clear_on_boot(current_sha=cp_rt.boot_sha)
     preview_server = None
     try:
         preview_server = ThreadingHTTPServer((PREVIEW_BIND_HOST, PREVIEW_PORT), IsolatedPreviewProxyHandler)
