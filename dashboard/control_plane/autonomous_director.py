@@ -14,7 +14,7 @@ Orchestrates continuous 3D optimization (Space · Time · Energy) across Softwar
 
 from __future__ import annotations
 
-from . import factory_self_optimizer, finding_bridge, resource_feedback, scheduling_policy as policy
+from . import factory_self_optimizer, finding_bridge, kaizen_workflows, resource_feedback, scheduling_policy as policy
 
 import argparse
 import glob
@@ -45,6 +45,7 @@ from .db import (
     ExecutionLeaseHeartbeat,
 )
 from .deploy_coordinator import DeployCoordinator
+from .planning_chat import _readonly_tool_instruction
 from .factory_self_optimizer import (
     DEFAULT_FACTORY_MISSION_GOAL,
     VALID_FOCUS_MODES,
@@ -2513,6 +2514,10 @@ def _format_verification_receipt(
         reasons = verification_receipt.get("pareto_reasons") or pareto_verdict.get("reasons") or []
         if reasons:
             lines.append(f"- Pareto Reasons: {'; '.join(str(r) for r in reasons)[:600]}")
+        if verification_receipt.get("workflow_probe"):
+            lines.append("- Same offline probe on base and candidate. Check that the assertion tests "
+                         "the agreed case and the measurement method is sound: "
+                         + json.dumps(verification_receipt["workflow_probe"], sort_keys=True))
         added_tests = verification_receipt.get("added_regression_tests")
         if isinstance(added_tests, dict) and added_tests.get("files"):
             lines.append(
@@ -6312,6 +6317,7 @@ class FactoryMetaDirector:
             digest = factory_signals["signal_digest"]
 
             isolated = _factory_auto_merge("factory", prof)
+            busy = set()
             goal = state["mission_goal"]
             gateways = self._list_verified_gateways()
             if isolated:
@@ -6330,6 +6336,18 @@ class FactoryMetaDirector:
                     goal += "\nSkip files being edited in other sessions: " + json.dumps(excluded[:40])
             checkout = self._clean_checkout(self.sf_root, "factory", "refs/heads/main") if isolated else nullcontext(self.sf_root)
             with checkout as audit_root:
+                started_at = utc_now_iso()
+                available = factory_self_optimizer.workflow_paths(audit_root, busy)
+                with self.db.connection() as conn:
+                    choices = kaizen_workflows.plan(conn, available, lookback_days=lookback_days)
+                    focus = choices[0] if choices else None
+                    if focus:
+                        focus["prior_results"] = kaizen_workflows.history(conn, focus["paths"])
+                if focus and hasattr(self.scout, "component_probes"):
+                    cases = kaizen_workflows.COMPONENT_CASES.get(focus["workflow"], {})
+                    references = self.scout.component_probes(cases)
+                    if isinstance(references, list) and references:
+                        focus["optional_local_experiments"] = references
                 audit_res = run_factory_multi_agent_self_audit(
                     audit_root,
                     digest,
@@ -6339,6 +6357,8 @@ class FactoryMetaDirector:
                     axes_weights=prof.get("axes_weights"),
                     cycle_id=new_id("ksaudit"),
                     write_log=not isolated,
+                    workflow=focus,
+                    busy=busy,
                     invoke_fn=invoke_fn,
                     db=self.db,
                 )
@@ -6349,7 +6369,10 @@ class FactoryMetaDirector:
             if proposals:
                 with self._suggestion_ingest_lock:
                     existing_pool = self._load_existing_proposal_pool("factory")
+                    seen_cases = {item.get("fingerprint") for item in existing_pool}
                     for prop in proposals:
+                        if prop.get("fingerprint") in seen_cases:
+                            continue
                         p_title = str(prop.get("title") or "")
                         p_desc = str(prop.get("description") or "")
                         p_paths = prop.get("target_paths") if isinstance(prop.get("target_paths"), list) else []
@@ -6369,6 +6392,7 @@ class FactoryMetaDirector:
                         ):
                             continue
                         deduped_props.append(prop)
+                        seen_cases.add(prop.get("fingerprint"))
                         existing_pool.append({
                             "id": "",
                             "title": p_title,
@@ -6388,12 +6412,16 @@ class FactoryMetaDirector:
             if not audit_res.get("skipped"):
                 try:
                     with self.db.transaction() as conn:
+                        if focus and audit_res.get("workflow_answered"):
+                            key = focus["workflow"]
+                            queued = sum((o.get("evidence") or {}).get("workflow") == key for o in upserted)
+                            kaizen_workflows.record(conn, key, started_at, queued)
                         conn.execute(
                             "UPDATE kaizen_director_state SET last_self_audit_at = ?, updated_at = ? WHERE id = 'global'",
                             (now, now),
                         )
-                except Exception:
-                    pass
+                except sqlite3.Error as exc:
+                    audit_res["record_error"] = str(exc)[:160]
             return {
                 **audit_res,
                 "opportunities_upserted": len(upserted),
@@ -6559,6 +6587,7 @@ class FactoryMetaDirector:
         backlog_status = self._get_backlog_status("factory")
         with self.db.connection() as conn:
             feedback = {
+                "workflows": kaizen_workflows.coverage(conn),
                 "resources": resource_feedback.effectiveness(conn),
                 "reflection": factory_self_optimizer.report(conn),
                 "findings": [dict(row) for row in conn.execute("""
@@ -7859,7 +7888,7 @@ class FactoryMetaDirector:
                 opportunity.get("title") or "",
                 opportunity.get("rationale") or "",
                 opportunity.get("category") or "",
-                " ".join(opportunity.get("target_paths") or []),
+                opportunity.get("description") or "",
             )
             if x
         )[:600]
@@ -7870,13 +7899,13 @@ class FactoryMetaDirector:
             token_budget=5500 if stateless_or_headless_ro else 4000,
             pinned_files=opportunity.get("target_paths") or None,
             resource_query=opp_query,
+            resource_surface="director",
         )
         ctx_limit = 14000 if stateless_or_headless_ro else 7000
         focus = proposals.focused_context(worktree_path, opportunity, ctx_limit * 3 // 4)
         context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:ctx_limit]
-        resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
-                                  resource_feedback.from_refs(compiled, context_pack), required=True, run_id=cycle_id)
         headless_ro_note = (
+            _readonly_tool_instruction(gw_id) + "\n"
             "HEADLESS REVIEW NOTE: Prefer answering directly from the Context Pack & Evidence below without invoking unnecessary interactive tools.\n"
             if gw_id == "agy_local"
             else ""
@@ -7981,6 +8010,9 @@ class FactoryMetaDirector:
                 concurrency_governor=self.governor,
                 slot_owner_id=f"{cycle_id}:pre_critic:{critic_agent['role_key']}" if cycle_id else None,
             )
+            resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
+                                      resource_feedback.from_refs(compiled, context_pack), required=True,
+                                      events=res.get("tool_events"), run_id=new_id("critic"), turn_ok=bool(res.get("ok")))
             ub = _extract_usage_breakdown(res)
             toks = ub["total_tokens"]
             resolved_model = str(res.get("model") or model_name or "").strip()
@@ -8055,7 +8087,7 @@ class FactoryMetaDirector:
                 opportunity.get("title") or "",
                 opportunity.get("rationale") or "",
                 opportunity.get("category") or "",
-                " ".join(eff_targets or []),
+                opportunity.get("description") or "",
             )
             if x
         )[:600]
@@ -8066,11 +8098,10 @@ class FactoryMetaDirector:
             token_budget=5500,
             pinned_files=eff_targets,
             resource_query=exec_opp_query,
+            resource_surface="director",
         )
         focus = proposals.focused_context(worktree_path, dict(opportunity, target_paths=eff_targets), 6000, pre_critique)
         context_pack = (focus + (compiled.get("prompt_context") or compiled.get("rendered_prompt") or ""))[:9000]
-        resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
-                                  resource_feedback.from_refs(compiled, context_pack), required=True, run_id=cycle_id)
         critique_section = ""
         if isinstance(pre_critique, dict) and pre_critique:
             c_model = str(pre_critique.get("model") or MAJOR_CRITIC_DEFAULT_MODEL)
@@ -8202,6 +8233,12 @@ class FactoryMetaDirector:
         )
         verify_cmd_hint = str(profile.get("verify_command") or "").strip()
         verify_cmd_line = f"Verification Command: {verify_cmd_hint}\n" if verify_cmd_hint else ""
+        probe_rule = (
+            "Include exactly one new standalone scripts/test_*.py unittest (max 64 KiB, offline, 60s). "
+            "It must run unchanged on both trees, fail an assertion on base, and pass on candidate. "
+            "Avoid import errors, skips, live browsers and external services. Use deterministic inputs.\n"
+            if proposals.workflow_suggestion(opportunity) else ""
+        )
         prompt = (
             f"You are the {specialist['display_name']} for SoftwareFactory Zero-Human Kaizen.\n"
             f"{factory_goal_section}"
@@ -8215,6 +8252,7 @@ class FactoryMetaDirector:
             f"{resumed_section}"
             f"{critique_section}"
             f"{proposals.acceptance_prompt(pre_critique)}"
+            f"{probe_rule}"
             "Run temporary probes inline in this WD_BLACK worktree. Do not write benchmark scripts, "
             "artifacts or caches to your home or agent scratch folder. "
             "Before a local performance optimization, measure the target's share of end-to-end cost. "
@@ -8276,6 +8314,9 @@ class FactoryMetaDirector:
                 concurrency_governor=self.governor,
                 slot_owner_id=cycle_id or None,
             )
+            resource_feedback.observe(self.db, cycle_id, opportunity["project_slug"], "director",
+                                      resource_feedback.from_refs(compiled, context_pack), required=True,
+                                      events=res.get("tool_events"), run_id=new_id("builder"), turn_ok=bool(res.get("ok")))
             ub = _extract_usage_breakdown(res)
             toks = ub["total_tokens"] or max(1000, len(prompt) // 4)
             if ub["total_tokens"] == 0:
@@ -8403,6 +8444,7 @@ class FactoryMetaDirector:
             )
         elif headless_agy:
             stateless_note = (
+                _readonly_tool_instruction(gw_id) + "\n"
                 "TRANSPORT NOTE (Headless Print-Mode Review): Evaluate directly from the Verification Receipt and Unified Diff supplied above without invoking unnecessary shell/filesystem tools, and return ONLY the JSON object.\n"
             )
         else:
@@ -8633,7 +8675,7 @@ class FactoryMetaDirector:
             with self.db.connection() as conn:
                 rows = conn.execute(
                     """
-                    SELECT id, category, title, description, target_paths_json, root_cause_key, status, evidence_json
+                    SELECT id, category, title, description, target_paths_json, root_cause_key, status, evidence_json, fingerprint
                       FROM kaizen_opportunities
                      WHERE project_slug = ?
                        AND (
@@ -8655,6 +8697,7 @@ class FactoryMetaDirector:
                     "description": desc,
                     "target_paths": tpaths,
                     "root_cause_key": rc,
+                    "fingerprint": r["fingerprint"],
                     "status": str(r["status"] or ""),
                     "evidence": _safe_json_loads(r["evidence_json"], {}),
                 })
@@ -11227,6 +11270,8 @@ class FactoryMetaDirector:
                     )
 
                 # 3) Candidate 3D Benchmark inside worktree (attach read-only node_modules symlink only for check run)
+                workflow_hash = (compute_worktree_diff_manifest(wt_path, base_commit=base_sha)["diff_hash"]
+                                 if proposals.workflow_suggestion(opp) else None)
                 self._update_live_cycle(cycle_id, stage=f"[Vòng {round_num}] Chạy 3D Benchmark & Invariant Tests trên worktree...", steps=3)
                 _audit_log_rel = "knowledge-base/lessons-learned/factory-self-audit-log.md"
                 _builder_touched_audit_log = _audit_log_rel in set(imm_guard.get("touched_paths") or [])
@@ -11324,7 +11369,7 @@ class FactoryMetaDirector:
                                     project_slug,
                                     "director",
                                     [],
-                                    events=used_v_events,
+                                    events=used_v_events, verification=True,
                                     run_id=cycle_id,
                                 )
                         except Exception:
@@ -11377,6 +11422,22 @@ class FactoryMetaDirector:
                     immutable_guard=imm_guard,
                     opportunity_mode=opp_mode,
                 )
+                verified_manifest = None
+                if pareto_verdict["accepted"] and workflow_hash:
+                    with self._clean_checkout(git_root, project_slug, base_sha) as base_path:
+                        probe = kaizen_workflows.compare_probe(
+                            wt_path, base_path, imm_guard["touched_paths"], _run_added_standalone_python_tests,
+                        )
+                    verified_manifest = compute_worktree_diff_manifest(wt_path, base_commit=base_sha)
+                    if verified_manifest["diff_hash"] != workflow_hash:
+                        probe.update(ok=False, reason="Candidate changed during verification")
+                    pareto_verdict["workflow_probe"] = probe
+                    if not probe["ok"]:
+                        pareto_verdict.update(
+                            accepted=False, verdict="infra_error" if probe.get("infra_error") else "workflow_unproven",
+                            infra_error=bool(probe.get("infra_error")),
+                            reasons=[probe["reason"]],
+                        )
                 if not pareto_verdict["accepted"]:
                     cand_details = cand_report.get("details") or {}
                     cand_checks = cand_details.get("checks") if isinstance(cand_details.get("checks"), dict) else {}
@@ -11447,7 +11508,9 @@ class FactoryMetaDirector:
                             int(cand_metrics.get("test_failed") or 0) > 0
                             or int(cand_metrics.get("type_errors") or 0) > 0
                             or int(cand_metrics.get("lint_errors") or 0) > 0
-                            or pareto_verdict.get("verdict") in ("insufficient_gain", "below_min_gain", "cross_axis_regression")
+                            or pareto_verdict.get("verdict") in (
+                                "insufficient_gain", "below_min_gain", "cross_axis_regression", "workflow_unproven"
+                            )
                         )
                     )
                     if can_repair_verify:
@@ -11507,7 +11570,7 @@ class FactoryMetaDirector:
                     )
 
                 # 5) Independent Cross-Gateway Consensus Council (>80% quorum — GPT-6.3-Astra + external CLIs review diff!)
-                diff_manifest = compute_worktree_diff_manifest(wt_path, base_commit=base_sha)
+                diff_manifest = verified_manifest or compute_worktree_diff_manifest(wt_path, base_commit=base_sha)
                 # Keep the independent pre-review. Avoid spending a council turn
                 # on a candidate that already exceeds the architecture budget.
                 diff_lines = int(diff_manifest.get("lines_changed_count") or 0)
@@ -11583,6 +11646,7 @@ class FactoryMetaDirector:
                     or ""
                 ).strip()
                 verification_receipt = {
+                    "workflow_probe": pareto_verdict.get("workflow_probe"),
                     "immutable_harness_ok": bool(imm_guard.get("ok")),
                     "immutable_harness_intact": bool(imm_guard.get("immutable_harness_intact", imm_guard.get("ok"))),
                     "h3_source_integrity": bool(imm_guard.get("h3_source_integrity", imm_guard.get("ok"))),
@@ -15209,6 +15273,8 @@ class FactoryMetaDirector:
                     "ok": sa_res.get("ok"),
                     "skipped": bool(sa_res.get("skipped")),
                     "proposals_count": sa_res.get("proposals_count", 0),
+                    "workflow": sa_res.get("workflow"),
+                    "opportunities_upserted": sa_res.get("opportunities_upserted", 0),
                     "models_used": sa_res.get("models_used") or [],
                     "log_path": sa_res.get("log_path") or "",
                 }

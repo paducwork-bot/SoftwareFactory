@@ -131,6 +131,18 @@ SoftwareFactory enforces a strict **Zero-Bloat / Anti-Entropy Principle**:
   - Zero-token signal mining across `conversations` / `chat_messages` / `chat_jobs`, human feedback (rejected Kaizen branches, mission directives/reopens, review overrides), operational errors (`runs`, `findings`, `kaizen_cycles`), and website-rebuild missions (`missions`, `mission_events`, `mission_iterations`, `mission_obligations`).
   - Periodic READ-ONLY Multi-Agent Self-Audit (Critic `gpt-6.3-astra` + Pragmatist/Architect synthesis) queues proposals in `kaizen_opportunities` (`GET /api/kaizen/signals`, `POST /api/kaizen/self-audit`).
 
+### Proactive workflow reviews
+
+Run `sf kaizen workflows` for a read-only preview of the next eligible reviews, exclusions and coverage. The System tab shows completed review attempts and the number of new opportunities in the last review. Migration 032 adds one row per reviewed workflow. A valid empty response counts as a review. Provider failures do not advance the rotation.
+
+The existing self-audit scheduler reviews one workflow per eligible pass. It checks every six hours, or after an hour when there are no open Factory self-optimization opportunities. The backlog, capacity, budget and pause controls still apply. Automatic integration uses committed sources and excludes files under active edits. A review needs at least two available source files in its workflow.
+
+- The initial rotation covers Mission, Chrome, chat, resource admission, verification, Kaizen and GitHub Scout. New requests in Factory dashboard chat and affected Mission iterations help order unreviewed workflows. Requests in external chat clients are outside this input. After the first pass, reviews more than a day old go first, oldest first. Activity continues without new messages.
+- The planner reads up to 80 human messages in Factory conversations and 500 Mission warnings or errors from the last 14 days by default. Repeated events of the same kind in one iteration count once. A denied automation slot counts as resource contention, even if the message mentions Chrome.
+- A proposal needs an in-scope file, an existing identifier, a cause and a distinct acceptance case. A reviewer can return an empty list. The Director checks duplicates and requires an independent review before execution. It uses the existing isolated build and merge policy.
+- Add one standalone offline `scripts/test_*.py` under 64 KiB to reproduce the agreed case. Kaizen runs the same file on the base commit and candidate with a 60-second budget per run. The base must fail an assertion and the candidate must pass the same number of tests. Import errors, skips, timeouts or changes to the patch during verification cannot establish a gain. The Council receives the results and checks the agreed behavior. Chrome cases use fake CDP and disposable state.
+- Future reviews receive up to five related results. Only a merged change with a successful post-merge H1 check supplies a verified commit. Rejections and pending branches help avoid repeat attempts. See the [Harness² reference](../knowledge-base/patterns/github-blueprints/google-research-harness2.md) for the design source.
+
 ### Factory chat and automatic optimization
 
 The existing Factory installation uses `factory_only` and the persisted Factory profile. Fresh profiles default to `auto_branch`. Inspect or change only the Factory policy with the CLI.

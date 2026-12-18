@@ -414,7 +414,7 @@ test('Control Plane page unifies Kaizen into top Đang chạy card with detail b
   const cpSource = readFileSync(new URL('../dashboard/static/control-plane-pages.js', import.meta.url), 'utf8');
   assert.doesNotMatch(cpSource, /partitionActiveRuns/);
   assert.doesNotMatch(cpSource, /cp-live-kaizen-note/);
-  assert.match(cpSource, /kaizen-control\.js\?v=30/);
+  assert.match(cpSource, /kaizen-control\.js\?v=31/);
   const activeIdx = cpSource.indexOf('id="cp-active-runs-card"');
   const missionIdx = cpSource.indexOf('id="cp-mission-control-root"');
   const kaizenIdx = cpSource.indexOf('id="cp-kaizen-control-root"');
@@ -488,12 +488,15 @@ test('shows verified priority, reservation and escaped resource telemetry', () =
   const sample = samplePanelData({ withConflict: false });
   Object.assign(panel.kzState, sample, { activeTab: 'system' });
   sample.statusData.director_feedback = {
+    workflows: [{ workflow: 'chrome', requested_at: null, attempts: 0, queued: 0 }],
     reflection: { window: { cycles: 10, verified: 2 }, frequent: [['test', 3]] },
     findings: [{ slug: 'demo', state: 'stale' }],
     resources: [{ resource: '<demo>', decision: 'pattern_reference' }],
   };
   panel.renderKaizenPanel();
   assert.match(panel.root.innerHTML, /2\/10 vòng/);
+  assert.match(panel.root.innerHTML, /Rà soát chủ động theo luồng/);
+  assert.match(panel.root.innerHTML, /<td>chrome<\/td><td>Chưa rà soát<\/td>/);
   assert.match(panel.root.innerHTML, /&lt;demo&gt;/);
   assert.match(panel.root.innerHTML, /Cần kiểm tra lại/);
   panel.kzState.activeTab = 'queue';

@@ -940,6 +940,10 @@ function renderDirectorFeedback(data) {
     </div>
     ${table(['Dự án','Vấn đề','Phạm vi','Trạng thái','Tái phát'], (data.findings || []).map(r =>
       [r.slug,r.category,r.target_path,labels[r.state] || r.state,r.recurrence_count]))}
+    <details><summary>Rà soát chủ động theo luồng</summary>
+      ${table(['Luồng','Lần rà soát gần nhất','Số lượt','Đề xuất mới ở lượt cuối'], (data.workflows || []).map(r =>
+        [r.workflow,fmtFullDateTime(r.requested_at) || 'Chưa rà soát',r.attempts,r.queued]))}
+    </details>
     <details><summary>Nguyên nhân thường gặp và kết quả cải tiến</summary>
       ${table(['Nguyên nhân','Số lượt'], data.reflection?.frequent || [])}
       ${table(['Nhóm','Nguyên nhân','Trước','Sau'], (data.reflection?.comparisons || []).map(r =>

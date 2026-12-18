@@ -660,7 +660,8 @@ class TestP1DeferredCleanMerge(_AutonomyBase):
             deferred_exporter=appr.expire_or_export_deferred,
             deferred_quota_per_project=2,
         )
-        rep = ret.run_retention(min_worktree_age_seconds=0)
+        # Exercise the quota while all three fixture timestamps are still inside the TTL.
+        rep = ret.run_retention(now_iso="2026-12-16T03:01:00Z", min_worktree_age_seconds=0)
         self.assertEqual(len(rep["exported_deferred"]), 1)
         self.assertEqual(rep["exported_deferred"][0]["work_item_id"], items[0][0])
         self.assertFalse(items[0][1].exists())

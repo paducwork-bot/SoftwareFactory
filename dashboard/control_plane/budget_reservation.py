@@ -355,6 +355,15 @@ FACTORY_CORE_VERIFY_MAP: dict[str, tuple[str, ...]] = {
         "scripts/test_observer_review_occurrence.py",
         "scripts/test_control_plane_phase4.py",
     ),
+    "dashboard/control_plane/resource_actions.py": ("scripts/test_resource_supply.py",),
+    "dashboard/control_plane/resource_actions.mjs": ("scripts/test_resource_supply.py",),
+    "dashboard/control_plane/resource_trials.py": ("scripts/test_resource_supply.py",),
+    "dashboard/control_plane/resource_supply.py": ("scripts/test_resource_supply.py",),
+    "dashboard/control_plane/resource_components.py": ("scripts/test_resource_components.py",),
+    "dashboard/control_plane/resource_intelligence.py": (
+        "scripts/test_resource_components.py",
+        "scripts/test_resource_intelligence_v3.py",
+    ),
     "dashboard/control_plane/resource_feedback.py": (
         "scripts/test_resource_intelligence_v3.py",
         "scripts/test_autonomy_plan_regressions.py",
@@ -377,12 +386,26 @@ FACTORY_CORE_VERIFY_MAP: dict[str, tuple[str, ...]] = {
     ),
     "dashboard/control_plane/github_scout.py": (
         "scripts/test_github_scout_arena.py",
+        "scripts/test_resource_components.py",
         "scripts/test_resource_intelligence_v3.py",
     ),
     "dashboard/control_plane/mission_engine.py": (
         "scripts/test_mission_control.py",
         "scripts/test_mission_finalize_lease_atomicity.py",
+        "scripts/test_mission_pacing.py",
+        "scripts/test_mission_chrome_ownership.py",
     ),
+    "dashboard/control_plane/mission_pacing.py": ("scripts/test_mission_pacing.py", "scripts/test_mission_pacing_gate_stall.py"),
+    "dashboard/control_plane/mission_flows.py": ("scripts/test_mission_offline.py",),
+    "dashboard/control_plane/mission_backend.py": ("scripts/test_mission_offline.py",),
+    "scripts/chrome_profiles.py": ("scripts/test_chrome_profiles.py",),
+    "shared/libs/chrome-manager/chrome_session.py": (
+        "scripts/test_chrome_profiles.py", "scripts/test_web_qa_flow.py", "scripts/test_mission_chrome_ownership.py",
+    ),
+    "shared/libs/web-qa/web_qa/cdp_driver.py": ("scripts/test_web_qa_flow.py",),
+    "dashboard/control_plane/kaizen_workflows.py": ("scripts/test_kaizen_workflows.py",),
+    "dashboard/control_plane/factory_self_optimizer.py": ("scripts/test_kaizen_workflows.py", "scripts/test_factory_self_audit_evidence_gate.py"),
+    "dashboard/control_plane/kaizen_proposals.py": ("scripts/test_kaizen_proposals.py", "scripts/test_kaizen_workflows.py"),
     "dashboard/control_plane/runtime.py": (
         "scripts/test_control_plane_phase4.py",
         "scripts/test_autonomy_plan_regressions.py",

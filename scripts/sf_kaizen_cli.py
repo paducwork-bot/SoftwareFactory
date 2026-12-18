@@ -127,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     p_b.add_argument("--allow-auto-merge-sensitive", action="store_true", help="Override safety block for sensitive projects")
 
     sub.add_parser("feedback", help="Report findings, resource evidence and before/after metrics")
+    sub.add_parser("workflows", help="Preview the audit rotation without starting a worker or writing to the DB")
     record = sub.add_parser("evaluate", help="Record a resource evaluation for an observed task and run")
     for name in ("task", "run", "resource"):
         record.add_argument(name)
@@ -134,6 +135,30 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--reason", required=True)
 
     args = parser.parse_args(argv)
+    if args.cmd == "workflows":
+        from contextlib import closing
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "dashboard"))
+        from control_plane import factory_self_optimizer, kaizen_workflows
+        from control_plane.autonomous_director import _live_repo_dirty_paths, _main_available
+        with closing(sqlite3.connect(DEFAULT_DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            profile = conn.execute("SELECT merge_policy FROM kaizen_profiles WHERE project_slug='factory'").fetchone()
+            isolated = bool(profile and profile[0] == "auto_merge_main")
+            busy = set(_live_repo_dirty_paths(root)) if isolated else set()
+            if isolated and ("<git-status-failed>" in busy or not _main_available(root)):
+                print(json.dumps({"eligible": [], "reason": "main_unavailable"}))
+                return 1
+            available = factory_self_optimizer.workflow_paths(root, busy)
+            plan = kaizen_workflows.plan(conn, available)
+            active = {item["workflow"] for item in plan}
+            excluded = {key: {"available_files": len(set(spec.paths).intersection(available)),
+                              "busy_files": len(set(spec.paths).intersection(busy))}
+                        for key, spec in kaizen_workflows.WORKFLOWS.items() if key not in active}
+            print(json.dumps({"eligible": plan, "coverage": kaizen_workflows.coverage(conn),
+                              "excluded_workflows": excluded},
+                             ensure_ascii=False, indent=2))
+        return 0
     if args.cmd in ("feedback", "evaluate"):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
         from control_plane import factory_self_optimizer, resource_feedback

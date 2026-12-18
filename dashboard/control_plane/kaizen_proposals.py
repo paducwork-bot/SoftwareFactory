@@ -21,8 +21,17 @@ EVIDENCE_FIELDS = (
 )
 
 
+def workflow_suggestion(opp: dict | None) -> bool:
+    ev = (opp or {}).get("evidence")
+    return bool(opp and opp.get("project_slug") == "factory" and isinstance(ev, dict)
+                and ev.get("signal_source") == "multi_agent_self_audit" and ev.get("workflow"))
+
+
 def factory_suggestion(opp: dict | None) -> bool:
-    return bool(opp and opp.get("project_slug") == "factory" and opp.get("category") == "critic_suggestion")
+    """Suggestions that require independent, case-specific pre-review and acceptance."""
+    return workflow_suggestion(opp) or bool(
+        opp and opp.get("project_slug") == "factory" and opp.get("category") == "critic_suggestion"
+    )
 
 
 def _text(value: object) -> bool:
