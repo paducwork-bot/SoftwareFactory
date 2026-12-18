@@ -45,6 +45,7 @@ Trước khi merge PR, deploy, hoặc ship feature. Có thể dùng cho agent re
 - [ ] Comments cho logic phức tạp
 
 ### 7. Performance
+- [ ] Khi tối ưu tương tác, so sánh [độ trễ khi mạng chậm](../knowledge-base/patterns/interaction-latency.md), lượt đúng hạn, số yêu cầu và độ chính xác trước/sau.
 - [ ] Không có N+1 queries
 - [ ] Không có unnecessary re-renders (React)
 - [ ] Database indexes cho queries mới

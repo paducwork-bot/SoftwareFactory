@@ -143,34 +143,63 @@ python3 /Volumes/WD_BLACK/Documents/SoftwareFactory/sandbox/app-store-compliance
 
 ---
 
-## 4. Build & Upload to TestFlight (EAS Cloud vs Local Xcode)
+## 4. Build & Upload to TestFlight (Local EAS vs Cloud vs Manual Xcode)
 
-### Option A: EAS Build + EAS Submit (Default / Recommended)
-Best for repeatable builds, automatic certificate/provisioning management, zero local CocoaPods drift, and direct TestFlight upload.
+### Option A: Local EAS Build + EAS Submit (Default / Recommended on Mac mini)
+Free and unlimited (consumes zero EAS Cloud iOS build quota — saving the Free tier's 15 iOS builds/month shared across the Expo account for CI or clean-room fallback), faster on Apple Silicon, and still reuses EAS remote signing credentials (Distribution Certificate, Provisioning Profile, and App Store Connect API Key).
 
-1. **Link EAS project ONCE — ALWAYS run inside `app/apps/mobile` (NEVER at monorepo root!):**
+1. **One-time Mac setup & EAS project link (run `eas init` inside the mobile app dir, NEVER at monorepo root!):**
    ```bash
    source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+   HOMEBREW_NO_AUTO_UPDATE=1 brew install cocoapods fastlane
+   # If Homebrew's postinstall sandbox cannot write into WD_BLACK HOMEBREW_CACHE, run:
+   # HOMEBREW_CACHE=/private/tmp/brew-pi HOMEBREW_TEMP=/private/tmp HOMEBREW_LOGS=/private/tmp TMPDIR=/private/tmp \
+   #   brew postinstall ca-certificates openssl@4 ruby && rm -rf /private/tmp/brew-pi
+   # Ensure Apple WWDR G3/G6 intermediate certs are in login.keychain-db so `security find-identity -v` validates certs:
+   security add-certificates -k ~/Library/Keychains/login.keychain-db \
+     /Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework/Versions/A/Resources/AppleWWDRCA-2030.cer \
+     /Applications/Xcode.app/Contents/SharedFrameworks/DVTFoundation.framework/Versions/A/Resources/AppleWWDRCAG6.cer
+
    cd <project>/app/apps/mobile
    eas whoami   # or `eas login` if not signed in
    eas init --account <expo-account>
    eas config --platform ios --profile production
    ```
-   *(Verify `extra.eas.projectId` and `owner` were added to `app/apps/mobile/app.json`, and no stray `app.json` was created at repo root.)*
+   *(Verify `extra.eas.projectId` and `owner` were added to `app/apps/mobile/app.json`, and no stray `app.json` was created at repo root. Keep CocoaPods cache symlinked to `/Volumes/WD_BLACK/System/Caches/CocoaPods` to protect the internal SSD.)*
 
-2. **Build & upload to TestFlight:**
+2. **Build locally & upload to TestFlight (2-step so failed uploads do not require recompiling):**
    ```bash
    source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
-   cd <project>/app/apps/mobile
-   eas build --platform ios --profile production --auto-submit
-   ```
-   - **First-time interactive prompts:**
-     - **Apple ID** = your Apple Developer account **email + password + 6-digit 2FA code** (NOT the 10-character Team ID; EAS automatically resolves the Team ID after login).
-     - Answer **Yes** to generating a new **Apple Distribution Certificate**, **Provisioning Profile**, and **App Store Connect API Key** so EAS stores them securely for all future builds.
-   - **Important reassurance:** `--auto-submit` ONLY uploads the `.ipa` into **App Store Connect → TestFlight / Builds**. It does **NOT** submit the app for App Store Review or publish it publicly.
-   - **Subsequent iterations:** After editing code, re-run the exact same single command — EAS auto-increments `buildNumber` (`2`, `3`, `4`...) and pushes directly to TestFlight without prompting for Apple credentials again.
+   export PATH="/opt/homebrew/bin:$PATH"
+   export FASTLANE_GEM_HOME="/Volumes/WD_BLACK/System/Environments/fastlane-gems"
+   export EAS_LOCAL_BUILD_WORKINGDIR="/Volumes/WD_BLACK/System/Temp/eas-local-build"
+   OUT_IPA="/Volumes/WD_BLACK/System/Temp/<app>-production.ipa"
+   KEY_TMP="$(mktemp -d /private/tmp/eas-keychain.XXXXXX)" && chmod 700 "$KEY_TMP"
+   trap 'rm -rf "$KEY_TMP" "$EAS_LOCAL_BUILD_WORKINGDIR"' EXIT
 
-### Option B: Local Xcode Archive (Alternative when avoiding cloud build queues)
+   cd <project>/app/apps/mobile
+   # Keep the tiny ephemeral keychain/.p12 on local APFS for macOS securityd:
+   TMPDIR="$KEY_TMP" eas build --platform ios --profile production --local --non-interactive --output "$OUT_IPA"
+   rm -rf "$KEY_TMP"
+
+   # Upload to App Store Connect / TestFlight (omit --what-to-test; EAS restricts changelog to Enterprise):
+   eas submit --platform ios --profile production --path "$OUT_IPA" --non-interactive --wait
+   rm -f "$OUT_IPA"
+   ```
+   - Projects with a wrapper script (e.g. `rub-mobile`'s `npm run eas:ios` → `scripts/eas-ios-local.sh`) handle the `WD_BLACK` paths, ephemeral keychain cleanup, and `.ipa` deletion automatically (retaining the `.ipa` on submit failure or `--keep-ipa`).
+   - **Important:** EAS Submit only uploads the `.ipa` into **App Store Connect → TestFlight / Builds**. It does **NOT** submit the app for App Store Review or publish it publicly.
+   - **Housekeeping:** `eas build --local` leaves `.xcarchive` bundles under `~/Library/Developer/Xcode/Archives` (~60–100 MB each, useful for dSYMs); prune older archives periodically.
+
+### Option B: EAS Cloud Build + EAS Submit (Fallback)
+Use only when building off-Mac (e.g., Linux CI) or debugging a local Xcode/CocoaPods issue. Counts against the Expo Free plan monthly allowance (15 iOS builds/month shared across all projects on the account).
+```bash
+source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
+cd <project>/app/apps/mobile
+eas build --platform ios --profile production --auto-submit
+```
+- **First-time interactive prompts:** Enter your Apple Developer account **email + password + 6-digit 2FA code** (not the 10-character Team ID) and allow EAS to generate/store the **Apple Distribution Certificate**, **Provisioning Profile**, and **App Store Connect API Key**. Subsequent local or cloud builds reuse those stored credentials automatically.
+
+### Option C: Manual Local Xcode Archive (Alternative without EAS CLI)
 Requires `cocoapods` installed on the Mac mini. Always pass public env vars explicitly so local `.env` files cannot override them:
 ```bash
 cd <project>/app/apps/mobile
