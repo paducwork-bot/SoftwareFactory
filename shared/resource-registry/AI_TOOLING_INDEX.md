@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-19T07:55:50.459397Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-19T09:37:41.830189Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục checkpoint"`. Xem cả phần nên tránh bằng `sf resources review OWNER/REPO`. Chỉ tham khảo, cần thử riêng trước khi áp dụng.
 
@@ -18,7 +18,7 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 | `web-perf-benchmark` | **softwarefactory/kaizen-http-probe** | `dashboard/control_plane/kaizen_benchmark.py` |
 | `web-reverse-engineering` | **morluto/rea** | `/Volumes/WD_BLACK/System/Tools/rea-run.sh` |
 
-## 2. High-Leverage Resources (11 Gems · Auto-Select Pool)
+## 2. High-Leverage Resources (10 Gems · Auto-Select Pool)
 
 | ID / Name | Type | Verdict | Best For / TL;DR | Quick Use / Ref |
 |---|---|---|---|---|
@@ -26,7 +26,6 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 | `gstack` · **gstack (Garry Tan)** | `tool` | `essential` | gstack: ship agent-written code you can trust. Review that catches blocking bugs, a guard that catches de (`devtools, claude-code, browse, qa`) | `https://github.com/garrytan/gstack` |
 | `cloudflare-skills` · **Cloudflare Official Agent Skills** | `agent-skill` | `essential` | A collection of Agent Skills for building on Cloudflare, Workers, the Agents SDK, and the wider Cloudflar (`agent-skills, cloudflare, workers, antigravity`) | `https://github.com/cloudflare/skills` |
 | `morluto-rea` · **morluto/rea** | `tool` | `effective` | Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binaries.   (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/morluto/rea` |
-| `cloakbrowser` · **CloakBrowser** | `tool` | `effective` | Stealth Chromium that passes every bot detection test. Not a patched config. Not a JS injection. A real C (`stealth, browser, chromium, anti-detect`) | `https://github.com/CloakHQ/CloakBrowser` |
 | `decolua-9router` · **decolua/9router** | `tool` | `effective` | Unlimited FREE AI coding. Connect Claude Code, Codex, Cursor, Cline, Copilot, Antigravity to FREE Claude/ (`factory-toolchain, wd-black-tool, auto-discovered`) | `https://github.com/decolua/9router` |
 | `ref-douyin-tiktok-download-api` · **Evil0ctal/Douyin_TikTok_Download_API** | `reference` | `effective` | 🚀 A self-hosted data API for Douyin and TikTok. One docker compose up, an identity pool that maintains it (`github-ref, auto-discovered`) | `https://github.com/Evil0ctal/Douyin_TikTok_Download_API` |
 | `ref-youtube-dl` · **ytdl-org/youtube-dl** | `reference` | `effective` | Command-line program to download videos from YouTube.com and other video sites. youtube-dl - download vid (`github-ref, auto-discovered`) | `https://github.com/ytdl-org/youtube-dl` |
@@ -88,16 +87,23 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 - `mozilla/mozjpeg` (license_review)
 - `webpack/webpack.js.org` (license_review)
 - `happo/happo` (license_review)
+- `sliminality/ply` (license_review)
+- `arguseyes/argus-eyes` (license_review)
+- `pixeleye-io/pixeleye` (license_review)
+- `renaudjenny/swift-package-manager-static-dynamic-xcode-bug` (license_review)
 - `browser-use/browser-use` (safety_failed)
 - `Skyvern-AI/rustwright` (safety_failed)
 - `clearcotelabs/clearcote-browser` (safety_failed)
 - `BorisSun0424-boop/zaoba` (safety_failed)
+- `Tthanh2k6/turbo-browser-mcp` (safety_failed)
+- `portyu9/qa-automation-visual-and-accessibility-playwright-axe` (safety_failed)
 - `feder-cr/Jobs_Applier_AI_Agent` (safety_failed)
 - `jo-inc/camofox-browser` (safety_failed)
 - `Graphify-Labs/graphify` (safety_failed)
 - `rtk-ai/rtk` (safety_failed)
 - `affaan-m/ECC` (safety_failed)
 - `stablyai/orca` (safety_failed)
+- `CloakHQ/CloakBrowser` (safety_failed)
 - `mvanhorn/last30days-skill` (safety_failed)
 - `dietrichgebert/ponytail` (needs_benchmark)
 
