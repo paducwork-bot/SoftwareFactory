@@ -340,7 +340,9 @@ def run_worker(spec_path: Path) -> int:
 
     import cli_adapters  # noqa: E402
     import server as dash_server  # noqa: E402
-    from control_plane.planning_chat import normalize_planning_config  # noqa: E402
+    from control_plane.chat_policy import completed_turn_stage, dropped_message_previews  # noqa: E402
+    from control_plane.goal_chat import normalize_goal_config  # noqa: E402
+    from control_plane.run_manager import redact_secrets  # noqa: E402
     from control_plane.run_shim import get_host_boot_id, get_process_start_sig  # noqa: E402
     from control_plane.runtime import ControlPlaneRuntime  # noqa: E402
 
@@ -373,6 +375,12 @@ def run_worker(spec_path: Path) -> int:
     host_boot_id = get_host_boot_id()
     started_mono = time.monotonic()
 
+    cur_mode_raw = str(spec.get("mode") or "auto").strip().lower()
+    mode_kind_init = str(
+        spec.get("mode_kind")
+        or ("planning" if cur_mode_raw == "planning" else ("goal" if cur_mode_raw == "goal" else "standard"))
+    )
+    goal_cfg_init = spec.get("goal_config") if isinstance(spec.get("goal_config"), dict) else {}
     meta_payload = {
         "job_id": job_id,
         "conversation_id": conversation_id,
@@ -380,7 +388,7 @@ def run_worker(spec_path: Path) -> int:
         "worker_pgid": os.getpgrp(),
         "worker_start_sig": worker_start_sig,
         "host_boot_id": host_boot_id,
-        "mode": str(spec.get("mode_kind") or ("planning" if str(spec.get("mode") or "").lower() == "planning" else "standard")),
+        "mode": mode_kind_init,
         "execution_mode": str(spec.get("resolved_exec_mode") or "auto"),
         "adapter_id": str(spec.get("resolved_adapter") or ""),
         "model": str(spec.get("resolved_model") or ""),
@@ -393,6 +401,8 @@ def run_worker(spec_path: Path) -> int:
         "started_at": float(spec.get("started_at") or time.time()),
         "initial_participants_status": list(spec.get("initial_participants_status") or []),
         "total_rounds": int(spec.get("total_rounds") or 0),
+        "goal_max_iterations": int(goal_cfg_init.get("max_iterations") or 0) if mode_kind_init == "goal" else 0,
+        "goal_text": str(spec.get("prompt_preview") or "") if mode_kind_init == "goal" else "",
     }
     atomic_write_json(meta_path, meta_payload)
 
@@ -432,7 +442,9 @@ def run_worker(spec_path: Path) -> int:
     cur_feat = spec.get("feature_id")
     cur_visual_mode = spec.get("visual_mode")
     cur_plan_cfg = spec.get("planning_config") if isinstance(spec.get("planning_config"), dict) else None
+    cur_goal_cfg = spec.get("goal_config") if isinstance(spec.get("goal_config"), dict) else None
     cur_is_planning = cur_mode.strip().lower() == "planning"
+    cur_is_goal = cur_mode.strip().lower() == "goal"
     use_real_cli = bool(spec.get("use_real_cli", True))
     use_test_responder = (
         bool(spec.get("test_responder_cfg"))
@@ -446,6 +458,10 @@ def run_worker(spec_path: Path) -> int:
     def _on_planning_event(ev: dict[str, Any]) -> None:
         if isinstance(ev, dict):
             _append_event(events_path, event_lock, "planning", ev)
+
+    def _on_goal_event(ev: dict[str, Any]) -> None:
+        if isinstance(ev, dict):
+            _append_event(events_path, event_lock, "goal", ev)
 
     det = cp.chat.get_conversation_detail(conversation_id)
     conv = det["conversation"] if det else {}
@@ -477,6 +493,37 @@ def run_worker(spec_path: Path) -> int:
                     cancel_event=cancel_ev,
                     on_event=_on_planning_event,
                 )
+            elif cur_is_goal:
+                if use_test_responder:
+                    qa_resp = _make_test_mode_responder(
+                        work_dir=work_dir,
+                        cancel_event=cancel_ev,
+                        on_progress=_on_progress,
+                        spec=spec,
+                    )
+                elif use_real_cli:
+                    qa_resp = dash_server._make_chat_qa_responder(
+                        cp=cp,
+                        cancel_event=cancel_ev,
+                        on_progress=_on_progress,
+                    )
+                else:
+                    qa_resp = None
+                goal_perm = str((cur_goal_cfg or {}).get("permission_mode") or "auto")
+                res = cp.chat.send_goal_message(
+                    conversation_id=conversation_id,
+                    content=cur_content,
+                    adapter_override=cur_adapter,
+                    model=cur_model,
+                    permission_mode=goal_perm,
+                    goal_config=cur_goal_cfg,
+                    feature_id=cur_feat,
+                    visual_mode=cur_visual_mode,
+                    qa_responder=qa_resp,
+                    cancel_event=cancel_ev,
+                    on_progress=_on_progress,
+                    on_goal_event=_on_goal_event,
+                )
             else:
                 if use_test_responder:
                     qa_resp = _make_test_mode_responder(
@@ -507,6 +554,7 @@ def run_worker(spec_path: Path) -> int:
                     visual_mode=cur_visual_mode,
                     qa_responder=qa_resp,
                     work_item_executor=wi_exec,
+                    cancel_event=cancel_ev,
                 )
 
             turn_cancelled = bool(cancel_ev.is_set() or res.get("cancelled"))
@@ -520,72 +568,71 @@ def run_worker(spec_path: Path) -> int:
             if decision["action"] == "continue":
                 next_q = decision["next_item"]
                 next_content = str(next_q.get("content") or "")
-                next_mode = str(next_q.get("mode") or cur_mode)
+                next_mode = str(next_q.get("mode") or "auto")
                 next_adapter = str(next_q.get("adapter_id") or cur_adapter)
                 if next_adapter == cur_adapter:
                     next_model = str(next_q.get("model") or cur_model)
                 else:
                     next_model = str(next_q.get("model") or "")
                 next_is_planning = next_mode.strip().lower() == "planning"
-                mode_switched = (next_is_planning != cur_is_planning) or (
-                    next_mode.strip().lower() != cur_mode.strip().lower()
+                next_is_goal = next_mode.strip().lower() == "goal"
+                next_goal_cfg = normalize_goal_config(next_q.get("goal_config")) if next_is_goal else None
+                mode_switched = (
+                    (next_is_planning != cur_is_planning)
+                    or (next_is_goal != cur_is_goal)
+                    or (next_mode.strip().lower() != cur_mode.strip().lower())
                 )
                 next_exec_mode = (
                     "planning"
                     if next_is_planning
-                    else (cli_adapters.normalize_execution_mode(next_mode) or "auto")
+                    else (
+                        str((next_goal_cfg or {}).get("permission_mode") or "auto")
+                        if next_is_goal
+                        else ("review" if next_mode.strip().lower() in ("plan_single", "plan-single") else (cli_adapters.normalize_execution_mode(next_mode) or "auto"))
+                    )
                 )
                 next_plan_cfg = cur_plan_cfg
                 next_participants_status: list[dict[str, Any]] = []
                 next_total_rounds = 0
                 if next_is_planning:
-                    if next_plan_cfg is None or mode_switched or next_q.get("planning_config") is not None:
-                        raw_cfg = next_q.get("planning_config")
-                        latest_det = cp.chat.get_conversation_detail(conversation_id)
-                        saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
-                        if hasattr(dash_server, "_resolve_planning_config_for_request"):
-                            next_plan_cfg = dash_server._resolve_planning_config_for_request(
-                                cp,
-                                raw_cfg if isinstance(raw_cfg, dict) else None,
-                                allowed_adapters=policy.get("allowed_adapters") or None,
-                                user_goal=next_content,
-                                conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
-                            )
-                        else:
-                            next_plan_cfg = normalize_planning_config(
-                                raw_cfg if raw_cfg is not None else saved_cfg,
-                                verified_adapters=cp.db.list_adapter_capabilities(),
-                                allowed_adapters=policy.get("allowed_adapters") or None,
-                                user_goal=next_content,
-                            )
-                        lead_p = next(
-                            (p for p in next_plan_cfg["participants"] if p.get("is_lead")),
-                            next_plan_cfg["participants"][0],
-                        )
-                        next_adapter = str(lead_p["adapter_id"])
-                        next_model = str(lead_p.get("model") or "")
-                        next_exec_pid = (
-                            str((next_plan_cfg.get("executor") or {}).get("participant_id") or "")
-                            if next_plan_cfg.get("auto_execute")
-                            else ""
-                        )
-                        next_participants_status = [
-                            {
-                                "id": p["id"],
-                                "name": p["name"],
-                                "role": p["role"],
-                                "adapter_id": p["adapter_id"],
-                                "model": p["model"],
-                                "is_lead": bool(p.get("is_lead")),
-                                "is_executor": bool(next_exec_pid and next_exec_pid == p["id"]),
-                                "status": "queued",
-                                "verdict": "",
-                                "stage": "Chờ lượt",
-                                "duration_ms": 0,
-                            }
-                            for p in next_plan_cfg["participants"]
-                        ]
-                        next_total_rounds = int(next_plan_cfg.get("max_rounds") or 5)
+                    raw_cfg = next_q.get("planning_config")
+                    latest_det = cp.chat.get_conversation_detail(conversation_id)
+                    saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
+                    next_plan_cfg = dash_server._resolve_planning_config_for_request(
+                        cp,
+                        raw_cfg if isinstance(raw_cfg, dict) else None,
+                        allowed_adapters=policy.get("allowed_adapters") or None,
+                        user_goal=next_content,
+                        conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
+                    )
+                    lead_p = next(
+                        (p for p in next_plan_cfg["participants"] if p.get("is_lead")),
+                        next_plan_cfg["participants"][0],
+                    )
+                    next_adapter = str(lead_p["adapter_id"])
+                    next_model = str(lead_p.get("model") or "")
+                    next_exec_pid = (
+                        str((next_plan_cfg.get("executor") or {}).get("participant_id") or "")
+                        if next_plan_cfg.get("auto_execute")
+                        else ""
+                    )
+                    next_participants_status = [
+                        {
+                            "id": p["id"],
+                            "name": p["name"],
+                            "role": p["role"],
+                            "adapter_id": p["adapter_id"],
+                            "model": p["model"],
+                            "is_lead": bool(p.get("is_lead")),
+                            "is_executor": bool(next_exec_pid and next_exec_pid == p["id"]),
+                            "status": "queued",
+                            "verdict": "",
+                            "stage": "Chờ lượt",
+                            "duration_ms": 0,
+                        }
+                        for p in next_plan_cfg["participants"]
+                    ]
+                    next_total_rounds = int(next_plan_cfg.get("max_rounds") or 5)
                 else:
                     next_plan_cfg = None
 
@@ -594,13 +641,14 @@ def run_worker(spec_path: Path) -> int:
                     if mode_switched
                     else (next_q.get("feature_id") or cur_feat)
                 )
-                next_prompt_preview = next_content.strip().splitlines()[0][:140] if next_content.strip() else ""
+                next_prompt_preview = redact_secrets(next_content.strip().splitlines()[0])[:140] if next_content.strip() else ""
                 stage_msg = "Đang xử lý tin nhắn tiếp theo trong hàng đợi..."
+                next_mode_kind = "planning" if next_is_planning else ("goal" if next_is_goal else "standard")
                 try:
                     cp.db.update_chat_job(
                         job_id,
                         status="running",
-                        mode="planning" if next_is_planning else "standard",
+                        mode=next_mode_kind,
                         queued_count=int(decision["queued_remaining"]),
                         finished_at=None,
                         interrupted_reason="",
@@ -618,7 +666,7 @@ def run_worker(spec_path: Path) -> int:
                         "result_ok": bool(res.get("ok", True)),
                         "queued_remaining": int(decision["queued_remaining"]),
                         "stage": stage_msg,
-                        "mode": "planning" if next_is_planning else "standard",
+                        "mode": next_mode_kind,
                         "execution_mode": next_exec_mode,
                         "adapter_id": next_adapter,
                         "model": next_model,
@@ -627,6 +675,8 @@ def run_worker(spec_path: Path) -> int:
                         "state_rev": int(decision["state_rev"]),
                         "participants_status": next_participants_status,
                         "planning_total_rounds": next_total_rounds,
+                        "goal_max_iterations": int((next_goal_cfg or {}).get("max_iterations") or 5) if next_is_goal else 0,
+                        "goal_text": next_prompt_preview if next_is_goal else "",
                     },
                 )
                 cur_content = next_content
@@ -638,17 +688,15 @@ def run_worker(spec_path: Path) -> int:
                 if next_q.get("visual_mode") is not None:
                     cur_visual_mode = next_q.get("visual_mode")
                 cur_plan_cfg = next_plan_cfg
+                cur_goal_cfg = next_goal_cfg if next_is_goal else None
                 cur_is_planning = next_is_planning
+                cur_is_goal = next_is_goal
                 continue
 
             # Terminal transition
             dropped_items = decision["dropped"]
             dropped_count = len(dropped_items)
-            dropped_previews = [
-                str(item.get("content") or "").strip().splitlines()[0][:100]
-                for item in dropped_items[:5]
-                if str(item.get("content") or "").strip()
-            ]
+            dropped_previews = dropped_message_previews(dropped_items)
             eff_cancelled = bool(decision["is_cancelled"])
             if eff_cancelled:
                 fin_status = "cancelled"
@@ -667,12 +715,12 @@ def run_worker(spec_path: Path) -> int:
             else:
                 fin_status = "completed"
                 fin_err = ""
-                fin_stage = "Hoàn tất"
+                fin_stage = completed_turn_stage(res)
                 fin_reason = ""
 
             fin_iso = _utc_now_iso()
             fin_model = str(res.get("model") or cur_model or "")
-            fin_mode = "planning" if cur_is_planning else "standard"
+            fin_mode = "planning" if cur_is_planning else ("goal" if cur_is_goal else "standard")
             fin_rev = int(decision["state_rev"])
             try:
                 cp.db.update_chat_job(
@@ -706,6 +754,9 @@ def run_worker(spec_path: Path) -> int:
                 "result_ok": bool(res.get("ok", not eff_cancelled and not turn_failed)),
                 "cancelled": eff_cancelled,
             }
+            for key in ("goal_outcome", "achieved", "goal_assessment", "iterations_used", "verified_ok", "outcome", "dry_run"):
+                if key in res:
+                    final_exit[key] = res[key]
             atomic_write_json(exit_path, final_exit)
             _append_event(events_path, event_lock, "done", final_exit)
             return 0
@@ -718,11 +769,7 @@ def run_worker(spec_path: Path) -> int:
         )
         dropped_items = decision["dropped"]
         dropped_count = len(dropped_items)
-        dropped_previews = [
-            str(item.get("content") or "").strip().splitlines()[0][:100]
-            for item in dropped_items[:5]
-            if str(item.get("content") or "").strip()
-        ]
+        dropped_previews = dropped_message_previews(dropped_items)
         eff_cancelled = bool(decision["is_cancelled"])
         fin_status = "cancelled" if eff_cancelled else "failed"
         fin_stage = (
@@ -732,7 +779,7 @@ def run_worker(spec_path: Path) -> int:
         )
         fin_iso = _utc_now_iso()
         fin_rev = int(decision["state_rev"])
-        fin_mode = "planning" if cur_is_planning else "standard"
+        fin_mode = "planning" if cur_is_planning else ("goal" if cur_is_goal else "standard")
         fin_reason = "cancelled_by_user" if eff_cancelled else err_msg
         try:
             cp.db.update_chat_job(

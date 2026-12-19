@@ -606,6 +606,33 @@ class TestUnifiedDashboardAndFactoryProject(unittest.TestCase):
         finally:
             dash_server.DashboardHandler._control_plane_override = prev_override
 
+    def test_10_three_pinned_factories_order_and_display_names(self) -> None:
+        rows = self.cp.db.sync_projects_from_manifest(SF_ROOT)
+        by_slug = {r["slug"]: r for r in rows}
+        self.assertEqual(by_slug["factory"]["display_name"], "SoftwareFactory")
+        self.assertEqual(by_slug["content-factory"]["display_name"], "Content Factory")
+        self.assertEqual(by_slug["agent-browser-factory"]["display_name"], "Agent Browser Factory")
+
+        prev_override = dash_server.DashboardHandler._control_plane_override
+        dash_server.DashboardHandler._control_plane_override = self.cp
+        try:
+            dash_server._invalidate_factory_health_cache()
+            with mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")):
+                st, _, raw = _dispatch_handler(dash_server.DashboardHandler, "GET", "/api/dashboard/summary")
+                self.assertEqual(st, 200)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertEqual(data["factory"]["display_name"], "SoftwareFactory")
+                self.assertTrue(data["factory"]["pinned"])
+                self.assertEqual(data["factory"]["pin_order"], 1)
+
+                active = data["projects_summary"]["active_projects"]
+                pinned_sub = [p for p in active if p.get("pinned")]
+                self.assertEqual([p["name"] for p in pinned_sub[:2]], ["content-factory", "agent-browser-factory"])
+                self.assertEqual([p["display_name"] for p in pinned_sub[:2]], ["Content Factory", "Agent Browser Factory"])
+                self.assertEqual([p["pin_order"] for p in pinned_sub[:2]], [2, 3])
+        finally:
+            dash_server.DashboardHandler._control_plane_override = prev_override
+
 
 if __name__ == "__main__":
     unittest.main()

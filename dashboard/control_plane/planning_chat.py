@@ -29,7 +29,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .chat_policy import closing_status_line, executable_plan, execution_permission, planning_turn_config
 from .contracts import is_real_cli_session_id, new_id
+from .run_manager import redact_secrets
 
 MIN_PLANNING_AGENTS = 2
 MAX_PLANNING_AGENTS = 3
@@ -324,8 +326,11 @@ def sanitize_planning_config_models(raw_config: dict[str, Any] | None) -> dict[s
     if not isinstance(raw_config, dict):
         return {}
     out = dict(raw_config)
-    for transient_key in ("execute_plan_message_id",):
-        out.pop(transient_key, None)
+    out.pop("execute_plan_message_id", None)
+    if "auto_execute" in out:
+        out["auto_execute"] = False
+    if "executor_permission_mode" in out:
+        out["executor_permission_mode"] = "auto"
     raw_participants = out.get("participants")
     if isinstance(raw_participants, list):
         sanitized_participants: list[Any] = []
@@ -622,18 +627,20 @@ def _parse_verdict(
     reply: str, explicit: str | None, valid: frozenset[str],
     standalone: re.Pattern[str], inline: re.Pattern[str], default: str,
 ) -> tuple[str, str]:
-    text = str(reply or "").strip()
+    text = str(reply or "").rstrip()
     verdict = str(explicit or "").strip().upper()
-    matches = list(standalone.finditer(text))
-    if matches:
-        text = standalone.sub("", text).strip()
+    last = closing_status_line(text)
+    match = standalone.fullmatch(last)
+    if match:
+        text = text[:-len(last)].strip()
     elif verdict not in valid:
-        # Inline verdicts count only in the last three non-empty lines.
-        tail = [line for line in text.splitlines() if line.strip()][-3:]
-        matches = list(inline.finditer("\n".join(tail)))
+        # Inline tags are advisory only. A quoted example must never approve writes.
+        tag = inline.search(last)
+        if tag and tag.end() == len(last) and tag.group(1).upper() not in ("AGREE", "PASS"):
+            match = tag
     if verdict not in valid:
-        verdict = matches[-1].group(1).upper() if matches else default
-    return verdict, text
+        verdict = match.group(1).upper() if match else default
+    return verdict, text.strip()
 
 
 def parse_agent_verdict(
@@ -770,7 +777,9 @@ def normalize_planning_config(
     if exec_mode not in ("sequential", "parallel_opening"):
         exec_mode = default_exec_mode
 
-    auto_execute = bool(cfg.get("auto_execute", False))
+    auto_execute = cfg.get("auto_execute", False)
+    if not isinstance(auto_execute, bool):
+        raise ValueError("auto_execute phải là true hoặc false.")
     try:
         raw_cycles = cfg.get("max_review_cycles", cfg.get("max_fix_rounds", DEFAULT_MAX_REVIEW_CYCLES))
         max_review_cycles = int(raw_cycles)
@@ -778,8 +787,7 @@ def normalize_planning_config(
         max_review_cycles = DEFAULT_MAX_REVIEW_CYCLES
     max_review_cycles = max(1, min(MAX_REVIEW_CYCLES_CAP, max_review_cycles))
 
-    raw_perm = str(cfg.get("executor_permission_mode") or "turbo").strip().lower()
-    executor_permission_mode = "auto" if raw_perm == "auto" else "turbo"
+    executor_permission_mode = execution_permission(cfg.get("executor_permission_mode", "auto"))
 
     # Resolve Execution Agent (defaults to Pragmatist if present, else Lead)
     default_exec_p = next(
@@ -790,7 +798,7 @@ def normalize_planning_config(
     exec_pid = str(raw_exec.get("participant_id") or "").strip()[:32]
     matched_p = next((p for p in normalized if p["id"] == exec_pid), None) if exec_pid else None
     exec_aid = "" if matched_p else str(raw_exec.get("adapter_id") or "").strip()
-    if exec_aid and exec_aid not in verified_map and auto_execute:
+    if exec_aid and exec_aid not in verified_map and (auto_execute or cfg.get("execute_plan_message_id")):
         raise ValueError(f"Adapter '{exec_aid}' của Execution Agent chưa được verify hoặc không được phép theo policy.")
     if exec_aid and exec_aid in verified_map:
         norm_executor = {
@@ -1233,11 +1241,11 @@ def build_execution_prompt(
     compiled_prompt_context: str,
     user_goal: str,
     final_plan_text: str,
-    permission_mode: str = "turbo",
+    permission_mode: str = "auto",
 ) -> str:
     scope = f"project `{project_slug}`" + (f" (feature `{feature_id}`)" if feature_id else "")
     perm_note = (
-        "Mode: FULL PERMISSIONS (Turbo / Full-Auto). You have full authority to read/edit/create files and run build, test, and verification commands autonomously without asking for intermediate confirmations."
+        "Mode: Turbo. Implement and verify within the approved scope. Respect repository policy, sandbox restrictions and required human confirmations."
         if permission_mode == "turbo"
         else "Mode: Workspace Auto Execution. Implement the plan and verify changes directly in the workspace."
     )
@@ -1245,7 +1253,7 @@ def build_execution_prompt(
         "\n".join(
             [
                 f"You are **{executor['name']}** acting as the **Selected Execution Agent** for {scope}.",
-                "The Multi-Agent Planning Group reached **100% unanimous consensus** on the Final Consensus Plan below.",
+                "Implement the approved plan below within the scope of the original user request.",
                 perm_note,
                 "Follow all repository and storage guardrails strictly (e.g., WD_BLACK-only policy where applicable; never delete unrelated user changes).",
                 "Reply in the SAME language as the user using concise, evidence-backed Markdown.",
@@ -1256,7 +1264,7 @@ def build_execution_prompt(
     if compiled_prompt_context:
         sections.append(f"## Compiled Project Context\n{compiled_prompt_context[:4000]}")
     sections.append(f"## Original User Goal\n{user_goal}")
-    sections.append(f"## 100% Unanimous Final Consensus Plan (AUTHORITATIVE SPEC)\n{final_plan_text[:14000]}")
+    sections.append(f"## Approved Plan\n{final_plan_text[:14000]}")
     sections.append(
         "\n".join(
             [
@@ -1289,12 +1297,13 @@ def build_execution_fix_prompt(
     max_cycles: int,
     has_warm_session: bool,
     last_exec_summary: str = "",
+    permission_mode: str = "auto",
 ) -> str:
     scope = f"project `{project_slug}`" + (f" (feature `{feature_id}`)" if feature_id else "")
     if has_warm_session:
         return "\n\n".join(
             [
-                f"[SoftwareFactory Auto-Execute · Vòng sửa {cycle}/{max_cycles} · Full quyền (Turbo) · {scope}]",
+                f"[SoftwareFactory Auto-Execute · Vòng sửa {cycle}/{max_cycles} · {permission_mode.upper()} · {scope}]",
                 "Phản biện (Critic/Reviewer) vừa kiểm tra kết quả thực thi của bạn và yêu cầu chỉnh sửa trước khi nghiệm thu 100%.",
                 f"## Danh sách vấn đề cần khắc phục từ Phản biện\n{review_feedback[:8000]}",
                 "\n".join(
@@ -1311,7 +1320,7 @@ def build_execution_fix_prompt(
     sections = [
         "\n".join(
             [
-                f"You are **{executor['name']}** resuming **Full-Permission Execution (Turbo Mode)** for {scope} — Fix Cycle {cycle}/{max_cycles}.",
+                f"You are **{executor['name']}** resuming **{permission_mode.upper()} execution** for {scope} — Fix Cycle {cycle}/{max_cycles}.",
                 "The independent Critic/Reviewer inspected the previous implementation and requested fixes.",
                 "Fix every single item thoroughly, re-run verification commands/tests, and report exact fixes + proof.",
                 "Reply in the SAME language as the user using concise Markdown. Do NOT include `[VERDICT: ...]` or `[REVIEW_VERDICT: ...]` tags.",
@@ -1401,16 +1410,17 @@ def _build_exec_report_markdown(
     last_review_results: list[dict[str, Any]],
     workspace_changes: dict[str, Any],
     error_detail: str = "",
+    permission_mode: str = "auto",
 ) -> str:
     exec_tag = _participant_tag(executor)
     changed_files: list[str] = list(workspace_changes.get("changed_files") or [])
     new_commits: list[str] = list(workspace_changes.get("new_commits") or [])
 
     if verified_ok:
-        header = "## ✅ Báo cáo nghiệm thu hoàn tất (100% OK)"
+        header = "## ✅ Nhóm phản biện đã duyệt"
         status_line = (
-            f"Kế hoạch đã đạt đồng thuận 100%, được **{exec_tag}** thực thi full quyền (Turbo) "
-            f"và được đội phản biện kiểm chứng **OK 100%** sau **{cycles_used}/{max_cycles}** vòng."
+            f"Kế hoạch được **{exec_tag}** thực thi ({permission_mode.upper()}) "
+            f"và được nhóm phản biện đánh giá **PASS** sau **{cycles_used}/{max_cycles}** vòng."
         )
     elif outcome_code == "execution_failed":
         header = "## ⚠️ Báo cáo thực thi — Execution Agent gặp lỗi"
@@ -1436,8 +1446,8 @@ def _build_exec_report_markdown(
     # Summary table
     lines.append("| Hạng mục | Chi tiết |")
     lines.append("|---|---|")
-    lines.append(f"| **Trạng thái nghiệm thu** | {'✅ OK 100% (Đã xác minh)' if verified_ok else '⚠️ Chưa đạt 100%'} |")
-    lines.append(f"| **Agent thực thi (Full quyền)** | {exec_tag} |")
+    lines.append(f"| **Trạng thái nghiệm thu** | {'✅ Nhóm phản biện đánh giá PASS' if verified_ok else '⚠️ Chưa đạt 100%'} |")
+    lines.append(f"| **Agent thực thi ({permission_mode.upper()})** | {exec_tag} |")
     lines.append(f"| **Số vòng thực thi / kiểm tra** | {cycles_used} / {max_cycles} |")
     if last_review_results:
         rev_badges = ", ".join(
@@ -1530,27 +1540,6 @@ def _default_stub_response(turn_ctx: dict[str, Any]) -> dict[str, Any]:
             ),
             "model": norm_model,
         }
-    if phase == "execution":
-        return {
-            "ok": True,
-            "reply": (
-                f"### ⚡ Kết quả thực thi Vòng {rnd} từ {p['name']} (`{p['adapter_id']}` · `{model_lbl}` · Full quyền)\n\n"
-                f"- **Các thay đổi đã thực hiện**: Triển khai đầy đủ các bước trong Final Consensus Plan cho `{slug}`.\n"
-                f"- **Kết quả kiểm thử**: Toàn bộ test pass 100%."
-            ),
-            "model": norm_model,
-        }
-    if phase == "exec_review":
-        return {
-            "ok": True,
-            "reply": (
-                f"### 🔍 Kiểm chứng sau thực thi (Vòng {rnd}) từ {p['name']} (`{p['adapter_id']}` · `{model_lbl}`)\n\n"
-                f"- Đã đối chiếu mã nguồn và kết quả kiểm thử so với Final Consensus Plan trên `{slug}`.\n"
-                f"- Toàn bộ hạng mục đạt yêu cầu, không phát hiện lỗi hồi quy.\n\n"
-                f"[REVIEW_VERDICT: PASS]"
-            ),
-            "model": norm_model,
-        }
     return {
         "ok": True,
         "reply": (
@@ -1604,7 +1593,7 @@ def _turn_stage(status: str, verdict: str, phase: str) -> str:
         VERDICT_NEED_USER_INPUT: "Cần hỏi người dùng",
         VERDICT_REVISE: "Đã đề xuất / phản biện",
         "PROPOSAL": "Đã đề xuất / phản biện",
-        REVIEW_VERDICT_PASS: "OK 100%",
+        REVIEW_VERDICT_PASS: "PASS",
         REVIEW_VERDICT_NEEDS_FIX: "Yêu cầu sửa thêm",
     }.get(verdict, "Đã thực thi" if phase == "execution" else "Hoàn tất")
 
@@ -1657,20 +1646,7 @@ def run_planning_discussion(
     policy = chat_service.gov.get_or_create_project_policy(proj["project_id"])
     verified = chat_service.db.list_adapter_capabilities()
 
-    effective_raw_cfg = planning_config if planning_config is not None else conv.get("planning_config")
-    # If caller sends team_mode='auto' without participants on a thread that already ran planning,
-    # reuse the conversation's persisted roster so follow-up debates keep team continuity.
-    if (
-        isinstance(effective_raw_cfg, dict)
-        and not effective_raw_cfg.get("participants")
-        and isinstance(conv.get("planning_config"), dict)
-        and conv["planning_config"].get("participants")
-    ):
-        effective_raw_cfg = {
-            **conv["planning_config"],
-            **{k: v for k, v in effective_raw_cfg.items() if k != "participants"},
-        }
-
+    effective_raw_cfg = planning_turn_config(planning_config, conv.get("planning_config"))
     needs_auto_roster = not (isinstance(effective_raw_cfg, dict) and effective_raw_cfg.get("participants"))
     cooled_a, cooled_p = _read_active_cooldowns(chat_service.db) if needs_auto_roster else (set(), set())
     eff_catalog = adapter_catalog if adapter_catalog is not None else (_safe_load_adapter_catalog() if needs_auto_roster else None)
@@ -1689,8 +1665,7 @@ def run_planning_discussion(
     if is_execute_only:
         for m in reversed(detail.get("messages") or []):
             if str(m.get("id") or "") == execute_plan_message_id:
-                md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
-                if m.get("sender") == "agent" and (md.get("is_final_plan") or md.get("phase") == "synthesis"):
+                if executable_plan(m):
                     approved_plan_msg = m
                 break
         if approved_plan_msg is None or not str(approved_plan_msg.get("content") or "").strip():
@@ -1712,15 +1687,12 @@ def run_planning_discussion(
     )
     lead = next((p for p in participants if p.get("is_lead")), participants[0])
 
-    # Persist conversation mode & roster config so reopening the thread restores Planning Group Chat
-    # (for on-demand execute_plan runs, keep the conversation's saved auto_execute preference intact).
-    persist_cfg = dict(config)
-    if is_execute_only:
-        saved_auto = bool((conv.get("planning_config") or {}).get("auto_execute", False)) if isinstance(conv.get("planning_config"), dict) else False
-        persist_cfg["auto_execute"] = saved_auto
+    # Persist roster config without forcing standard conversations into a separate `planning` chat type
+    # (Codex-style mixed Plan turns stay inside normal conversations; legacy/playbook planning threads keep their mode).
+    persist_cfg = sanitize_planning_config_models(config)
     chat_service.update_conversation_planning_config(
         conversation_id,
-        session_mode="planning",
+        session_mode=None,
         planning_config=persist_cfg,
     )
 
@@ -1753,7 +1725,7 @@ def run_planning_discussion(
         ):
             first_line = " ".join((content or "").strip().splitlines()[:1]).strip()
             if first_line:
-                chat_service.rename_conversation(conversation_id, first_line[:68])
+                chat_service.rename_conversation(conversation_id, redact_secrets(first_line)[:68])
 
         # Persist human message first
         human_msg = chat_service.append_message(
@@ -1926,7 +1898,7 @@ def run_planning_discussion(
             "đề xuất mở đầu" if phase == "opening"
             else "đọc thảo luận & phản biện" if phase == "debate"
             else "tổng hợp câu hỏi làm rõ nhu cầu" if phase == "clarification"
-            else "thực thi kế hoạch (Full quyền)" if phase == "execution"
+            else f"thực thi kế hoạch ({turn_execution_mode.upper()})" if phase == "execution"
             else "phản biện & kiểm chứng kết quả" if phase == "exec_review"
             else "chốt kế hoạch đồng thuận"
         )
@@ -2085,7 +2057,11 @@ def run_planning_discussion(
 
         duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
         was_cancelled = bool(resp.get("cancelled")) or _is_cancelled()
-        is_ok = bool(resp.get("ok", True)) and not was_cancelled
+        is_ok = bool(resp.get("ok", True)) and not was_cancelled and not resp.get("interrupted")
+        if phase in ("execution", "synthesis") and not str(resp.get("reply") or "").strip():
+            is_ok = False
+        if isinstance(resp.get("metadata"), dict) and resp["metadata"].get("status") == "error":
+            is_ok = False
         used_model = resolve_effective_model(resp.get("model"), configured_model, max_len=120)
         returned_sid = str(resp.get("session_id") or "").strip()
         resp_meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
@@ -2140,7 +2116,6 @@ def run_planning_discussion(
                 "agent_role": participant["role"],
                 "is_lead": bool(participant.get("is_lead")),
                 "verdict": verdict,
-                "is_final_plan": bool(is_final_plan and is_ok),
                 "needs_user_input": bool(needs_user_input and is_ok),
                 "duration_ms": duration_ms,
                 "status": status_str,
@@ -2153,6 +2128,11 @@ def run_planning_discussion(
                 msg_meta.update(resp["metadata"])
             if extra_metadata:
                 msg_meta.update(extra_metadata)
+            if chosen_responder is None:
+                msg_meta["dry_run"] = True
+                clean_reply = "**Mô phỏng** · " + clean_reply
+            msg_meta["is_final_plan"] = bool(is_final_plan and is_ok and chosen_responder is not None
+                                              and not msg_meta.get("needs_user_input"))
             msg = chat_service.append_message(
                 conversation_id=conversation_id,
                 sender="agent",
@@ -2628,16 +2608,21 @@ def run_planning_discussion(
             work_item=None, run=None, **fields,
         )
 
+    if agent_responder is None:
+        return _plan_result(dry_run=True, verified_ok=False, execution_cycles=0)
     if not auto_exec_enabled:
         return _plan_result()
 
     # ── Outcome C: Post-Consensus Auto-Execution (Full Permissions) + Critic Review Loop ──
     max_review_cycles = int(config.get("max_review_cycles") or DEFAULT_MAX_REVIEW_CYCLES)
-    perm_mode = str(config.get("executor_permission_mode") or "turbo")
-    unanimous_100_consensus = bool(reached_consensus and len(failed_ids) == 0 and synth_res["ok"])
+    perm_mode = config["executor_permission_mode"]
+    unanimous_100_consensus = bool(
+        reached_consensus and not failed_ids and synth_res["ok"]
+        and executable_plan(synth_res.get("message") or {})
+    )
 
     if not unanimous_100_consensus:
-        if not synth_res["ok"]:
+        if not synth_res["ok"] or not executable_plan(synth_res.get("message") or {}):
             skip_reason = "Tổng hợp Final Consensus Plan gặp lỗi CLI — tạm dừng trước bước tự động thực thi."
         elif failed_ids:
             skip_reason = (
@@ -2700,7 +2685,7 @@ def run_planning_discussion(
             "id": "executor",
             "name": str(executor_cfg.get("name") or "Executor"),
             "role": "executor",
-            "persona": "Full-permission implementation and verification agent.",
+            "persona": "Implementation and verification agent.",
             "adapter_id": str(executor_cfg.get("adapter_id") or synthesizer["adapter_id"]),
             "model": normalize_model_name(executor_cfg.get("model"), max_len=120),
             "is_lead": False,
@@ -2718,7 +2703,7 @@ def run_planning_discussion(
                 "is_executor": True,
                 "status": "queued",
                 "verdict": "",
-                "stage": "Chuẩn bị thực thi (Full quyền)",
+                "stage": f"Chuẩn bị thực thi ({perm_mode.upper()})",
                 "duration_ms": 0,
             }
 
@@ -2729,7 +2714,7 @@ def run_planning_discussion(
     exec_start_prefix = (
         f"⚡ Bắt đầu thực thi kế hoạch đã duyệt ({perm_mode.upper()})"
         if is_execute_only
-        else f"⚡ Đạt đồng thuận 100% — Tự động chuyển sang thực thi Full quyền ({perm_mode.upper()})"
+        else f"⚡ Đạt đồng thuận 100% — Tự động chuyển sang thực thi ({perm_mode.upper()})"
     )
     exec_start_msg = chat_service.append_message(
         conversation_id=conversation_id,
@@ -2790,7 +2775,7 @@ def run_planning_discussion(
                 "total_rounds": max_review_cycles,
                 "executor": _participant_info(exec_participant),
                 "stage": (
-                    f"⚡ Vòng {cycle}/{max_review_cycles} · {exec_participant['name']} đang tự động thực thi (Full quyền)..."
+                    f"⚡ Vòng {cycle}/{max_review_cycles} · {exec_participant['name']} đang tự động thực thi ({perm_mode.upper()})..."
                     if cycle == 1
                     else f"⚡ Vòng sửa {cycle}/{max_review_cycles} · {exec_participant['name']} đang khắc phục theo phản biện..."
                 ),
@@ -2820,6 +2805,7 @@ def run_planning_discussion(
                 cycle=cycle,
                 max_cycles=max_review_cycles,
                 has_warm_session=bool(exec_resume_sid),
+                permission_mode=perm_mode,
                 last_exec_summary=str((last_exec_res or {}).get("content") or ""),
             )
 
@@ -3006,7 +2992,7 @@ def run_planning_discussion(
             "round": cycles_used,
             "total_rounds": max_review_cycles,
             "stage": (
-                f"✅ Phản biện xác nhận OK 100% sau {cycles_used} vòng — đang xuất báo cáo nghiệm thu..."
+                f"✅ Nhóm phản biện đã duyệt sau {cycles_used} vòng — đang xuất báo cáo nghiệm thu..."
                 if verified_ok
                 else f"⚠️ Xuất báo cáo tổng kết sau {cycles_used}/{max_review_cycles} vòng thực thi..."
             ),
@@ -3023,6 +3009,7 @@ def run_planning_discussion(
         last_review_results=last_review_results,
         workspace_changes=last_ws_changes,
         error_detail=exec_error_detail,
+        permission_mode=perm_mode,
     )
     reporter_last_model = next(
         (
@@ -3053,6 +3040,7 @@ def run_planning_discussion(
             "agent_name": reporter["name"],
             "agent_role": reporter["role"],
             "is_exec_report": True,
+            "assessment": "peer_review",
             "verified_ok": verified_ok,
             "exec_outcome": final_exec_outcome,
             "execution_cycles": cycles_used,
@@ -3078,7 +3066,7 @@ def run_planning_discussion(
             "verdict": REVIEW_VERDICT_PASS if verified_ok else REVIEW_VERDICT_NEEDS_FIX,
             "message_id": report_msg["id"],
             "stage": (
-                f"✅ Hoàn tất thực thi & nghiệm thu 100% OK ({cycles_used} vòng)"
+                f"✅ Đã thực thi và được nhóm phản biện duyệt ({cycles_used} vòng)"
                 if verified_ok
                 else f"⚠️ Kết thúc sau {cycles_used}/{max_review_cycles} vòng ({final_exec_outcome})"
             ),

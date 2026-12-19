@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>SoftwareFactory</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234d9cff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z'/%3E%3Cpath d='M12 12 20 7.5'/%3E%3Cpath d='M12 12v9'/%3E%3Cpath d='M12 12 4 7.5'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/agent-chat.css?v=27">
+<link rel="stylesheet" href="/static/agent-chat.css?v=30">
 <link rel="stylesheet" href="/static/chat-visuals.css?v=1">
 <link rel="stylesheet" href="/static/vscode-workspace.css?v=10">
 <link rel="stylesheet" href="/static/tools-hub.css?v=7">
@@ -1700,8 +1700,8 @@ function renderProjectsTable(filter='all'){
     ${categories.map(c=>`<button class="btn btn-sm ${filter===c?'btn-primary':''}" data-sf-action="filter-projects" data-filter="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')}
   `;
   document.getElementById('projects-table').innerHTML=filtered.map(p=>`
-    <tr class="clickable" data-sf-action="nav-project" data-project="${escapeHtml(p.name)}" title="Mở Project Dashboard của ${escapeHtml(p.name)}">
-      <td><strong>${escapeHtml(p.name)}</strong>${p.external?` <span class="tag" style="font-size:10px;opacity:.85" title="${escapeHtml(p.path||'')}">external</span>`:''}${p.registered===false?' <span class="badge badge-paused" title="Not registered in factory.yaml">unregistered</span>':''}<br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
+    <tr class="clickable" data-sf-action="nav-project" data-project="${escapeHtml(p.name)}" title="Mở Project Dashboard của ${escapeHtml(p.display_name||p.name)}">
+      <td><strong>${escapeHtml(p.display_name||p.name)}</strong>${p.pinned?' <span class="tag" style="background:rgba(88,166,255,.14);color:var(--accent);font-weight:700;font-size:10px">PIN</span>':''}${p.display_name&&p.display_name!==p.name?` <span style="color:var(--muted);font-family:var(--mono);font-size:11px">${escapeHtml(p.name)}</span>`:''}${p.external?` <span class="tag" style="font-size:10px;opacity:.85" title="${escapeHtml(p.path||'')}">external</span>`:''}${p.registered===false?' <span class="badge badge-paused" title="Not registered in factory.yaml">unregistered</span>':''}<br><span style="color:var(--muted);font-size:12px">${escapeHtml(p.description||'')}</span></td>
       <td style="white-space:nowrap"><span class="tag">${escapeHtml(p.category||'—')}</span></td>
       <td style="white-space:nowrap"><span class="badge badge-${escapeHtml(p.status)}">${escapeHtml(p.status)}</span></td>
       <td style="white-space:nowrap">${renderHealthBadge(p.health_score,p.health_status)}</td>
@@ -1709,7 +1709,7 @@ function renderProjectsTable(filter='all'){
       <td style="font-size:12px;white-space:nowrap">${renderFeatureBadge(p)}</td>
       <td style="font-size:12px;white-space:nowrap">${renderDocsGit(p)}</td>
       <td style="white-space:nowrap">${escapeHtml(p.size||'?')}</td>
-      <td style="white-space:nowrap"><button type="button" class="btn btn-xs" data-sf-action="nav-workspace" data-project="${escapeHtml(p.name)}" title="Mở ${escapeHtml(p.name)} trong VS Code Workspace">💻 IDE</button></td>
+      <td style="white-space:nowrap"><button type="button" class="btn btn-xs" data-sf-action="nav-workspace" data-project="${escapeHtml(p.name)}" title="Mở ${escapeHtml(p.display_name||p.name)} trong VS Code Workspace">💻 IDE</button></td>
     </tr>
   `).join('');
 }
@@ -7404,8 +7404,8 @@ document.addEventListener('keydown',e=>{
 })();
 </script>
 <script type="module" src="/static/control-plane.js?v=6"></script>
-<script type="module" src="/static/control-plane-pages.js?v=74"></script>
-<script type="module" src="/static/vscode-workspace.js?v=33"></script>
+<script type="module" src="/static/control-plane-pages.js?v=77"></script>
+<script type="module" src="/static/vscode-workspace.js?v=36"></script>
 <script type="module" src="/static/tools-hub.js?v=11"></script>
 <script type="module" src="/static/resource-intelligence.js?v=16"></script>
 <script type="module" src="/static/host-cleanup.js?v=4"></script>

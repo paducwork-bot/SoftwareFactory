@@ -470,8 +470,46 @@ html[data-theme="light"] {
   font-variant-numeric: tabular-nums;
 }
 
-.ag-thread-row:hover .ag-thread-time {
+.ag-thread-row:hover .ag-thread-time,
+.ag-thread-row:hover .ag-thread-unread-check {
   display: none;
+}
+
+.ag-thread-row.has-unread .ag-thread-item {
+  color: var(--ag-text);
+  font-weight: 500;
+}
+
+.ag-thread-unread-check {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(63, 185, 80, 0.16);
+  color: var(--green, #3fb950);
+  flex-shrink: 0;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+html[data-theme="light"] .ag-thread-unread-check {
+  background: rgba(26, 127, 55, 0.12);
+  color: #1a7f37;
+}
+
+.ag-thread-unread-check svg {
+  width: 11px;
+  height: 11px;
+}
+
+.ag-dock-chat-row:hover .ag-thread-unread-check {
+  display: none;
+}
+
+.ag-dock-chat-row.has-unread .ag-dock-chat-title {
+  color: var(--ag-text);
+  font-weight: 500;
 }
 
 .ag-thread-hover-actions {
@@ -1445,8 +1483,12 @@ html[data-theme="light"] .ag-dash-proj-row.is-active {
   font-size: 12px;
 }
 
-/* Sidebar Pinned Factory Group & Composer Meta Hints */
+/* Sidebar Pinned Factory Groups & Composer Meta Hints */
 .ag-proj-group.is-pinned-group {
+  margin-bottom: 4px;
+}
+
+.ag-proj-group.is-pinned-last {
   padding-bottom: 8px;
   margin-bottom: 10px;
   border-bottom: 1px solid var(--ag-divider);
@@ -4713,5 +4755,365 @@ html[data-theme="light"] .ag-dock-tb-sep {
   }
   .ag-plan-row-compact .ag-plan-model-unified {
     grid-column: 1 / -1;
+  }
+}
+
+/* ── Codex-style Unified Plan & Goal Modes ───────────────────────── */
+
+.ag-composer.is-goal {
+  border-color: rgba(63, 185, 80, 0.45);
+}
+
+html[data-theme="light"] .ag-composer.is-goal {
+  border-color: rgba(26, 127, 55, 0.42);
+}
+
+.ag-wf-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ag-wf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ag-border);
+  background: transparent;
+  color: var(--ag-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ag-wf-pill:hover {
+  background: var(--ag-surface-hover);
+  color: var(--ag-text);
+  border-color: var(--ag-composer-border);
+}
+
+.ag-wf-pill:focus-visible,
+.ag-wf-pill-cfg:focus-visible,
+.ag-plan-seg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ag-wf-pill svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.ag-wf-pill.is-plan.active {
+  background: rgba(163, 113, 247, 0.14);
+  border-color: rgba(163, 113, 247, 0.5);
+  color: var(--purple, #a371f7);
+  font-weight: 600;
+}
+
+.ag-wf-pill.is-goal.active {
+  background: rgba(63, 185, 80, 0.14);
+  border-color: rgba(63, 185, 80, 0.5);
+  color: var(--green, #3fb950);
+  font-weight: 600;
+}
+
+html[data-theme="light"] .ag-wf-pill.is-plan.active {
+  background: rgba(130, 80, 223, 0.10);
+  border-color: rgba(130, 80, 223, 0.42);
+  color: #6639ba;
+}
+
+html[data-theme="light"] .ag-wf-pill.is-goal.active {
+  background: rgba(26, 127, 55, 0.10);
+  border-color: rgba(26, 127, 55, 0.42);
+  color: #1a7f37;
+}
+
+.ag-wf-pill-cfg {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(163, 113, 247, 0.35);
+  background: rgba(163, 113, 247, 0.08);
+  color: var(--purple, #a371f7);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ag-wf-pill-cfg:hover,
+.ag-wf-pill-cfg.active {
+  background: rgba(163, 113, 247, 0.18);
+}
+
+.ag-mode-wrap.is-locked-ro {
+  opacity: 0.72;
+}
+
+.ag-mode-wrap.is-locked-ro select:disabled {
+  cursor: default;
+}
+
+.ag-send-btn.is-goal {
+  background: #238636;
+}
+
+.ag-send-btn.is-goal:hover:not(:disabled) {
+  background: #2ea043;
+}
+
+/* Plan engine segmented control (Multi-model vs 1 model) */
+.ag-plan-engine-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-composer-bg);
+  gap: 2px;
+}
+
+.ag-plan-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ag-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.ag-plan-seg-btn:hover {
+  color: var(--ag-text);
+}
+
+.ag-plan-seg-btn.active {
+  background: rgba(163, 113, 247, 0.16);
+  color: var(--purple, #a371f7);
+  font-weight: 600;
+}
+
+.ag-plan-seg-btn svg {
+  width: 12.5px;
+  height: 12.5px;
+}
+
+.ag-plan-single-hint {
+  font-size: 12px;
+  color: var(--ag-text-secondary);
+  line-height: 1.45;
+  padding: 4px 2px 2px;
+}
+
+.ag-plan-single-hint code {
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--ag-surface-hover);
+}
+
+/* Goal Mode inline config / live progress bar inside composer */
+.ag-goal-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid rgba(63, 185, 80, 0.25);
+  background: rgba(63, 185, 80, 0.06);
+  font-size: 12px;
+}
+
+html[data-theme="light"] .ag-goal-bar {
+  border-bottom-color: rgba(26, 127, 55, 0.2);
+  background: rgba(26, 127, 55, 0.05);
+}
+
+.ag-goal-bar.is-running {
+  justify-content: space-between;
+}
+
+.ag-goal-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ag-goal-tag,
+.ag-goal-live-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--green, #3fb950);
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-goal-iter-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(63, 185, 80, 0.16);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+  color: var(--green, #3fb950);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ag-goal-live-stage {
+  color: var(--ag-text-secondary);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ag-goal-criteria-input {
+  flex: 1;
+  min-width: 120px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-composer-bg);
+  color: var(--ag-text);
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.ag-goal-criteria-input:focus {
+  outline: none;
+  border-color: rgba(63, 185, 80, 0.55);
+}
+
+.ag-goal-criteria-input::placeholder {
+  color: var(--ag-text-muted);
+}
+
+.ag-goal-stop-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.1);
+  color: #ef4444;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-goal-stop-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.ag-thinking.is-goal {
+  border-color: rgba(63, 185, 80, 0.35);
+}
+
+.ag-plan-trace.is-goal {
+  border-color: rgba(63, 185, 80, 0.3);
+}
+
+.ag-msg-agent.ag-goal-achieved {
+  padding: 12px 14px 12px 15px;
+  border-radius: 11px;
+  border: 1px solid rgba(63, 185, 80, 0.38);
+  border-left-width: 3px;
+  background: var(--ag-surface);
+}
+
+.ag-msg-agent.ag-goal-partial {
+  padding: 12px 14px 12px 15px;
+  border-radius: 11px;
+  border: 1px solid rgba(210, 153, 34, 0.38);
+  border-left-width: 3px;
+  background: var(--ag-surface);
+}
+
+.ag-plan-cta.is-goal {
+  background: rgba(63, 185, 80, 0.14);
+  border-color: rgba(63, 185, 80, 0.45);
+  color: var(--green, #3fb950);
+}
+
+.ag-plan-cta.is-goal:hover {
+  background: rgba(63, 185, 80, 0.24);
+  border-color: rgba(63, 185, 80, 0.65);
+}
+
+html[data-theme="light"] .ag-plan-cta.is-goal {
+  color: #1a7f37;
+}
+
+/* A narrow workspace dock can live inside a wide desktop viewport. */
+.ag-workspace-dock .ag-goal-bar:not(.is-running) {
+  flex-wrap: wrap;
+}
+
+.ag-workspace-dock .ag-goal-criteria-input {
+  flex: 1 1 100%;
+  order: 3;
+  min-width: 0;
+}
+
+.ag-workspace-dock #ag-goal-exit {
+  margin-left: auto;
+}
+
+/* Workspace dock Plan/Goal toolbar buttons */
+.ag-dock-wf-btn.is-plan.active {
+  color: var(--purple, #a371f7);
+  background: rgba(163, 113, 247, 0.16);
+}
+
+.ag-dock-wf-btn.is-goal.active {
+  color: var(--green, #3fb950);
+  background: rgba(63, 185, 80, 0.16);
+}
+
+.ag-dock-meta-tag.is-goal {
+  color: var(--green, #3fb950);
+  border-color: rgba(63, 185, 80, 0.4);
+  background: rgba(63, 185, 80, 0.1);
+}
+
+@media (max-width: 560px) {
+  .ag-goal-bar {
+    flex-wrap: wrap;
+  }
+  .ag-goal-criteria-input {
+    flex: 1 1 100%;
+    order: 3;
+  }
+  .ag-wf-pill span {
+    display: none;
   }
 }

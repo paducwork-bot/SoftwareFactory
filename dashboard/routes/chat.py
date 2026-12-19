@@ -13,7 +13,10 @@ import time
 from typing import Any
 from urllib.parse import unquote
 
+from control_plane.chat_policy import executable_plan, execution_permission
+from control_plane.chat_service import normalize_chat_execution_mode
 from control_plane.contracts import ConcurrencyLimitError, StorageGuardError
+from control_plane.goal_chat import normalize_goal_config
 from control_plane.planning_chat import normalize_planning_config
 
 
@@ -313,6 +316,13 @@ def handle_chat_get(handler: Any, path: str, params: dict, srv: Any) -> bool:
     return False
 
 
+def _bool_option(body: dict, key: str, default: bool) -> bool:
+    value = body.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} phải là true hoặc false.")
+    return value
+
+
 def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
     """Handle POST /api/conversations/*."""
     if not path.startswith("/api/conversations/"):
@@ -325,21 +335,38 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         try:
             cp = handler._cp()
             cp.ensure_initialized()
-            use_real_cli = bool(body.get("live_cli", True))
-            req_mode = str(body.get("mode") or "auto")
-            req_plan_cfg = body.get("planning_config") if isinstance(body.get("planning_config"), dict) else None
+            use_real_cli = _bool_option(body, "live_cli", True)
+            if not isinstance(body.get("content"), str) or not body["content"].strip():
+                raise ValueError("Tin nhắn không được để trống.")
+            req_mode = str(body.get("mode", "auto")).strip().lower()
+            mode = normalize_chat_execution_mode(req_mode)
+            req_plan_cfg = body.get("planning_config") if mode == "planning" else None
+            req_goal_cfg = body.get("goal_config") if mode == "goal" else None
+            if req_goal_cfg is not None:
+                if not isinstance(req_goal_cfg, dict):
+                    raise ValueError("goal_config phải là một object.")
+                req_goal_cfg = normalize_goal_config(req_goal_cfg)
+            if req_plan_cfg is not None:
+                if not isinstance(req_plan_cfg, dict):
+                    raise ValueError("planning_config phải là một object.")
+                if "execute_plan_message_id" in req_plan_cfg:
+                    raise ValueError("Dùng execute-plan để triển khai kế hoạch đã duyệt.")
+                _bool_option(req_plan_cfg, "auto_execute", False)
+                execution_permission(req_plan_cfg.get("executor_permission_mode", "auto"))
             req_visual_mode = body.get("visual_mode")
-            if bool(body.get("async", False)):
-                if bool(body.get("queue_if_busy", False)):
+            if _bool_option(body, "async", False):
+                if _bool_option(body, "queue_if_busy", False):
                     queued_job = srv._queue_followup_on_active_job(parts[0], {
                         "content": str(body.get("content") or ""),
                         "mode": req_mode,
+                        "live_cli": use_real_cli,
                         "adapter_id": str(body.get("adapter_id") or ""),
                         "model": str(body.get("model") or ""),
                         "execution_profile": body.get("execution_profile"),
                         "feature_id": body.get("feature_id"),
                         "visual_mode": req_visual_mode,
                         "planning_config": req_plan_cfg,
+                        "goal_config": req_goal_cfg,
                     })
                     if queued_job is not None:
                         handler._json_response({"ok": True, "async": True, "queued": True, "job": queued_job}, status=202)
@@ -355,6 +382,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                     feature_id=body.get("feature_id"),
                     use_real_cli=use_real_cli,
                     planning_config=req_plan_cfg,
+                    goal_config=req_goal_cfg,
                     visual_mode=req_visual_mode,
                 )
                 handler._json_response({"ok": True, "async": True, "job": job}, status=202)
@@ -369,7 +397,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                     )
                     return True
                 try:
-                    with cp.governor.slot_context(
+                    with srv._sync_chat_turn(parts[0]), cp.governor.slot_context(
                         "chat_sync",
                         f"sync-{secrets.token_hex(4)}",
                         metadata={"conversation_id": parts[0]},
@@ -387,6 +415,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                             work_item_executor=srv._make_chat_work_item_executor(cp) if use_real_cli else None,
                             planning_config=req_plan_cfg,
                             planning_responder=srv._make_planning_agent_responder(cp=cp) if use_real_cli else None,
+                            goal_config=req_goal_cfg,
                         )
                 finally:
                     try:
@@ -551,8 +580,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             plan_idx = -1
             for idx in range(len(msgs) - 1, -1, -1):
                 m = msgs[idx]
-                md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
-                if m.get("sender") != "agent" or not (md.get("is_final_plan") or md.get("phase") == "synthesis"):
+                if not executable_plan(m):
                     continue
                 if req_mid and str(m.get("id") or "") != req_mid:
                     continue
@@ -581,8 +609,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
             if not orig_goal:
                 orig_goal = str(conv.get("title") or "Triển khai kế hoạch đã duyệt")
 
-            raw_perm = str(body.get("permission_mode") or "turbo").strip().lower()
-            perm_mode = "auto" if raw_perm == "auto" else "turbo"
+            perm_mode = execution_permission(body.get("permission_mode", "auto"))
             base_cfg = conv.get("planning_config") if isinstance(conv.get("planning_config"), dict) else {}
             exec_cfg = {
                 **base_cfg,
@@ -590,8 +617,8 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                 "executor_permission_mode": perm_mode,
                 "execute_plan_message_id": str(plan_msg["id"]),
             }
-            use_real_cli = bool(body.get("live_cli", True))
-            if bool(body.get("async", True)):
+            use_real_cli = _bool_option(body, "live_cli", True)
+            if _bool_option(body, "async", True):
                 job = srv._start_async_chat_job(
                     cp,
                     conversation_id=parts[0],
@@ -612,7 +639,7 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                         status=409,
                     )
                     return True
-                with cp.governor.slot_context(
+                with srv._sync_chat_turn(parts[0]), cp.governor.slot_context(
                     "chat_sync",
                     f"sync-{secrets.token_hex(4)}",
                     metadata={"conversation_id": parts[0]},

@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
@@ -77,16 +78,21 @@ from control_plane.chat_job_worker import (  # noqa: E402
     read_queue_state as _chat_read_queue_state,
     request_cancel_locked as _chat_request_cancel_locked,
 )
-from control_plane.chat_service import classify_chat_intent  # noqa: E402
+from control_plane.chat_policy import completed_turn_stage, dropped_message_previews, planning_turn_config  # noqa: E402
+from control_plane.chat_service import classify_chat_intent, normalize_chat_execution_mode  # noqa: E402
 from control_plane.gateway_cooldowns import (  # noqa: E402
     GatewayCooldown, clear_gateway, read_gateway_cooldown, save_gateway,
+)
+from control_plane.goal_chat import (  # noqa: E402
+    build_single_plan_prompt_instruction,
+    normalize_goal_config,
 )
 from control_plane.planning_chat import (  # noqa: E402
     _read_active_cooldowns as _cp_read_active_cooldowns,
     _readonly_tool_instruction,
     normalize_planning_config,
 )
-from control_plane.run_manager import _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
+from control_plane.run_manager import redact_secrets, _pid_is_alive as _cp_pid_is_alive, _sig_matches as _cp_sig_matches  # noqa: E402
 from control_plane.run_shim import get_host_boot_id as _cp_host_boot_id, get_process_start_sig as _cp_proc_start_sig  # noqa: E402
 from control_plane import resource_feedback, finding_bridge, mcp_broker
 from control_plane.github_scout import REGISTRY_LOCK, _repo_key
@@ -137,6 +143,7 @@ _TELEGRAM_AGENT: SoftwareFactoryTelegramAgent | None = None
 
 _CHAT_JOBS_LOCK = threading.Lock()
 _CHAT_JOBS: dict[str, dict] = {}
+_SYNC_CHAT_TURNS: set[str] = set()
 _MAX_CHAT_JOBS = 100
 
 _CHAT_JOB_DURABILITY_LOCK = threading.Lock()
@@ -255,6 +262,10 @@ def _serialize_chat_job_summary(job: dict) -> dict:
         "planning_round": int(job.get("planning_round") or 0),
         "planning_total_rounds": int(job.get("planning_total_rounds") or 0),
         "participants_status": [dict(p) for p in (job.get("participants_status") or [])],
+        "goal_iteration": int(job.get("goal_iteration") or 0),
+        "goal_max_iterations": int(job.get("goal_max_iterations") or 0),
+        "goal_status": job.get("goal_status") or "",
+        "goal_text": job.get("goal_text") or "",
         "messages_posted": int(job.get("messages_posted") or 0),
         "elapsed_ms": max(0, elapsed_ms),
         "detached": bool(job.get("detached", False)),
@@ -299,6 +310,10 @@ def _serialize_chat_job(job: dict) -> dict:
         "planning_round": int(job.get("planning_round") or 0),
         "planning_total_rounds": int(job.get("planning_total_rounds") or 0),
         "participants_status": [dict(p) for p in (job.get("participants_status") or [])],
+        "goal_iteration": int(job.get("goal_iteration") or 0),
+        "goal_max_iterations": int(job.get("goal_max_iterations") or 0),
+        "goal_status": job.get("goal_status") or "",
+        "goal_text": job.get("goal_text") or "",
         "messages_posted": int(job.get("messages_posted") or 0),
         "elapsed_ms": max(0, elapsed_ms),
         "detached": bool(job.get("detached", False)),
@@ -349,6 +364,10 @@ def _serialize_persisted_chat_job(row: dict) -> dict:
         "planning_round": 0,
         "planning_total_rounds": 0,
         "participants_status": [],
+        "goal_iteration": 0,
+        "goal_max_iterations": 0,
+        "goal_status": "",
+        "goal_text": "",
         "messages_posted": 0,
         "elapsed_ms": 0,
         "error": reason if status in ("interrupted", "failed") else "",
@@ -694,6 +713,51 @@ def _apply_planning_event_locked(j: dict, ev: dict, *, emit_sse: bool = True) ->
         _push_chat_job_event_locked(j, "planning", sse_payload)
 
 
+def _apply_goal_event_locked(j: dict, ev: dict, *, emit_sse: bool = True) -> None:
+    if not j or j.get("status") not in ("running", "cancelling"):
+        return
+    ev_name = str(ev.get("event") or "")
+    if ev_name == "iteration_start":
+        j["stream_text"] = ""
+        j["stream_thoughts"] = ""
+        j.pop("_stream_text_chunks", None)
+        j.pop("_stream_thought_chunks", None)
+        j["_stream_text_len"] = 0
+        j["_stream_thought_len"] = 0
+        j["tool_events"] = []
+        j["saw_tool_since_text"] = False
+    if ev.get("iteration") is not None:
+        j["goal_iteration"] = int(ev["iteration"])
+    if ev.get("max_iterations") is not None:
+        j["goal_max_iterations"] = int(ev["max_iterations"])
+    if ev.get("goal_status"):
+        j["goal_status"] = str(ev["goal_status"])
+    elif ev.get("status"):
+        j["goal_status"] = str(ev["status"])
+    if ev.get("goal_text"):
+        j["goal_text"] = str(ev["goal_text"])[:160]
+    if ev.get("messages_posted") is not None:
+        j["messages_posted"] = int(ev["messages_posted"])
+    if ev.get("stage"):
+        j["stage"] = str(ev["stage"])[:160]
+    if ev_name == "iteration_done":
+        j["steps"] = int(j.get("steps") or 0) + 1
+    if emit_sse:
+        _push_chat_job_event_locked(j, "goal", {
+            "event": ev_name,
+            "iteration": int(j.get("goal_iteration") or 0),
+            "max_iterations": int(j.get("goal_max_iterations") or 0),
+            "goal_status": j.get("goal_status") or "",
+            "goal_outcome": str(ev.get("goal_outcome") or ""),
+            "achieved": bool(ev.get("achieved", False)),
+            "goal_text": j.get("goal_text") or "",
+            "messages_posted": int(j.get("messages_posted") or 0),
+            "stage": j["stage"],
+            "steps": int(j.get("steps") or 0),
+            "reset_stream": ev_name == "iteration_start",
+        })
+
+
 def _apply_detached_turn_complete_locked(j: dict, d: dict, *, emit_sse: bool = True) -> None:
     if not j or j.get("status") not in ("running", "cancelling"):
         return
@@ -731,6 +795,16 @@ def _apply_detached_turn_complete_locked(j: dict, d: dict, *, emit_sse: bool = T
         j["planning_total_rounds"] = 0
         j["participants_status"] = []
         j["messages_posted"] = 0
+    if j.get("mode") == "goal":
+        j["goal_iteration"] = 1
+        j["goal_max_iterations"] = int(d.get("goal_max_iterations") or 5)
+        j["goal_status"] = "running"
+        j["goal_text"] = str(d.get("goal_text") or d.get("prompt_preview") or "")[:160]
+    else:
+        j["goal_iteration"] = 0
+        j["goal_max_iterations"] = 0
+        j["goal_status"] = ""
+        j["goal_text"] = ""
     rem = max(0, int(d.get("queued_remaining") or 0))
     q_list = list(j.get("queued_followups") or [])
     if len(q_list) > rem:
@@ -777,6 +851,9 @@ def _apply_detached_terminal_locked(j: dict, ex: dict, *, emit_sse: bool = True)
     j["finished_at_iso"] = str(ex.get("finished_at_iso") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
     j["finished_mono"] = time.monotonic()
     j["result"] = {"ok": bool(ex.get("result_ok", fin_status == "completed")), "cancelled": fin_status == "cancelled"}
+    for key in ("goal_outcome", "achieved", "goal_assessment", "iterations_used", "verified_ok", "outcome", "dry_run"):
+        if key in ex:
+            j["result"][key] = ex[key]
     if emit_sse:
         _push_chat_job_event_locked(j, "done", _serialize_chat_job(j))
     return True
@@ -907,11 +984,9 @@ def _queue_followup_on_active_job(
     serialized = None
     detached_target: tuple[str, Path] | None = None
     with _CHAT_JOBS_LOCK:
-        candidates = (
-            [_CHAT_JOBS[job_id]]
-            if (job_id and job_id in _CHAT_JOBS and _CHAT_JOBS[job_id].get("conversation_id") == conversation_id)
-            else reversed(list(_CHAT_JOBS.values()))
-        )
+        if job_id and job_id not in _CHAT_JOBS:
+            return None
+        candidates = [_CHAT_JOBS[job_id]] if job_id else reversed(list(_CHAT_JOBS.values()))
         for job in candidates:
             if job.get("conversation_id") != conversation_id:
                 continue
@@ -923,6 +998,8 @@ def _queue_followup_on_active_job(
                 if job_id:
                     return None
                 continue
+            if "live_cli" in payload and payload["live_cli"] != job.get("_use_real_cli", True):
+                raise RuntimeError("Không thể xếp chung tin nhắn mô phỏng và thực thi thật.")
             if job.get("detached") and job.get("work_dir"):
                 detached_target = (str(job["job_id"]), Path(str(job["work_dir"])))
                 break
@@ -945,8 +1022,10 @@ def _queue_followup_on_active_job(
             return None
         with _CHAT_JOBS_LOCK:
             j_det = _CHAT_JOBS.get(target_jid)
-            if not j_det or j_det.get("status") != "running":
-                return None
+            # The worker already accepted this message under its queue lock. A
+            # late acknowledgement must not tell the route to start a second job.
+            if not j_det or j_det.get("status") != "running" or int(j_det.get("state_rev") or 0) > int(q_res["state_rev"]):
+                return _serialize_chat_job(j_det or job)
             j_det["queued_followups"] = list(q_res["queued"])
             new_q_len = int(q_res["queued_count"])
             j_det["state_rev"] = max(int(j_det.get("state_rev") or 0), int(q_res["state_rev"]))
@@ -979,6 +1058,27 @@ def _get_chat_job(conversation_id: str, job_id: str, *, cp: ControlPlaneRuntime 
                 ),
             )
     return None
+
+
+def _assert_chat_idle_locked(conversation_id: str) -> None:
+    if conversation_id in _SYNC_CHAT_TURNS or any(
+        job.get("conversation_id") == conversation_id and job.get("status") in ("running", "cancelling")
+        for job in _CHAT_JOBS.values()
+    ):
+        raise RuntimeError("Cuộc hội thoại này đang xử lý một yêu cầu. Hãy chờ hoặc bấm Dừng.")
+
+
+@contextmanager
+def _sync_chat_turn(conversation_id: str):
+    """Share the admission lock with async jobs, without holding it during execution."""
+    with _CHAT_JOBS_LOCK:
+        _assert_chat_idle_locked(conversation_id)
+        _SYNC_CHAT_TURNS.add(conversation_id)
+    try:
+        yield
+    finally:
+        with _CHAT_JOBS_LOCK:
+            _SYNC_CHAT_TURNS.discard(conversation_id)
 
 
 def _get_active_chat_job_for_conv(conversation_id: str) -> dict | None:
@@ -1069,6 +1169,8 @@ def _start_detached_chat_monitor(
                     _apply_chat_progress_locked(j, data, emit_sse=emit_sse)
                 elif ev_type == "planning":
                     _apply_planning_event_locked(j, data, emit_sse=emit_sse)
+                elif ev_type == "goal":
+                    _apply_goal_event_locked(j, data, emit_sse=emit_sse)
                 elif ev_type == "turn_complete":
                     _apply_detached_turn_complete_locked(j, data, emit_sse=emit_sse)
                 elif ev_type == "done":
@@ -1330,6 +1432,10 @@ def _reattach_detached_chat_jobs(cp: ControlPlaneRuntime) -> list[str]:
             "planning_round": 1 if is_plan else 0,
             "planning_total_rounds": int(meta.get("total_rounds") or spec.get("total_rounds") or 0),
             "participants_status": list(meta.get("initial_participants_status") or spec.get("initial_participants_status") or []),
+            "goal_iteration": 1 if mode_str == "goal" else 0,
+            "goal_max_iterations": int(meta.get("goal_max_iterations") or (spec.get("goal_config") or {}).get("max_iterations") or 0) if mode_str == "goal" else 0,
+            "goal_status": "running" if mode_str == "goal" else "",
+            "goal_text": str(meta.get("goal_text") or meta.get("prompt_preview") or "") if mode_str == "goal" else "",
             "messages_posted": 0,
             "started_at": float(meta.get("started_at") or time.time()),
             "started_mono": max(0.0, now_mono - elapsed_prior_sec),
@@ -1340,6 +1446,7 @@ def _reattach_detached_chat_jobs(cp: ControlPlaneRuntime) -> list[str]:
             "error": "",
             "result": None,
             "detached": True,
+            "_use_real_cli": bool(spec.get("use_real_cli", True)),
             "work_dir": str(work_dir),
             "worker_pid": int(worker_pid),
             "worker_start_sig": worker_sig,
@@ -1383,18 +1490,23 @@ def _reattach_detached_chat_jobs(cp: ControlPlaneRuntime) -> list[str]:
     return reattached
 
 
-def _cp_verified_adapter_ids(cp: ControlPlaneRuntime | None) -> list[str] | None:
+def _cp_verified_adapter_ids(cp: ControlPlaneRuntime | None, project_id: str = "") -> list[str] | None:
     if cp is None:
         return None
     try:
         caps = cp.db.list_adapter_capabilities()
+        policy = cp.gov.get_or_create_project_policy(project_id) if project_id else {}
+        allowed = set(policy.get("allowed_adapters") or [])
         return [
             str(c["adapter_id"]).strip()
             for c in caps
-            if isinstance(c, dict) and int(c.get("production_enabled") or 0) == 1 and str(c.get("adapter_id") or "").strip()
+            if isinstance(c, dict) and int(c.get("production_enabled") or 0) == 1
+            and str(c.get("adapter_id") or "").strip()
+            and (not allowed or c["adapter_id"] in allowed)
         ]
     except Exception:
-        return None
+        # None means unrestricted in the API fallback resolver.
+        return []
 
 
 def _cp_get_gateway_cooldown_reason(cp: ControlPlaneRuntime | None, adapter_id: str) -> str:
@@ -1457,7 +1569,7 @@ def _execute_tracked_cli_prompt(body: dict, *, cp: ControlPlaneRuntime | None = 
     now_mono = time.monotonic()
     started_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     prompt_raw = str(body.get("prompt") or "").strip()
-    prompt_preview = prompt_raw.splitlines()[0][:140] if prompt_raw else ""
+    prompt_preview = redact_secrets(prompt_raw.splitlines()[0])[:140] if prompt_raw else ""
 
     slot_lease = None
     if cp is not None:
@@ -1607,17 +1719,18 @@ def _list_unified_active_runs(cp: ControlPlaneRuntime | None, *, project_slug: s
 
     for j in _list_active_chat_jobs(project_slug=slug_filter, summary_only=True):
         is_plan = j.get("mode") == "planning"
+        is_goal = j.get("mode") == "goal"
         unified.append({
             "id": j["job_id"],
             "source": "chat_job",
-            "kind": "planning" if is_plan else "chat_qa",
+            "kind": "planning" if is_plan else ("goal" if is_goal else "chat_qa"),
             "project_slug": j.get("project_slug") or "",
             "project_name": j.get("project_name") or j.get("project_slug") or "",
             "feature_id": j.get("feature_id") or "",
             "conversation_id": j.get("conversation_id") or "",
             "conversation_title": j.get("conversation_title") or "",
             "prompt_preview": j.get("prompt_preview") or "",
-            "execution_profile": "planning" if is_plan else "investigate",
+            "execution_profile": "planning" if is_plan else ("build" if is_goal else "investigate"),
             "execution_mode": j.get("execution_mode") or "auto",
             "adapter_id": j.get("adapter_id") or "",
             "model": j.get("model") or "",
@@ -1629,6 +1742,8 @@ def _list_unified_active_runs(cp: ControlPlaneRuntime | None, *, project_slug: s
             "planning_round": int(j.get("planning_round") or 0),
             "planning_total_rounds": int(j.get("planning_total_rounds") or 0),
             "participants_status": j.get("participants_status") or [],
+            "goal_iteration": int(j.get("goal_iteration") or 0),
+            "goal_max_iterations": int(j.get("goal_max_iterations") or 0),
             "elapsed_ms": int(j.get("elapsed_ms") or 0),
             "started_at": j.get("started_at") or "",
             "durability_degraded": bool(j.get("durability_degraded", False)),
@@ -1906,19 +2021,10 @@ def _format_permission_denied_reply(
     elif mode_key == "review":
         tips.append("Chế độ **Request Review** là chỉ đọc; hãy chuyển sang **Auto** (lệnh trong workspace) hoặc **⚡ Turbo** (`/turbo`) rồi thử lại.")
     elif mode_key != "turbo":
-        tips.append("Bấm **⚡ Bật Turbo & Thử lại** bên dưới (hoặc đổi sang **Turbo** / gõ `/turbo`) để tự duyệt lệnh trong phạm vi Factory cho phép.")
+        tips.append("Kiểm tra lệnh và phạm vi ảnh hưởng. Chỉ chọn Turbo nếu bạn muốn tự duyệt các thao tác được chính sách dự án cho phép.")
 
-    if adapter_id == "agy_local" and not read_only_denial:
-        rule_ex = f' (vd: `"{settings_hint}"`)' if settings_hint else ""
-        if mode_key == "turbo":
-            tips.append(f"Kiểm tra mục `permissions.deny` / `permissions.allow` trong `~/.gemini/antigravity-cli/settings.json`{rule_ex}.")
-        else:
-            tips.append(f"Hoặc cấp quyền cố định trong `~/.gemini/antigravity-cli/settings.json` mục `permissions.allow`{rule_ex}.")
-    elif adapter_id == "claude_local":
-        tips.append("Hoặc cấp quyền cố định trong `~/.claude/settings.json` mục `permissions.allow`.")
-
-    if blocked_cmds:
-        tips.append("Hoặc chạy trực tiếp lệnh bị chặn ở trên trong Terminal.")
+    if settings_hint and not read_only_denial:
+        tips.append(f"Quyền CLI yêu cầu là `{settings_hint}`.")
 
     if tips:
         lines.append("- **Cách xử lý:**")
@@ -1959,17 +2065,7 @@ def _resolve_planning_config_for_request(
     conv_plan_cfg: dict | None = None,
 ) -> dict:
     """Normalize a planning config, auto-assembling a cooldown-aware diverse roster when omitted."""
-    eff_raw = raw_cfg if raw_cfg is not None else conv_plan_cfg
-    if (
-        isinstance(eff_raw, dict)
-        and not eff_raw.get("participants")
-        and isinstance(conv_plan_cfg, dict)
-        and conv_plan_cfg.get("participants")
-    ):
-        eff_raw = {
-            **conv_plan_cfg,
-            **{k: v for k, v in eff_raw.items() if k != "participants"},
-        }
+    eff_raw = planning_turn_config(raw_cfg, conv_plan_cfg)
     needs_auto = not (isinstance(eff_raw, dict) and eff_raw.get("participants"))
     cooled_a: set[str] = set()
     cooled_p: set[tuple[str, str]] = set()
@@ -2141,6 +2237,14 @@ def _make_tool_step_collector(inner_on_progress):
     return _wrapped, _finalize
 
 
+_CHAT_BROWSER_RULES = (
+    " If browser work is requested and enabled, use only sf-tool-broker with Chrome shared. "
+    "Start with chrome_list_pages, then chrome_new_page. Use its pageId for every further operation "
+    "and close only your own tabs with chrome_close_page. Never access personal profiles or secrets. "
+    "Stop for user login, verification, CAPTCHA, legal or billing confirmation."
+)
+
+
 def _make_chat_qa_responder(
     *,
     cp: ControlPlaneRuntime | None = None,
@@ -2168,10 +2272,13 @@ def _make_chat_qa_responder(
         exec_mode = cli_adapters.normalize_execution_mode(
             str(handoff_ctx.get("execution_mode") or "auto")
         ) or "auto"
+        is_single_plan = str(handoff_ctx.get("plan_mode") or "").strip().lower() == "single"
         visual_mode = normalize_visual_mode(handoff_ctx.get("visual_mode"), slug)
+        if is_single_plan:
+            exec_mode = "review"
         is_review = exec_mode == "review"
         mode_labels = {
-            "review": "Request Review",
+            "review": "Plan (1 model)" if is_single_plan else "Request Review",
             "auto": "Auto",
             "turbo": "Turbo",
         }
@@ -2196,8 +2303,12 @@ def _make_chat_qa_responder(
                     " For Git status prefer git status --short --branch. If HEAD has no commit yet, "
                     "report that and inspect workspace files. Do not open protected Git internals."
                 )
+            if not is_review:
+                tool_note += _CHAT_BROWSER_RULES
             if use_resume:
-                if is_review:
+                if is_single_plan:
+                    mode_tag = build_single_plan_prompt_instruction(slug)
+                elif is_review:
                     mode_tag = "Mode: Request Review (read-only) — inspect, analyze, and propose changes/plan for user approval without modifying files"
                 elif exec_mode == "turbo":
                     mode_tag = "Mode: Turbo (full-auto) — execute end-to-end autonomously (edit files, run commands/tests, verify)"
@@ -2227,7 +2338,9 @@ def _make_chat_qa_responder(
                     f"{content}"
                 )
             shown_ids.extend(resource_feedback.from_refs(compiled, ctx_text))
-            if is_review:
+            if is_single_plan:
+                mode_instruction = build_single_plan_prompt_instruction(slug)
+            elif is_review:
                 mode_instruction = (
                     "Mode: Request Review (Read-only). Inspect files and analyze the codebase as needed, "
                     "then present a clear diagnosis, plan, or proposed diff for the user to review before applying changes. "
@@ -2237,15 +2350,15 @@ def _make_chat_qa_responder(
             elif exec_mode == "turbo":
                 mode_instruction = (
                     "Mode: Turbo (Full Auto). Execute the user's request end-to-end autonomously inside the workspace: "
-                    "inspect, edit/create files, run build/test commands, fix errors, and verify the result without waiting "
-                    "for intermediate confirmations. Follow repository rules strictly. "
+                    "inspect, edit files and run tests. Use Docker and managed Chrome shared only where policy allows. "
+                    "Respect repository rules and required human confirmations. "
                     "Reply in the same language as the user using clean Markdown."
                 )
             else:
                 mode_instruction = (
-                    "Mode: Auto (Workspace). You may answer questions, inspect files, edit/create files, and run safe "
-                    "workspace build/test commands as needed to fulfill the user's request. Keep changes minimal, clean, "
-                    "and well-verified. Reply in the same language as the user using clean Markdown."
+                    "Mode: Auto (Workspace). You may inspect/edit project files and run workspace checks. "
+                    "For Docker and managed Chrome shared, use only the available broker tools within policy. "
+                    "Respect repository rules and required human confirmations. Verify changes and reply in the user's language."
                 )
             if slug == "factory":
                 header_lines = [
@@ -2315,12 +2428,13 @@ def _make_chat_qa_responder(
         chat_http_note = (
             "HTTP API AGENT MODE (READ-ONLY WORKSPACE TOOLS): "
             "Use the attached read-only workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats) "
-            "to inspect real project files before answering. Do NOT modify files."
+            "and read-only Broker tools (`sf_tools_list`, `sf_tool_call`) to inspect real project files before answering. Do NOT modify files."
             if is_review
             else (
-                "HTTP API AGENT MODE (FULL WORKSPACE TOOLS): "
-                "Use the attached workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats, "
-                "edit_file, write_file, run_command) to inspect, edit, and verify changes directly in the workspace."
+                "HTTP API AGENT MODE (WORKSPACE): "
+                "Use workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats, "
+                "edit_file, write_file, run_command) and only authorized Broker tools "
+                "(`sf_tools_list`, `sf_tool_call` for `sf_docker_*`, `sf_chrome_*`, and `chrome_*` DevTools browser control) directly."
             )
         )
 
@@ -2338,7 +2452,7 @@ def _make_chat_qa_responder(
                 "execution_mode": exec_mode,
                 "enable_tools": True,
             },
-            verified_adapter_ids=_cp_verified_adapter_ids(cp),
+            verified_adapter_ids=_cp_verified_adapter_ids(cp, proj.get("project_id")),
             allow_api_fallback=can_codex_api_fb,
             allow_write_fallback=not is_review,
             skip_codex_cli=bool(codex_cooled_reason),
@@ -2383,7 +2497,7 @@ def _make_chat_qa_responder(
                     "execution_mode": exec_mode,
                     "enable_tools": True,
                 },
-                verified_adapter_ids=_cp_verified_adapter_ids(cp),
+                verified_adapter_ids=_cp_verified_adapter_ids(cp, proj.get("project_id")),
                 allow_api_fallback=can_codex_api_fb,
                 allow_write_fallback=not is_review,
                 http_prompt=retry_prompt,
@@ -2426,7 +2540,7 @@ def _make_chat_qa_responder(
                 adapter_id=actual_adapter_id,
                 model=used_model,
                 run_kind="chat_qa",
-                title=content[:100] or "Chat Q&A",
+                title=redact_secrets(content)[:100] or "Chat Q&A",
                 repo_root=cwd,
                 execution_cwd=cwd,
                 ok=bool(run.get("ok")),
@@ -2459,7 +2573,10 @@ def _make_chat_qa_responder(
         if run.get("ok"):
             reply = str(run.get("reply") or "").strip()
             if not reply:
-                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({actual_adapter_id} completed with empty output)"
+                return {
+                    "ok": False, "reply": "Mô hình không trả về nội dung.", "model": used_model,
+                    "metadata": {"status": "error", "error_kind": "empty_reply"},
+                }
             out_ok: dict[str, Any] = {
                 "reply": reply,
                 "native_session_id": returned_sid,
@@ -2654,7 +2771,7 @@ def _make_planning_agent_responder(
     timeout_seconds: int | None = None,
 ):
     """Bridge one Multi-Agent Planning / Auto-Execute / Post-Exec Review turn to a verified local CLI adapter,
-    enforcing read-only mode during debate/review and full-permission Turbo mode during execution,
+    enforcing read-only mode during debate/review and the selected workspace permission during execution,
     while preserving per-participant / executor sessions and recording token telemetry."""
     def _respond(turn_ctx: dict) -> dict:
         participant = turn_ctx.get("participant") or {}
@@ -2669,14 +2786,17 @@ def _make_planning_agent_responder(
         resume_sid = str(turn_ctx.get("session_id") or "").strip()
         conv_id = str(turn_ctx.get("conversation_id") or "")
         phase = str(turn_ctx.get("phase") or "debate").strip().lower()
-        turn_readonly = bool(turn_ctx.get("readonly", phase != "execution"))
+        turn_readonly = phase != "execution" or turn_ctx.get("readonly", False) is not False
         turn_exec_mode = (
             cli_adapters.normalize_execution_mode(
                 str(turn_ctx.get("execution_mode") or ""),
                 readonly=turn_readonly,
             )
-            or ("review" if turn_readonly else "turbo")
+            or ("review" if turn_readonly else "auto")
         )
+        turn_readonly = turn_exec_mode == "review"
+        if not turn_readonly:
+            prompt += "\n\n" + _CHAT_BROWSER_RULES.strip()
         session_slot = str(turn_ctx.get("session_slot") or participant.get("id") or "").strip()
         conv_key = f"{conv_id}:{session_slot}" if (conv_id and session_slot) else conv_id
 
@@ -2710,7 +2830,7 @@ def _make_planning_agent_responder(
             "to inspect real project code and end with the exact required verdict tag. Do NOT modify files."
             if turn_readonly
             else (
-                "HTTP API AGENT MODE (FULL WORKSPACE TOOLS · TURBO): "
+                f"HTTP API AGENT MODE (WORKSPACE · {turn_exec_mode.upper()}): "
                 "Use the attached workspace tools (list_dir, find_files, grep_search, read_file, workspace_stats, "
                 "edit_file, write_file, run_command) to implement and verify the approved plan end-to-end."
             )
@@ -2729,10 +2849,10 @@ def _make_planning_agent_responder(
                 "execution_mode": turn_exec_mode,
                 "enable_tools": True,
             },
-            verified_adapter_ids=_cp_verified_adapter_ids(cp),
+            verified_adapter_ids=_cp_verified_adapter_ids(cp, proj.get("project_id")),
             allow_api_fallback=allow_plan_codex_fb,
             allow_write_fallback=not turn_readonly,
-            fallback_on_timeout=True,
+            fallback_on_timeout=turn_readonly,
             skip_codex_cli=bool(plan_codex_cooled),
             skip_reason=plan_codex_cooled,
             http_context_note=plan_http_note,
@@ -2762,10 +2882,10 @@ def _make_planning_agent_responder(
                     "execution_mode": turn_exec_mode,
                     "enable_tools": True,
                 },
-                verified_adapter_ids=_cp_verified_adapter_ids(cp),
+                verified_adapter_ids=_cp_verified_adapter_ids(cp, proj.get("project_id")),
                 allow_api_fallback=allow_plan_codex_fb,
                 allow_write_fallback=not turn_readonly,
-                fallback_on_timeout=True,
+                fallback_on_timeout=turn_readonly,
                 http_context_note=plan_http_note,
                 cancel_event=cancel_ev,
                 on_progress=wrapped_plan_prog,
@@ -2834,7 +2954,10 @@ def _make_planning_agent_responder(
         if run.get("ok"):
             reply = str(run.get("reply") or "").strip()
             if not reply:
-                reply = str(run.get("raw_stdout") or "").strip()[:4000] or f"({actual_adapter_id} completed with empty output)"
+                return {
+                    "ok": False, "reply": "Mô hình không trả về nội dung.", "model": used_model,
+                    "metadata": {"status": "error", "error_kind": "empty_reply"},
+                }
             out_plan: dict[str, Any] = {"ok": True, "reply": reply, "model": used_model, "session_id": returned_sid, "usage": run.get("usage") or {}}
             plan_tool_steps = finalize_plan_tools(run)
             combined_plan_meta: dict[str, Any] = {}
@@ -2907,6 +3030,7 @@ def _start_async_chat_job(
     feature_id: str | None,
     use_real_cli: bool,
     planning_config: dict | None = None,
+    goal_config: dict | None = None,
     visual_mode: str | None = None,
     force_detached: bool | None = None,
     test_responder_cfg: dict | None = None,
@@ -2924,8 +3048,22 @@ def _start_async_chat_job(
         raise ValueError(f"Project not found: {conv['project_id']}")
 
     policy = cp.gov.get_or_create_project_policy(proj["project_id"])
-    is_planning = str(mode or "").strip().lower() == "planning"
-    resolved_exec_mode = "planning" if is_planning else (cli_adapters.normalize_execution_mode(mode) or "auto")
+    mode_low = normalize_chat_execution_mode(mode)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Tin nhắn không được để trống.")
+    is_planning = mode_low == "planning"
+    is_goal = mode_low == "goal"
+    is_single_plan = mode_low in ("plan_single", "plan-single")
+    norm_goal_cfg: dict | None = normalize_goal_config(goal_config) if is_goal else None
+    resolved_exec_mode = (
+        "planning"
+        if is_planning
+        else (
+            str(norm_goal_cfg["permission_mode"])
+            if (is_goal and norm_goal_cfg is not None)
+            else ("review" if is_single_plan else (cli_adapters.normalize_execution_mode(mode) or "auto"))
+        )
+    )
     norm_plan_cfg: dict | None = None
 
     if is_planning:
@@ -2981,9 +3119,7 @@ def _start_async_chat_job(
 
     # Check conversation busy state first (409) before consuming a global ResourceGovernor slot
     with _CHAT_JOBS_LOCK:
-        for existing in _CHAT_JOBS.values():
-            if existing.get("conversation_id") == conversation_id and existing.get("status") in ("running", "cancelling"):
-                raise RuntimeError("Cuộc hội thoại này đang có một yêu cầu đang xử lý. Hãy chờ hoặc bấm Dừng.")
+        _assert_chat_idle_locked(conversation_id)
 
     slot_lease = cp.governor.try_acquire_slot(
         "planning" if is_planning else "chat",
@@ -2997,7 +3133,7 @@ def _start_async_chat_job(
             chat_jobs_root = cp.guard.config.review_snapshots_dir.parent / "sf-chat-jobs"
             work_dir_path = chat_jobs_root / job_id
             cp.guard.assert_volume_identity(work_dir_path, require_writable=True)
-            work_dir_path.mkdir(parents=True, exist_ok=True)
+            work_dir_path.mkdir(parents=True, exist_ok=True, mode=0o700)
             _chat_init_queue_state(work_dir_path, initial_rev=0)
         except Exception:
             cp.governor.release_slot(slot_lease["lease_id"])
@@ -3005,9 +3141,7 @@ def _start_async_chat_job(
 
     try:
         with _CHAT_JOBS_LOCK:
-            for existing in _CHAT_JOBS.values():
-                if existing.get("conversation_id") == conversation_id and existing.get("status") in ("running", "cancelling"):
-                    raise RuntimeError("Cuộc hội thoại này đang có một yêu cầu đang xử lý. Hãy chờ hoặc bấm Dừng.")
+            _assert_chat_idle_locked(conversation_id)
             job = {
                 "job_id": job_id,
                 "conversation_id": conversation_id,
@@ -3015,10 +3149,10 @@ def _start_async_chat_job(
                 "project_name": str(proj.get("display_name") or proj.get("slug") or ""),
                 "feature_id": str(feature_id or ""),
                 "conversation_title": str(conv.get("title") or "")[:120],
-                "prompt_preview": (content.strip().splitlines()[0][:140] if content.strip() else ""),
+                "prompt_preview": (redact_secrets(content.strip().splitlines()[0])[:140] if content.strip() else ""),
                 "started_at_iso": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "status": "running",
-                "mode": "planning" if is_planning else "standard",
+                "mode": "planning" if is_planning else ("goal" if is_goal else "standard"),
                 "execution_mode": resolved_exec_mode,
                 "adapter_id": resolved_adapter,
                 "model": resolved_model,
@@ -3028,7 +3162,15 @@ def _start_async_chat_job(
                     else (
                         f"Khởi tạo nhóm Planning ({len(initial_participants_status)} agents)..."
                         if is_planning
-                        else "Đang tổng hợp ngữ cảnh dự án..."
+                        else (
+                            f"🎯 Goal · Vòng 1/{int((norm_goal_cfg or {}).get('max_iterations') or 5)} · Đang khởi chạy..."
+                            if is_goal
+                            else (
+                                "📋 Đang lập kế hoạch (1 model · chỉ đọc)..."
+                                if is_single_plan
+                                else "Đang tổng hợp ngữ cảnh dự án..."
+                            )
+                        )
                     )
                 ),
                 "steps": 0,
@@ -3051,6 +3193,10 @@ def _start_async_chat_job(
                 "planning_round": 1 if is_planning else 0,
                 "planning_total_rounds": total_rounds,
                 "participants_status": initial_participants_status,
+                "goal_iteration": 1 if is_goal else 0,
+                "goal_max_iterations": int((norm_goal_cfg or {}).get("max_iterations") or 0) if is_goal else 0,
+                "goal_status": "running" if is_goal else "",
+                "goal_text": (redact_secrets(content.strip().splitlines()[0])[:140] if (is_goal and content.strip()) else ""),
                 "messages_posted": 0,
                 "started_at": time.time(),
                 "started_mono": now_mono,
@@ -3061,6 +3207,7 @@ def _start_async_chat_job(
                 "error": "",
                 "result": None,
                 "detached": bool(use_detached),
+                "_use_real_cli": use_real_cli,
                 "work_dir": str(work_dir_path) if work_dir_path is not None else "",
                 "worker_pid": None,
                 "worker_start_sig": "",
@@ -3125,11 +3272,12 @@ def _start_async_chat_job(
             "feature_id": feature_id,
             "use_real_cli": bool(use_real_cli),
             "planning_config": norm_plan_cfg,
+            "goal_config": norm_goal_cfg,
             "visual_mode": visual_mode,
             "project_slug": str(proj.get("slug") or ""),
             "project_name": str(proj.get("display_name") or proj.get("slug") or ""),
             "conversation_title": str(conv.get("title") or "")[:120],
-            "prompt_preview": (content.strip().splitlines()[0][:140] if content.strip() else ""),
+            "prompt_preview": (redact_secrets(content.strip().splitlines()[0])[:140] if content.strip() else ""),
             "resolved_adapter": resolved_adapter,
             "resolved_model": resolved_model,
             "resolved_exec_mode": resolved_exec_mode,
@@ -3250,6 +3398,12 @@ def _start_async_chat_job(
             if j is not None:
                 _apply_planning_event_locked(j, ev, emit_sse=True)
 
+    def _on_goal_event(ev: dict) -> None:
+        with _CHAT_JOBS_LOCK:
+            j = _CHAT_JOBS.get(job_id)
+            if j is not None:
+                _apply_goal_event_locked(j, ev, emit_sse=True)
+
     slot_release_lock = threading.Lock()
     slot_released = False
 
@@ -3270,7 +3424,9 @@ def _start_async_chat_job(
         cur_feat = feature_id
         cur_visual_mode = visual_mode
         cur_plan_cfg = norm_plan_cfg
+        cur_goal_cfg = norm_goal_cfg
         cur_is_planning = is_planning
+        cur_is_goal = is_goal
 
         try:
             while True:
@@ -3285,6 +3441,26 @@ def _start_async_chat_job(
                         agent_responder=_make_planning_agent_responder(cp=cp, shutdown_event=shutdown_ev) if use_real_cli else None,
                         cancel_event=cancel_ev,
                         on_event=_on_planning_event,
+                    )
+                elif cur_is_goal:
+                    res = cp.chat.send_goal_message(
+                        conversation_id=conversation_id,
+                        content=cur_content,
+                        adapter_override=cur_adapter,
+                        model=cur_model,
+                        permission_mode=str((cur_goal_cfg or {}).get("permission_mode") or "auto"),
+                        goal_config=cur_goal_cfg,
+                        feature_id=cur_feat,
+                        visual_mode=cur_visual_mode,
+                        qa_responder=_make_chat_qa_responder(
+                            cp=cp,
+                            cancel_event=cancel_ev,
+                            shutdown_event=shutdown_ev,
+                            on_progress=_on_progress,
+                        ) if use_real_cli else None,
+                        cancel_event=cancel_ev,
+                        on_progress=_on_progress,
+                        on_goal_event=_on_goal_event,
                     )
                 else:
                     res = cp.chat.send_message(
@@ -3303,6 +3479,7 @@ def _start_async_chat_job(
                             on_progress=_on_progress,
                         ) if use_real_cli else None,
                         work_item_executor=_make_chat_work_item_executor(cp) if use_real_cli else None,
+                        cancel_event=cancel_ev,
                     )
 
                 # Atomically pop next queued follow-up OR transition to terminal state
@@ -3313,6 +3490,8 @@ def _start_async_chat_job(
                 next_adapter = cur_adapter
                 next_model = cur_model
                 next_is_planning = cur_is_planning
+                next_is_goal = cur_is_goal
+                next_goal_cfg = cur_goal_cfg
                 mode_switched = False
                 continue_snapshot: dict | None = None
                 terminal_snapshot: dict | None = None
@@ -3334,15 +3513,19 @@ def _start_async_chat_job(
                         if not is_cancelled and not is_shutdown_interrupted and not is_failed and q_list:
                             next_q = q_list.pop(0)
                             next_content = str(next_q.get("content") or "")
-                            next_mode = str(next_q.get("mode") or cur_mode)
+                            next_mode = str(next_q.get("mode") or "auto")
                             next_adapter = str(next_q.get("adapter_id") or cur_adapter)
                             if next_adapter == cur_adapter:
                                 next_model = str(next_q.get("model") or cur_model)
                             else:
                                 next_model = str(next_q.get("model") or "")
                             next_is_planning = next_mode.strip().lower() == "planning"
-                            mode_switched = (next_is_planning != cur_is_planning) or (
-                                next_mode.strip().lower() != cur_mode.strip().lower()
+                            next_is_goal = next_mode.strip().lower() == "goal"
+                            next_goal_cfg = normalize_goal_config(next_q.get("goal_config")) if next_is_goal else None
+                            mode_switched = (
+                                (next_is_planning != cur_is_planning)
+                                or (next_is_goal != cur_is_goal)
+                                or (next_mode.strip().lower() != cur_mode.strip().lower())
                             )
                             j["stream_text"] = ""
                             j["stream_thoughts"] = ""
@@ -3352,11 +3535,15 @@ def _start_async_chat_job(
                             j["_stream_thought_len"] = 0
                             j["tool_events"] = []
                             j["saw_tool_since_text"] = False
-                            j["mode"] = "planning" if next_is_planning else "standard"
+                            j["mode"] = "planning" if next_is_planning else ("goal" if next_is_goal else "standard")
                             j["execution_mode"] = (
                                 "planning"
                                 if next_is_planning
-                                else (cli_adapters.normalize_execution_mode(next_mode) or "auto")
+                                else (
+                                    str((next_goal_cfg or {}).get("permission_mode") or "auto")
+                                    if next_is_goal
+                                    else ("review" if next_mode.strip().lower() in ("plan_single", "plan-single") else (cli_adapters.normalize_execution_mode(next_mode) or "auto"))
+                                )
                             )
                             j["adapter_id"] = next_adapter
                             j["model"] = next_model
@@ -3377,8 +3564,18 @@ def _start_async_chat_job(
                                 j["planning_total_rounds"] = 0
                                 j["participants_status"] = []
                                 j["messages_posted"] = 0
+                            if next_is_goal:
+                                j["goal_iteration"] = 1
+                                j["goal_max_iterations"] = int((next_goal_cfg or {}).get("max_iterations") or 5)
+                                j["goal_status"] = "running"
+                                j["goal_text"] = redact_secrets(next_content.strip().splitlines()[0])[:140] if next_content.strip() else ""
+                            else:
+                                j["goal_iteration"] = 0
+                                j["goal_max_iterations"] = 0
+                                j["goal_status"] = ""
+                                j["goal_text"] = ""
                             j["prompt_preview"] = (
-                                next_content.strip().splitlines()[0][:140] if next_content.strip() else ""
+                                redact_secrets(next_content.strip().splitlines()[0])[:140] if next_content.strip() else ""
                             )
                             j["stage"] = "Đang xử lý tin nhắn tiếp theo trong hàng đợi..."
                             j["state_rev"] = int(j.get("state_rev") or 0) + 1
@@ -3391,11 +3588,7 @@ def _start_async_chat_job(
                         else:
                             dropped_items = list(q_list)
                             dropped_count = len(dropped_items)
-                            dropped_previews = [
-                                str(item.get("content") or "").strip().splitlines()[0][:100]
-                                for item in dropped_items[:5]
-                                if str(item.get("content") or "").strip()
-                            ]
+                            dropped_previews = dropped_message_previews(dropped_items)
                             j["queued_followups"] = []
                             j["dropped_queued_count"] = dropped_count
                             j["dropped_queued_previews"] = dropped_previews
@@ -3422,7 +3615,7 @@ def _start_async_chat_job(
                                 j["interrupted_reason"] = j["error"]
                             else:
                                 j["status"] = "completed"
-                                j["stage"] = "Hoàn tất"
+                                j["stage"] = completed_turn_stage(res)
                                 j["interrupted_reason"] = ""
                             j["model"] = str(res.get("model") or j.get("model") or "")
                             j["result"] = res
@@ -3453,48 +3646,49 @@ def _start_async_chat_job(
                         cur_visual_mode = next_q.get("visual_mode")
                     if next_is_planning:
                         raw_next_plan_cfg = next_q.get("planning_config")
-                        if raw_next_plan_cfg is not None or not cur_is_planning or cur_plan_cfg is None:
-                            latest_det = cp.chat.get_conversation_detail(conversation_id)
-                            saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
-                            cur_plan_cfg = _resolve_planning_config_for_request(
-                                cp,
-                                raw_next_plan_cfg if isinstance(raw_next_plan_cfg, dict) else None,
-                                allowed_adapters=policy.get("allowed_adapters") or None,
-                                user_goal=next_content,
-                                conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
-                            )
-                            lead_p = next(
-                                (p for p in cur_plan_cfg["participants"] if p.get("is_lead")),
-                                cur_plan_cfg["participants"][0],
-                            )
-                            cur_adapter = str(lead_p["adapter_id"])
-                            cur_model = str(lead_p.get("model") or "")
-                            next_participants_status = [
-                                {
-                                    "id": p["id"],
-                                    "name": p["name"],
-                                    "role": p["role"],
-                                    "adapter_id": p["adapter_id"],
-                                    "model": p["model"],
-                                    "is_lead": bool(p.get("is_lead")),
-                                    "status": "queued",
-                                    "verdict": "",
-                                    "stage": "Chờ lượt",
-                                    "duration_ms": 0,
-                                }
-                                for p in cur_plan_cfg["participants"]
-                            ]
-                            with _CHAT_JOBS_LOCK:
-                                j_p = _CHAT_JOBS.get(job_id) or job
-                                j_p["adapter_id"] = cur_adapter
-                                j_p["model"] = cur_model
-                                j_p["planning_phase"] = "opening"
-                                j_p["planning_round"] = 1
-                                j_p["planning_total_rounds"] = int(cur_plan_cfg.get("max_rounds") or 5)
-                                j_p["participants_status"] = next_participants_status
+                        latest_det = cp.chat.get_conversation_detail(conversation_id)
+                        saved_cfg = (latest_det or {}).get("conversation", {}).get("planning_config")
+                        cur_plan_cfg = _resolve_planning_config_for_request(
+                            cp,
+                            raw_next_plan_cfg if isinstance(raw_next_plan_cfg, dict) else None,
+                            allowed_adapters=policy.get("allowed_adapters") or None,
+                            user_goal=next_content,
+                            conv_plan_cfg=saved_cfg if isinstance(saved_cfg, dict) else None,
+                        )
+                        lead_p = next(
+                            (p for p in cur_plan_cfg["participants"] if p.get("is_lead")),
+                            cur_plan_cfg["participants"][0],
+                        )
+                        cur_adapter = str(lead_p["adapter_id"])
+                        cur_model = str(lead_p.get("model") or "")
+                        next_participants_status = [
+                            {
+                                "id": p["id"],
+                                "name": p["name"],
+                                "role": p["role"],
+                                "adapter_id": p["adapter_id"],
+                                "model": p["model"],
+                                "is_lead": bool(p.get("is_lead")),
+                                "status": "queued",
+                                "verdict": "",
+                                "stage": "Chờ lượt",
+                                "duration_ms": 0,
+                            }
+                            for p in cur_plan_cfg["participants"]
+                        ]
+                        with _CHAT_JOBS_LOCK:
+                            j_p = _CHAT_JOBS.get(job_id) or job
+                            j_p["adapter_id"] = cur_adapter
+                            j_p["model"] = cur_model
+                            j_p["planning_phase"] = "opening"
+                            j_p["planning_round"] = 1
+                            j_p["planning_total_rounds"] = int(cur_plan_cfg.get("max_rounds") or 5)
+                            j_p["participants_status"] = next_participants_status
                     else:
                         cur_plan_cfg = None
                     cur_is_planning = next_is_planning
+                    cur_is_goal = next_is_goal
+                    cur_goal_cfg = next_goal_cfg
                     continue
 
                 if terminal_snapshot is not None:
@@ -3525,11 +3719,7 @@ def _start_async_chat_job(
                     q_list = j.get("queued_followups") or []
                     dropped_items = list(q_list)
                     dropped_count = len(dropped_items)
-                    dropped_previews = [
-                        str(item.get("content") or "").strip().splitlines()[0][:100]
-                        for item in dropped_items[:5]
-                        if str(item.get("content") or "").strip()
-                    ]
+                    dropped_previews = dropped_message_previews(dropped_items)
                     j["queued_followups"] = []
                     j["dropped_queued_count"] = dropped_count
                     j["dropped_queued_previews"] = dropped_previews
@@ -3588,11 +3778,7 @@ def _start_async_chat_job(
             dropped_items = list(q_list)
             j_fail["queued_followups"] = []
             j_fail["dropped_queued_count"] = len(dropped_items)
-            j_fail["dropped_queued_previews"] = [
-                str(item.get("content") or "").strip().splitlines()[0][:100]
-                for item in dropped_items[:5]
-                if str(item.get("content") or "").strip()
-            ]
+            j_fail["dropped_queued_previews"] = dropped_message_previews(dropped_items)
             j_fail["status"] = "failed"
             j_fail["error"] = err_msg
             j_fail["interrupted_reason"] = err_msg
@@ -4581,6 +4767,7 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
         "path": str(SF_ROOT.resolve()),
         "description": "SoftwareFactory Root — quản trị toàn bộ hệ thống & các project",
         "pinned": True,
+        "pin_order": 1,
         "is_factory": True,
         "has_git": True,
         "git_branch": fg["git_branch"],
@@ -4698,8 +4885,12 @@ def api_dashboard_summary(cp: ControlPlaneRuntime | None = None) -> dict:
         issues = p.get("issues") or []
         return {
             "name": p.get("name"),
+            "display_name": p.get("display_name") or p.get("name"),
             "status": p.get("status"),
             "category": p.get("category"),
+            "pinned": bool(p.get("pinned")),
+            "pin_order": int(p.get("pin_order", 999)) if p.get("pinned") else 999,
+            "external": bool(p.get("external")),
             "description": p.get("description") or "",
             "health_score": p.get("health_score"),
             "health_status": p.get("health_status"),
@@ -10223,6 +10414,10 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     raise
                 except Exception:
                     cp_for_cli = None
+                # Health probes are server-internal and cannot be requested by Playground clients.
+                if any(str(key).startswith("_") for key in body):
+                    self._json_response({"ok": False, "error": "Internal CLI options are not allowed"}, status=400)
+                    return
                 self._json_response(_execute_tracked_cli_prompt(body, cp=cp_for_cli))
             except StorageGuardError as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=503)

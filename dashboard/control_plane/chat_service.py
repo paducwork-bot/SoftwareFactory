@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .capabilities import select_adapter
+from .chat_policy import resumable_session
 from .context_compiler import ContextCompiler
 from .contracts import (
     DiskHeadroomMode,
@@ -30,6 +31,7 @@ from .contracts import (
 )
 from .db import ControlPlaneDB
 from .governance_store import GovernanceStore
+from .goal_chat import run_goal_loop
 from .planning_chat import (
     has_time_budget_for_retry,
     is_session_resume_not_found_failure,
@@ -54,10 +56,18 @@ def _parse_json_obj(raw: Any) -> dict[str, Any]:
         return {}
 
 
+def _redact_metadata(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _redact_metadata(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_metadata(v) for v in value]
+    return redact_secrets(value) if isinstance(value, str) else value
+
+
 def _hydrate_conversation(row: Any) -> dict[str, Any]:
     d = dict(row)
     d["session_mode"] = str(d.get("session_mode") or "standard")
-    d["planning_config"] = _parse_json_obj(d.get("planning_config_json"))
+    d["planning_config"] = sanitize_planning_config_models(_parse_json_obj(d.get("planning_config_json")))
     return d
 
 
@@ -80,24 +90,32 @@ _QA_NEGATION_RE = re.compile(
 
 
 def normalize_chat_execution_mode(raw_mode: str | None) -> str:
-    """Normalize chat mode into ('review', 'auto', 'turbo', 'planning', 'work_item').
+    """Normalize chat mode into ('review', 'auto', 'turbo', 'planning', 'plan_single', 'goal', 'work_item').
 
-    - 'review'   : Request Review (read-only analysis & proposal; aliases: request_review, qa, plan)
-    - 'auto'     : Balanced workspace execution (read/edit files & run safe commands directly via CLI)
-    - 'turbo'    : Full autonomous execution without permission prompts (aliases: full_auto, yolo)
-    - 'planning' : Multi-agent Planning Group debate (2–3 agents, read-only)
-    - 'work_item': Explicit internal/legacy Control Plane Work Item dispatch only
+    - 'review'      : Request Review (read-only analysis & proposal; aliases: request_review, qa, plan)
+    - 'auto'        : Balanced workspace execution (read/edit files & run safe commands directly via CLI)
+    - 'turbo'       : Full autonomous execution without permission prompts (aliases: full_auto, yolo)
+    - 'planning'    : Multi-agent Planning Group debate (2–3 agents, read-only)
+    - 'plan_single' : Codex-style single-model read-only Plan turn using active model
+    - 'goal'        : Codex-style autonomous Goal loop (execute -> verify -> iterate until achieved)
+    - 'work_item'   : Explicit internal/legacy Control Plane Work Item dispatch only
     """
     m = str(raw_mode or "").strip().lower()
     if m == "planning":
         return "planning"
+    if m in ("plan_single", "plan-single"):
+        return "plan_single"
+    if m == "goal":
+        return "goal"
     if m == "work_item":
         return "work_item"
     if m in ("review", "request_review", "request-review", "readonly", "read-only", "qa", "plan"):
         return "review"
     if m in ("turbo", "full_auto", "full-auto", "yolo", "danger"):
         return "turbo"
-    return "auto"
+    if m == "auto":
+        return "auto"
+    raise ValueError("Chế độ chat không hợp lệ.")
 
 
 def classify_chat_intent(content: str, explicit_mode: str = "auto") -> tuple[str, str]:
@@ -147,7 +165,7 @@ class ChatService:
         now = utc_now_iso()
         mode_clean = "planning" if str(session_mode or "").strip().lower() == "planning" else "standard"
         cfg_json = json.dumps(sanitize_planning_config_models(planning_config), ensure_ascii=False)
-        final_title = title.strip() or (
+        final_title = redact_secrets(title.strip()) or (
             f"Feature Chat: {feature_id}"
             if feature_id
             else ("Planning Group Chat" if mode_clean == "planning" else "Project Agent Chat")
@@ -233,13 +251,23 @@ class ChatService:
                       FROM work_items
                      WHERE conversation_id IN (SELECT id FROM target_convs)
                      GROUP BY conversation_id
+                ),
+                last_done_jobs AS (
+                    SELECT conversation_id, MAX(finished_at) AS last_completed_at
+                      FROM chat_jobs
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                       AND status = 'completed'
+                       AND finished_at IS NOT NULL
+                     GROUP BY conversation_id
                 )
                 SELECT c.*,
                        COALESCE(mc.cnt, 0) AS message_count,
-                       COALESCE(wc.cnt, 0) AS work_item_count
+                       COALESCE(wc.cnt, 0) AS work_item_count,
+                       lj.last_completed_at AS last_completed_at
                   FROM target_convs c
                   LEFT JOIN msg_counts mc ON mc.conversation_id = c.id
                   LEFT JOIN wi_counts wc ON wc.conversation_id = c.id
+                  LEFT JOIN last_done_jobs lj ON lj.conversation_id = c.id
                  ORDER BY c.updated_at DESC
                 """,
                 params,
@@ -286,13 +314,23 @@ class ChatService:
                       FROM work_items
                      WHERE conversation_id IN (SELECT id FROM target_convs)
                      GROUP BY conversation_id
+                ),
+                last_done_jobs AS (
+                    SELECT conversation_id, MAX(finished_at) AS last_completed_at
+                      FROM chat_jobs
+                     WHERE conversation_id IN (SELECT id FROM target_convs)
+                       AND status = 'completed'
+                       AND finished_at IS NOT NULL
+                     GROUP BY conversation_id
                 )
                 SELECT c.*,
                        COALESCE(mc.cnt, 0) AS message_count,
-                       COALESCE(wc.cnt, 0) AS work_item_count
+                       COALESCE(wc.cnt, 0) AS work_item_count,
+                       lj.last_completed_at AS last_completed_at
                   FROM target_convs c
                   LEFT JOIN msg_counts mc ON mc.conversation_id = c.id
                   LEFT JOIN wi_counts wc ON wc.conversation_id = c.id
+                  LEFT JOIN last_done_jobs lj ON lj.conversation_id = c.id
                  ORDER BY c.updated_at DESC
                 """,
                 params,
@@ -300,7 +338,7 @@ class ChatService:
             return [_hydrate_conversation(r) for r in rows]
 
     def rename_conversation(self, conversation_id: str, title: str) -> dict[str, Any] | None:
-        clean = (title or "").strip()[:120]
+        clean = redact_secrets((title or "").strip())[:120]
         if not clean:
             raise ValueError("Conversation title cannot be empty")
         now = utc_now_iso()
@@ -402,7 +440,7 @@ class ChatService:
         now = utc_now_iso()
         safe_content = redact_secrets(content)
         model_clean = normalize_model_name(model, max_len=120)
-        meta_json = json.dumps(metadata if isinstance(metadata, dict) else {}, ensure_ascii=False)
+        meta_json = json.dumps(_redact_metadata(metadata or {}), ensure_ascii=False)
         with self.db.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
             cur = conn.execute(
                 """
@@ -556,6 +594,43 @@ class ChatService:
             deadline_mono=deadline_mono,
         )
 
+    def send_goal_message(
+        self,
+        *,
+        conversation_id: str,
+        content: str,
+        adapter_override: str = "",
+        model: str = "",
+        permission_mode: str = "auto",
+        goal_config: dict[str, Any] | None = None,
+        feature_id: str | None = None,
+        visual_mode: str | None = None,
+        token_budget: int = 6000,
+        qa_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        on_goal_event: Callable[[dict[str, Any]], None] | None = None,
+        deadline_mono: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a Codex-style autonomous Goal loop inside this persistent conversation."""
+        return run_goal_loop(
+            chat_service=self,
+            conversation_id=conversation_id,
+            content=content,
+            adapter_override=adapter_override,
+            model=model,
+            permission_mode=permission_mode,
+            goal_config=goal_config,
+            feature_id=feature_id,
+            visual_mode=visual_mode,
+            token_budget=token_budget,
+            qa_responder=qa_responder,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            on_goal_event=on_goal_event,
+            deadline_mono=deadline_mono,
+        )
+
     def send_message(
         self,
         *,
@@ -573,12 +648,16 @@ class ChatService:
         planning_config: dict[str, Any] | None = None,
         planning_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         execution_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        goal_config: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
         on_planning_event: Callable[[dict[str, Any]], None] | None = None,
+        on_goal_event: Callable[[dict[str, Any]], None] | None = None,
         deadline_mono: float | None = None,
     ) -> dict[str, Any]:
         """Process a persistent chat turn: adaptive adapter selection, AC-14 handoff, direct CLI execution modes."""
-        raw_mode = str(mode or "auto").strip().lower()
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Tin nhắn không được để trống.")
+        raw_mode = str(mode).strip().lower()
         norm_mode = normalize_chat_execution_mode(raw_mode)
         if norm_mode == "planning":
             return self.send_planning_message(
@@ -591,6 +670,23 @@ class ChatService:
                 execution_responder=execution_responder,
                 cancel_event=cancel_event,
                 on_event=on_planning_event,
+                deadline_mono=deadline_mono,
+            )
+        if norm_mode == "goal":
+            goal_perm = str((goal_config or {}).get("permission_mode") or "auto")
+            return self.send_goal_message(
+                conversation_id=conversation_id,
+                content=content,
+                adapter_override=adapter_override,
+                model=model,
+                permission_mode=goal_perm,
+                goal_config=goal_config,
+                feature_id=feature_id,
+                visual_mode=visual_mode,
+                token_budget=token_budget,
+                qa_responder=qa_responder,
+                cancel_event=cancel_event,
+                on_goal_event=on_goal_event,
                 deadline_mono=deadline_mono,
             )
         detail = self.get_conversation_detail(conversation_id)
@@ -620,11 +716,16 @@ class ChatService:
         prev_adapter = str(conv.get("active_adapter") or "")
         switched_adapter = bool(prev_adapter and prev_adapter != adapter_id)
 
-        # Direct Codex/Antigravity execution modes ('review' | 'auto' | 'turbo') never auto-hijack into Work Items;
+        # Direct Codex/Antigravity execution modes ('review' | 'auto' | 'turbo' | 'plan_single') never auto-hijack into Work Items;
         # only an explicit legacy `mode="work_item"` caller dispatches a Control Plane Work Item.
         is_explicit_work_item = norm_mode == "work_item"
-        exec_mode = "auto" if is_explicit_work_item else norm_mode
-        route_mode = "work_item" if is_explicit_work_item else ("qa" if raw_mode == "qa" else exec_mode)
+        is_single_plan = norm_mode == "plan_single"
+        exec_mode = "auto" if is_explicit_work_item else ("review" if is_single_plan else norm_mode)
+        route_mode = (
+            "work_item"
+            if is_explicit_work_item
+            else ("plan_single" if is_single_plan else ("qa" if raw_mode == "qa" else exec_mode))
+        )
         inferred_profile = (
             ExecutionProfile.FIX.value
             if is_explicit_work_item
@@ -633,14 +734,20 @@ class ChatService:
         eff_profile = execution_profile or inferred_profile
 
         req_model = normalize_model_name(model, max_len=120)
+        single_plan_turn_id = new_id("splan") if is_single_plan else ""
         # 2) Persist human turn first (so history always contains every user message)
+        human_meta: dict[str, Any] = {}
+        if is_single_plan:
+            human_meta = {"mode": "plan_single", "execution_mode": "review", "planning_turn_id": single_plan_turn_id}
+        elif not is_explicit_work_item:
+            human_meta = {"execution_mode": exec_mode}
         human_msg = self.append_message(
             conversation_id=conversation_id,
             sender="human",
             content=content,
             adapter_id=adapter_id,
             model=req_model,
-            metadata={"execution_mode": exec_mode} if not is_explicit_work_item else {},
+            metadata=human_meta,
         )
 
         # Auto-title new conversations that still have a default placeholder title
@@ -652,59 +759,27 @@ class ChatService:
         ):
             first_line = " ".join((content or "").strip().splitlines()[:1]).strip()
             if first_line:
-                self.rename_conversation(conversation_id, first_line[:68])
+                self.rename_conversation(conversation_id, redact_secrets(first_line)[:68])
 
-        # Refresh full history for ContextCompiler handoff
-        updated_detail = self.get_conversation_detail(conversation_id)
-        all_messages = updated_detail["messages"] if updated_detail else [human_msg]
-        sessions_by_adapter = {
-            s["adapter_id"]: s for s in (updated_detail["adapter_sessions"] if updated_detail else [])
-        }
-        existing_sess = sessions_by_adapter.get(adapter_id)
-
-        # 3) AC-14 Session Strategy: Native Resume vs Context Compiler Reconstruction
-        # Only resume an adapter when it holds a real external CLI session ID (never synthetic
-        # `sess_*` or `plan_*` placeholders) AND no missed turns happened after `last_used_at`
-        # (e.g., turns from another adapter or a Planning Group discussion).
-        existing_sid = str(existing_sess.get("native_session_id") or "").strip() if existing_sess else ""
-        has_real_cli_session = is_real_cli_session_id(existing_sid)
-        sess_last_used = str(
-            (existing_sess.get("last_used_at") or existing_sess.get("updated_at") or "")
-            if existing_sess
-            else ""
+        # Use the pre-turn snapshot. Reading all messages, runs and sessions a
+        # second time only to remove the just-appended human message is redundant.
+        prior_messages = detail["messages"]
+        all_messages = [*prior_messages, human_msg]
+        existing_sess = next(
+            (row for row in detail["adapter_sessions"] if row["adapter_id"] == adapter_id), None,
         )
-        newer_other_msgs = [
-            m for m in all_messages
-            if m.get("id") != human_msg["id"]
-            and sess_last_used
-            and str(m.get("created_at") or "") > sess_last_used
-            and (
-                m.get("sender") == "human"
-                or (
-                    m.get("sender") == "agent"
-                    and (
-                        str(m.get("adapter_id") or "") != adapter_id
-                        or str((m.get("metadata") or {}).get("mode") or "") == "planning"
-                    )
-                )
-            )
-        ]
-        can_native_resume = bool(
-            existing_sess
-            and int(selected.get("supports_native_resume") or 0) == 1
-            and has_real_cli_session
-            and not newer_other_msgs
-        )
+        existing_sid = resumable_session(existing_sess, prior_messages, selected, exec_mode)
+        can_native_resume = bool(existing_sid)
         # The interactive responder adds the full current message after this
         # pack. Do not repeat it as both history and truncated instructions.
         direct_chat = qa_responder is not None and not is_explicit_work_item
-        history = [m for m in all_messages if m["id"] != human_msg["id"]] if direct_chat else all_messages
+        history = prior_messages if direct_chat else all_messages
         if can_native_resume:
             context_mode = "native_resume"
             native_session_id = existing_sid
             handoff_native_session_id = existing_sid
             # Optimization (P1-B): when native CLI session is warm & real, skip redundant disk + host-CLI context scan!
-            if has_real_cli_session and qa_responder is not None and not is_explicit_work_item:
+            if direct_chat:
                 from .context_compiler import estimate_tokens as _est_tok
                 compiled = {
                     "compiler_version": "v3-native-resume-fastpath",
@@ -769,6 +844,7 @@ class ChatService:
             "human_message_id": human_msg["id"],
             "execution_profile": eff_profile,
             "execution_mode": exec_mode,
+            "plan_mode": "single" if is_single_plan else "",
             "visual_mode": (visual_mode or "").strip().lower(),
         }
 
@@ -782,6 +858,13 @@ class ChatService:
             recovery_attempted = False
             resp: dict[str, Any] = {}
             msg_metadata: dict[str, Any] = {"execution_mode": exec_mode}
+            if is_single_plan:
+                msg_metadata.update({
+                    "mode": "plan_single",
+                    "plan_engine": "single",
+                    "planning_turn_id": single_plan_turn_id,
+                    "is_final_plan": False,
+                })
             if qa_responder is not None:
                 resp = qa_responder(handoff_ctx)
                 is_strictly_readonly_turn = (
@@ -849,6 +932,26 @@ class ChatService:
                     f"({compiled['context_tokens_est']} est tokens, refs={len(compiled['injected_context_refs'])}) "
                     f"for `{proj['slug']}`" + (f"/{eff_feature_id}" if eff_feature_id else "") + "."
                 )
+            cancelled = bool(resp.get("cancelled")) or bool(cancel_event and cancel_event.is_set())
+            interrupted = bool(resp.get("interrupted"))
+            failed = (resp.get("ok") is False or msg_metadata.get("status") == "error" or not reply_text.strip())
+            msg_metadata["execution_mode"] = exec_mode
+            if cancelled or interrupted or failed:
+                msg_metadata["status"] = "cancelled" if cancelled else ("interrupted" if interrupted else "error")
+                skip_session_upsert = not (failed and resp.get("reset_session") and not (cancelled or interrupted))
+                if not skip_session_upsert:
+                    native_session_id = new_id(f"sess_{adapter_id}")
+            if qa_responder is None:
+                msg_metadata["dry_run"] = True
+            if is_single_plan:
+                clarification = re.search(r"(?i)\[PLAN_STATUS:\s*NEED_USER_INPUT\]\s*$", reply_text)
+                if clarification:
+                    msg_metadata["needs_user_input"] = True
+                    reply_text = reply_text[:clarification.start()].rstrip() or "Cần làm rõ yêu cầu trước khi lập kế hoạch."
+                msg_metadata["is_final_plan"] = bool(
+                    qa_responder is not None and not (failed or cancelled or interrupted)
+                    and not msg_metadata.get("needs_user_input")
+                )
             agent_msg = self.append_message(
                 conversation_id=conversation_id,
                 sender="agent",
@@ -877,9 +980,6 @@ class ChatService:
                     native_session_id=native_session_id,
                     context_digest=compiled["context_digest"],
                 )
-            cancelled = bool(resp.get("cancelled"))
-            interrupted = bool(resp.get("interrupted"))
-            failed = resp.get("ok") is False or msg_metadata.get("status") == "error"
             return {
                 "ok": not (failed or cancelled or interrupted),
                 "cancelled": cancelled,

@@ -2,7 +2,7 @@
 // Zero build tooling; consumes verified Control Plane APIs with Auth + CSRF headers.
 
 import { openDiffApprovalModal } from './diff-approval.js?v=4';
-import { renderAntigravityChat } from './agent-chat.js?v=40';
+import { renderAntigravityChat } from './agent-chat.js?v=44';
 import { mountMissionControl, stopMissionControlPolling } from './mission-control.js?v=18';
 import {
   mountKaizenControl,

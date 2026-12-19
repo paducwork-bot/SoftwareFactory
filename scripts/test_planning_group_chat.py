@@ -501,7 +501,7 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
         self.assertTrue(norm["auto_execute"])
         self.assertEqual(norm["executor"]["participant_id"], "agent_3")
         self.assertEqual(norm["executor"]["name"], "Pragmatist")
-        self.assertEqual(norm["executor_permission_mode"], "turbo")
+        self.assertEqual(norm["executor_permission_mode"], "auto")
         self.assertEqual(norm["max_review_cycles"], 4)
 
         # Custom verified executor allowed; unverified rejected when auto_execute=True
@@ -579,7 +579,7 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected phase: {phase}")
 
-        cfg = self._three_agent_config(auto_execute=True, max_review_cycles=3)
+        cfg = self._three_agent_config(auto_execute=True, executor_permission_mode="turbo", max_review_cycles=3)
         res = self.chat.send_planning_message(
             conversation_id=conv["id"],
             content="Tạo module feature_x.py",
@@ -756,7 +756,7 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
                 res = cp.chat.send_planning_message(
                     conversation_id=conv["id"],
                     content="Implement X",
-                    planning_config=self._three_agent_config(auto_execute=True, max_review_cycles=2),
+                    planning_config=self._three_agent_config(auto_execute=True, executor_permission_mode="turbo", max_review_cycles=2),
                     agent_responder=dashboard_server._make_planning_agent_responder(cp=cp),
                 )
 
@@ -994,7 +994,7 @@ class TestSequentialConsensusPlanningChat(unittest.TestCase):
         self.assertTrue(r2["verified_ok"])
         self.assertEqual(r2["outcome"], "executed_verified")
         self.assertEqual(r2["planning_turn_id"], plan_turn_id)
-        self.assertEqual(exec_calls, [("execution", False, "turbo"), ("exec_review", True, "review")])
+        self.assertEqual(exec_calls, [("execution", False, "auto"), ("exec_review", True, "review")])
 
         det = self.chat.get_conversation_detail(conv["id"])
         humans_after = sum(1 for m in det["messages"] if m["sender"] == "human")

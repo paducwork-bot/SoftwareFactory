@@ -398,14 +398,15 @@ class TestReadOnlySessionRecovery(unittest.TestCase):
         assert det is not None
         self.assertEqual(len(det["messages"]), 4)
 
-        # Write modes & mismatched/unknown profiles MUST NEVER retry
+        with self.assertRaises(ValueError):
+            self.cp.chat.send_message(conversation_id=conv["id"], content="Do something", mode="unknown_mode_xyz")
+        # Write modes & mismatched profiles MUST NEVER retry
         for mode, prof in (
             ("auto", None),
             ("auto", "investigate"),
             ("turbo", None),
             ("review", "build"),
             ("review", "fix"),
-            ("unknown_mode_xyz", None),
         ):
             with self.subTest(mode=mode, execution_profile=prof):
                 c = self.cp.chat.create_conversation(project_id="proj_gamma", title=f"No retry {mode}/{prof}")
