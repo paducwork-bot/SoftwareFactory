@@ -423,6 +423,21 @@ class ChatService:
                 "runs": runs,
             }
 
+    def _permission_retry_count(self, conversation_id: str) -> int:
+        """Count persisted permission-denied agent turns when a responder omitted the counter."""
+        try:
+            with self.db.connection() as conn:
+                row = conn.execute(
+                    """SELECT COUNT(*) AS n FROM chat_messages
+                       WHERE conversation_id = ? AND sender = 'agent'
+                         AND (metadata_json LIKE '%\"error_kind\":\"permission_denied\"%'
+                              OR metadata_json LIKE '%\"permission_denied\"%')""",
+                    (conversation_id,),
+                ).fetchone()
+                return max(0, int(row["n"] if row else 0))
+        except Exception:
+            return 0
+
     def append_message(
         self,
         *,
@@ -936,6 +951,13 @@ class ChatService:
             interrupted = bool(resp.get("interrupted"))
             failed = (resp.get("ok") is False or msg_metadata.get("status") == "error" or not reply_text.strip())
             msg_metadata["execution_mode"] = exec_mode
+            # Some CLI responders report permission_denied without the retry count.
+            # Derive the count from durable *prior* turns. The first denial stays at
+            # zero so the UI offers one deliberate retry, then suppresses loops.
+            if msg_metadata.get("error_kind") == "permission_denied":
+                supplied = msg_metadata.get("permission_retry_count")
+                if isinstance(supplied, bool) or not isinstance(supplied, int) or supplied < 1:
+                    msg_metadata["permission_retry_count"] = self._permission_retry_count(conversation_id)
             if cancelled or interrupted or failed:
                 msg_metadata["status"] = "cancelled" if cancelled else ("interrupted" if interrupted else "error")
                 skip_session_upsert = not (failed and resp.get("reset_session") and not (cancelled or interrupted))

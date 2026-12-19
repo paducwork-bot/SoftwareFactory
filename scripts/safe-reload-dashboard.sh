@@ -33,6 +33,7 @@ python3 -m py_compile \
   "$SF_ROOT/dashboard/auth_store.py" \
   "$SF_ROOT/dashboard/ssrf_policy.py" \
   "$SF_ROOT/scripts/dashboard_reload_guard.py" \
+  "$SF_ROOT/scripts/resource_scoring.py" \
   "$SF_ROOT/scripts/chrome_profiles.py" \
   "$SF_ROOT/shared/libs/chrome-manager/chrome_session.py" \
   "$SF_ROOT/shared/libs/web-qa/web_qa/cdp_driver.py" \
@@ -160,7 +161,16 @@ PY
         BUSY="Chrome preview active"
         break
       fi
-      CHILDREN=$(pgrep -P "$pid" -l 2>/dev/null | grep -Ei "agy|codex|claude|next|playwright|node|git|pytest" || true)
+      # The shared Chrome MCP is a long-lived dashboard child, not an active
+      # user turn. Ignore it while still draining real agent/build processes.
+      CHILDREN=""
+      for child_pid in $(pgrep -P "$pid" 2>/dev/null || true); do
+        child_comm=$(ps -o comm= -p "$child_pid" 2>/dev/null | tr -d ' ' || true)
+        [[ "$child_comm" == "chrome-devtools-mcp" ]] && continue
+        if printf '%s' "$child_comm" | grep -Eiq "agy|codex|claude|next|playwright|node|git|pytest"; then
+          CHILDREN+="${child_pid} ${child_comm};"
+        fi
+      done
       if [[ -n "$CHILDREN" ]]; then
         BUSY="child_procs: $(echo "$CHILDREN" | tr '\n' '; ')"
         break

@@ -112,6 +112,28 @@ class TestAgyStreamJsonAndTimeouts(unittest.TestCase):
             cli_adapters._agy_chat_broker_permissions(custom, broker, "demo", "auto", cwd=str(root))
             self.assertEqual(custom, ["agy", "--settings=custom.json"])
 
+    def test_auto_git_hook_reads_are_exact_regular_files_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            hooks = root / ".git/hooks"
+            hooks.mkdir(parents=True)
+            (root / ".git/HEAD").write_text("ref: refs/heads/main\n")
+            (root / ".git/refs/heads").mkdir(parents=True)
+            (root / ".git/refs/heads/main").write_text("a" * 40)
+            pre_commit = hooks / "pre-commit"
+            pre_push = hooks / "pre-push"
+            pre_commit.write_text("#!/bin/sh\n", encoding="utf-8")
+            pre_push.write_text("#!/bin/sh\n", encoding="utf-8")
+            rules = cli_adapters._agy_git_read_rules(str(root))
+            self.assertIn(f"read_file({pre_commit})", rules)
+            self.assertIn(f"read_file({pre_push})", rules)
+            outside = root / "outside-hook"
+            outside.write_text("secret", encoding="utf-8")
+            pre_commit.unlink()
+            pre_commit.symlink_to(outside)
+            rules = cli_adapters._agy_git_read_rules(str(root))
+            self.assertNotIn(f"read_file({pre_commit})", rules)
+
     def test_git_rule_rejects_symlinks_path_traversal_and_globs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

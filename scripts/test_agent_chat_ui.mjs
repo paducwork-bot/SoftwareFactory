@@ -702,3 +702,15 @@ test('Three pinned factories render in exact pin_order (1 -> 2 -> 3) across side
   assert.deepEqual(dashRows, ['factory', 'content-factory', 'agent-browser-factory', 'onlydict']);
   assert.ok(html.includes('is-pinned-last'), 'Last pinned sidebar group has clean divider class');
 });
+
+test('Permission denied shows the actual requested mode, reason, and stops retry loops', async t => {
+  const ctx = threadWithMessages([
+    { id: 1, sender: 'human', content: 'Run command', metadata: {} },
+    { id: 2, sender: 'agent', adapter_id: 'codex_local', content: 'Blocked', metadata: { execution_mode: 'auto', error_kind: 'permission_denied', permission_reason: 'Docker is disabled', permission_retry_count: 1 } },
+  ]);
+  t.after(() => ctx.cleanup());
+  await ctx.renderAntigravityChat(ctx.container, { initialConvId: 'thread' });
+  assert.match(ctx.container.innerHTML, /Thiếu quyền · auto/);
+  assert.match(ctx.container.innerHTML, /Quyền bị chặn: Docker is disabled/);
+  assert.equal(ctx.container.querySelector('[data-perm-retry-idx="1"]'), null);
+});

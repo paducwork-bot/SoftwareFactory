@@ -444,7 +444,7 @@ def parse_cli_output(adapter_id: str, stdout: str, stderr: str) -> dict[str, Any
         if stderr:
             for raw_err_line in reversed(stderr.strip().splitlines()):
                 low_err = raw_err_line.strip().lower()
-                if any(
+                if _is_permission_denial_text(raw_err_line) or any(
                     tok in low_err
                     for tok in (
                         "quota", "rate limit", "rate_limit", "429", "resource_exhausted",

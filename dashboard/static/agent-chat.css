@@ -5117,3 +5117,14 @@ html[data-theme="light"] .ag-plan-cta.is-goal {
     display: none;
   }
 }
+
+.ag-perm-denied-note {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  color: var(--ag-text-muted);
+  background: rgba(249,115,22,.07);
+  border: 1px solid rgba(249,115,22,.18);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}

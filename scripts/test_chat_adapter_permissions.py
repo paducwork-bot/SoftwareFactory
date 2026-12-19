@@ -109,6 +109,19 @@ class ChatAdapterPermissions(unittest.TestCase):
                     for name in ("chrome-devtools", "chrome-devtools-shared", "chrome_devtools"):
                         self.assertIn(f"mcp_servers.{name}.enabled=false", wrap.call_args.args[0])
 
+    def test_empty_agy_stderr_permission_denial_is_structured(self):
+        from adapters.parsing import parse_cli_output
+        for msg in (
+            "permission check failed: read_file is not allowed",
+            "Permission that headless mode cannot prompt for read_file",
+            "Denied by permission policy: read_file",
+        ):
+            with self.subTest(msg=msg):
+                parsed = parse_cli_output("agy_local", "", msg)
+                self.assertIn("permission_denied", parsed)
+                self.assertTrue(parsed.get("error"))
+                self.assertFalse(parsed.get("reply"))
+
     def test_http_retry_without_tools_ignores_unsolicited_tool_calls(self):
         response = {
             "cmd_preview": "mock", "raw_text": "", "http_status": 200, "model_used": "mock", "usage": {},

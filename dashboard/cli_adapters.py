@@ -1615,7 +1615,7 @@ def _agy_mode_flags(mode: str, cfg: dict[str, Any], args: list[str]) -> list[str
 
 
 def _agy_git_read_rules(cwd: str) -> list[str]:
-    """Grant exact workspace Git status files, never .git/config, hooks or external worktrees."""
+    """Grant exact read-only Git metadata, including audited hook text, never hook execution or config."""
     if not cwd:
         return []
     git = Path(cwd) / ".git"
@@ -1636,6 +1636,13 @@ def _agy_git_read_rules(cwd: str) -> list[str]:
             if (".." not in ref.parts and ref.resolve(strict=True) == ref
                     and ref.is_file() and ref.stat().st_nlink == 1):
                 rules.append(f"read_file({ref})")
+        # AGY inspects the repository security hook as metadata. Permit only the
+        # exact regular file under this workspace. The sandbox still denies writes.
+        for hook_name in ("pre-commit", "pre-push"):
+            hook = git / "hooks" / hook_name
+            if (hook.is_file() and not hook.is_symlink() and hook.stat().st_nlink == 1
+                    and hook.resolve(strict=True) == hook):
+                rules.append(f"read_file({hook})")
     except (OSError, RuntimeError):
         pass  # An unborn or packed branch has no loose ref.
     return rules

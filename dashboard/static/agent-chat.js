@@ -3687,9 +3687,11 @@ export async function renderAntigravityChat(
       const readDenied = isPermDenied && !hasDeniedCmds && m.adapter_id === 'agy_local'
         && Array.isArray(md.denied_permissions) && md.denied_permissions.length > 0
         && md.denied_permissions.every((p) => ['read_file', 'view_file', 'list_dir', 'grep_search', 'find_by_name'].includes(p));
-      const canRetry = isPermDenied && !isPlanMsg && !isSinglePlanMsg && !isGoalMsg && idx === msgs.length - 1 && md.execution_mode !== 'turbo';
-      const retryRead = canRetry && readDenied && ['auto', 'review'].includes(md.execution_mode);
+      const retryCount = Number(md.permission_retry_count || md.retry_count || 0);
+      const canRetry = isPermDenied && !isPlanMsg && !isSinglePlanMsg && !isGoalMsg && idx === msgs.length - 1 && md.execution_mode !== 'turbo' && retryCount < 1;
+      const retryRead = canRetry && readDenied && md.execution_mode === 'review';
       const canRetryTurbo = canRetry && !readDenied;
+      const deniedReason = String(md.permission_reason || md.error || md.settings_hint || '').trim();
       // Older stored replies recommended Turbo for a read. Keep the failed path and replace that advice.
       const replyBody = readDenied && m.content.includes('Bật Turbo')
         ? m.content.split('- **Cách xử lý:**')[0] + 'Kiểm tra đường dẫn và thử lại trong cùng chế độ.'
@@ -3755,7 +3757,7 @@ export async function renderAntigravityChat(
               ${!isPlanMsg && !isSinglePlanMsg && md.execution_mode === 'auto' ? '<span class="ag-exec-mode-badge is-auto">Auto</span>' : ''}
               ${!isPlanMsg && !isSinglePlanMsg && md.execution_mode === 'review' ? '<span class="ag-exec-mode-badge is-review">Review</span>' : ''}
               ${!isPlanMsg && !isSinglePlanMsg && md.execution_mode === 'turbo' ? '<span class="ag-exec-mode-badge is-turbo">⚡ Turbo</span>' : ''}
-              ${isPermDenied ? '<span class="ag-exec-mode-badge is-perm-denied">🔒 Thiếu quyền</span>' : ''}
+              ${isPermDenied ? `<span class="ag-exec-mode-badge is-perm-denied" title="Chế độ yêu cầu: ${esc(String(md.execution_mode || 'unknown'))}">🔒 Thiếu quyền · ${esc(String(md.execution_mode || 'unknown'))}</span>` : ''}
               ${isPlanMsg ? renderPhaseBadge(md) : ''}
               ${isPlanMsg ? renderVerdictBadge(md) : ''}
               ${m.linked_work_id ? `<span class="ag-meta-pill accent">WI: ${esc(m.linked_work_id)}</span>` : ''}
@@ -3768,7 +3770,7 @@ export async function renderAntigravityChat(
             </div>
           </div>
           ${renderPersistedToolTrailHtml(md.tool_steps)}
-          <div class="ag-md">${mdHtml}</div>
+          <div class="ag-md">${mdHtml}</div>${isPermDenied && deniedReason ? `<div class="ag-perm-denied-note">Quyền bị chặn: ${esc(deniedReason)}</div>` : ''}
           ${(retryRead || canRetryTurbo || hasDeniedCmds) ? `
             <div class="ag-plan-final-actions">
               ${retryRead ? `<button type="button" class="ag-ghost-btn" data-perm-retry-mode="${md.execution_mode}" data-perm-retry-idx="${idx}">Thử lại với ${md.execution_mode === 'review' ? 'Review' : 'Auto'}</button>` : ''}

@@ -104,6 +104,21 @@ class TestChatSessionResumeAndRecovery(unittest.TestCase):
                 if "metadata" in result:
                     self.assertEqual(turn["error"], "permission_denied")
 
+    def test_permission_retry_count_is_derived_from_persisted_history(self) -> None:
+        conv = self.cp.chat.create_conversation(project_id="proj_beta", title="Permission retries")
+        denied = lambda ctx: {"reply": "Blocked", "ok": False,
+                              "metadata": {"status": "error", "error_kind": "permission_denied"}}
+        first = self.cp.chat.send_message(
+            conversation_id=conv["id"], content="Read file", adapter_override="agy_local",
+            mode="auto", qa_responder=denied,
+        )
+        second = self.cp.chat.send_message(
+            conversation_id=conv["id"], content="Retry read", adapter_override="agy_local",
+            mode="auto", qa_responder=denied,
+        )
+        self.assertEqual(first["agent_message"]["metadata"]["permission_retry_count"], 0)
+        self.assertEqual(second["agent_message"]["metadata"]["permission_retry_count"], 1)
+
     def test_vietnamese_handoff_keeps_latest_decision_and_tools(self) -> None:
         from control_plane.context_compiler import ContextCompiler
         compiler = ContextCompiler(resource_brief_provider=lambda *a, **kw: "REGISTRY " + "ệ" * 3000)
