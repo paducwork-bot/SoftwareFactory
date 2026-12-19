@@ -1,7 +1,7 @@
 # GitHub Idea Watchlist (Track B — Off-Track Radar)
 
 > **Chính sách tinh gọn**: Các dự án ngoài lề hay đáng chú ý được ghi ngắn gọn tại đây để tham khảo khi mở dự án mới. **Tuyệt đối không clone hay cài vào toolchain hiện tại** cho đến khi có nhu cầu thật.
-> Cập nhật tự động: `2026-12-19T10:21:28.078340Z` · Giới hạn tối đa `50` mục tín hiệu cao nhất.
+> Cập nhật tự động: `2026-12-19T10:42:16.995550Z` · Giới hạn tối đa `50` mục tín hiệu cao nhất.
 
 | Repo | Stars (Δ) | Stack | Điểm đáng giá | Khi nào lôi ra dùng (`future_trigger`) |
 |---|---:|---|---|---|

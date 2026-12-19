@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-19T10:22:02.174069Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-19T10:42:17.004935Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục checkpoint"`. Xem cả phần nên tránh bằng `sf resources review OWNER/REPO`. Chỉ tham khảo, cần thử riêng trước khi áp dụng.
 
@@ -91,6 +91,8 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 - `arguseyes/argus-eyes` (license_review)
 - `pixeleye-io/pixeleye` (license_review)
 - `renaudjenny/swift-package-manager-static-dynamic-xcode-bug` (license_review)
+- `nike-inc/burnside` (license_review)
+- `xmlrunner/unittest-xml-reporting` (license_review)
 - `browser-use/browser-use` (safety_failed)
 - `Skyvern-AI/rustwright` (safety_failed)
 - `clearcotelabs/clearcote-browser` (safety_failed)
@@ -111,6 +113,8 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 - `Zizzamia/perfume.js` (safety_failed)
 - `CloakHQ/CloakBrowser` (safety_failed)
 - `mvanhorn/last30days-skill` (safety_failed)
+- `pinchtab/pinchtab` (safety_failed)
+- `MontFerret/ferret` (safety_failed)
 - `dietrichgebert/ponytail` (needs_benchmark)
 
 ## 5. Idea Watchlist (Off-Track Future Ideas)
