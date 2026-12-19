@@ -40,7 +40,7 @@ Chỉ chọn triển khai đã đạt trên cùng phiên bản trong 7 ngày. S�
 
 Nhu cầu chưa đáp ứng được gộp theo nhóm. Hàng đợi ưu tiên nhóm có lượt thiếu gần đây, dùng câu tìm kiếm công khai có sẵn, không đưa câu hỏi hay tên dự án lên GitHub. Nếu chưa có ứng viên phù hợp, đọc tiếp từng trang khi API cho phép. Lỗi tạm thời được thử lại sau 1–60 phút. Mỗi nhóm còn thiếu dự phòng được xét chủ động sau 6 giờ nếu không có ứng viên đang chờ thử.
 
-Cấu hình `policy.docker_trials` bật kiểm thử độc lập. Đặt `SF_DISABLE_SCOUT_EXEC=1` để chặn thực thi repo. Chỉ thử mã công khai thuộc `direct_code`, qua sàng lọc trong 7 ngày và có giấy phép được chấp nhận. Tải ZIP theo SHA, giới hạn 32 MiB tải xuống và 128 MiB giải nén. Từ chối liên kết, đường dẫn không hợp lệ và nội dung không qua kiểm tra tĩnh.
+Cấu hình `policy.docker_trials` bật kiểm thử độc lập. Đặt `SF_DISABLE_SCOUT_EXEC=1` để chặn thực thi repo. Chỉ thử mã công khai thuộc `direct_code`, qua sàng lọc trong 7 ngày và có giấy phép được chấp nhận. Bộ lọc trước trong `resource_trials.py` loại sớm repo có cây tệp bị cắt ngắn, dung lượng trên 64 MiB, quá 20.000 tệp hoặc không có kiểm thử hỗ trợ trước khi tải ZIP. Tải ZIP theo SHA, giới hạn 32 MiB tải xuống và 128 MiB giải nén. Từ chối liên kết, đường dẫn không hợp lệ và nội dung không qua kiểm tra tĩnh.
 
 Chỉ dùng Docker sau khi xác minh ổ đĩa trên WD_BLACK, image ghim sẵn, không tải thêm gói. Container không có mạng hay thông tin đăng nhập, mã chỉ đọc, không chạy quyền root, tối đa 1 CPU, 256 MiB RAM, 64 tiến trình và 30 giây chạy. Chỉ dùng unittest hoặc Node test với tệp được nhận diện. Thiếu bộ chạy phù hợp được ghi `needs_adapter`. Kết quả `tests_passed` chỉ phản ánh kiểm thử của repo. Muốn thay công cụ chính vẫn cần phép thử độc lập và điều kiện Arena.
 
@@ -50,7 +50,7 @@ Nguồn trọng số, phân loại provenance và kiểm tra benchmark dùng chu
 
 Hệ thống tách bạch ba lớp bằng chứng để tránh nhầm độ phổ biến hoặc fit suy luận thành kết quả kiểm thử thực tế:
 
-- **Bằng chứng sử dụng (`usage_status`)**: `observed` (dấu vết scanner trong `auto_experience.projects_list`), `recorded_evidence` (bản ghi `usage` hoặc đánh giá thủ công, không có dấu vết scanner hiện tại), `inferred_fit` (suy luận từ README/metadata qua `applicable_projects`, chưa phải bằng chứng đã dùng) và `catalog_only` (chỉ có trong danh mục).
+- **Bằng chứng sử dụng (`usage_status`)**: `observed` (dấu vết scanner trong `auto_experience.projects_list`, bao gồm `skills-lock.json` đã xác minh có `SKILL.md` trên đĩa), `recorded_evidence` (bản ghi `usage` hoặc đánh giá thủ công, không có dấu vết scanner hiện tại), `inferred_fit` (suy luận từ README/metadata qua `applicable_projects`, chưa phải bằng chứng đã dùng) và `catalog_only` (chỉ có trong danh mục).
 - **Cơ sở điểm (`score_basis`)**: `combined_evidence` (có cả lớp hệ sinh thái và lớp trải nghiệm), `experience_evidence` (chỉ có lớp trải nghiệm), `ecosystem_only` (chỉ có chỉ số GitHub/npm/PyPI — không có `combined_score`) và `unscored`.
 - **Task benchmark (`benchmark.status`)**: `winner` / `compared` chỉ được tính cho trial có từ 2 đối thủ khác nhau trở lên, `winner_id` hợp lệ và `duration_ms` hữu hạn dương cho mọi đối thủ; trial thiếu thời gian chạy được đánh dấu `recorded_unverified` thay vì tính là benchmark hợp lệ.
 

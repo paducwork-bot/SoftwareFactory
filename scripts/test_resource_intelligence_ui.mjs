@@ -260,6 +260,7 @@ test('component findings stay separate, escaped and pinned to the reviewed commi
 
 test('compares local operations and separates Docker reports from adoption',async()=>{
   const supply={docker_trials:true,
+    trial_prefilter_excluded:{no_tests_detected:8},
     actions:{metrics:{operation:'latency',ready:2,providers:[{provider:'python',ready:true,uses:3,failures:0}]}},
     requests:[{slot_key:'queue',pending:true,result:{errors:1}}],
     trials:[{repo:'<img src=x>',sha:'123456789abcdef',verdict:'needs_adapter',report:{}}],
@@ -268,6 +269,7 @@ test('compares local operations and separates Docker reports from adoption',asyn
   const {api,panel}=dashboard({intelligence:{...intelligence,supply},arena_coverage:{execution_disabled:true}});
   await api.refresh();
   assert.match(panel.innerHTML,/Docker cách ly/);
+  assert.match(panel.innerHTML,/Loại sớm trước khi tải Docker: no_tests_detected 8/);
   assert.match(panel.innerHTML,/2\/2/);
   assert.match(panel.innerHTML,/needs_adapter/);
   assert.match(panel.innerHTML,/sqlite/);
@@ -292,4 +294,169 @@ test('overview renders registry provenance summary aligned with catalog view', a
   assert.match(panel.innerHTML, /Chưa dùng 9/);
   assert.match(panel.innerHTML, /Benchmark xác minh 0/);
   assert.match(panel.innerHTML, /1 trial thiếu duration_ms/);
+});
+
+test('slots tab renders server active_champion and surfaces blocked primary honestly', async () => {
+  const slotMatrix = [
+    {
+      slot_key: 'agent-skills-orchestration',
+      display_name: 'Agent Skills & Orchestration',
+      axis_focus: 'time',
+      primary: { resource_id: 'DietrichGebert/ponytail', arena_score: 92, available: false, evidence_status: 'needs_benchmark', install_path: '' },
+      preferred: { resource_id: 'softwarefactory/context-compiler-v3', arena_score: 72, available: true, evidence_status: 'configured', install_path: 'dashboard/control_plane/context_compiler.py' },
+      active_champion: { resource_id: 'softwarefactory/context-compiler-v3', arena_score: 72, available: true, evidence_status: 'configured', install_path: 'dashboard/control_plane/context_compiler.py' },
+      active_reason: 'fallback_due_to_unavailable_primary',
+      blocked_primary: { resource_id: 'DietrichGebert/ponytail', arena_score: 92, available: false, evidence_status: 'needs_benchmark' },
+      fallbacks: [{ resource_id: 'softwarefactory/context-compiler-v3', arena_score: 72, available: true, evidence_status: 'configured' }],
+      retired_count: 0,
+    },
+  ];
+  const { api, nodes } = dashboard({ intelligence, slot_matrix: slotMatrix });
+  nodes['res-tab-slots'] = { style: {}, innerHTML: '' };
+  await api.refresh();
+  api.switchTab('slots');
+  const html = nodes['res-tab-slots'].innerHTML;
+  assert.match(html, /softwarefactory\/context-compiler-v3/);
+  assert.match(html, /72\.0/);
+  assert.match(html, /Đang dùng dự phòng \(primary tạm chặn\)/);
+  assert.match(html, /Primary tạm chặn: DietrichGebert\/ponytail \(needs_benchmark\)/);
+  assert.doesNotMatch(html, /92\.0/);
+  assert.equal(api.getSlotForResource({ id: 'context-compiler-v3', url: '' }), 'agent-skills-orchestration');
+  assert.equal(api.getSlotForResource({ id: 'ponytail', url: '' }), null);
+});
+
+test('resource-catalog renders unified provenance filters, score breakdown, detail, and universal compare picker', async () => {
+  const nodes = {};
+  for (const id of ['res-watcher-bar', 'res-filters', 'res-list', 'res-controls', 'res-detail', 'res-compare', 'nav-res-count']) {
+    nodes[id] = { style: {}, innerHTML: '', textContent: '', value: '' };
+  }
+  const document = {
+    getElementById: (id) => nodes[id] || null,
+    querySelectorAll: () => [],
+  };
+  const comparePayload = {
+    resources: [
+      {
+        id: 'obs-tool',
+        name: 'Observed Tool',
+        type: 'tool',
+        verdict: 'essential',
+        combined_score: 8.7,
+        auto_metrics: { auto_score: 9.0, data: { stars: 1200 } },
+        auto_experience: { experience_score: 8.5, usage_spread: 2, projects_list: ['onlydict', 'factory'] },
+        evidence: { usage_status: 'observed', score_basis: 'combined_evidence', observed_projects: ['factory', 'onlydict'], recorded_projects: [], inferred_projects: [], benchmark: { status: 'winner', runs: 1, wins: 1, unverified_runs: 0 } },
+        trial_eligible: true,
+        trial_block_reason: '',
+      },
+      {
+        id: 'blocked-skill',
+        name: 'Blocked Skill',
+        type: 'agent-skill',
+        verdict: 'needs_benchmark',
+        combined_score: 9.3,
+        auto_metrics: { auto_score: 9.4, data: { stars: 900 } },
+        experience: { experience_score: 9.2 },
+        evidence: { usage_status: 'recorded_evidence', score_basis: 'combined_evidence', observed_projects: [], recorded_projects: ['factory-capability-slots'], inferred_projects: [], benchmark: { status: 'recorded_unverified', runs: 0, wins: 0, unverified_runs: 1 } },
+        trial_eligible: false,
+        trial_block_reason: 'Không thể áp dụng tài nguyên (needs_benchmark).',
+      },
+    ],
+    trials: [
+      { id: 't1', date: '2026-12-19', task: 'Bench A', winner_id: 'obs-tool', verified: true, contenders: [{ id: 'obs-tool', duration_ms: 10 }, { id: 'other', duration_ms: 20 }], notes: 'ok' },
+      { id: 't2', date: '2026-12-12', task: 'Arena B', winner_id: 'blocked-skill', verified: false, contenders: [{ id: 'blocked-skill' }, { id: 'other' }], notes: 'missing ms' },
+    ],
+  };
+  const win = {
+    api: async (url) => {
+      if (url.startsWith('/api/resources/compare')) return comparePayload;
+      return { ok: true };
+    },
+    toast: () => {},
+  };
+  const source = readFileSync(new URL('../dashboard/static/resource-catalog.js', import.meta.url), 'utf8');
+  const catalog = runInNewContext(source + '\nwindow.sfResourceCatalog', { window: win, document, setTimeout, clearTimeout });
+
+  catalog.setResData({
+    meta: {
+      total: 5,
+      filtered: 4,
+      baseline_count: 1,
+      has_auto_score: 3,
+      scan_target_count: 20,
+      last_scan: { projects_scanned: 20 },
+      types: { tool: 1, 'agent-skill': 1, blueprint: 1, reference: 1 },
+      verdicts: { essential: 1, needs_benchmark: 1, not_tested: 2 },
+      provenance: { view: { total: 4, observed: 1, recorded_evidence: 1, inferred_fit: 1, catalog_only: 1, no_usage_evidence: 2, benchmarked: 1, unverified_trials: 1 } },
+    },
+    resources: [
+      {
+        ...comparePayload.resources[0],
+        deep_summary: { applicable_projects: [{ project: 'onlydict', status: 'active' }, { project: 'speaklab', status: 'paused' }] },
+        auto_pickable: true,
+      },
+      {
+        ...comparePayload.resources[1],
+        auto_pickable: false,
+      },
+      {
+        id: 'fit-bp',
+        name: 'Fit Blueprint',
+        type: 'blueprint',
+        verdict: 'not_tested',
+        auto_metrics: { auto_score: 7.7, data: {} },
+        deep_summary: { applicable_projects: [{ project: 'factory', status: 'active' }] },
+        evidence: { usage_status: 'inferred_fit', score_basis: 'ecosystem_only', observed_projects: [], recorded_projects: [], inferred_projects: ['factory'], benchmark: { status: 'not_run', runs: 0, wins: 0, unverified_runs: 0 } },
+        auto_pickable: false,
+      },
+      {
+        id: 'unscored-ref',
+        name: 'Bare Ref',
+        type: 'reference',
+        verdict: 'not_tested',
+        evidence: { usage_status: 'catalog_only', score_basis: 'unscored', observed_projects: [], recorded_projects: [], inferred_projects: [], benchmark: { status: 'not_run', runs: 0, wins: 0, unverified_runs: 0 } },
+        auto_pickable: false,
+      },
+    ],
+  });
+
+  catalog.renderResources();
+  assert.match(nodes['res-watcher-bar'].innerHTML, /Catalog 4\/5/);
+  assert.match(nodes['res-watcher-bar'].innerHTML, /Scanner 1/);
+  assert.match(nodes['res-watcher-bar'].innerHTML, /Ghi nhận 1/);
+  assert.match(nodes['res-watcher-bar'].innerHTML, /Chưa dùng 2/);
+  assert.match(nodes['res-watcher-bar'].innerHTML, /Benchmark 1/);
+  assert.match(nodes['res-filters'].innerHTML, /Blueprints <span class="mono">1<\/span>/);
+  assert.match(nodes['res-filters'].innerHTML, /Ghi nhận <span class="mono">1<\/span>/);
+  assert.match(nodes['res-filters'].innerHTML, /Chưa dùng <span class="mono">2<\/span>/);
+  // Table shows manual score for Blocked Skill, Ecosystem only for Fit Blueprint, and omits already-observed 'onlydict' from Fit suy luận
+  assert.match(nodes['res-list'].innerHTML, /Auto 9\.4 · Thủ công 9\.2/);
+  assert.match(nodes['res-list'].innerHTML, /Hệ sinh thái · Auto 7\.7/);
+  assert.match(nodes['res-list'].innerHTML, /Trial chưa xác minh/);
+  assert.match(nodes['res-list'].innerHTML, /Benchmark xác minh/);
+  assert.match(nodes['res-list'].innerHTML, /Fit suy luận:.*speaklab/);
+  assert.doesNotMatch(nodes['res-list'].innerHTML, /Fit suy luận:[^>]*onlydict/);
+
+  // Filter chips partition rows accurately
+  catalog.filterRes('usage:no_usage');
+  assert.match(nodes['res-list'].innerHTML, /Fit Blueprint/);
+  assert.match(nodes['res-list'].innerHTML, /Bare Ref/);
+  assert.doesNotMatch(nodes['res-list'].innerHTML, /Blocked Skill/);
+  assert.doesNotMatch(nodes['res-list'].innerHTML, /Observed Tool/);
+
+  // Detail view handles unscored, auto_pickable=false, and exposes universal compare option
+  await catalog.showResDetail('unscored-ref');
+  assert.match(nodes['res-detail'].innerHTML, /Chưa có điểm/);
+  assert.match(nodes['res-detail'].innerHTML, /Không tự đưa vào AI Auto-Select/);
+  assert.match(nodes['res-detail'].innerHTML, /open-custom-compare/);
+
+  // Universal compare starts gracefully with 1 contender, then shows matrix + server block reason with 2
+  catalog.openCustomCompare('obs-tool');
+  assert.match(nodes['res-compare'].innerHTML, /Chọn ít nhất <strong>2 tài nguyên<\/strong>/);
+  nodes['cmp-add-select'] = { value: 'blocked-skill' };
+  catalog.addCompareContender();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(nodes['res-compare'].innerHTML, /Điều kiện ghi nhận Trial/);
+  assert.match(nodes['res-compare'].innerHTML, /Không thể chốt Winner/);
+  assert.match(nodes['res-compare'].innerHTML, /Benchmark xác minh/);
+  assert.match(nodes['res-compare'].innerHTML, /Thiếu duration_ms xác minh/);
 });

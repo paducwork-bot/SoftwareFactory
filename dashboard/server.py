@@ -6478,11 +6478,29 @@ def api_resource_compare(params: dict, cp: Any = None):
     data = load_registry_data()
     ids = [i.strip() for i in params.get("ids", [""])[0].split(",") if i.strip()]
     id_order = {i: idx for idx, i in enumerate(ids)}
-    resources = [r for r in data.get("resources", []) if r["id"] in id_order]
+    raw_matches = [r for r in data.get("resources", []) if r["id"] in id_order]
+    raw_by_id = {r["id"]: r for r in raw_matches}
     rt = cp or _CONTROL_PLANE
-    resources = rt.scout.catalog_with_safety(resources) if rt else []
+    scout = getattr(rt, "scout", None) if rt is not None else None
+    resources = scout.catalog_with_safety(raw_matches) if scout else []
     trial_by_id = index_trials_by_resource(data.get("trials"))
-    resources = [{**r, "evidence": _resource_evidence(r, trial_by_id)} for r in resources]
+    has_scout_db = bool(scout is not None and getattr(scout, "db", None) is not None)
+    enriched = []
+    for r in resources:
+        raw_item = raw_by_id.get(r["id"], r)
+        if has_scout_db:
+            block_err = _validate_resource_evidence(rt, raw_item, {})
+        elif scout and hasattr(scout, "adoption_error"):
+            block_err = scout.adoption_error(r, mode="evaluation")
+        else:
+            block_err = ""
+        enriched.append({
+            **r,
+            "evidence": _resource_evidence(r, trial_by_id),
+            "trial_eligible": not bool(block_err),
+            "trial_block_reason": block_err,
+        })
+    resources = enriched
     resources.sort(key=lambda r: id_order[r["id"]])
     trials = [
         {**t, "verified": is_verified_trial(t)}

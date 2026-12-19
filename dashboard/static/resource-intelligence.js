@@ -301,10 +301,16 @@ function renderSlotsTab() {
           </thead>
           <tbody>
             ${slots.map((s) => {
-              const p = s.primary || s.preferred;
+              const p = s.active_champion || s.preferred || s.primary;
               if (!p) return `<tr><td class="mono">${esc(s.slot_key)}</td><td colspan="4">Chưa có công cụ đủ điều kiện.</td></tr>`;
-              const fb = (s.fallbacks || []).filter(x=>x.resource_id!==p.resource_id);
+              const blockedPrimary = s.blocked_primary && s.blocked_primary.resource_id !== p.resource_id ? s.blocked_primary : null;
+              const fb = (s.fallbacks || []).filter(x => x.resource_id !== p.resource_id);
               const ev = p.evidence || {};
+              const statusNote = s.active_reason === 'fallback_due_to_unavailable_primary'
+                ? 'Đang dùng dự phòng (primary tạm chặn)'
+                : (s.active_champion || s.preferred)
+                  ? 'Đang hoạt động'
+                  : 'Chưa sẵn sàng';
               return `
                 <tr>
                   <td>
@@ -321,7 +327,7 @@ function renderSlotsTab() {
                     <div class="mono ri-res-meta" style="margin-top:3px">
                       ${esc(p.install_path || 'Chưa có đường dẫn')}
                     </div>
-                    <div class="ri-res-desc">${s.preferred ? 'Đang ưu tiên ' + esc(s.preferred.resource_id) : 'Chưa sẵn sàng'}</div>
+                    <div class="ri-res-desc">${esc(statusNote)}</div>
                   </td>
                   <td style="text-align:right">
                     <div class="mono" style="font-size:15px;font-weight:700;color:var(--green)">${Number(p.arena_score || 0).toFixed(1)}</div>
@@ -335,7 +341,8 @@ function renderSlotsTab() {
                     <div class="ri-res-desc">${esc(p.evidence_status || 'Chưa xác minh')} · ${Number(p.usage_count||0)} tác vụ / 30 ngày</div>
                   </td>
                   <td style="font-size:12px">
-                    ${fb.map(x=>`<div class="mono">${esc(x.resource_id)} · ${x.available ? "Sẵn sàng" : esc(x.evidence_status || "Chờ thử")}</div>`).join("") || "—"}
+                    ${blockedPrimary ? `<div class="mono" style="color:var(--yellow);margin-bottom:3px" title="Primary trong DB đang bị chặn bởi cổng an toàn/benchmark">Primary tạm chặn: ${esc(blockedPrimary.resource_id)} (${esc(blockedPrimary.evidence_status || 'unavailable')})</div>` : ''}
+                    ${fb.map(x=>`<div class="mono">${esc(x.resource_id)} · ${x.available ? "Sẵn sàng" : esc(x.evidence_status || "Chờ thử")}</div>`).join("") || (blockedPrimary ? '' : '—')}
                     ${s.retired_count ? `<div class="mono" style="color:var(--muted);font-size:10.5px;margin-top:2px">${s.retired_count} retired</div>` : ''}
                   </td>
                 </tr>
@@ -789,7 +796,7 @@ function renderIntelligence() {
   const calls = budget && new Date(budget.last_attempt).toDateString()===new Date().toDateString() ? budget.report.calls : 0;
   const sourceCalls = calls && !v.ai_explicit_limit ? Number(budget.report.source_calls || 0) : 0;
   const a = d.arena_coverage || {};
-  const active = (d.slot_matrix || []).filter(s=>s.preferred).length;
+  const active = (d.slot_matrix || []).filter(s=>s.active_champion || s.preferred).length;
   const labels = {screened:'Đã sàng lọc',blocked:'Đã chặn',license_review:'Chờ xác minh giấy phép',archived:'Đã lưu trữ',incomplete:'Đang chờ dữ liệu'};
   const expanded = new Set(Array.from(host.querySelectorAll('details[open]'), el=>el.dataset.repo));
   const records = v.reviews.slice(0,tab==='overview'?5:200).map(r=>{
@@ -826,7 +833,9 @@ function renderIntelligence() {
       table('Tìm kiếm theo yêu cầu',['Nhóm','Yêu cầu lúc','Trạng thái','Đã sàng lọc','Lỗi'],
         (v.supply.requests||[]).map(x=>[x.slot_key,date(x.requested_at),x.pending?'Đang chờ':'Đã tìm',x.result.screened,x.result.error||x.result.errors])) +
       table('Kết quả thử trong Docker',['Repo','Phiên bản','Kết quả','Số ca repo báo','Thời gian (ms)'],
-        (v.supply.trials||[]).map(x=>[x.repo,x.sha.slice(0,12),x.verdict,x.report.reported_cases,x.report.duration_ms])) : '') +
+        (v.supply.trials||[]).map(x=>[x.repo,x.sha.slice(0,12),x.verdict,x.report.reported_cases,x.report.duration_ms])) +
+      (v.supply.trial_prefilter_excluded && Object.keys(v.supply.trial_prefilter_excluded).length
+        ? `<p class="ri-card-sub">Loại sớm trước khi tải Docker: ${esc(Object.entries(v.supply.trial_prefilter_excluded).map(([k,n])=>k+' '+n).join(' · '))}.</p>` : '') : '') +
     table('Hiệu quả theo luồng trong 30 ngày', ['Luồng','Nhiệm vụ','Có gợi ý','Đã dùng','Đã kiểm chứng','Dùng đúng gợi ý','Chủ động chọn','Đúng và đạt','Tự động đạt','Chưa rõ can thiệp','Hoàn tác'],
       v.surfaces.map(r=>[r.surface,r.tasks,r.suggested,r.used,r.verified,r.matched,r.adopted,r.matched_verified,r.automated,r.manual_unknown,r.rollbacks])) +
     (tab==='learning' ? table('Bằng chứng theo tài nguyên trong 30 ngày',
@@ -1093,7 +1102,7 @@ export function getSlotForResource(res) {
   const url = String(res.url || '').replace(/\/+$/, '').toLowerCase();
   const idLower = String(res.id || '').toLowerCase();
   for (const s of slots) {
-    const p = s.preferred;
+    const p = s.active_champion || s.preferred;
     if (!p) continue;
     const pUrl = String(p.repo_url || '').replace(/\/+$/, '').toLowerCase();
     const pId = String(p.resource_id || '').toLowerCase();

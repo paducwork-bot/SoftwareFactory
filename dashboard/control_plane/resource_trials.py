@@ -17,6 +17,58 @@ from .contracts import new_id, utc_now_iso
 from .resource_supply import lease, later
 from .storage_guard import wd_temp_root
 
+MAX_REPO_SIZE_KB = 65536
+MAX_TREE_FILES = 20000
+
+
+def has_supported_test_paths(tree_paths: list[str] | tuple[str, ...]) -> bool:
+    """Match the exact test layouts runnable by `probe()` without downloading the ZIP."""
+    for raw in tree_paths or ():
+        if not isinstance(raw, str):
+            continue
+        p = raw.lstrip("./")
+        parts = PurePosixPath(p).parts
+        if not parts or "node_modules" in parts:
+            continue
+        if len(parts) == 2 and parts[0] == "tests" and parts[1].startswith("test_") and parts[1].endswith(".py"):
+            return True
+        if PurePosixPath(p).suffix in (".mjs", ".js", ".cjs") and ".test." in parts[-1]:
+            return True
+    return False
+
+
+def trial_eligibility(evidence: object) -> tuple[bool, list[str]]:
+    """Typed Python pre-filter for Docker trials using screened review evidence.
+
+    Never weakens `_unpack` security checks; only avoids downloading archives
+    that are already known to exceed unpack limits or lack supported test files.
+    Missing fields on legacy/minimal fixtures default to eligible.
+    """
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except json.JSONDecodeError:
+            return True, []
+    if not isinstance(evidence, dict):
+        return True, []
+
+    reasons: list[str] = []
+    if evidence.get("truncated") is True:
+        reasons.append("truncated_tree")
+    size_kb = evidence.get("size_kb")
+    if isinstance(size_kb, (int, float)) and not isinstance(size_kb, bool) and size_kb > MAX_REPO_SIZE_KB:
+        reasons.append("oversized_repo")
+    structure = evidence.get("structure")
+    if isinstance(structure, dict):
+        files_count = structure.get("files_count")
+        if isinstance(files_count, int) and not isinstance(files_count, bool) and files_count > MAX_TREE_FILES:
+            reasons.append("too_many_files")
+        if structure.get("has_tests") is False:
+            reasons.append("no_tests_detected")
+    if evidence.get("has_supported_tests") is False:
+        reasons.append("no_supported_test_runner")
+    return (len(reasons) == 0), reasons
+
 
 def enabled(scout):
     # The legacy Arena (which may promote, install or use Seatbelt) remains independently disabled.
@@ -103,9 +155,10 @@ def probe(root):
     return dict(verdict=verdict,backend=backend,runtime=kind,reported_cases=count,duration_ms=ms,exit_code=code)
 
 
-def candidates(ri):
+def _raw_trial_rows(ri):
     with ri.db.connection() as conn:
-        rows = conn.execute("""SELECT c.repo_full_name repo,c.slot_key,r.sha,json_extract(r.evidence_json,'$.license') license
+        rows = conn.execute("""SELECT c.repo_full_name repo,c.slot_key,r.sha,
+            json_extract(r.evidence_json,'$.license') license, r.evidence_json
             FROM github_candidates c JOIN resource_reviews r ON r.repo=c.repo_full_name
             LEFT JOIN resource_docker_trials t ON t.repo=r.repo AND t.sha=r.sha
             WHERE c.track='direct_code' AND c.status='discovered' AND c.archived=0 AND r.decision='screened'
@@ -124,6 +177,26 @@ def candidates(ri):
     return [dict(r) for r in rows if r["slot_key"] in gs._SLOT_KEYWORDS and gs._repo_key(r["repo"])
             and r["repo"].lower() not in denied and re.fullmatch("[a-f0-9]{40}",r["sha"])
             and str(r["license"]).lower() in gs._PERMISSIVE_LICENSES]
+
+
+def candidates(ri):
+    eligible = []
+    for row in _raw_trial_rows(ri):
+        ok, _ = trial_eligibility(row.get("evidence_json"))
+        if ok:
+            eligible.append({k: v for k, v in row.items() if k != "evidence_json"})
+    return eligible
+
+
+def candidate_diagnostics(ri) -> dict[str, int]:
+    """Summarize pre-filtered trial exclusions without losing observability."""
+    counts: dict[str, int] = {}
+    for row in _raw_trial_rows(ri):
+        ok, reasons = trial_eligibility(row.get("evidence_json"))
+        if not ok:
+            for reason in reasons:
+                counts[reason] = counts.get(reason, 0) + 1
+    return counts
 
 
 def trial_next(ri, allow, *, docker):

@@ -108,7 +108,8 @@ class ResourceIntelligence:
             if (evidence.get("license") == (meta.get("license") or {}).get("spdx_id")
                     and not (meta.get("archived") or meta.get("disabled") or previous["decision"] == "archived")):
                 evidence.update(github_id=meta.get("id"), canonical=canonical, pushed_at=meta.get("pushed_at") or "",
-                                stars=meta.get("stargazers_count",0), issues=meta.get("open_issues_count",0))
+                                stars=meta.get("stargazers_count",0), issues=meta.get("open_issues_count",0),
+                                size_kb=int(meta.get("size") or evidence.get("size_kb") or 0))
                 with self.db.transaction() as conn:
                     conn.execute("UPDATE resource_reviews SET checked_at=?,pushed_at=?,retry_at=NULL,"
                                  "evidence_json=? WHERE repo=? AND sha=?",
@@ -122,10 +123,13 @@ class ResourceIntelligence:
             decision = "blocked"
         elif decision == "screened" and not info["complete"]:
             decision = "incomplete"
+        from .resource_trials import has_supported_test_paths
         plan = analyze_blueprint_from_tree(repo_meta=meta, tree_paths=info["tree_paths"], manifests=info["manifests"])
         evidence = dict(canonical=canonical, github_id=meta.get("id"), truncated=info.get("truncated",False),
                         license=(meta.get("license") or {}).get("spdx_id"), risk=safety["risk_level"],
                         complete=info["complete"], structure=safety["structure"],
+                        size_kb=int(meta.get("size") or 0),
+                        has_supported_tests=has_supported_test_paths(info["tree_paths"]),
                         flags=[f["code"] for f in safety["findings"]], layers=plan["architecture_layers"][:4],
                         issues=int(meta.get("open_issues_count") or 0), language=meta.get("language") or "",
                         stars=int(meta.get("stargazers_count") or 0), pushed_at=meta.get("pushed_at") or "")
@@ -740,6 +744,8 @@ class ResourceIntelligence:
         active.discard("")
         active.difference_update(k for k, (_,v) in self.scout.exclusions().items() if v in ("archived","safety_failed"))
         coverage.update(scope=len(active), checked=len(active & reviewed))
+        from .resource_trials import candidate_diagnostics
+        supply["trial_prefilter_excluded"] = candidate_diagnostics(self)
         for r in reports:
             r["ai"] = _safe_json(r.pop("ai_json"), {})
             r["evidence"] = _safe_json(r.pop("evidence_json"), {})

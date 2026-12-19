@@ -8,7 +8,7 @@ Mọi bề mặt (Dashboard **Tổng quan**, **Tài nguyên**, **So sánh**, API
 
 - **Phạm vi hiển thị danh mục**: mặc định hiển thị nhóm `High-Leverage` (ẩn nhóm `baseline` / Stack căn bản), phân loại rõ theo vai trò `Tools & Skills`, `Knowledge Refs` và `Blueprints`.
 - **Nguồn bằng chứng sử dụng (`evidence.usage_status`, tách biệt hoàn toàn)**:
-  - `observed` (**Scanner**): có dấu vết dependency, import hoặc skill thực tế trong lần quét project gần nhất (`auto_experience.projects_list`).
+  - `observed` (**Scanner**): có dấu vết dependency, import hoặc skill thực tế trong lần quét project gần nhất (`auto_experience.projects_list`, bao gồm `skills-lock.json` đã xác minh tệp `SKILL.md` tồn tại trên đĩa).
   - `recorded_evidence` (**Ghi nhận**): chưa thấy dấu vết scanner hiện tại, nhưng có bản ghi `usage` hoặc đánh giá thủ công `experience.experience_score`.
   - `inferred_fit` (**Fit suy luận**): chỉ là gợi ý suy luận từ README, topics và metadata (`deep_summary.applicable_projects`), không phải bằng chứng đã dùng.
   - `catalog_only` (**Catalog**): mới lưu trong danh mục, chưa có bằng chứng sử dụng hay fit suy luận.
@@ -24,7 +24,7 @@ Mọi bề mặt (Dashboard **Tổng quan**, **Tài nguyên**, **So sánh**, API
 | GitHub Scout và Radar | Scout hằng ngày, Radar mỗi 6 giờ | Tìm ứng viên, đồng bộ danh sách theo dõi, kiểm tra thay đổi upstream. |
 | Thiếu tài nguyên khi giao việc | Đánh thức hàng đợi ngay trong cùng tiến trình. Tiến trình khác kiểm tra mỗi 10 giây khi rảnh. | Gộp theo nhóm, dùng truy vấn có sẵn và Radar, phân trang và thử lại khi gặp lỗi. Không gửi nội dung tác vụ. |
 | Tìm theo lịch và sàng lọc | Mỗi 6 giờ | Xét hai nhóm có nhu cầu cao, sàng lọc tối đa 16 repo mỗi đợt. |
-| Bổ sung dự phòng và thử Docker | Kiểm tra mỗi phút khi rảnh | Ưu tiên nhu cầu thật. Xếp một nhóm thiếu dự phòng và chưa có ứng viên chờ thử. Mỗi vòng thử tối đa một repo công khai, đúng SHA và giấy phép. |
+| Bổ sung dự phòng và thử Docker | Kiểm tra mỗi phút khi rảnh | Ưu tiên nhu cầu thật. Xếp một nhóm thiếu dự phòng và chưa có ứng viên chờ thử. Sàng lọc sớm repo quá cỡ, thiếu cây tệp hoặc không có bộ kiểm thử hỗ trợ trước khi tải ZIP. Mỗi vòng thử tối đa một repo công khai, đúng SHA và giấy phép. |
 | Đo lại thao tác | Mỗi ngày hoặc khi mã thay đổi | So sánh trên cùng dữ liệu. Thử lại phương án lỗi sau 30 phút. |
 | Phân tích AI | Luồng riêng kiểm tra mỗi 30 giây, mặc định tối đa 16 repo mỗi đợt, cách nhau ít nhất 3 phút | Ưu tiên repo mới nhập và nhu cầu thực tế. Chỉ gợi ý đoạn mã có bằng chứng khớp đường dẫn, dòng và commit. |
 | Đối soát | Sau khởi động và theo lịch 30 phút khi đến hạn | So khớp nhiệm vụ, lượt chạy và tài nguyên. Tính lại số tác vụ sử dụng trong 30 ngày. |

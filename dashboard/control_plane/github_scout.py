@@ -2038,11 +2038,25 @@ class GitHubScoutEngine:
             primaries = [x for x in es if x["role"] == "primary"]
             fallbacks = [x for x in es if x["role"] == "fallback"]
             retired = [x for x in es if x["role"] == "retired"]
+            primary = primaries[0] if primaries else None
+            preferred = next((e for e in primaries + fallbacks if e["available"]), None)
+            blocked_primary = primary if (primary and not primary["available"]) else None
+            if preferred and primary and preferred["resource_id"] == primary["resource_id"]:
+                active_reason = "primary_available"
+            elif preferred and blocked_primary:
+                active_reason = "fallback_due_to_unavailable_primary"
+            elif preferred:
+                active_reason = "fallback_active"
+            else:
+                active_reason = "no_available_champion"
             matrix.append({
                 **s,
-                "primary": primaries[0] if primaries else None,
+                "primary": primary,
                 "fallbacks": fallbacks,
-                "preferred": next((e for e in primaries+fallbacks if e["available"]), None),
+                "preferred": preferred,
+                "active_champion": preferred,
+                "active_reason": active_reason,
+                "blocked_primary": blocked_primary,
                 "retired_count": len(retired),
                 "retired": retired[:5],
             })
@@ -2569,14 +2583,14 @@ class GitHubScoutEngine:
                             "curated": True,
                             "blueprint": blueprint_payload,
                             "auto_metrics": {
-                                "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                "fetched_at": None,
                                 "data": {
                                     "stars": stars,
                                     "language": lang,
                                     "license": lic,
                                     "last_commit": str(meta.get("pushed_at") or ""),
                                 },
-                                "auto_score": round(min(10.0, 6.5 + (2.5 if stars >= 5000 else (1.5 if stars >= 1000 else 0.5))), 1),
+                                "auto_score": None,
                                 "score_breakdown": {},
                             },
                             "experience": {},
@@ -4002,7 +4016,7 @@ class GitHubScoutEngine:
         champion_by_url: dict[str, str] = {}
         champion_by_id: dict[str, str] = {}
         for s in matrix:
-            p = s.get("preferred")
+            p = s.get("active_champion") or s.get("preferred")
             if not p:
                 continue
             sk = s["slot_key"]
@@ -4052,6 +4066,8 @@ class GitHubScoutEngine:
             rurl_norm = rurl.rstrip("/").lower()
 
             sc_val = r.get("combined_score")
+            if sc_val is None:
+                sc_val = compute_combined_score(r)
             if sc_val is None:
                 sc_val = (r.get("auto_metrics") or {}).get("auto_score")
             if verdict in ("essential", "effective") and r.get("type") not in ("reference", "blueprint"):
@@ -4866,7 +4882,7 @@ class GitHubScoutEngine:
         ]
         if matrix:
             for s in matrix:
-                p = s.get("preferred")
+                p = s.get("active_champion") or s.get("preferred")
                 if not p:
                     continue
                 loc = str(p.get("install_path") or p.get("repo_url") or "—").replace("|", "/")

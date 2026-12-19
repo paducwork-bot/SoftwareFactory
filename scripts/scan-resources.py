@@ -212,6 +212,7 @@ REPO_TO_TOOL_ID = {
     "garrytan/gstack": "gstack",
     "kaliiiiiiiiii-vinyzu/patchright": "patchright",
     "addyosmani/agent-skills": "addyosmani-agent-skills",
+    "cloudflare/skills": "cloudflare-skills",
     "anthropics/skills": "anthropics-skills",
     "mattpocock/skills": "mattpocock-skills",
     "leonxlnx/taste-skill": "leonxlnx-taste-skill",
@@ -444,6 +445,121 @@ def scan_cloned_third_party_repos(project_path: Path) -> list[dict]:
     return found
 
 
+def _normalize_skill_source(raw_source: str) -> tuple[str, str] | tuple[None, None]:
+    """Normalize a GitHub skill source (`owner/repo`, URL, or subpath) safely without shell calls."""
+    s = str(raw_source or "").strip()
+    if not s:
+        return None, None
+    gh = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", s, re.IGNORECASE)
+    if gh:
+        owner, repo = gh.group(1), gh.group(2)
+    else:
+        parts = [p for p in s.split("/") if p]
+        if len(parts) < 2:
+            return None, None
+        owner, repo = parts[0], parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+        return None, None
+    return owner, repo
+
+
+def scan_project_skills_lock(project_path: Path) -> dict:
+    """Detect project-scoped agent-skill bundles declared in `skills-lock.json` AND verified on disk."""
+    detected: dict = {}
+    root_resolved = project_path.resolve()
+    candidate_dirs = [project_path]
+    if (project_path / "app").is_dir() and not (project_path / "app").is_symlink():
+        candidate_dirs.append(project_path / "app")
+
+    by_cid: dict[str, dict] = {}
+    for base_dir in candidate_dirs:
+        lock_file = base_dir / "skills-lock.json"
+        if not lock_file.is_file() or lock_file.is_symlink():
+            continue
+        try:
+            if lock_file.stat().st_size > 512 * 1024:
+                continue
+            payload = json.loads(lock_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        skills_map = payload.get("skills") if isinstance(payload, dict) else None
+        if not isinstance(skills_map, dict):
+            continue
+        try:
+            rel_lock = lock_file.relative_to(project_path).as_posix()
+        except ValueError:
+            rel_lock = "skills-lock.json"
+
+        for skill_name, meta in skills_map.items():
+            if not isinstance(skill_name, str) or not isinstance(meta, dict):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", skill_name):
+                continue
+            owner, repo = _normalize_skill_source(str(meta.get("source") or ""))
+            if not owner or not repo:
+                continue
+            # Require actual on-disk SKILL.md inside .agents/skills or .claude/skills (not a stale lockfile!)
+            installed_on_disk = False
+            for skills_sub in (".agents", ".claude"):
+                skill_md = base_dir / skills_sub / "skills" / skill_name / "SKILL.md"
+                if skill_md.is_file() and not skill_md.is_symlink():
+                    try:
+                        if skill_md.resolve().is_relative_to(root_resolved):
+                            installed_on_disk = True
+                            break
+                    except OSError:
+                        pass
+            if not installed_on_disk:
+                continue
+
+            slug_low = f"{owner.lower()}/{repo.lower()}"
+            cid = REPO_TO_TOOL_ID.get(slug_low)
+            if not cid:
+                if owner.lower() in OWN_GITHUB_OWNERS:
+                    continue
+                cid = re.sub(r"[^a-z0-9-]+", "-", f"{owner.lower()}-{repo.lower()}").strip("-")[:48]
+            if not cid:
+                continue
+
+            bucket = by_cid.setdefault(cid, {
+                "owner": owner,
+                "repo": repo,
+                "skills": set(),
+                "commits": set(),
+                "rel_lock": rel_lock,
+            })
+            bucket["skills"].add(skill_name)
+            commit = str(meta.get("commit") or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
+                bucket["commits"].add(commit.lower())
+
+    for cid, b in by_cid.items():
+        verified_cnt = len(b["skills"])
+        if verified_cnt == 0:
+            continue
+        commit_suffix = f"@{next(iter(b['commits']))[:8]}" if len(b["commits"]) == 1 else ""
+        detected[cid] = {
+            "version": f"{verified_cnt} skills{commit_suffix}",
+            "dev_only": False,
+            "found_in": b["rel_lock"],
+            "purpose": f"Project-scoped skills ({verified_cnt} verified in {b['rel_lock']})",
+            "notes": f"Verified SKILL.md on disk ({verified_cnt} skills); source={b['owner']}/{b['repo']}",
+            "depth": max(3, verified_cnt),
+            "repo_meta": {
+                "id": cid,
+                "type": "agent-skill",
+                "name": b["repo"],
+                "owner": b["owner"],
+                "url": f"https://github.com/{b['owner']}/{b['repo']}",
+                "rel_path": b["rel_lock"],
+                "is_referral": False,
+            },
+        }
+    return detected
+
+
 def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
     """
     Scan a single canonical project in a single pruned os.scandir pass for:
@@ -514,6 +630,11 @@ def scan_project_non_library(project_path: Path, quick: bool = False) -> dict:
             "depth": 8 if not cr["is_referral"] else 5,
             "repo_meta": cr,
         }
+
+    # 1b. Project-scoped agent-skill bundles verified via skills-lock.json + on-disk SKILL.md
+    for scid, sinfo in scan_project_skills_lock(project_path).items():
+        if scid not in detected:
+            detected[scid] = sinfo
 
     # 2. Pruned os.scandir walk for manifests, footprints, and source imports (zero extra stat/Path allocs)
     root_str = str(project_path)
@@ -1249,7 +1370,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             r["leverage_tier_source"] = "auto"
         r["usage"] = [
             u for u in r.get("usage", [])
-            if not str(u.get("purpose", "")).startswith(("Auto-detected:", "Used in ", "Reference repo:", "Cloned repo:", ".gstack workspace", "Active Antigravity plugin", "Installed WD_BLACK Factory Tool:", "Cloudflare ", "Monorepo pipeline", "Biome config", "Imported in "))
+            if not str(u.get("purpose", "")).startswith(("Auto-detected:", "Used in ", "Reference repo:", "Cloned repo:", ".gstack workspace", "Active Antigravity plugin", "Project-scoped skills (", "Installed WD_BLACK Factory Tool:", "Cloudflare ", "Monorepo pipeline", "Biome config", "Imported in "))
         ]
         if not quick and r["id"] not in all_res and r.get("verdict_source")=="auto" and r.get("verdict") in ("essential","effective"):
             r["prior_verdict"] = r["verdict"]

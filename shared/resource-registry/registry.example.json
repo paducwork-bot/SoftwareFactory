@@ -1,21 +1,78 @@
 {
-  "version": "1.0",
-  "last_updated": "2026-01-01",
-  "rating_dimensions": {
-    "effectiveness": "Giải quyết đúng vấn đề? Kết quả thực tế?",
-    "ease_of_setup": "Dễ cài đặt và bắt đầu sử dụng?",
-    "documentation": "Docs đầy đủ, rõ ràng, cập nhật?",
-    "maintenance": "Repo active? Community support?",
-    "compatibility": "Tương thích với stack hiện tại?",
-    "reusability": "Dùng lại được ở nhiều project?"
+  "version": "2.0",
+  "last_updated": "2026-12-19",
+  "scoring": {
+    "auto_weights": {
+      "stars": 0.22,
+      "downloads": 0.14,
+      "freshness": 0.22,
+      "issues_health": 0.12,
+      "contributors": 0.12,
+      "typescript": 0.06,
+      "license": 0.05,
+      "release_frequency": 0.07
+    }
   },
   "outcome_labels": {
-    "essential": "⭐ Không thể thiếu — sẽ dùng lại",
-    "effective": "✅ Hoạt động tốt — khuyến nghị",
-    "partial": "🔶 Có giá trị nhưng hạn chế",
-    "ineffective": "❌ Không hiệu quả / không đáng",
-    "replaced": "🔄 Đã tìm thấy giải pháp tốt hơn",
-    "not_tested": "⏳ Chưa test thực tế"
+    "essential": "Không thể thiếu — có bằng chứng dùng rộng hoặc thắng benchmark xác minh",
+    "effective": "Hoạt động tốt — khuyến nghị",
+    "partial": "Có giá trị nhưng hạn chế",
+    "ineffective": "Không hiệu quả / không đáng",
+    "replaced": "Đã tìm thấy giải pháp tốt hơn",
+    "not_tested": "Chưa kiểm chứng thực tế"
   },
-  "resources": []
+  "last_scan": {
+    "date": "2026-12-19 00:00",
+    "projects_scanned": 0,
+    "project_names": [],
+    "deps_found": 0,
+    "mode": "full"
+  },
+  "resources": [
+    {
+      "id": "example-tool",
+      "type": "tool",
+      "resource_role": "runnable_asset",
+      "leverage_tier": "high_leverage",
+      "leverage_tier_source": "auto",
+      "source": "github",
+      "url": "https://github.com/example/tool",
+      "name": "Example Tool",
+      "author": "example",
+      "description": "Concise summary of the tool.",
+      "tags": ["cli", "testing"],
+      "added_date": "2026-12-19",
+      "last_checked": "2026-12-19",
+      "install_method": "npm install example-tool",
+      "usage": [],
+      "recommended_for": [],
+      "verdict": "not_tested",
+      "verdict_source": "auto",
+      "alternatives": [],
+      "lessons": "",
+      "curated": true,
+      "auto_metrics": {
+        "fetched_at": null,
+        "data": {},
+        "auto_score": null,
+        "score_breakdown": {}
+      },
+      "auto_experience": {},
+      "experience": {},
+      "combined_score": null
+    }
+  ],
+  "trials": [
+    {
+      "id": "trial-example-001",
+      "date": "2026-12-19",
+      "task": "Standard comparable task description",
+      "contenders": [
+        { "id": "example-tool", "duration_ms": 120.5, "sha": "" },
+        { "id": "other-tool", "duration_ms": 245.0, "sha": "" }
+      ],
+      "winner_id": "example-tool",
+      "notes": "Measured setup time, task LOC, bugs hit, and duration_ms."
+    }
+  ]
 }

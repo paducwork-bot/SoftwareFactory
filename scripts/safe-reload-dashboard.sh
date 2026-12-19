@@ -85,6 +85,7 @@ if command -v node >/dev/null 2>&1; then
   node --check "$SF_ROOT/dashboard/preview_router.mjs"
   node --check "$SF_ROOT/dashboard/static/mission-control.js"
   node --check "$SF_ROOT/dashboard/control_plane/resource_actions.mjs"
+  node --check "$SF_ROOT/dashboard/static/resource-catalog.js"
   node --check "$SF_ROOT/dashboard/static/resource-intelligence.js"
   node --check "$SF_ROOT/dashboard/static/kaizen-control.js"
   node --check "$SF_ROOT/dashboard/static/control-plane-pages.js"
