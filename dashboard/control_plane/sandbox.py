@@ -167,6 +167,7 @@ def build_sbpl_profile(
     allow_docker_socket: bool = False,
     verify_port: int | None = None,
     broker_port: int | None = None,
+    chrome_cdp_ports: list[int] | tuple[int, ...] | None = None,
 ) -> str:
     """Build an enforceable macOS Seatbelt SBPL profile for read-only or writable worktree runs."""
     if verify_port is not None and (
@@ -181,6 +182,11 @@ def build_sbpl_profile(
         raise SandboxGateError("Invalid MCP broker port or sandbox policy")
     if verify_port is not None and broker_port is not None:
         raise SandboxGateError("Cannot combine mission verification port with MCP broker port")
+    if type(allow_docker_socket) is not bool or (allow_docker_socket and (readonly_workspace or network_policy == "deny_all")):
+        raise SandboxGateError("Invalid Docker socket grant for sandbox policy")
+    # Only the out-of-sandbox broker may connect to CDP. Reject stale caller grants.
+    if chrome_cdp_ports is not None and chrome_cdp_ports not in ([], ()):
+        raise SandboxGateError("Direct CDP access is disabled. Use the scoped MCP broker.")
     home = Path.home().resolve()
     vol = Path(volume_root).resolve()
     cwd_path = Path(execution_cwd).resolve()
@@ -267,6 +273,8 @@ def build_sbpl_profile(
         str(sf_docs_root / "factory.yaml"),
         str(sf_docs_root / "shared" / "credentials"),
         str(sf_docs_root / "shared" / "chrome-profiles"),
+        str(vol / "System" / "Chrome_Profiles"),
+        str(home / "Library" / "Application Support" / "Google" / "Chrome"),
     ]
     if not cwd_inside_projects:
         hard_deny_read.append(str(projects_dir))
@@ -446,6 +454,7 @@ class MacOSSeatbeltSandbox:
         allow_docker_socket: bool = False,
         verify_port: int | None = None,
         broker_port: int | None = None,
+        chrome_cdp_ports: list[int] | tuple[int, ...] | None = None,
     ) -> Path:
         sbpl = build_sbpl_profile(
             adapter_id=adapter_id,
@@ -461,6 +470,7 @@ class MacOSSeatbeltSandbox:
             allow_docker_socket=allow_docker_socket,
             verify_port=verify_port,
             broker_port=broker_port,
+            chrome_cdp_ports=chrome_cdp_ports,
         )
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = profile_path.with_suffix(".sb.tmp")
@@ -585,8 +595,10 @@ def wrap_cmd_in_seatbelt(
     extra_read_paths: list[str] | None = None,
     extra_write_paths: list[str] | None = None,
     extra_deny_paths: list[str] | None = None,
+    allow_docker_socket: bool = False,
     verify_port: int | None = None,
     broker_port: int | None = None,
+    chrome_cdp_ports: list[int] | tuple[int, ...] | None = None,
 ) -> tuple[list[str], Path]:
     """Build a per-invocation Seatbelt profile and wrap `cmd`. Fails closed if sandbox-exec is unavailable."""
     if not MacOSSeatbeltSandbox.is_available():
@@ -608,9 +620,10 @@ def wrap_cmd_in_seatbelt(
         extra_read_paths=extra_read_paths,
         extra_write_paths=extra_write_paths,
         extra_deny_paths=extra_deny_paths,
-        allow_docker_socket=False,
+        allow_docker_socket=allow_docker_socket,
         verify_port=verify_port,
         broker_port=broker_port,
+        chrome_cdp_ports=chrome_cdp_ports,
     )
     return sb.wrap_command(cmd, profile_path=prof_path), prof_path
 

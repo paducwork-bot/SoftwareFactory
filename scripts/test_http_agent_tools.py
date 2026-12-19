@@ -420,21 +420,20 @@ class TestDashboardChatHttpAgentIntegration(unittest.TestCase):
         sandbox_root = SF_ROOT / "sandbox"
         sandbox_root.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(prefix="sf_http_tools_", dir=str(sandbox_root))
+        self.addCleanup(self._tmp.cleanup)
         self.vol = Path(self._tmp.name) / "WD_BLACK"
         self.vol.mkdir()
         self.guard = _make_test_guard(self.vol)
         self.db = ControlPlaneDB(self.guard)
+        self.addCleanup(self.db.close_all_connections)
         self.db.initialize()
         self.repo = Path(self._tmp.name) / "proj"
         self.repo.mkdir()
         (self.repo / "hello.py").write_text("ANSWER = 99\n", encoding="utf-8")
 
-    def tearDown(self) -> None:
-        self.db.close_all_connections()
-        self._tmp.cleanup()
-
-    def test_07_dashboard_chat_responder_enables_tools_and_persists_tool_steps(self) -> None:
+    def _configured_http_chat(self):
         cp = ControlPlaneRuntime(sf_root=SF_ROOT, storage_guard=self.guard, db=self.db, use_sandbox=False)
+        self.addCleanup(cp.shutdown)
         cp.ensure_initialized()
         self.db.upsert_adapter_capability(
             "custom_api_9router",
@@ -469,6 +468,10 @@ class TestDashboardChatHttpAgentIntegration(unittest.TestCase):
                 "default_model": "cx/gpt-6.3-astra",
             }],
         }
+        return cp, cfg
+
+    def test_07_dashboard_chat_responder_enables_tools_and_persists_tool_steps(self) -> None:
+        cp, cfg = self._configured_http_chat()
         round_no = {"n": 0}
 
         def _fake_urlopen(req, url: str, timeout: float):
@@ -493,27 +496,71 @@ class TestDashboardChatHttpAgentIntegration(unittest.TestCase):
                 }).encode()
             )
 
-        try:
-            chat_fn = sf_server._make_chat_qa_responder(cp=cp)
-            with mock.patch.object(cli_adapters, "_load_config", return_value=cfg), \
-                 mock.patch.object(cli_adapters, "_append_run"), \
-                 mock.patch.object(http_provider, "_urlopen_for_url", side_effect=_fake_urlopen):
-                out = chat_fn({
-                    "adapter_id": "custom_api_9router",
-                    "model": "cx/gpt-6.3-astra",
-                    "project": {"slug": "demo", "canonical_path": str(self.repo)},
-                    "content": "Đọc hello.py và cho biết giá trị ANSWER",
-                    "execution_mode": "auto",
-                    "compiled_context": {"prompt_context": ""},
-                })
-            self.assertEqual(out["reply"], "ANSWER in hello.py is 99.")
-            steps = (out.get("metadata") or {}).get("tool_steps") or []
-            self.assertEqual(len(steps), 1)
-            self.assertEqual(steps[0]["name"], "read_file")
-            self.assertEqual(steps[0]["detail"], "hello.py")
-            self.assertEqual(steps[0]["state"], "done")
-        finally:
-            cp.shutdown()
+        chat_fn = sf_server._make_chat_qa_responder(cp=cp)
+        with mock.patch.object(cli_adapters, "_load_config", return_value=cfg), \
+             mock.patch.object(cli_adapters, "_append_run"), \
+             mock.patch.object(http_provider, "_urlopen_for_url", side_effect=_fake_urlopen):
+            out = chat_fn({
+                "adapter_id": "custom_api_9router",
+                "model": "cx/gpt-6.3-astra",
+                "project": {"slug": "demo", "canonical_path": str(self.repo)},
+                "content": "Đọc hello.py và cho biết giá trị ANSWER",
+                "execution_mode": "auto",
+                "compiled_context": {"prompt_context": ""},
+            })
+        self.assertEqual(out["reply"], "ANSWER in hello.py is 99.")
+        steps = (out.get("metadata") or {}).get("tool_steps") or []
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["name"], "read_file")
+        self.assertEqual(steps[0]["detail"], "hello.py")
+        self.assertEqual(steps[0]["state"], "done")
+
+    def test_08_review_and_plan_refuse_edit_then_goal_auto_edits_same_file(self):
+        cp, cfg = self._configured_http_chat()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO projects_ref(project_id, slug, display_name, canonical_path, status, updated_at)
+                   VALUES ('proj_demo', 'demo', 'demo', ?, 'active', '2026-12-18T00:00:00Z')""",
+                (str(self.repo),),
+            )
+        cid = cp.chat.create_conversation(project_id="proj_demo")["id"]
+        args = dict(conversation_id=cid, adapter_override="custom_api_9router", model="cx/gpt-6.3-astra",
+                    content="Change ANSWER to 42", qa_responder=sf_server._make_chat_qa_responder(cp=cp))
+        target = self.repo / "hello.py"
+        advertised = []
+
+        def reply(req, url, timeout):
+            data = json.loads(req.data)
+            msg = {"role": "assistant"}
+            if data["messages"][-1]["role"] != "tool":
+                advertised.append({t["function"]["name"] for t in data["tools"]})
+                # Simulate a provider proposing the edit even if it was not offered.
+                msg["tool_calls"] = [{"id": "edit", "type": "function", "function": {
+                    "name": "edit_file", "arguments": json.dumps({
+                        "path": "hello.py", "old_text": "ANSWER = 99", "new_text": "ANSWER = 42",
+                    }),
+                }}]
+            else:
+                msg["content"] = "Change ANSWER in hello.py." if len(advertised) < 3 else "Edited.\n[GOAL_STATUS: ACHIEVED]"
+            return _FakeHTTPResponse(json.dumps({"choices": [{"message": msg}]}).encode())
+
+        with (
+            mock.patch.object(cli_adapters, "_load_config", return_value=cfg),
+            mock.patch.object(cli_adapters, "_append_run"),
+            mock.patch.object(http_provider, "_urlopen_for_url", side_effect=reply),
+        ):
+            for mode in ("review", "plan_single"):
+                result = cp.chat.send_message(mode=mode, **args)
+                self.assertEqual(target.read_text(), "ANSWER = 99\n")
+                self.assertNotIn("edit_file", advertised[-1])
+                self.assertEqual(result["execution_mode"], "review")
+            result = cp.chat.send_message(mode="goal", goal_config={"permission_mode": "auto"}, **args)
+        self.assertEqual(len(advertised), 3)
+        self.assertIn("edit_file", advertised[-1])
+        self.assertEqual(target.read_text(), "ANSWER = 42\n")
+        self.assertEqual(result["goal_assessment"], "model_reported")
+        steps = cp.chat.get_conversation_detail(cid)["messages"][-1]["metadata"]["tool_steps"]
+        self.assertEqual((steps[-1]["name"], steps[-1]["state"]), ("edit_file", "done"))
 
 
 if __name__ == "__main__":

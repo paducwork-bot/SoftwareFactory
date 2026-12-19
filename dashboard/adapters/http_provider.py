@@ -30,6 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from .execution_mode import normalize_execution_mode
 from .http_agent_tools import (
     build_tool_system_instruction,
     build_tools_for_protocol,
@@ -1075,6 +1076,8 @@ def execute_http_prompt(
     tool_env: dict[str, str] | None = None,
     broker_url: str = "",
     broker_token: str = "",
+    allow_docker_socket: bool = False,
+    allow_chrome_mcp: bool = False,
 ) -> dict[str, Any]:
     """Execute a chat completion request (or full multi-turn agentic tool loop) against an HTTP AI provider.
 
@@ -1166,6 +1169,8 @@ def execute_http_prompt(
                 workspace_cwd = cand
         except Exception:
             workspace_cwd = None
+    execution_mode = normalize_execution_mode(execution_mode, readonly=readonly) or "auto"
+    readonly = execution_mode == "review"
     tools_active = bool(enable_tools and workspace_cwd is not None)
 
     eff_system_prompt = str(system_prompt or "").strip()
@@ -1183,6 +1188,8 @@ def execute_http_prompt(
             readonly=readonly,
             execution_mode=execution_mode,
             broker_enabled=broker_enabled,
+            allow_docker_socket=bool(allow_docker_socket) and not readonly,
+            allow_chrome_mcp=bool(allow_chrome_mcp) and not readonly,
         )
         eff_system_prompt = f"{eff_system_prompt}\n\n{tool_guidance}" if eff_system_prompt else tool_guidance
 
@@ -1367,7 +1374,7 @@ def execute_http_prompt(
             break
 
         tcs = r.get("tool_calls") or []
-        if not tcs or is_final_synthesis:
+        if not tcs or not tools_payload or is_final_synthesis:
             final_reply = str(r.get("reply_text") or "")
             break
 
@@ -1427,6 +1434,7 @@ def execute_http_prompt(
                 extra_secrets=extra_secrets,
                 broker_url=broker_url,
                 broker_token=broker_token,
+                allow_docker_socket=bool(allow_docker_socket) and not readonly,
             )
             fin_state = "done" if t_ok else "error"
             fin_lbl, fin_det = format_tool_progress_labels(tname, parsed_args or preview_args, state=fin_state)

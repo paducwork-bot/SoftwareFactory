@@ -42,6 +42,7 @@ _DASHBOARD_DIR = str(Path(__file__).resolve().parent)
 if _DASHBOARD_DIR not in sys.path:
     sys.path.insert(0, _DASHBOARD_DIR)
 
+from adapters.execution_mode import normalize_execution_mode  # noqa: E402
 from adapters.http_provider import (  # noqa: E402, F401
     SUPPORTED_PROTOCOLS,
     discover_models as discover_http_models,
@@ -1502,28 +1503,6 @@ def _validate_cwd(raw_cwd: str | None) -> Path:
 
 # ── Command Builder & Structured Output Parser ───────────────
 
-def normalize_execution_mode(
-    raw_mode: str | None = "",
-    *,
-    readonly: bool = False,
-    probe_mode: bool = False,
-) -> str:
-    """Normalize chat execution mode into ('', 'review', 'auto', 'turbo').
-
-    Returns '' only when caller omitted both execution_mode and readonly/probe flags.
-    """
-    if probe_mode or readonly:
-        return "review"
-    m = str(raw_mode or "").strip().lower()
-    if not m:
-        return ""
-    if m in ("review", "request_review", "request-review", "readonly", "read-only", "qa", "plan"):
-        return "review"
-    if m in ("turbo", "full_auto", "full-auto", "yolo", "danger"):
-        return "turbo"
-    return "auto"
-
-
 _AGY_REVIEW_READONLY_SETTINGS = json.dumps(
     {
         "permissions": {
@@ -1562,7 +1541,32 @@ def _native_codex_provider(cfg: dict[str, Any], model: str) -> bool:
 
 def _mode_args(adapter_id: str, args: list[str], mode: str) -> list[str]:
     """An explicit chat mode owns permission and session flags, including on resume."""
-    if not mode or adapter_id not in ("agy_local", "codex_local"):
+    if not mode:
+        return args
+    if adapter_id in ("claude_local", "gemini_local"):
+        # Consume split and equals forms. Older settings may include broad
+        # grants or a resume target that no longer matches this chat turn.
+        valued = {"--resume", "-r", "--model", "-m"}
+        flags = {"--continue", "-c"}
+        if adapter_id == "claude_local":
+            valued.update({"--permission-mode", "--allowedTools", "--allowed-tools"})
+            flags.update({"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"})
+            if mode == "review":
+                valued.add("--settings")
+        else:
+            valued.update({"--approval-mode", "--allowed-tools"})
+            flags.update({"--yolo", "-y"})
+        cleaned = []
+        it = iter(args)
+        for arg in it:
+            key, sep, _ = arg.partition("=")
+            if key in valued:
+                if not sep:
+                    next(it, None)
+            elif key not in flags:
+                cleaned.append(arg)
+        return cleaned
+    if adapter_id not in ("agy_local", "codex_local"):
         return args
     agy = adapter_id == "agy_local"
     valued = ({"--mode", "--settings", "--conversation", "--resume", "-r"} if agy
@@ -1589,7 +1593,8 @@ def _mode_args(adapter_id: str, args: list[str], mode: str) -> list[str]:
                 value = arg[2:].removeprefix("=")
             else:
                 value = arg.split("=", 1)[1] if sep else next(it, "")
-            if value.partition("=")[0].strip() not in ("sandbox_mode", "approval_policy", "model_provider", "model"):
+            config_key = value.partition("=")[0].strip().split(".", 1)[0].strip("\"'")
+            if config_key not in ("sandbox_mode", "sandbox_workspace_write", "approval_policy", "model_provider", "model", "mcp_servers"):
                 cleaned.extend(["-c", value])
         else:
             cleaned.append(arg)
@@ -1636,8 +1641,55 @@ def _agy_git_read_rules(cwd: str) -> list[str]:
     return rules
 
 
-def _agy_chat_broker_permissions(cmd: list[str], broker: Any, project_slug: str, mode: str, *, cwd: str = "") -> None:
-    """Merge local read grants with optional scoped MCP reads in one AGY session setting."""
+# Explicit allowlist: installing a new MCP tool must not auto-approve it.
+_AGY_CHROME_AUTO_TOOLS = (
+    "list_pages", "new_page", "select_page", "navigate_page", "close_page",
+    "click", "drag", "fill", "fill_form", "hover", "press_key", "type_text",
+    "take_screenshot", "take_snapshot", "wait_for", "resize_page",
+)
+
+
+def _resolve_chat_host_capabilities_safe(
+    adapter_id: str,
+    project_slug: str,
+    *,
+    readonly: bool,
+    execution_mode: str,
+    probe_mode: bool = False,
+    verify_port: int | None = None,
+) -> dict[str, Any]:
+    empty = {
+        "allow_docker_socket": False,
+        "allow_docker_cli": False,
+        "allow_chrome_mcp": False,
+        "chrome_cdp_ports": [],
+        "docker_policy_access": "disabled",
+    }
+    if probe_mode or readonly or verify_port is not None:
+        return empty
+    try:
+        from control_plane import mcp_broker as _mb  # noqa: PLC0415
+        return _mb.resolve_chat_host_capabilities(
+            adapter_id,
+            project_slug,
+            readonly=readonly,
+            execution_mode=execution_mode,
+        )
+    except Exception:
+        return empty
+
+
+def _agy_chat_broker_permissions(
+    cmd: list[str],
+    broker: Any,
+    project_slug: str,
+    mode: str,
+    *,
+    cwd: str = "",
+    allow_docker_lifecycle: bool = False,
+    allow_chrome: bool = False,
+) -> None:
+    """Merge local read grants with scoped MCP reads + optional Auto-mode Docker/Chrome grants."""
     if mode not in ("review", "auto"):
         return
     if mode == "auto" and any(a == "--settings" or a.startswith("--settings=") for a in cmd):
@@ -1650,6 +1702,19 @@ def _agy_chat_broker_permissions(cmd: list[str], broker: Any, project_slug: str,
         except Exception:
             names = []
         rules.extend(f"mcp(sf-tool-broker/{name})" for name in names if re.fullmatch(r"[A-Za-z0-9_-]+", name))
+    if mode == "auto" and broker is not None and (allow_chrome or allow_docker_lifecycle):
+        allowed = set()
+        if allow_docker_lifecycle:
+            allowed.update(("sf_docker_start", "sf_docker_stop"))
+        if allow_chrome:
+            allowed.add("sf_chrome_open")
+            allowed.update(f"chrome_{tool}" for tool in _AGY_CHROME_AUTO_TOOLS)
+        try:
+            advertised = broker.list_tools_for_caller({**caller, "readonly": False, "execution_mode": mode})
+            available = {str(spec["name"]) for spec in advertised}
+        except Exception:
+            available = set()
+        rules.extend(f"mcp(sf-tool-broker/{name})" for name in sorted(allowed & available))
     if not rules:
         return
     if mode == "review":
@@ -1754,8 +1819,9 @@ def build_command(
             cmd += ["-m", use_model]
         if session_id:
             cmd += ["--resume", session_id]
-        has_yolo = any(a in ("-y", "--yolo", "--approval-mode") or a.startswith("--approval-mode=") for a in extra_args)
-        if eff_mode == "turbo" and not has_yolo:
+        if is_ro:
+            cmd += ["--approval-mode", "plan"]
+        elif eff_mode == "turbo":
             cmd += ["--yolo"]
         return cmd + extra_args
 
@@ -3305,6 +3371,7 @@ class _WarmAgyWorker:
         *,
         broker_token: str = "",
         broker_revoke: Callable[[str], None] | None = None,
+        host_caps: dict[str, Any] | None = None,
     ) -> None:
         self.key = key
         self.cmd = cmd
@@ -3331,10 +3398,15 @@ class _WarmAgyWorker:
                 from urllib.parse import urlsplit
                 broker_port = urlsplit(env["SF_MCP_BROKER_URL"]).port
                 extra_read.append(str(SF_ROOT / "dashboard/mcp_servers/mcp_broker_bridge.py"))
+            is_ro_worker = key[3] == "review"
+            w_caps = host_caps or {}
             wrapped, _ = wrap_cmd_in_seatbelt(
                 cmd, execution_cwd=cwd, scratch_dir=self._scratch.name, adapter_id="agy_local",
-                readonly_workspace=key[3] == "review", network_policy="adapter_only",
-                extra_read_paths=extra_read, broker_port=broker_port,
+                readonly_workspace=is_ro_worker, network_policy="adapter_only",
+                extra_read_paths=extra_read,
+                allow_docker_socket=bool(w_caps.get("allow_docker_socket")),
+                broker_port=broker_port,
+                chrome_cdp_ports=None,  # The broker owns all Chrome connections.
             )
             self.proc = subprocess.Popen(
                 wrapped, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -3571,6 +3643,12 @@ class PersistentAgySessionPool:
         if resolved_model.startswith("-"):
             return None
         key = (conv_key, cwd, resolved_model, eff_mode)
+        # Seatbelt grants are immutable after spawn. Recheck each turn before
+        # letting a cached worker keep access to a revoked Docker/Chrome connector.
+        w_caps = _resolve_chat_host_capabilities_safe(
+            "agy_local", project_slug, readonly=(eff_mode == "review"), execution_mode=eff_mode,
+        ) if project_slug else {}
+        scope = (project_slug, w_caps)
         to_close: list[_WarmAgyWorker] = []
         worker: _WarmAgyWorker | None = None
         busy_fallback = False
@@ -3584,8 +3662,10 @@ class PersistentAgySessionPool:
                     if old_key != key and old_key[0] == conv_key and not old.lock.locked():
                         to_close.append(self._workers.pop(old_key))
             worker = self._workers.get(key)
-            # If caller requested a different explicit session_id than the warm worker holds, recycle it ONLY if idle
-            if worker is not None and session_id and worker.session_id and worker.session_id != session_id:
+            if worker is not None and (
+                worker.permission_scope != scope
+                or (session_id and worker.session_id and worker.session_id != session_id)
+            ):
                 if worker.lock.locked():
                     busy_fallback = True
                     worker = None
@@ -3624,6 +3704,7 @@ class PersistentAgySessionPool:
                                     adapter_id="agy_local",
                                     project_slug=project_slug,
                                     readonly=(eff_mode == "review"),
+                                    execution_mode=eff_mode,
                                     ttl_seconds=max(3600.0, float(max_wall_seconds or MAX_WALL_SECONDS)),
                                 )
                                 w_broker_revoke = _brk.revoke_token
@@ -3631,12 +3712,23 @@ class PersistentAgySessionPool:
                                 w_env["SF_MCP_BROKER_TOKEN"] = w_broker_tok
                         except Exception:
                             pass
-                    _agy_chat_broker_permissions(cmd, _brk if w_broker_tok else None, project_slug, eff_mode, cwd=cwd)
+                    _agy_chat_broker_permissions(
+                        cmd,
+                        _brk if w_broker_tok else None,
+                        project_slug,
+                        eff_mode,
+                        cwd=cwd,
+                        allow_docker_lifecycle=bool(w_caps.get("allow_docker_lifecycle")),
+                        allow_chrome=bool(w_caps.get("allow_chrome_mcp")),
+                    )
                     broker_args = (
                         {"broker_token": w_broker_tok, "broker_revoke": w_broker_revoke}
                         if w_broker_tok else {}
                     )
+                    if w_caps:
+                        broker_args["host_caps"] = w_caps
                     worker = _WarmAgyWorker(key, cmd, cwd, w_env, **broker_args)
+                    worker.permission_scope = scope
                     self._workers[key] = worker
                     self._ensure_reaper_started()
                 except Exception:
@@ -4049,7 +4141,23 @@ def _execute_prompt_core(
         http_broker_url = ""
         http_broker_tok = ""
         http_broker_revoke = None
+        http_is_ro = readonly_mode or (eff_exec_mode == "review")
+        http_caps = _resolve_chat_host_capabilities_safe(
+            aid,
+            http_proj or ("factory" if cwd_path == SF_ROOT.resolve() else ""),
+            readonly=http_is_ro,
+            execution_mode=eff_exec_mode,
+            probe_mode=probe_mode,
+        )
         if http_enable_tools:
+            if http_caps.get("allow_docker_socket"):
+                try:
+                    import tool_connectors as _tc  # noqa: PLC0415
+                    _http_tool_env = _tc.get_enabled_tool_env(adapter_id=aid, project_slug=http_proj)
+                    if _http_tool_env.get("DOCKER_HOST") and not env.get("DOCKER_HOST"):
+                        env["DOCKER_HOST"] = str(_http_tool_env["DOCKER_HOST"])
+                except Exception:
+                    pass
             try:
                 from control_plane import mcp_broker as _mb  # noqa: PLC0415
                 _brk = _mb.get_enabled_broker(aid, http_proj)
@@ -4057,7 +4165,8 @@ def _execute_prompt_core(
                     http_broker_tok = _brk.issue_token(
                         adapter_id=aid,
                         project_slug=http_proj,
-                        readonly=readonly_mode or (eff_exec_mode == "review"),
+                        readonly=http_is_ro,
+                        execution_mode=eff_exec_mode,
                         ttl_seconds=max(300.0, timeout_seconds + 180.0),
                     )
                     http_broker_url = _brk.url
@@ -4082,12 +4191,14 @@ def _execute_prompt_core(
                 on_progress=on_progress,
                 cwd=cwd_path if http_enable_tools else None,
                 enable_tools=http_enable_tools,
-                readonly=readonly_mode or (eff_exec_mode == "review"),
+                readonly=http_is_ro,
                 execution_mode=eff_exec_mode,
                 max_tool_rounds=body.get("max_tool_rounds"),
                 tool_env=env,
                 broker_url=http_broker_url,
                 broker_token=http_broker_tok,
+                allow_docker_socket=bool(http_caps.get("allow_docker_socket")),
+                allow_chrome_mcp=bool(http_caps.get("allow_chrome_mcp")),
             )
         finally:
             if http_broker_tok and http_broker_revoke is not None:
@@ -4269,6 +4380,8 @@ def _execute_prompt_core(
     # This grant is internal only. Never take it from a request body or prompt.
     is_effective_readonly = bool(readonly_mode or eff_exec_mode == "review" or verify_port is not None)
     sandbox_disabled = _cli_sandbox_disabled()
+    if conv_key and sandbox_disabled and not probe_mode:
+        return {"ok": False, "adapter_id": aid, "error": "Chat CLI cần Seatbelt để giới hạn quyền truy cập máy."}
     if verify_port is not None and (probe_mode or sandbox_disabled):
         return {"ok": False, "adapter_id": aid, "error": "Live mission review requires Seatbelt"}
     _NATIVE_READONLY_ADAPTERS = frozenset({"agy_local", "claude_local", "codex_local"})
@@ -4295,6 +4408,7 @@ def _execute_prompt_core(
                     adapter_id=aid,
                     project_slug=project_slug,
                     readonly=is_effective_readonly,
+                    execution_mode=eff_exec_mode,
                     ttl_seconds=max(300.0, float(max_wall or timeout_seconds) + 180.0),
                 )
                 cli_broker_revoke = _brk.revoke_token
@@ -4305,9 +4419,24 @@ def _execute_prompt_core(
             cli_broker_token = ""
             cli_broker_port = None
 
+    cli_caps = _resolve_chat_host_capabilities_safe(
+        aid,
+        project_slug,
+        readonly=is_effective_readonly,
+        execution_mode=eff_exec_mode,
+        probe_mode=probe_mode,
+        verify_port=verify_port,
+    )
+
     if aid == "agy_local" and conv_key and not probe_mode and verify_port is None:
         _agy_chat_broker_permissions(
-            cmd, _brk if cli_broker_token else None, project_slug, eff_exec_mode, cwd=str(cwd_path)
+            cmd,
+            _brk if cli_broker_token else None,
+            project_slug,
+            eff_exec_mode,
+            cwd=str(cwd_path),
+            allow_docker_lifecycle=bool(cli_caps.get("allow_docker_lifecycle")),
+            allow_chrome=bool(cli_caps.get("allow_chrome_mcp")),
         )
         cmd_preview = format_command_preview(cmd)
 
@@ -4315,13 +4444,19 @@ def _execute_prompt_core(
         try:
             from control_plane.sandbox import SandboxGateError, codex_uses_blocked_local_router, wrap_cmd_in_seatbelt
 
-            if aid == "codex_local" and cli_broker_port is not None:
-                # Override only this invocation. The detached worker owns its
-                # own loopback listener, not the dashboard's default port.
-                cmd[2:2] = [
-                    "-c", f'mcp_servers.sf-tool-broker.url="http://127.0.0.1:{cli_broker_port}/mcp"',
-                    "-c", 'mcp_servers.sf-tool-broker.bearer_token_env_var="SF_MCP_BROKER_TOKEN"',
-                ]
+            if aid == "codex_local":
+                cx_mcp_overrides: list[str] = []
+                if cli_broker_port is not None:
+                    # Override only this invocation. The detached worker owns its
+                    # own loopback listener, not the dashboard's default port.
+                    cx_mcp_overrides.extend([
+                        "-c", f'mcp_servers.sf-tool-broker.url="http://127.0.0.1:{cli_broker_port}/mcp"',
+                        "-c", 'mcp_servers.sf-tool-broker.bearer_token_env_var="SF_MCP_BROKER_TOKEN"',
+                    ])
+                # Native DevTools bypasses the broker's per-token page ownership checks.
+                for name in ("chrome-devtools", "chrome-devtools-shared", "chrome_devtools"):
+                    cx_mcp_overrides.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+                cmd[2:2] = cx_mcp_overrides
             if aid == "codex_local" and codex_uses_blocked_local_router(env) and not _native_codex_provider(acfg, model):
                 if cli_broker_token and cli_broker_revoke:
                     cli_broker_revoke(cli_broker_token)
@@ -4349,8 +4484,10 @@ def _execute_prompt_core(
                 scratch_dir=sb_scratch_td.name,
                 adapter_id=aid,
                 readonly_workspace=is_effective_readonly,
+                allow_docker_socket=bool(cli_caps.get("allow_docker_socket")),
                 verify_port=verify_port,
                 broker_port=cli_broker_port,
+                chrome_cdp_ports=None,
                 network_policy="adapter_only",
                 extra_read_paths=extra_read_dirs,
             )
@@ -4867,6 +5004,8 @@ def classify_codex_fallback_error(
     if isinstance(run_or_error, dict):
         if run_or_error.get("cancelled"):
             return False, "cancelled"
+        if run_or_error.get("permission_denied") or run_or_error.get("error_kind") == "permission_denied":
+            return False, "permission_denied"
         if run_or_error.get("error_kind") == "blocked_local_router":
             return True, "permission_denied"
         err_text = str(run_or_error.get("error") or "")
@@ -5005,12 +5144,11 @@ def execute_prompt_with_codex_api_fallback(
         fb_req["model"] = eff_fb_model
         fb_req["prompt"] = base_http_prompt
         fb_req["session_id"] = ""
-        if allow_write_fallback:
-            fb_req["readonly"] = bool(req.get("readonly", False))
-            fb_req["execution_mode"] = str(req.get("execution_mode") or ("review" if fb_req["readonly"] else "auto"))
-        else:
-            fb_req["readonly"] = True
-            fb_req["execution_mode"] = "review"
+        fb_mode = normalize_execution_mode(
+            req.get("execution_mode"), readonly=not allow_write_fallback or bool(req.get("readonly"))
+        ) or "auto"
+        fb_req["readonly"] = fb_mode == "review"
+        fb_req["execution_mode"] = fb_mode
         if "enable_tools" in req:
             fb_req["enable_tools"] = bool(req.get("enable_tools"))
         fb_run = execute_prompt(
@@ -5024,7 +5162,7 @@ def execute_prompt_with_codex_api_fallback(
         fb_run["failover_reason"] = failover_reason
         fb_run["failover_kind"] = failover_kind
         last_res = fb_run
-        if fb_run.get("ok") or fb_run.get("cancelled"):
+        if fb_run.get("ok") or fb_run.get("cancelled") or (not fb_req["readonly"] and fb_run.get("tool_events")):
             return fb_run
         fb_retry, _ = classify_codex_fallback_error(fb_run, fallback_on_timeout=fallback_on_timeout)
         if not fb_retry:

@@ -41,6 +41,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .execution_mode import normalize_execution_mode
+
 try:
     from control_plane.path_policy import is_sensitive_path as _cp_is_sensitive_path
 except Exception:
@@ -523,17 +525,23 @@ _BROKER_TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "name": "sf_tools_list",
         "readonly": True,
-        "description": "List external tools currently available via SoftwareFactory's local Tool Broker (Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, Cloudflare status).",
-        "parameters": {"type": "object", "properties": {}, "required": []},
+        "description": "List external & host tools currently available via SoftwareFactory's local Tool Broker (Docker Desktop status/start/stop, Chrome profile open/close/status & live Chrome DevTools browser control, Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, Cloudflare). Pass optional `filter` (e.g. 'chrome', 'docker', 'gmail') for full parameter schemas.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filter": {"type": "string", "description": "Optional case-insensitive substring filter on tool name or description (e.g. 'chrome', 'docker', 'chrome_navigate_page')."},
+            },
+            "required": [],
+        },
     },
     {
         "name": "sf_tool_call",
         "readonly": True,  # broker token enforces read-only vs write per tool name
-        "description": "Invoke a tool exposed by SoftwareFactory's local Tool Broker (call `sf_tools_list` first to see exact names and input schemas). Never returns raw credentials.",
+        "description": "Invoke a tool exposed by SoftwareFactory's local Tool Broker (call `sf_tools_list` first to see exact names and input schemas, e.g. `sf_docker_status`, `sf_docker_start`, `sf_docker_stop`, `sf_chrome_status`, `sf_chrome_open`, `chrome_list_pages`, `chrome_new_page`, `chrome_navigate_page`, `chrome_take_snapshot`, `chrome_click`, `chrome_fill`, `chrome_close_page`, `gws_drive_list`, `gmail_search_messages`). Never returns raw credentials.",
         "parameters": {
             "type": "object",
             "properties": {
-                "tool_name": {"type": "string", "description": "Exact MCP tool name from `sf_tools_list` (e.g. `sf_broker_status`, `gws_drive_list`, `gmail_search_messages`)."},
+                "tool_name": {"type": "string", "description": "Exact MCP tool name from `sf_tools_list` (e.g. `sf_docker_start`, `sf_chrome_open`, `chrome_list_pages`, `chrome_navigate_page`, `sf_broker_status`)."},
                 "arguments": {"type": "object", "description": "JSON object of arguments matching the tool's inputSchema."},
             },
             "required": ["tool_name"],
@@ -548,7 +556,7 @@ def get_allowed_tool_specs(
     execution_mode: str = "auto",
     broker_enabled: bool = False,
 ) -> list[dict[str, Any]]:
-    is_ro = bool(readonly) or str(execution_mode or "").strip().lower() in ("review", "request_review", "readonly", "read-only")
+    is_ro = normalize_execution_mode(execution_mode, readonly=readonly) == "review"
     base = [t for t in _TOOL_CATALOG if t["readonly"]] if is_ro else list(_TOOL_CATALOG)
     if broker_enabled:
         base.extend(_BROKER_TOOL_CATALOG)
@@ -607,9 +615,11 @@ def build_tool_system_instruction(
     readonly: bool = False,
     execution_mode: str = "auto",
     broker_enabled: bool = False,
+    allow_docker_socket: bool = False,
+    allow_chrome_mcp: bool = False,
 ) -> str:
-    mode_norm = str(execution_mode or ("review" if readonly else "auto")).strip().lower()
-    is_ro = bool(readonly) or mode_norm in ("review", "request_review", "readonly", "read-only")
+    mode_norm = normalize_execution_mode(execution_mode, readonly=readonly) or "auto"
+    is_ro = mode_norm == "review"
     root_str = str(Path(cwd).resolve())
     if is_ro:
         perm_line = (
@@ -625,10 +635,31 @@ def build_tool_system_instruction(
         )
     else:
         perm_line = (
-            "Active Mode: Auto (Workspace). You have full workspace tools "
+            "Active Mode: Auto (Workspace). You have workspace tools "
             "(`list_dir`, `find_files`, `grep_search`, `read_file`, `workspace_stats`, "
-            "`edit_file`, `write_file`, `run_command`). Keep edits minimal, clean, and verified."
+            "`edit_file`, `write_file`, `run_command`). System-level destructive commands (`sudo`, `git reset --hard`, `git push --force`) remain Turbo-only."
         )
+    extra_lines: list[str] = []
+    if mode_norm == "turbo" and allow_docker_socket:
+        extra_lines.append(
+            "- Docker Engine is ENABLED in this mode: you can run `docker` / `docker compose` commands directly via `run_command`."
+        )
+    if broker_enabled:
+        if is_ro:
+            extra_lines.append(
+                "- SoftwareFactory Tool Broker is ENABLED (read-only): call `sf_tools_list` and `sf_tool_call` for read-only inspection (`sf_docker_status`, `sf_chrome_status`, Gmail/Drive/Telegram/Cloudflare reads)."
+            )
+        else:
+            chrome_hint = (
+                " Only use the managed Chrome `shared` profile via MCP (`sf_chrome_status`, `sf_chrome_open`) and live browser tools "
+                "(start with `chrome_list_pages`, then `chrome_new_page`. Pass its pageId on each subsequent call including `chrome_navigate_page`, `chrome_take_snapshot` and `chrome_close_page`. Close only your own tab and pause for login/2FA/CAPTCHA)."
+                if allow_chrome_mcp
+                else ""
+            )
+            extra_lines.append(
+                "- SoftwareFactory Tool Broker is ENABLED: call `sf_tools_list` to discover available Docker, Chrome, Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, and Cloudflare tools, then invoke them with `sf_tool_call`. Docker lifecycle (`sf_docker_status`, `sf_docker_start`, `sf_docker_stop`) requires a listed tool."
+                + chrome_hint
+            )
     return (
         f"## Local Workspace Tools (Enabled)\n"
         f"- Workspace Root: `{root_str}`\n"
@@ -638,11 +669,7 @@ def build_tool_system_instruction(
         f"and cite real file paths/line numbers/evidence instead of guessing or claiming you lack filesystem access.\n"
         f"- For repository-wide LOC or module audits, start with `workspace_stats` (using `exclude_paths` if the user excludes subprojects like `['projects']`) "
         f"and then drill into key files with `grep_search` and `read_file`."
-        + (
-            "\n- SoftwareFactory Tool Broker is ENABLED: call `sf_tools_list` to discover available Gmail, Google Drive/Docs/Sheets/Slides/Calendar, Telegram, and Cloudflare tools, then call `sf_tool_call` (mutating tools are enforced as read-only when in Review mode)."
-            if broker_enabled
-            else ""
-        )
+        + ("\n" + "\n".join(extra_lines) if extra_lines else "")
     )
 
 
@@ -699,6 +726,24 @@ def format_tool_progress_labels(name: str, args: dict[str, Any], *, state: str) 
         cmd = str(args.get("command") or "").replace("\n", " ").strip()[:68]
         verb = "Đang chạy lệnh" if is_run else ("Lỗi chạy lệnh" if is_err else "Vừa chạy xong")
         return (f"{verb}: {cmd}" if cmd else verb), cmd
+
+    if name == "sf_tools_list":
+        verb = "Đang liệt kê công cụ Broker" if is_run else ("Lỗi Broker" if is_err else "Đã liệt kê công cụ Broker")
+        return verb, "sf-tool-broker"
+
+    if name == "sf_tool_call":
+        target = str(args.get("tool_name") or "").strip()
+        if target.startswith("sf_docker_"):
+            verb = "Đang gọi Docker" if is_run else ("Lỗi Docker" if is_err else "Đã xong Docker")
+            return f"{verb}: {target[len('sf_docker_'):]}", target
+        if target.startswith("sf_chrome_"):
+            verb = "Đang gọi Chrome" if is_run else ("Lỗi Chrome" if is_err else "Đã xong Chrome")
+            return f"{verb}: {target[len('sf_chrome_'):]}", target
+        if target.startswith("chrome_"):
+            verb = "Đang điều khiển Chrome" if is_run else ("Lỗi Chrome" if is_err else "Đã xong Chrome")
+            return f"{verb}: {target[len('chrome_'):]}", target
+        verb = "Đang gọi Broker" if is_run else ("Lỗi Broker" if is_err else "Đã xong Broker")
+        return (f"{verb}: {target[:52]}" if target else verb), target
 
     verb = "Đang dùng tool" if is_run else ("Lỗi tool" if is_err else "Đã xong tool")
     return f"{verb}: {name}", ""
@@ -1295,6 +1340,8 @@ def _tool_run_command(
     tool_env: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
     extra_secrets: tuple[str, ...] = (),
+    allow_docker_socket: bool = False,
+    chrome_cdp_ports: list[int] | tuple[int, ...] | None = None,
 ) -> tuple[bool, str]:
     cmd = str(args.get("command") or "").strip()
     if not cmd:
@@ -1304,7 +1351,10 @@ def _tool_run_command(
         if pat.search(cmd):
             return False, "Lệnh bị chặn vì có nguy cơ phá hủy hệ thống nghiêm trọng."
 
-    mode_norm = str(execution_mode or "auto").strip().lower()
+    mode_norm = normalize_execution_mode(execution_mode) or "auto"
+    if mode_norm == "review":
+        return False, "Không được chạy lệnh ở chế độ chỉ đọc."
+    allow_docker_socket = bool(allow_docker_socket) and mode_norm == "turbo"
     if mode_norm != "turbo":
         for pat in _AUTO_BLOCKED_CMD_PATTERNS:
             if pat.search(cmd):
@@ -1336,7 +1386,16 @@ def _tool_run_command(
             return False, "Lệnh `run_command` yêu cầu phê duyệt tường minh (approved=true) theo chính sách bảo mật."
 
     base_source = tool_env if isinstance(tool_env, dict) and tool_env else os.environ
-    env = build_allowlisted_subprocess_env(base_source)
+    extra_cmd_env: dict[str, str] = {}
+    if allow_docker_socket:
+        dh = str(base_source.get("DOCKER_HOST") or os.environ.get("DOCKER_HOST") or "").strip()
+        if not dh:
+            cand_sock = Path.home() / ".docker" / "run" / "docker.sock"
+            if cand_sock.exists():
+                dh = f"unix://{cand_sock}"
+        if dh:
+            extra_cmd_env["DOCKER_HOST"] = dh
+    env = build_allowlisted_subprocess_env(base_source, extra_env=extra_cmd_env or None)
     env.setdefault("PYTHONUNBUFFERED", "1")
     # Also collect secret env values from host/tool_env so redact_tool_output scrubs them if echoed
     dynamic_secrets = list(extra_secrets)
@@ -1365,6 +1424,8 @@ def _tool_run_command(
                 adapter_id="custom_cli",
                 readonly_workspace=False,
                 network_policy="adapter_only",
+                allow_docker_socket=bool(allow_docker_socket),
+                chrome_cdp_ports=None,  # HTTP agents use brokered browser tools, never raw CDP.
             )
         except SandboxGateError as exc:
             return False, f"Lệnh bị chặn vì sandbox không khả dụng (fail-closed): {exc}"
@@ -1461,6 +1522,8 @@ def execute_workspace_tool(
     extra_secrets: tuple[str, ...] = (),
     broker_url: str = "",
     broker_token: str = "",
+    allow_docker_socket: bool = False,
+    chrome_cdp_ports: list[int] | tuple[int, ...] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Execute one workspace tool safely. Returns `(ok, result_text, parsed_args)`."""
     tname = str(name or "").strip()
@@ -1479,7 +1542,7 @@ def execute_workspace_tool(
     else:
         args = {}
 
-    is_ro = bool(readonly) or str(execution_mode or "").strip().lower() in ("review", "request_review", "readonly", "read-only")
+    is_ro = normalize_execution_mode(execution_mode, readonly=readonly) == "review"
     if is_ro and tname in WRITE_TOOL_NAMES:
         return False, f"Tool `{tname}` bị cấm ở chế độ Request Review (chỉ đọc).", args
 
@@ -1516,6 +1579,7 @@ def execute_workspace_tool(
             tool_env=tool_env,
             cancel_event=cancel_event,
             extra_secrets=extra_secrets,
+            allow_docker_socket=bool(allow_docker_socket) and not is_ro,
         )
         return ok, out, args
 
@@ -1528,12 +1592,59 @@ def execute_workspace_tool(
             ok_b, res_b = call_broker_http(broker_url, broker_token, "tools/list", {})
             if not ok_b:
                 return False, redact_tool_output(str(res_b), scrub_secrets), args
-            tools = (res_b.get("tools") or []) if isinstance(res_b, dict) else []
+            tools = [t for t in ((res_b.get("tools") or []) if isinstance(res_b, dict) else []) if isinstance(t, dict)]
+            filt = str(args.get("filter") or "").strip().lower()
+            if filt:
+                tools = [
+                    t for t in tools
+                    if filt in str(t.get("name") or "").lower() or filt in str(t.get("description") or "").lower()
+                ]
             summary = [
                 {"name": t.get("name"), "description": t.get("description"), "inputSchema": t.get("inputSchema")}
-                for t in tools if isinstance(t, dict)
+                for t in tools
             ]
-            return True, _cap_output(redact_tool_output(json.dumps({"ok": True, "count": len(summary), "tools": summary}, ensure_ascii=False, indent=2), scrub_secrets), MAX_TOOL_OUTPUT_CHARS), args
+            full_json = redact_tool_output(
+                json.dumps({"ok": True, "count": len(summary), "tools": summary}, ensure_ascii=False, separators=(",", ":")),
+                scrub_secrets,
+            )
+            if len(full_json) <= MAX_TOOL_OUTPUT_CHARS:
+                return True, full_json, args
+            compact_tools: list[dict[str, Any]] = []
+            for t in tools:
+                schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                req_fields = [str(r) for r in (schema.get("required") or []) if str(r)]
+                params_brief: dict[str, Any] = {}
+                for pk, pv in props.items():
+                    if isinstance(pv, dict):
+                        if pv.get("enum"):
+                            params_brief[pk] = {"enum": pv["enum"]}
+                        else:
+                            params_brief[pk] = str(pv.get("type") or "any")
+                    else:
+                        params_brief[pk] = "any"
+                desc_line = str(t.get("description") or "").strip().splitlines()[0][:80]
+                entry: dict[str, Any] = {"name": t.get("name"), "description": desc_line}
+                if params_brief:
+                    entry["params"] = params_brief
+                if req_fields:
+                    entry["required"] = req_fields
+                compact_tools.append(entry)
+            compact_json = redact_tool_output(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "count": len(compact_tools),
+                        "compact": True,
+                        "hint": "Call sf_tools_list with filter='<prefix_or_name>' for full JSON schemas.",
+                        "tools": compact_tools,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                scrub_secrets,
+            )
+            return True, _cap_output(compact_json, MAX_TOOL_OUTPUT_CHARS), args
         target_name = str(args.get("tool_name") or "").strip()
         target_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
         if not target_name:
