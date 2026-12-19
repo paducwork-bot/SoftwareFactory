@@ -533,8 +533,11 @@ def parse_factory_manifest(sf_root: Path) -> dict[str, Any]:
                 cur_proj = m_proj.group(1)
                 in_health_urls = False
                 manifest["projects"][cur_proj] = {
+                    "display_name": "",
                     "category": "other",
                     "status": "paused",
+                    "pinned": False,
+                    "pin_order": 999,
                     "path": "",
                     "tech": [],
                     "description": "",
@@ -573,7 +576,18 @@ def parse_factory_manifest(sf_root: Path) -> dict[str, Any]:
                             ]
                         else:
                             in_health_urls = True
-                    elif key in ("category", "status", "path", "description", "repo", "created"):
+                    elif key == "pinned":
+                        if val and val[0] not in ("\"", "'") and " #" in val:
+                            val = val.split(" #", 1)[0].rstrip()
+                        entry["pinned"] = val.strip("\"'").lower() in ("true", "1", "yes")
+                    elif key == "pin_order":
+                        if val and val[0] not in ("\"", "'") and " #" in val:
+                            val = val.split(" #", 1)[0].rstrip()
+                        try:
+                            entry["pin_order"] = int(val.strip("\"'"))
+                        except ValueError:
+                            entry["pin_order"] = 999
+                    elif key in ("display_name", "category", "status", "path", "description", "repo", "created"):
                         if val and val[0] not in ("\"", "'") and " #" in val:
                             val = val.split(" #", 1)[0].rstrip()
                         entry[key] = val.strip("\"'")
@@ -1378,6 +1392,9 @@ def evaluate_project(
     status = status_override or (fm.get("status") if fm else "paused") or "paused"
     category = (fm.get("category") if fm else "") or category_hint or real.parent.name
     description = (fm.get("description") if fm else "") or ""
+    display_name = (fm.get("display_name") if fm else "") or name
+    pinned = bool(fm.get("pinned", False)) if fm else False
+    pin_order = int(fm.get("pin_order", 999)) if (fm and pinned) else 999
 
     docs = inspect_docs(real)
     fmap = inspect_feature_map(real)
@@ -1636,8 +1653,11 @@ def evaluate_project(
 
     return {
         "name": name,
+        "display_name": display_name,
         "status": status,
         "category": category,
+        "pinned": pinned,
+        "pin_order": pin_order,
         "path": str(real),
         "external": is_external,
         "description": description,
@@ -1821,9 +1841,16 @@ def evaluate_factory_health(
     else:
         projects = [_eval_one(s) for s in eval_specs]
 
-    # Sort: active -> paused -> archived, then name
+    # Sort: pinned first (by pin_order), then active -> paused -> archived, then name
     order = {"active": 0, "paused": 1, "archived": 2}
-    projects.sort(key=lambda p: (order.get(p["status"], 9), p["name"]))
+    projects.sort(
+        key=lambda p: (
+            0 if p.get("pinned") else 1,
+            int(p.get("pin_order", 999)),
+            order.get(p["status"], 9),
+            p["name"],
+        )
+    )
 
     # Manifest drift analysis
     phantom: list[dict[str, str]] = []

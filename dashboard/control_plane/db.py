@@ -610,7 +610,8 @@ class ControlPlaneDB:
                 continue
             rel_path = str(meta.get("path") or "").strip()
             canonical_path = str((sf_root / rel_path).resolve()) if rel_path else ""
-            desired[slug] = (slug, canonical_path, str(meta.get("status") or "paused").strip())
+            display_name = str(meta.get("display_name") or slug).strip() or slug
+            desired[slug] = (display_name, canonical_path, str(meta.get("status") or "paused").strip())
 
         with self.transaction(check_headroom=DiskHeadroomMode.FINALIZE_OR_CLEANUP) as conn:
             existing = {row["slug"]: row for row in conn.execute("SELECT * FROM projects_ref")}
