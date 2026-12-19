@@ -274,3 +274,22 @@ test('compares local operations and separates Docker reports from adoption',asyn
   assert.match(panel.innerHTML,/&lt;img/);
   assert.doesNotMatch(panel.innerHTML,/<img|Đang khóa chạy/);
 });
+
+test('overview renders registry provenance summary aligned with catalog view', async () => {
+  const rp = {
+    all: { total: 45, observed: 32, recorded_evidence: 4, inferred_fit: 3, catalog_only: 6, no_usage_evidence: 9, benchmarked: 0, unverified_trials: 1 },
+    high_leverage: { total: 32, observed: 20, recorded_evidence: 3, inferred_fit: 3, catalog_only: 6, no_usage_evidence: 9, benchmarked: 0, unverified_trials: 1 },
+    baseline_count: 13,
+    scan_target_count: 20,
+  };
+  const { api, panel } = dashboard({ intelligence, registry_provenance: rp });
+  await api.refresh();
+  assert.match(panel.innerHTML, /32\/45 tài nguyên/);
+  assert.match(panel.innerHTML, /ẩn 13 stack căn bản/);
+  assert.match(panel.innerHTML, /Quét 20 projects/);
+  assert.match(panel.innerHTML, /Scanner 20/);
+  assert.match(panel.innerHTML, /Ghi nhận 3/);
+  assert.match(panel.innerHTML, /Chưa dùng 9/);
+  assert.match(panel.innerHTML, /Benchmark xác minh 0/);
+  assert.match(panel.innerHTML, /1 trial thiếu duration_ms/);
+});

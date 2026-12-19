@@ -25,12 +25,14 @@ from . import resource_components, resource_feedback
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -50,6 +52,14 @@ from .storage_guard import StorageGuard, wd_temp_root
 from .worktree_manager import get_git_bin
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from resource_scoring import (  # noqa: E402
+    compute_combined_score,
+    compute_display_score,
+    resource_role_for_type,
+)
 GITHUB_CACHE_DIR = Path("/Volumes/WD_BLACK/System/Caches/github-resource-discovery")
 
 REGISTRY_LOCK = threading.RLock()
@@ -1872,6 +1882,46 @@ class GitHubScoutEngine:
             if (key := _repo_key(r.get("url"))) in blocked else ({**r,"verdict":"not_tested"} if _stale_verdict(r) else r) for r in resources
         ]
 
+    def auto_pick_context(self) -> tuple[dict[str, str], set[str], set[str]]:
+        """Compute `(adoption_blocks, no_pattern_repos, unavailable_slot_repos)` once per request."""
+        denied = self.adoption_blocks()
+        no_pattern = self._without_reusable_pattern()
+        try:
+            matrix = self.get_slot_matrix()
+        except Exception:
+            matrix = []
+        unavailable = {
+            _repo_key(e.get("repo_url") or e.get("resource_id"))
+            for s in matrix
+            for e in [s.get("primary"), *s.get("fallbacks", [])]
+            if e and not e.get("available")
+        }
+        unavailable.discard("")
+        return denied, no_pattern, unavailable
+
+    def is_auto_pickable(
+        self,
+        resource: dict,
+        *,
+        blocked: dict[str, str] | None = None,
+        no_pattern: set[str] | None = None,
+        unavailable: set[str] | None = None,
+        named: bool = False,
+    ) -> bool:
+        if blocked is None or no_pattern is None or unavailable is None:
+            ctx_blocked, ctx_no_pattern, ctx_unavailable = self.auto_pick_context()
+            denied = blocked if blocked is not None else ctx_blocked
+            no_pat = no_pattern if no_pattern is not None else ctx_no_pattern
+            unavail = unavailable if unavailable is not None else ctx_unavailable
+        else:
+            denied, no_pat, unavail = blocked, no_pattern, unavailable
+        key = _repo_key(resource.get("url"))
+        if resource.get("type") in ("blueprint", "reference") and key in no_pat:
+            return False
+        if key and key in unavail:
+            return False
+        return _auto_pickable(resource, denied, named=named)
+
     def ensure_default_slots(self) -> None:
         if self._slots_ready:
             return
@@ -3153,6 +3203,7 @@ class GitHubScoutEngine:
                 "slot_key": slot_key,
                 "champion_id": champion["resource_id"] if champion else None,
                 "champion_score": champ_score,
+                "champion_execution_ms": champion.get("execution_ms") if champion else None,
                 "challenger_id": full_name,
                 "challenger_score": challenger_score,
                 "margin_delta": round(challenger_score - champ_score, 2),
@@ -3373,11 +3424,23 @@ class GitHubScoutEngine:
             existing["arena_score"] = arena_score
             existing["verdict"] = "essential"
             existing["verdict_source"] = "trial"
+            existing.setdefault("resource_role", resource_role_for_type(existing.get("type")))
             if install_path:
                 existing["install_method"] = install_path
             existing["last_checked"] = today
-            if existing.get("combined_score") is None:
-                existing["combined_score"] = exp_10
+            exp_obj = existing.get("experience") if isinstance(existing.get("experience"), dict) else {}
+            if exp_obj.get("experience_score") is None:
+                existing["experience"] = {
+                    **exp_obj,
+                    "evaluated_date": today,
+                    "would_use_again": True,
+                    "experience_score": exp_10,
+                    "evidence_notes": (
+                        exp_obj.get("evidence_notes")
+                        or f"Arena Champion ({arena_score}/100, tier={arena_report.get('verification_tier', 'unit_tests')})"
+                    ),
+                }
+            existing["combined_score"] = compute_combined_score(existing)
             winner_reg_id = existing["id"]
         else:
             rtype = "agent-skill" if slot_key == "agent-skills-orchestration" else "tool"
@@ -3385,6 +3448,9 @@ class GitHubScoutEngine:
                 "id": slug_id,
                 "type": rtype,
                 "type_source": "auto",
+                "resource_role": resource_role_for_type(rtype),
+                "leverage_tier": "high_leverage",
+                "leverage_tier_source": "auto",
                 "source": "github",
                 "url": winner_url,
                 "name": winner_full_name,
@@ -3412,9 +3478,9 @@ class GitHubScoutEngine:
                 "lessons": f"Won Head-to-Head Arena for {slot_key} ({arena_score}/100).",
                 "curated": True,
                 "auto_metrics": {
-                    "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "fetched_at": None,
                     "data": {"stars": int(cand.get("stars") or 0), "language": str(cand.get("language") or "")},
-                    "auto_score": exp_10,
+                    "auto_score": None,
                     "score_breakdown": {},
                 },
                 "experience": {
@@ -3424,8 +3490,9 @@ class GitHubScoutEngine:
                     "evidence_notes": f"Arena Champion ({arena_score}/100, tier={arena_report.get('verification_tier', 'unit_tests')})",
                 },
                 "auto_experience": {},
-                "combined_score": exp_10,
+                "combined_score": None,
             }
+            new_entry["combined_score"] = compute_combined_score(new_entry)
             resources.append(new_entry)
             winner_reg_id = slug_id
 
@@ -3446,9 +3513,26 @@ class GitHubScoutEngine:
 
         trials = data.setdefault("trials", [])
         if isinstance(trials, list):
-            contenders = [{"id": winner_reg_id}]
+            def _opt_pos_ms(val: Any) -> float | None:
+                if val is None or isinstance(val, bool):
+                    return None
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    return None
+                return round(num, 2) if math.isfinite(num) and num > 0 else None
+
+            winner_ms = _opt_pos_ms((arena_report.get("smoke") or {}).get("execution_ms"))
+            champ_ms = _opt_pos_ms(arena_report.get("champion_execution_ms"))
+            winner_contender: dict[str, Any] = {"id": winner_reg_id}
+            if winner_ms is not None:
+                winner_contender["duration_ms"] = winner_ms
+            contenders: list[dict[str, Any]] = [winner_contender]
             if arena_report.get("champion_id"):
-                contenders.append({"id": str(arena_report["champion_id"])})
+                champ_contender: dict[str, Any] = {"id": str(arena_report["champion_id"])}
+                if champ_ms is not None:
+                    champ_contender["duration_ms"] = champ_ms
+                contenders.append(champ_contender)
             trials.append({
                 "id": f"arena-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
                 "date": today,
@@ -4047,14 +4131,14 @@ class GitHubScoutEngine:
             )
             used_projs = [str(p).lower() for p in ((r.get("auto_experience") or {}).get("projects_list") or [])]
             project_fit = False
-            if fit_match:
+            if pslug_low and pslug_low in used_projs:
                 project_fit = True
                 score += 2.4
-                reasons.append(f"fit:{pslug}")
-            elif pslug_low and pslug_low in used_projs:
+                reasons.append(f"used:{pslug}")
+            elif fit_match:
                 project_fit = True
                 score += 1.4
-                reasons.append(f"used:{pslug}")
+                reasons.append(f"inferred-fit:{pslug}")
             elif p_tokens:
                 pt_hits = sorted(p_tokens & (primary_terms | detail_terms))
                 if pt_hits:
@@ -4757,10 +4841,7 @@ class GitHubScoutEngine:
         def _gem_sort_key(item: dict[str, Any]) -> tuple[int, float]:
             v = str(item.get("verdict") or "")
             rank = 3 if v == "essential" else (2 if v == "effective" else 1)
-            sc = item.get("combined_score")
-            if sc is None:
-                sc = (item.get("auto_metrics") or {}).get("auto_score") or 0
-            return (rank, float(sc or 0))
+            return (rank, compute_display_score(item))
 
         gems.sort(key=_gem_sort_key, reverse=True)
 

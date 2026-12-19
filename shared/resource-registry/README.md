@@ -2,6 +2,19 @@
 
 [Dashboard](http://localhost:3456) hiển thị danh mục, nhóm năng lực, lịch sử tìm kiếm, bằng chứng sử dụng và đánh giá. [AI_TOOLING_INDEX.md](AI_TOOLING_INDEX.md) là bản rút gọn cho agent. Danh mục chi tiết nằm trong `registry.json`. Số dự án được quét lấy từ `last_scan.projects_scanned`.
 
+## Phân tách ba lớp dữ liệu (nguồn chung `scripts/resource_scoring.py`)
+
+Mọi bề mặt (Dashboard **Tổng quan**, **Tài nguyên**, **So sánh**, API `/api/resources`, `/api/resources/intelligence` và CLI `sf resources`) dùng chung một chuẩn provenance từ [resource_scoring.py](../../scripts/resource_scoring.py):
+
+- **Phạm vi hiển thị danh mục**: mặc định hiển thị nhóm `High-Leverage` (ẩn nhóm `baseline` / Stack căn bản), phân loại rõ theo vai trò `Tools & Skills`, `Knowledge Refs` và `Blueprints`.
+- **Nguồn bằng chứng sử dụng (`evidence.usage_status`, tách biệt hoàn toàn)**:
+  - `observed` (**Scanner**): có dấu vết dependency, import hoặc skill thực tế trong lần quét project gần nhất (`auto_experience.projects_list`).
+  - `recorded_evidence` (**Ghi nhận**): chưa thấy dấu vết scanner hiện tại, nhưng có bản ghi `usage` hoặc đánh giá thủ công `experience.experience_score`.
+  - `inferred_fit` (**Fit suy luận**): chỉ là gợi ý suy luận từ README, topics và metadata (`deep_summary.applicable_projects`), không phải bằng chứng đã dùng.
+  - `catalog_only` (**Catalog**): mới lưu trong danh mục, chưa có bằng chứng sử dụng hay fit suy luận.
+- **Cơ sở điểm (`evidence.score_basis`)**: `combined_evidence` (40% hệ sinh thái + 60% trải nghiệm), `experience_evidence` (chỉ có lớp trải nghiệm), `ecosystem_only` (chỉ có chỉ số GitHub/npm/PyPI, không tạo điểm tổng hợp), `unscored`.
+- **Task benchmark (`evidence.benchmark.status`)**: tách riêng với scanner và điểm hệ sinh thái. Chỉ tính là benchmark hợp lệ (`winner` hoặc `compared`) khi trial có ít nhất 2 đối thủ khác nhau, `winner_id` hợp lệ và `duration_ms` hữu hạn dương cho từng đối thủ; bản ghi thiếu số đo thời gian được gắn `recorded_unverified`.
+
 ## Khi nào tài nguyên được cập nhật
 
 | Luồng | Lịch mặc định | Kết quả |

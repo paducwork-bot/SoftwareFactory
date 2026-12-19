@@ -805,11 +805,16 @@ function renderIntelligence() {
       <a href="https://github.com/${esc(r.repo)}${r.sha?'/tree/'+esc(r.sha):''}" target="_blank" rel="noopener noreferrer">${esc(r.sha.slice(0,10) || 'GitHub')}</a></div>
       ${fields.filter(([,x])=>x).map(([k,x])=>`<p><b>${k}</b> · ${esc(x)}</p>`).join('')}${componentReview(r)}</details>`;
   }).join('');
+  const rp = d.registry_provenance || null;
+  const rpLine = rp && rp.high_leverage && rp.all
+    ? `<p class="ri-card-sub"><strong>Danh mục High-Leverage</strong> · ${esc(rp.high_leverage.total)}/${esc(rp.all.total)} tài nguyên (ẩn ${esc(rp.baseline_count ?? 0)} stack căn bản) · Quét ${esc(rp.scan_target_count ?? 0)} projects · Scanner ${esc(rp.high_leverage.observed)} · Ghi nhận ${esc(rp.high_leverage.recorded_evidence)} · Chưa dùng ${esc(rp.high_leverage.no_usage_evidence)} · Benchmark xác minh ${esc(rp.high_leverage.benchmarked)}${rp.high_leverage.unverified_trials ? ` (${esc(rp.high_leverage.unverified_trials)} trial thiếu duration_ms)` : ''}.</p>`
+    : '';
   const metrics = [['Sàng lọc từ xa',c.checked+'/'+c.scope],['AI đã phân tích',c.analyzed],['Đã đọc mã nguồn',c.source_reviewed ?? '—'],['Cần xem giấy phép',c.licenses],
       ['Có điểm Arena', (a.scored||0)+'/'+(a.total||0)],['Nhóm sẵn sàng',active+'/'+(d.slot_matrix||[]).length],
       ['Tự động có kiểm chứng', v.automation_pct == null ? 'Chưa đủ dữ liệu' : v.automation_pct+'%']];
   host.innerHTML = (tab==='overview' ? `<div class="ri-summary-grid">${metrics.map(([k,x])=>
     `<div class="card"><div class="ri-card-sub">${k}</div><strong>${esc(x)}</strong></div>`).join('')}</div>
+    ${rpLine}
     <p>${v.supply?.docker_trials?'Thử repo đã sàng lọc trong Docker cách ly. ':a.execution_disabled?'Đang khóa chạy mã bên ngoài. ':''}Sàng lọc từ xa và nhận xét AI không thay thế kiểm thử. ${v.preferred_adapter==='agy_local'?'Ưu tiên agy CLI. ':''}Hôm nay đã gọi AI ${Number(calls || 0)-sourceCalls}/${Number(v.ai_daily_limit ?? 16)} lượt.${sourceCalls ? ' Phân tích mã nguồn riêng ' + sourceCalls + ' lượt.' : ''} Có ${c.retries} mục cần thử lại, ${c.overdue} mục quá 7 ngày.</p>` : '') +
     (v.supply ? table('Thao tác ngoại tuyến · kiểm thử và sử dụng trong 7 ngày', ['Nhóm','Thao tác','Sẵn sàng','Thứ tự thử','Lượt dùng','Lỗi','Còn thiếu trong danh mục'],
       Object.entries(v.supply.actions||{}).map(([slot,x])=>[slot,x.operation,x.ready+'/3',

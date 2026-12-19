@@ -19,6 +19,11 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 sys.path.insert(0, str(ROOT / "dashboard"))
 import factory_health as _factory_health
+from resource_scoring import (
+    compute_resource_evidence,
+    index_trials_by_resource,
+    summarize_resource_provenance,
+)
 import tool_connectors
 from control_plane import docker_manager, github_scout, mission_backend, project_ai
 
@@ -222,7 +227,34 @@ def inventory(probe=False):
             )
             if p["ai_session_eligible"]:
                 p["direct_dependencies"] = direct_dependencies(path)
-    registry = [classify(r, blocked, watched) for r in json.loads((directory / "registry.json").read_text())["resources"]]
+    reg_data = json.loads((directory / "registry.json").read_text())
+    trial_by_id = index_trials_by_resource(reg_data.get("trials"))
+    raw_resources = reg_data.get("resources") or []
+    reg_enriched = []
+    for r in raw_resources:
+        if not isinstance(r, dict):
+            continue
+        cls = classify(r, blocked, watched)
+        safe_r = {**r, "deep_summary": {}} if cls["usage"] in ("blocked", "watchlist") else r
+        ev = compute_resource_evidence(safe_r, trial_by_id)
+        reg_enriched.append({**safe_r, "evidence": ev, "_classified": cls})
+    registry = [
+        {
+            **r["_classified"],
+            "usage_status": r["evidence"]["usage_status"],
+            "score_basis": r["evidence"]["score_basis"],
+            "benchmark_status": r["evidence"]["benchmark"]["status"],
+            "observed_projects": r["evidence"]["observed_projects"],
+        }
+        for r in reg_enriched
+    ]
+    high_lev_enriched = [r for r in reg_enriched if r.get("leverage_tier") != "baseline"]
+    registry_provenance = {
+        "all": summarize_resource_provenance(reg_enriched),
+        "high_leverage": summarize_resource_provenance(high_lev_enriched),
+        "baseline_count": len(reg_enriched) - len(high_lev_enriched),
+        "scan_target_count": int((reg_data.get("last_scan") or {}).get("projects_scanned") or 0),
+    }
     catalog = tool_connectors.list_connectors()
     connectors = []
     config = tool_connectors._load_config().get("connectors", {})
@@ -258,7 +290,8 @@ def inventory(probe=False):
                "chrome_profiles_directory": private_path(ROOT / "shared/chrome-profiles"),
                "connector_config": private_path(tool_connectors.CONFIG_PATH),
                "ai_config": private_path(ROOT / "dashboard/data/ai-cli-config.json")}
-    return dict(time=datetime.datetime.now().astimezone().isoformat(), registry=registry, connectors=connectors,
+    return dict(time=datetime.datetime.now().astimezone().isoformat(), registry=registry,
+                registry_provenance=registry_provenance, connectors=connectors,
                 identity_checks_requested=probe, storage_checks=private,
                 projects=projects, adapters=adapters, slots=slots, reviews=reviews, candidates=candidates,
                 ai_configured=ai_configured, docker={k:current[k] for k in ("state","daemon_ready","desktop_socket_present")},
@@ -268,10 +301,23 @@ def inventory(probe=False):
 
 
 def summary(report):
-    for field, key in [("registry", "usage"), ("registry","redistribution"), ("connectors", "runtime"),
-                       ("adapters","verification_status"), ("projects","status"), ("slots","role"),
-                       ("reviews","decision"), ("candidates","status")]:
+    for field, key in [("registry", "usage"), ("registry", "usage_status"), ("registry", "score_basis"),
+                       ("registry", "benchmark_status"), ("registry", "redistribution"), ("connectors", "runtime"),
+                       ("adapters", "verification_status"), ("projects", "status"), ("slots", "role"),
+                       ("reviews", "decision"), ("candidates", "status")]:
         print(field, key, len(report[field]), dict(collections.Counter(r[key] for r in report[field])))
+    prov = report.get("registry_provenance") or {}
+    if prov:
+        hl = prov.get("high_leverage") or {}
+        print(
+            "Registry scan",
+            f"projects_scanned={prov.get('scan_target_count', 0)}",
+            f"high_leverage={hl.get('total', 0)}",
+            f"observed={hl.get('observed', 0)}",
+            f"recorded={hl.get('recorded_evidence', 0)}",
+            f"no_usage={hl.get('no_usage_evidence', 0)}",
+            f"benchmarked={hl.get('benchmarked', 0)}",
+        )
     print("Docker", report["docker"], "AI configured", report["ai_configured"])
     print("Eligible for local AI sessions", ", ".join(p["slug"] for p in report["projects"] if p["ai_session_eligible"]))
     print("Enabled connectors requiring attention", ", ".join(c["id"] for c in report["connectors"]

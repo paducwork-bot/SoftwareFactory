@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from resource_drift import parse_semver_tuple, recompute_resource_drift
-from resource_scoring import AUTO_WEIGHTS, compute_combined_score
+from resource_scoring import AUTO_WEIGHTS, compute_combined_score, resource_role_for_type
 
 
 @functools.lru_cache(maxsize=1)
@@ -1243,10 +1243,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             r["alternatives"] = DEFAULT_ALTERNATIVES[r["id"]]
 
         # Clean old auto-generated usage lines before refreshing
-        r["resource_role"] = (
-            "architecture_blueprint" if r.get("type") == "blueprint"
-            else ("reference_knowledge" if r.get("type") == "reference" else "runnable_asset")
-        )
+        r["resource_role"] = resource_role_for_type(r.get("type"))
         if r.get("leverage_tier_source") != "manual":
             r["leverage_tier"] = "baseline" if r["id"] in BASELINE_COMMODITY_IDS else "high_leverage"
             r["leverage_tier_source"] = "auto"
@@ -1354,10 +1351,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
                 r["verdict"] = verdict
                 r["verdict_source"] = "auto"
 
-            r["resource_role"] = (
-                "architecture_blueprint" if rtype == "blueprint"
-                else ("reference_knowledge" if rtype == "reference" else "runnable_asset")
-            )
+            r["resource_role"] = resource_role_for_type(rtype)
             if r.get("leverage_tier_source") != "manual":
                 r["leverage_tier"] = "baseline" if cid in BASELINE_COMMODITY_IDS else "high_leverage"
                 r["leverage_tier_source"] = "auto"
@@ -1403,10 +1397,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             new_r = {
                 "id": cid,
                 "type": rtype,
-                "resource_role": (
-                    "architecture_blueprint" if rtype == "blueprint"
-                    else ("reference_knowledge" if rtype == "reference" else "runnable_asset")
-                ),
+                "resource_role": resource_role_for_type(rtype),
                 "leverage_tier": "baseline" if cid in BASELINE_COMMODITY_IDS else "high_leverage",
                 "leverage_tier_source": "auto",
                 "source": "github",
@@ -1436,8 +1427,9 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
                 "auto_metrics": {"fetched_at": None, "data": {}, "auto_score": None, "score_breakdown": {}},
                 "experience": {},
                 "auto_experience": auto_experience,
-                "combined_score": exp_score,
+                "combined_score": None,
             }
+            new_r["combined_score"] = compute_combined_score(new_r)
             kept.append(new_r)
             existing_by_id[cid] = new_r
             added += 1

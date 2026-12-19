@@ -46,7 +46,13 @@ Chỉ dùng Docker sau khi xác minh ổ đĩa trên WD_BLACK, image ghim sẵn,
 
 ## Điểm danh mục trên thang 10
 
-Nguồn trọng số chung là [resource_scoring.py](../scripts/resource_scoring.py). Chỉ số thiếu được bỏ khỏi mẫu số khi tính trung bình có trọng số.
+Nguồn trọng số, phân loại provenance và kiểm tra benchmark dùng chung là [resource_scoring.py](../scripts/resource_scoring.py). Chỉ số thiếu được bỏ khỏi mẫu số khi tính trung bình có trọng số.
+
+Hệ thống tách bạch ba lớp bằng chứng để tránh nhầm độ phổ biến hoặc fit suy luận thành kết quả kiểm thử thực tế:
+
+- **Bằng chứng sử dụng (`usage_status`)**: `observed` (dấu vết scanner trong `auto_experience.projects_list`), `recorded_evidence` (bản ghi `usage` hoặc đánh giá thủ công, không có dấu vết scanner hiện tại), `inferred_fit` (suy luận từ README/metadata qua `applicable_projects`, chưa phải bằng chứng đã dùng) và `catalog_only` (chỉ có trong danh mục).
+- **Cơ sở điểm (`score_basis`)**: `combined_evidence` (có cả lớp hệ sinh thái và lớp trải nghiệm), `experience_evidence` (chỉ có lớp trải nghiệm), `ecosystem_only` (chỉ có chỉ số GitHub/npm/PyPI — không có `combined_score`) và `unscored`.
+- **Task benchmark (`benchmark.status`)**: `winner` / `compared` chỉ được tính cho trial có từ 2 đối thủ khác nhau trở lên, `winner_id` hợp lệ và `duration_ms` hữu hạn dương cho mọi đối thủ; trial thiếu thời gian chạy được đánh dấu `recorded_unverified` thay vì tính là benchmark hợp lệ.
 
 | Chỉ số hệ sinh thái | Trọng số |
 |---|---:|

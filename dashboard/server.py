@@ -50,7 +50,15 @@ from resource_drift import (  # noqa: E402
     compute_project_drifts,
     is_enrichable_resource,
 )
-from resource_scoring import compute_combined_score  # noqa: E402
+from resource_scoring import (  # noqa: E402
+    compute_combined_score,
+    compute_display_score,
+    compute_resource_evidence,
+    index_trials_by_resource,
+    is_verified_trial,
+    resource_role_for_type,
+    summarize_resource_provenance,
+)
 import chrome_profiles  # noqa: E402
 import project_scanner  # noqa: E402
 import cli_adapters  # noqa: E402
@@ -4395,17 +4403,8 @@ def load_registry_data() -> dict:
     return json.loads(REGISTRY_PATH.read_text())
 
 
-def _get_display_score(r: dict) -> float:
-    cs = r.get("combined_score")
-    if cs is not None:
-        return float(cs)
-    ae = r.get("auto_experience") or {}
-    if ae.get("experience_score") is not None:
-        return float(ae["experience_score"])
-    am = r.get("auto_metrics") or {}
-    if am.get("auto_score") is not None:
-        return float(am["auto_score"])
-    return 0.0
+_get_display_score = compute_display_score
+_resource_evidence = compute_resource_evidence
 
 
 def _is_significant(r: dict) -> bool:
@@ -5521,50 +5520,101 @@ def api_new_project(data: dict):
     )
 
 
+def _is_row_auto_pickable(
+    res_obj: dict,
+    scout: Any = None,
+    blocked: dict[str, str] | None = None,
+    no_pattern: set[str] | None = None,
+    unavailable: set[str] | None = None,
+) -> bool:
+    if scout is not None and hasattr(scout, "is_auto_pickable"):
+        return bool(
+            scout.is_auto_pickable(
+                res_obj,
+                blocked=blocked,
+                no_pattern=no_pattern,
+                unavailable=unavailable,
+            )
+        )
+    return (
+        res_obj.get("leverage_tier") != "baseline"
+        and str(res_obj.get("verdict") or "").lower() in ("essential", "effective")
+        and not res_obj.get("archived")
+        and (res_obj.get("blueprint") or {}).get("safety_ok", True)
+        and not ((res_obj.get("auto_metrics") or {}).get("data") or {}).get("archived")
+    )
+
+
 def api_resources(params: dict = None, cp: Any = None):
     data = load_registry_data()
-    all_resources = data.get("resources", [])
+    raw_resources = data.get("resources", [])
+
+    # Build trial index once so every row and every summary share one exact provenance pass.
+    trial_by_id = index_trials_by_resource(data.get("trials"))
 
     rt = cp if cp is not None else _CONTROL_PLANE
-    if rt is not None and hasattr(rt, "scout") and hasattr(rt.scout, "catalog_with_safety"):
-        all_resources = rt.scout.catalog_with_safety(all_resources)
+    scout = getattr(rt, "scout", None) if rt is not None else None
+    blocked_map: dict[str, str] | None = None
+    no_pattern_set: set[str] | None = None
+    unavailable_set: set[str] | None = None
+    if scout is not None and hasattr(scout, "catalog_with_safety"):
+        raw_resources = scout.catalog_with_safety(raw_resources)
+        if hasattr(scout, "auto_pick_context"):
+            try:
+                blocked_map, no_pattern_set, unavailable_set = scout.auto_pick_context()
+            except Exception:
+                blocked_map = no_pattern_set = unavailable_set = None
 
     auto_stats: dict[str, Any] = {"total_count": 0, "unique_resources": 0, "by_resource": {}, "recent": []}
     try:
-        if rt is not None and hasattr(rt, "scout"):
-            auto_stats = rt.scout.get_auto_selection_stats(recent_limit=30)
+        if scout is not None and hasattr(scout, "get_auto_selection_stats"):
+            auto_stats = scout.get_auto_selection_stats(recent_limit=30)
     except Exception:
         pass
     by_res_auto = auto_stats.get("by_resource") or {}
 
-    def _attach_auto(res_obj: dict | None) -> dict | None:
-        if not isinstance(res_obj, dict):
-            return res_obj
+    def _enrich_row(res_obj: dict) -> dict:
         rid = str(res_obj.get("id") or "")
         info = by_res_auto.get(rid)
-        if not info:
-            return res_obj
-        return {**res_obj, "auto_selection": info}
+        out = {
+            **res_obj,
+            "evidence": _resource_evidence(res_obj, trial_by_id),
+            "auto_pickable": _is_row_auto_pickable(
+                res_obj,
+                scout=scout,
+                blocked=blocked_map,
+                no_pattern=no_pattern_set,
+                unavailable=unavailable_set,
+            ),
+        }
+        if info:
+            out["auto_selection"] = info
+        return out
+
+    all_resources = [_enrich_row(r) for r in raw_resources if isinstance(r, dict)]
 
     significant_only = True
     include_baseline = False
     sort_by = "score"
     search = ""
-    rtype = verdict = tag = scored = ""
+    rtype = verdict = tag = scored = usage_filter = role_filter = benchmark_filter = ""
 
     if params:
         single_id = params.get("id", [""])[0].strip()
         if single_id:
-            found = _attach_auto(next((r for r in all_resources if r.get("id") == single_id), None))
+            found = next((r for r in all_resources if r.get("id") == single_id), None)
             return {
                 "ok": found is not None,
                 "resource": found,
                 "resources": [found] if found else [],
             }
-        rtype = params.get("type", [""])[0]
-        verdict = params.get("verdict", [""])[0]
-        tag = params.get("tag", [""])[0]
-        scored = params.get("scored", [""])[0]
+        rtype = params.get("type", [""])[0].strip()
+        verdict = params.get("verdict", [""])[0].strip()
+        tag = params.get("tag", [""])[0].strip()
+        scored = params.get("scored", [""])[0].strip()
+        usage_filter = params.get("usage", [""])[0].strip().lower()
+        role_filter = params.get("role", [""])[0].strip().lower()
+        benchmark_filter = params.get("benchmark", [""])[0].strip().lower()
         sig = params.get("significant", ["significant"])[0]
         inc_b = str(params.get("include_baseline", ["0"])[0]).strip().lower()
         search = params.get("q", [""])[0].lower().strip()
@@ -5586,7 +5636,8 @@ def api_resources(params: dict = None, cp: Any = None):
             or search in r.get("lessons", "").lower()
             or any(search in t.lower() for t in r.get("tags", []))
             or any(search in h.lower() for h in (r.get("recommended_for") or []))
-            or any(search in p.lower() for p in r.get("auto_experience", {}).get("projects_list", []))
+            or any(search in p.lower() for p in (r.get("evidence") or {}).get("observed_projects", []))
+            or any(search in p.lower() for p in (r.get("evidence") or {}).get("recorded_projects", []))
         ]
 
     # Pill counts match the base_pool (respecting Significant toggle + search!)
@@ -5606,18 +5657,54 @@ def api_resources(params: dict = None, cp: Any = None):
         resources = [r for r in resources if r.get("verdict") == verdict]
     if tag:
         resources = [r for r in resources if tag in r.get("tags", [])]
+    if role_filter == "runnable":
+        resources = [r for r in resources if resource_role_for_type(r.get("type")) == "runnable_asset"]
+    elif role_filter == "reference":
+        resources = [r for r in resources if resource_role_for_type(r.get("type")) == "reference_knowledge"]
+    elif role_filter == "blueprint":
+        resources = [r for r in resources if resource_role_for_type(r.get("type")) == "architecture_blueprint"]
+    if usage_filter in ("observed", "recorded_evidence", "inferred_fit", "catalog_only"):
+        resources = [r for r in resources if (r.get("evidence") or {}).get("usage_status") == usage_filter]
+    elif usage_filter == "recorded":
+        resources = [r for r in resources if (r.get("evidence") or {}).get("usage_status") == "recorded_evidence"]
+    elif usage_filter == "unobserved":
+        resources = [r for r in resources if (r.get("evidence") or {}).get("usage_status") != "observed"]
+    elif usage_filter == "no_usage":
+        resources = [
+            r for r in resources
+            if (r.get("evidence") or {}).get("usage_status") in ("inferred_fit", "catalog_only")
+        ]
+    if benchmark_filter == "verified":
+        resources = [
+            r for r in resources
+            if ((r.get("evidence") or {}).get("benchmark") or {}).get("status") in ("winner", "compared")
+        ]
+    elif benchmark_filter in ("winner", "compared", "recorded_unverified", "not_run"):
+        resources = [
+            r for r in resources
+            if ((r.get("evidence") or {}).get("benchmark") or {}).get("status") == benchmark_filter
+        ]
+    elif benchmark_filter == "unverified":
+        resources = [
+            r for r in resources
+            if ((r.get("evidence") or {}).get("benchmark") or {}).get("status") == "recorded_unverified"
+        ]
     if scored == "auto":
         resources = [r for r in resources if r.get("auto_metrics", {}).get("auto_score") is not None]
     elif scored == "experience":
-        resources = [r for r in resources if r.get("auto_experience", {}).get("experience_score") is not None]
+        resources = [r for r in resources if (r.get("evidence") or {}).get("has_experience")]
     elif scored == "both":
         resources = [
             r for r in resources
             if r.get("auto_metrics", {}).get("auto_score") is not None
-            and r.get("auto_experience", {}).get("experience_score") is not None
+            and (r.get("evidence") or {}).get("has_experience")
         ]
 
-    # Global stats & Drift / Security alerts across all resources
+    # Single-source provenance summaries across all / pool / view (guaranteed mutually exclusive partitions)
+    prov_all = summarize_resource_provenance(all_resources)
+    prov_pool = summarize_resource_provenance(base_pool)
+    prov_view = summarize_resource_provenance(resources)
+
     has_auto = sum(1 for r in all_resources if r.get("auto_metrics", {}).get("auto_score") is not None)
     has_auto_exp = sum(1 for r in all_resources if r.get("auto_experience", {}).get("experience_score") is not None)
     has_manual_exp = sum(1 for r in all_resources if r.get("experience", {}).get("experience_score") is not None)
@@ -5625,8 +5712,6 @@ def api_resources(params: dict = None, cp: Any = None):
     baseline_count = sum(1 for r in all_resources if r.get("leverage_tier") == "baseline")
     high_leverage_count = len(all_resources) - baseline_count
     blueprint_count = sum(1 for r in all_resources if r.get("type") == "blueprint" or r.get("blueprint"))
-    reference_count = sum(1 for r in base_pool if r.get("type") == "reference")
-    runnable_count = sum(1 for r in base_pool if r.get("type") not in ("reference", "blueprint"))
     drift_alerts = _collect_resource_drift_alerts(all_resources)
 
     # Sorting
@@ -5643,10 +5728,10 @@ def api_resources(params: dict = None, cp: Any = None):
     elif sort_by == "name":
         resources.sort(key=lambda r: r.get("name", "").lower())
     else:
-        # Default: Battle-tested (has experience/combined) first, then score, spread, stars
+        # Default: Battle-tested (has experience/combined) first, then display score, spread, stars
         resources.sort(
             key=lambda r: (
-                0 if (r.get("combined_score") is not None or r.get("auto_experience", {}).get("experience_score") is not None) else 1,
+                0 if (r.get("combined_score") is not None or (r.get("evidence") or {}).get("has_experience")) else 1,
                 -_get_display_score(r),
                 -(r.get("auto_experience", {}).get("usage_spread") or 0),
                 -(r.get("auto_metrics", {}).get("data", {}).get("stars") or 0),
@@ -5662,15 +5747,16 @@ def api_resources(params: dict = None, cp: Any = None):
     presets = [p for p in presets if len(p["ids"]) >= 2]
 
     return {
-        "resources": [_attach_auto(r) for r in resources],
+        "resources": resources,
         "meta": {
             "total": len(all_resources),
             "high_leverage_count": high_leverage_count,
             "baseline_count": baseline_count,
             "blueprint_count": blueprint_count,
+            "blueprint_type_count": prov_pool["role_counts"]["blueprint"],
             "include_baseline": include_baseline,
-            "runnable_count": runnable_count,
-            "reference_count": reference_count,
+            "runnable_count": prov_pool["role_counts"]["runnable"],
+            "reference_count": prov_pool["role_counts"]["reference"],
             "significant_count": significant_count,
             "filtered": len(resources),
             "types": view_types,
@@ -5678,6 +5764,27 @@ def api_resources(params: dict = None, cp: Any = None):
             "has_auto_score": has_auto,
             "has_auto_experience": has_auto_exp,
             "has_experience_score": has_manual_exp,
+            "observed_usage_count": prov_all["observed"],
+            "unobserved_count": prov_all["unobserved"],
+            "recorded_evidence_count": prov_all["recorded_evidence"],
+            "inferred_fit_count": prov_all["inferred_fit"],
+            "catalog_only_count": prov_all["catalog_only"],
+            "no_usage_count": prov_all["no_usage_evidence"],
+            "scan_target_count": int((data.get("last_scan") or {}).get("projects_scanned") or 0),
+            "observed_usage_in_pool": prov_view["observed"],
+            "evidence_in_pool": prov_view["recorded_evidence"],
+            "inferred_fit_in_pool": prov_view["inferred_fit"],
+            "catalog_only_in_pool": prov_view["catalog_only"],
+            "no_usage_in_pool": prov_view["no_usage_evidence"],
+            "benchmarked_count": prov_all["benchmarked"],
+            "benchmarked_in_pool": prov_view["benchmarked"],
+            "unverified_trials_count": prov_all["unverified_trials"],
+            "unverified_trials_in_pool": prov_view["unverified_trials"],
+            "provenance": {
+                "all": prov_all,
+                "pool": prov_pool,
+                "view": prov_view,
+            },
             "last_enriched": data.get("last_enriched"),
             "last_full_enriched": data.get("last_full_enriched"),
             "last_enrich_stats": data.get("last_enrich_stats") or {},
@@ -5815,10 +5922,7 @@ def api_resource_add(body: dict):
             "id": rid,
             "type": rtype,
             "type_source": type_source,
-            "resource_role": (
-                "architecture_blueprint" if rtype == "blueprint"
-                else ("reference_knowledge" if rtype == "reference" else "runnable_asset")
-            ),
+            "resource_role": resource_role_for_type(rtype),
             "leverage_tier": "high_leverage",
             "leverage_tier_source": "manual",
             "source": source,
@@ -6377,10 +6481,14 @@ def api_resource_compare(params: dict, cp: Any = None):
     resources = [r for r in data.get("resources", []) if r["id"] in id_order]
     rt = cp or _CONTROL_PLANE
     resources = rt.scout.catalog_with_safety(resources) if rt else []
+    trial_by_id = index_trials_by_resource(data.get("trials"))
+    resources = [{**r, "evidence": _resource_evidence(r, trial_by_id)} for r in resources]
     resources.sort(key=lambda r: id_order[r["id"]])
     trials = [
-        t for t in data.get("trials", [])
-        if any(isinstance(c, dict) and c.get("id") in id_order for c in t.get("contenders", []))
+        {**t, "verified": is_verified_trial(t)}
+        for t in data.get("trials", [])
+        if isinstance(t, dict)
+        and any(isinstance(c, dict) and c.get("id") in id_order for c in t.get("contenders", []))
     ]
     return {"resources": resources, "trials": trials}
 
@@ -6966,12 +7074,22 @@ def api_resources_intelligence(cp: Any) -> dict:
     cp.ensure_initialized()
     scout = cp.scout.get_scout_status()
     reg = load_registry_data()
-    resources = reg.get("resources", [])
-    alerts = _collect_resource_drift_alerts(resources)
+    raw_resources = reg.get("resources", [])
+    safe_resources = cp.scout.catalog_with_safety(raw_resources)
+    trial_by_id = index_trials_by_resource(reg.get("trials"))
+    enriched = [{**r, "evidence": _resource_evidence(r, trial_by_id)} for r in safe_resources if isinstance(r, dict)]
+    high_lev = [r for r in enriched if r.get("leverage_tier") != "baseline"]
+    alerts = _collect_resource_drift_alerts(raw_resources)
     WATCHER_STATE["drift_alerts_count"] = len(alerts)
     return {
         **scout,
         "intelligence": cp.resources.summary(),
+        "registry_provenance": {
+            "all": summarize_resource_provenance(enriched),
+            "high_leverage": summarize_resource_provenance(high_lev),
+            "baseline_count": len(enriched) - len(high_lev),
+            "scan_target_count": int((reg.get("last_scan") or {}).get("projects_scanned") or 0),
+        },
         "drift_alerts": alerts,
         "last_enrich_stats": reg.get("last_enrich_stats") or {},
         "last_enriched": reg.get("last_enriched"),
@@ -7024,7 +7142,12 @@ def api_top_resources(params: dict = None, cp: Any = None):
     data = load_registry_data()
     rt = cp or _CONTROL_PLANE
     catalog = rt.scout.catalog_with_safety(data.get("resources", [])) if rt else []
-    significant = [r for r in catalog if _is_significant(r) and r.get("verdict") in ("essential", "effective")]
+    trial_by_id = index_trials_by_resource(data.get("trials"))
+    significant = [
+        {**r, "evidence": _resource_evidence(r, trial_by_id)}
+        for r in catalog
+        if _is_significant(r) and r.get("verdict") in ("essential", "effective")
+    ]
     significant.sort(
         key=lambda r: (
             -_get_display_score(r),

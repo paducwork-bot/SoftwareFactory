@@ -671,10 +671,10 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
         <input type="search" id="res-search" class="input-dark ri-search-input" aria-label="Tìm kiếm tài nguyên" placeholder="Tìm tên, tag, project..." oninput="onSearchInput(this.value)">
         <div class="ri-filter-row" id="res-filters"></div>
         <select id="res-sort" class="input-dark ri-sort-select" aria-label="Sắp xếp tài nguyên" onchange="onSortChange(this.value)">
-          <option value="score">Sắp xếp: Điểm tổng</option>
-          <option value="auto_exp">Sắp xếp: Thực chiến</option>
-          <option value="auto">Sắp xếp: GitHub / Auto</option>
-          <option value="spread">Sắp xếp: Số dự án dùng</option>
+          <option value="score">Sắp xếp: Điểm hiển thị</option>
+          <option value="auto_exp">Sắp xếp: Trải nghiệm scanner</option>
+          <option value="auto">Sắp xếp: Điểm hệ sinh thái</option>
+          <option value="spread">Sắp xếp: Số dự án scanner</option>
           <option value="stars">Sắp xếp: GitHub Stars</option>
           <option value="name">Sắp xếp: Tên A–Z</option>
         </select>
@@ -1585,25 +1585,82 @@ function toggleSidebar(force){
   });
 })();
 
-// ── Score Helper (strict 2-layer rules) ───────────────────
+// ── Score & Provenance Helpers (aligned with scripts/resource_scoring.py) ──
 function getScore(r){
   const auto=r.auto_metrics&&r.auto_metrics.auto_score;
   const ae=r.auto_experience&&r.auto_experience.experience_score;
   const exp=r.experience&&r.experience.experience_score;
   const hasExp=(ae!=null||exp!=null);
-  if(r.combined_score!=null&&auto!=null&&hasExp) return {val:r.combined_score,label:'Combined',icon:'🎯',autoOnly:false};
-  if(hasExp){
-    const val=r.combined_score!=null?r.combined_score:(ae!=null?ae:exp);
-    return {val,label:exp!=null?'Evidence':'Auto-Exp',icon:'🔬',autoOnly:false};
+  const basis=(r.evidence&&r.evidence.score_basis)||(
+    (auto!=null&&hasExp)?'combined_evidence':hasExp?'experience_evidence':auto!=null?'ecosystem_only':'unscored'
+  );
+  if(basis==='combined_evidence'){
+    const val=r.combined_score!=null?r.combined_score:(ae!=null?ae:(exp!=null?exp:auto));
+    return {val,label:'Tổng hợp',icon:'🎯',autoOnly:false,basis};
   }
-  if(auto!=null) return {val:auto,label:'Auto only',icon:'⚡',autoOnly:true};
-  return {val:null,label:'Unscored',icon:'—',autoOnly:false};
+  if(basis==='experience_evidence'){
+    const val=r.combined_score!=null?r.combined_score:(ae!=null?ae:exp);
+    return {val,label:exp!=null&&ae==null?'Trải nghiệm thủ công':'Trải nghiệm scanner',icon:'🔬',autoOnly:false,basis};
+  }
+  if(basis==='ecosystem_only'){
+    return {val:auto,label:'Hệ sinh thái',icon:'⚡',autoOnly:true,basis};
+  }
+  return {val:null,label:'Chưa chấm',icon:'—',autoOnly:false,basis:'unscored'};
+}
+
+function formatScoreBreakdown(r){
+  const sc=getScore(r);
+  const auto=r.auto_metrics&&r.auto_metrics.auto_score;
+  const ae=r.auto_experience&&r.auto_experience.experience_score;
+  const man=r.experience&&r.experience.experience_score;
+  if(sc.basis==='ecosystem_only') return `Hệ sinh thái · Auto ${auto}`;
+  if(sc.basis==='unscored') return 'Chưa chấm';
+  const parts=[];
+  if(auto!=null) parts.push(`Auto ${auto}`);
+  if(ae!=null) parts.push(`Scanner ${ae}`);
+  if(man!=null) parts.push(`Thủ công ${man}`);
+  return parts.join(' · ')||sc.label;
+}
+
+function usageStatusLabel(status){
+  return {
+    observed:'Đã thấy dùng qua scanner (dependency/import/skill)',
+    recorded_evidence:'Có ghi nhận sử dụng / đánh giá thủ công',
+    inferred_fit:'Chỉ có Fit suy luận từ README/metadata',
+    catalog_only:'Catalog — chưa có bằng chứng dùng',
+  }[status]||'Chưa phân loại bằng chứng dùng';
+}
+
+function usageStatusShort(status){
+  return {
+    observed:'Scanner',
+    recorded_evidence:'Ghi nhận',
+    inferred_fit:'Fit suy luận',
+    catalog_only:'Catalog',
+  }[status]||'—';
+}
+
+function scoreBasisMeta(basis){
+  return {
+    combined_evidence:{label:'Điểm tổng hợp (Hệ sinh thái + Trải nghiệm)',tone:'is-ok'},
+    experience_evidence:{label:'Điểm trải nghiệm',tone:'is-cyan'},
+    ecosystem_only:{label:'Chỉ điểm hệ sinh thái (Ecosystem only)',tone:'is-warn'},
+    unscored:{label:'Chưa có điểm',tone:'is-warn'},
+  }[basis]||{label:'Chưa rõ cơ sở điểm',tone:'is-warn'};
+}
+
+function benchmarkStatusLabel(bm){
+  if(!bm) return 'Chưa chạy task benchmark';
+  if(bm.status==='winner') return `Đã thắng ${bm.wins} task benchmark xác minh`;
+  if(bm.status==='compared') return `Đã so sánh ${bm.runs} task benchmark xác minh`;
+  if(bm.status==='recorded_unverified') return `Trial đã ghi (${bm.unverified_runs||1}) nhưng thiếu duration_ms xác minh`;
+  return 'Chưa chạy task benchmark';
 }
 
 function verdictBadgeClass(v){
   if(v==='essential'||v==='effective')return'badge-active';
-  if(v==='partial')return'badge-paused';
-  if(v==='ineffective')return'badge-danger';
+  if(v==='partial'||v==='license_review'||v==='needs_benchmark'||v==='incomplete'||v==='review_changed'||v==='review_expired')return'badge-paused';
+  if(v==='ineffective'||v==='safety_failed'||v==='blocked'||v==='archived')return'badge-danger';
   return'badge-archived';
 }
 
@@ -1791,6 +1848,15 @@ function renderResources(){
   const syncedOpen=Number(w.synced_findings_open||0);
   const autoSelTotal=Number((m.auto_selections&&m.auto_selections.total_count)||0);
   const aiIndexPath=m.ai_index_md_path||'shared/resource-registry/AI_TOOLING_INDEX.md';
+  const provView=(m.provenance&&m.provenance.view)||{};
+  const observedInView=Number(provView.observed ?? m.observed_usage_in_pool ?? 0);
+  const recordedInView=Number(provView.recorded_evidence ?? m.evidence_in_pool ?? 0);
+  const noUsageInView=Number(provView.no_usage_evidence ?? m.no_usage_in_pool ?? Math.max(0,Number(m.filtered||0)-observedInView-recordedInView));
+  const benchInView=Number(provView.benchmarked ?? m.benchmarked_in_pool ?? 0);
+  const unverifiedInView=Number(provView.unverified_trials ?? m.unverified_trials_in_pool ?? 0);
+  const benchTitle=unverifiedInView>0
+    ? `Số tài nguyên có task trial hợp lệ trong danh sách hiện tại (ngoài ra còn ${unverifiedInView} trial đã ghi nhưng thiếu duration_ms xác minh)`
+    : 'Số tài nguyên có kết quả head-to-head task trial hợp lệ trong danh sách hiện tại';
   const watchBar=document.getElementById('res-watcher-bar');
   if(watchBar){
     watchBar.innerHTML=`
@@ -1809,26 +1875,47 @@ function renderResources(){
         ${syncedOpen>0?`<span class="kz-pill is-warn" title="Drift/CVE đã đồng bộ sang Control Plane Findings">${syncedOpen} drift alerts</span>`:''}
       </div>
       <div class="ri-autopilot-right mono">
-        <span>Enriched ${m.has_auto_score||0}/${m.total}</span>
+        <span title="Đang hiển thị ${m.filtered}/${m.total} tài nguyên (${resIncludeBaseline?'gồm cả Stack căn bản':'đang ẩn Stack căn bản'})">Catalog ${m.filtered}/${m.total}</span>
         <span class="ri-dot-sep">·</span>
-        <span>${scan.projects_scanned||0} projects</span>
+        <span title="Tài nguyên đã có chỉ số hệ sinh thái GitHub/npm/PyPI trên toàn registry">Enriched ${m.has_auto_score||0}/${m.total}</span>
+        <span class="ri-dot-sep">·</span>
+        <span title="Số project được scanner quét trong lần scan gần nhất">Quét ${scan.projects_scanned||m.scan_target_count||0} projects</span>
+        <span class="ri-dot-sep">·</span>
+        <span title="Đã có dấu vết dependency/import/skill trong project scan (thuộc danh sách hiện tại)">Scanner ${observedInView}</span>
+        <span class="ri-dot-sep">·</span>
+        <span title="Chưa thấy trong scanner gần nhất nhưng có usage record hoặc đánh giá thủ công">Ghi nhận ${recordedInView}</span>
+        <span class="ri-dot-sep">·</span>
+        <span title="Chưa có dấu vết scanner hay ghi nhận sử dụng (chỉ là Fit suy luận hoặc Catalog)">Chưa dùng ${noUsageInView}</span>
+        <span class="ri-dot-sep">·</span>
+        <span title="${escapeHtml(benchTitle)}">Benchmark ${benchInView}</span>
         <span class="ri-dot-sep">·</span>
         <span>Cập nhật ${escapeHtml(fullEnr)}</span>
       </div>
     `;
   }
 
-  // Single compact filter row (no 7-button preset wall, no checkbox compare clutter)
-  const runCnt=m.runnable_count!=null?m.runnable_count:r.filter(x=>x.type!=='reference'&&x.type!=='blueprint').length;
-  const refCnt=m.reference_count!=null?m.reference_count:r.filter(x=>x.type==='reference').length;
+  // Single compact filter row — every chip count partitions the active view `r` cleanly
+  const runCnt=r.filter(x=>x.type!=='reference'&&x.type!=='blueprint').length;
+  const refCnt=r.filter(x=>x.type==='reference').length;
+  const bpTypeCnt=r.filter(x=>x.type==='blueprint').length;
   const blCnt=m.baseline_count||0;
+  const observedCnt=r.filter(res=>(res.evidence||{}).usage_status==='observed').length;
+  const recordedCnt=r.filter(res=>(res.evidence||{}).usage_status==='recorded_evidence').length;
+  const noUsageCnt=r.filter(res=>['inferred_fit','catalog_only'].includes((res.evidence||{}).usage_status||'catalog_only')).length;
   const typeEntries=Object.entries(m.types||{}).sort((a,b)=>b[1]-a[1]);
   const verdictEntries=Object.entries(m.verdicts||{}).filter(([,c])=>c>0).sort((a,b)=>b[1]-a[1]);
-  const isTypeFilter=typeEntries.some(([t])=>t===resFilter);
-  const isVerdictFilter=verdictEntries.some(([v])=>v===resFilter);
-  let fh=`<button type="button" class="kz-filter-chip ${resFilter==='all'?'is-active':''}" data-sf-action="filter-res" data-filter="all">Tất cả <span class="mono">${m.filtered}</span></button>`;
+  const scopeLabel=resIncludeBaseline?'Tất cả':'High-Leverage';
+  let fh=`<button type="button" class="kz-filter-chip ${resFilter==='all'?'is-active':''}" data-sf-action="filter-res" data-filter="all" title="${resIncludeBaseline?'Toàn bộ catalog':'Đang ẩn Stack căn bản'}">${scopeLabel} <span class="mono">${r.length}</span></button>`;
   fh+=`<button type="button" class="kz-filter-chip ${resFilter==='role:runnable'?'is-active':''}" data-sf-action="filter-res" data-filter="role:runnable">Tools &amp; Skills <span class="mono">${runCnt}</span></button>`;
   fh+=`<button type="button" class="kz-filter-chip ${resFilter==='role:reference'?'is-active':''}" data-sf-action="filter-res" data-filter="role:reference">Knowledge Refs <span class="mono">${refCnt}</span></button>`;
+  if(bpTypeCnt>0){
+    fh+=`<button type="button" class="kz-filter-chip ${resFilter==='role:blueprint'?'is-active':''}" data-sf-action="filter-res" data-filter="role:blueprint">Blueprints <span class="mono">${bpTypeCnt}</span></button>`;
+  }
+  fh+=`<button type="button" class="kz-filter-chip ${resFilter==='usage:observed'?'is-active':''}" data-sf-action="filter-res" data-filter="usage:observed" title="Đã có dấu vết dependency/import/skill trong project scan">Scanner <span class="mono">${observedCnt}</span></button>`;
+  if(recordedCnt>0){
+    fh+=`<button type="button" class="kz-filter-chip ${resFilter==='usage:recorded'?'is-active':''}" data-sf-action="filter-res" data-filter="usage:recorded" title="Chưa thấy trong scanner gần nhất nhưng có usage record hoặc đánh giá thủ công">Ghi nhận <span class="mono">${recordedCnt}</span></button>`;
+  }
+  fh+=`<button type="button" class="kz-filter-chip ${resFilter==='usage:no_usage'?'is-active':''}" data-sf-action="filter-res" data-filter="usage:no_usage" title="Chưa có dấu vết scanner hay ghi nhận sử dụng (gồm Fit suy luận và Catalog)">Chưa dùng <span class="mono">${noUsageCnt}</span></button>`;
   if(blCnt>0){
     fh+=`<button type="button" class="kz-filter-chip ${resIncludeBaseline?'is-active':''}" onclick="toggleIncludeBaseline()" title="Hiện hoặc ẩn các thư viện stack căn bản">Stack căn bản <span class="mono">${blCnt}</span></button>`;
   }
@@ -1840,28 +1927,48 @@ function renderResources(){
     <option value="">Verdict: Tất cả</option>
     ${verdictEntries.map(([v,c])=>`<option value="${escapeHtml(v)}" ${resFilter===v?'selected':''}>${escapeHtml(v)} (${c})</option>`).join('')}
   </select>`;
-  if(isTypeFilter||isVerdictFilter){
+  if(resFilter!=='all'){
     fh+=`<button type="button" class="btn btn-xs" data-sf-action="filter-res" data-filter="all">Bỏ lọc</button>`;
   }
   document.getElementById('res-filters').innerHTML=fh;
 
-  const filtered=resFilter==='all'?r:resFilter==='role:runnable'?r.filter(res=>res.type!=='reference'&&res.type!=='blueprint'):resFilter==='role:reference'?r.filter(res=>res.type==='reference'):r.filter(res=>res.type===resFilter||res.verdict===resFilter);
+  const filtered=resFilter==='all'?r
+    :resFilter==='role:runnable'?r.filter(res=>res.type!=='reference'&&res.type!=='blueprint')
+    :resFilter==='role:reference'?r.filter(res=>res.type==='reference')
+    :resFilter==='role:blueprint'?r.filter(res=>res.type==='blueprint')
+    :resFilter==='usage:observed'?r.filter(res=>(res.evidence||{}).usage_status==='observed')
+    :resFilter==='usage:recorded'?r.filter(res=>(res.evidence||{}).usage_status==='recorded_evidence')
+    :resFilter==='usage:no_usage'?r.filter(res=>['inferred_fit','catalog_only'].includes((res.evidence||{}).usage_status||'catalog_only'))
+    :resFilter==='usage:unobserved'?r.filter(res=>(res.evidence||{}).usage_status!=='observed')
+    :r.filter(res=>res.type===resFilter||res.verdict===resFilter);
 
   document.getElementById('res-list').innerHTML=`<div class="card ri-table-card"><div class="table-wrap"><table class="ri-table"><thead><tr>
     <th>Tài nguyên</th>
     <th style="width:128px">Loại</th>
-    <th style="width:116px;text-align:right">Điểm</th>
-    <th style="width:180px">Dự án</th>
-    <th style="width:110px;text-align:right">Đánh giá</th>
+    <th style="width:140px;text-align:right">Điểm</th>
+    <th style="width:190px">Dự án</th>
+    <th style="width:126px;text-align:right">Đánh giá</th>
   </tr></thead><tbody>${filtered.map(res=>{
     const sc=getScore(res);
-    const auto=res.auto_metrics&&res.auto_metrics.auto_score;
     const amData=(res.auto_metrics&&res.auto_metrics.data)||{};
     const ae=res.auto_experience||{};
-    const aeScore=ae.experience_score;
-    const spread=ae.usage_spread||0;
-    const projs=(ae.projects_list||[]).slice(0,2);
-    const moreProjs=spread>2?` +${spread-2}`:'';
+    const evidence=res.evidence||{};
+    const observedProjs=(evidence.observed_projects||ae.projects_list||[]);
+    const obsSet=new Set(observedProjs.map(p=>String(p).toLowerCase()));
+    const recordedProjs=(evidence.recorded_projects||[]).filter(p=>!obsSet.has(String(p).toLowerCase()));
+    const projectProjs=observedProjs.length?observedProjs:recordedProjs;
+    const projs=projectProjs.slice(0,2);
+    const moreProjs=projectProjs.length>2?` +${projectProjs.length-2}`:'';
+    const projectEvidenceLabel=observedProjs.length?'Scanner':(recordedProjs.length||evidence.usage_status==='recorded_evidence')?'Ghi nhận':'Chưa thấy dùng';
+    const projCellTitle=observedProjs.length
+      ? `Scanner phát hiện: ${observedProjs.join(', ')}${recordedProjs.length?` · Ghi nhận thêm: ${recordedProjs.join(', ')}`:''}`
+      : recordedProjs.length
+        ? `Chỉ có bản ghi usage (chưa thấy trong scanner gần nhất): ${recordedProjs.join(', ')}`
+        : evidence.usage_status==='recorded_evidence'
+          ? 'Có đánh giá thủ công, chưa thấy dấu vết trong project scan'
+          : evidence.usage_status==='inferred_fit'
+            ? 'Chưa có dấu vết scanner hay usage record — chỉ có Fit suy luận từ README/metadata'
+            : 'Catalog — chưa có dấu vết dependency/import hoặc usage record';
     const velStr=amData.star_velocity_weekly>0?` (+${fmtNum(amData.star_velocity_weekly)}/wk)`:'';
     const starsStr=amData.stars?`★ ${fmtNum(amData.stars)}${velStr}`:'';
     const dlStr=amData.npm_weekly_downloads?`${fmtNum(amData.npm_weekly_downloads)}/wk`:'';
@@ -1870,14 +1977,22 @@ function renderResources(){
     const slotKey=window.sfResourceIntel?window.sfResourceIntel.getSlotForResource(res):(res.capability_slot||null);
     const cveSev=String(amData.highest_cve_severity||'').toLowerCase();
     const deep=res.deep_summary||{};
-    const fitProjs=(deep.applicable_projects||[]).slice(0,2);
+    const fitProjs=(deep.applicable_projects||[]).filter(fp=>fp&&fp.project&&!obsSet.has(String(fp.project).toLowerCase())).slice(0,2);
     const autoSel=res.auto_selection||null;
     const shortSummary=(deep.tldr||res.description||'').slice(0,115);
     const warnFlags=[];
     if(amData.archived) warnFlags.push('<span class="kz-pill is-err">Archived</span>');
     if(cveSev==='critical'||cveSev==='high') warnFlags.push(`<span class="kz-pill is-err">CVE ${escapeHtml(cveSev)}</span>`);
     if(amData.version_drift==='major_behind') warnFlags.push('<span class="kz-pill is-warn">Outdated</span>');
-    const scoreBreakdown=[auto!=null?`Auto ${auto}`:'',aeScore!=null?`Use ${aeScore}`:''].filter(Boolean).join(' · ');
+    const scoreBreakdown=formatScoreBreakdown(res);
+    const bmStatus=evidence.benchmark&&evidence.benchmark.status;
+    const trialNote=bmStatus==='winner'
+      ? '<div class="mono" style="font-size:10px;color:var(--cyan);margin-top:2px">Benchmark xác minh</div>'
+      : bmStatus==='compared'&&res.verdict==='replaced'
+        ? '<div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">Thay thế sau trial</div>'
+        : bmStatus==='recorded_unverified'
+          ? '<div class="mono" style="font-size:10px;color:var(--yellow);margin-top:2px" title="Trial đã ghi nhưng thiếu duration_ms xác minh">Trial chưa xác minh</div>'
+          : '';
 
     return`<tr class="ri-row-clickable" data-sf-action="show-res-detail" data-res-id="${escapeHtml(res.id)}" tabindex="0">
       <td>
@@ -1891,19 +2006,19 @@ function renderResources(){
           ${subMeta?`<span class="mono ri-res-meta">${escapeHtml(subMeta)}</span>`:''}
         </div>
         ${shortSummary?`<div class="ri-res-desc">${escapeHtml(shortSummary)}</div>`:''}
-        ${fitProjs.length?`<div class="ri-res-fit"><span class="mono">Auto-fit:</span>${fitProjs.map(fp=>`<span class="tag" title="${escapeHtml(fp.reason||'')}">${escapeHtml(fp.project)}</span>`).join('')}</div>`:''}
+        ${fitProjs.length?`<div class="ri-res-fit"><span class="mono" title="Suy luận từ README, topics và project metadata — chưa phải bằng chứng đã dùng">Fit suy luận:</span>${fitProjs.map(fp=>`<span class="tag" title="${escapeHtml(fp.reason||'')} · Chưa xác nhận đã dùng">${escapeHtml(fp.project)}</span>`).join('')}</div>`:''}
       </td>
       <td><span class="tag">${escapeHtml(res.type)}</span></td>
       <td style="text-align:right">
         <div class="mono" style="font-size:14px;font-weight:700;color:${scoreColor(sc.val)}">${sc.val!=null?sc.val:'—'}</div>
-        <div class="mono" style="font-size:10.5px;color:var(--muted)">${escapeHtml(scoreBreakdown||sc.label)}</div>
+        <div class="mono" style="font-size:10.5px;color:var(--muted)">${escapeHtml(scoreBreakdown)}</div>
       </td>
-      <td style="font-size:12px">
-        ${spread?projs.map(p=>`<span class="tag tag-muted">${escapeHtml(p)}</span>`).join('')+(moreProjs?`<span class="mono" style="font-size:10.5px;color:var(--muted)">${moreProjs}</span>`:''):'<span style="color:var(--muted)">—</span>'}
+      <td style="font-size:12px" title="${escapeHtml(projCellTitle)}">
+        ${projectProjs.length?`<span class="mono" style="font-size:10px;color:var(--muted);margin-right:3px">${projectEvidenceLabel}</span>${projs.map(p=>`<span class="tag tag-muted">${escapeHtml(p)}</span>`).join('')+(moreProjs?`<span class="mono" style="font-size:10.5px;color:var(--muted)">${moreProjs}</span>`:'')}`:(evidence.usage_status==='recorded_evidence'?'<span class="mono" style="font-size:10px;color:var(--muted)">Ghi nhận · thủ công</span>':'<span style="color:var(--muted)">Chưa thấy dùng</span>')}
       </td>
       <td style="text-align:right">
         <span class="badge ${verdictBadgeClass(res.verdict)}">${escapeHtml(res.verdict)}</span>
-        ${res.verdict_source==='trial'?'<div class="mono" style="font-size:10px;color:var(--cyan);margin-top:2px">Theo kết quả thử nghiệm</div>':''}
+        ${trialNote}
       </td>
     </tr>`;
   }).join('')||'<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:28px">Không tìm thấy tài nguyên phù hợp</td></tr>'}</tbody></table></div></div>`;
@@ -1945,6 +2060,11 @@ async function showResDetail(id){
   const ae=res.auto_experience||{};
   const aeBreak=ae.score_breakdown||{};
   const exp=res.experience||{};
+  const evidence=res.evidence||{};
+  const evidenceUsageLabel=usageStatusLabel(evidence.usage_status);
+  const benchmarkLabel=benchmarkStatusLabel(evidence.benchmark);
+  const scoreBasisInfo=scoreBasisMeta(sc.basis);
+  const obsSet=new Set((evidence.observed_projects||ae.projects_list||[]).map(p=>String(p).toLowerCase()));
 
   const validAlts=(res.alternatives||[]).filter(aid=>resData.resources.some(x=>x.id===aid));
 
@@ -1957,7 +2077,7 @@ async function showResDetail(id){
         ${u.notes?`<div style="font-size:12px;margin-top:3px;color:var(--muted)">📝 ${escapeHtml(u.notes)}</div>`:''}
       </div>
     </div>
-  `).join('')||'<div style="color:var(--muted);font-size:13px;padding:8px">Chưa phát hiện sử dụng trong project nào.</div>';
+  `).join('')||'<div style="color:var(--muted);font-size:13px;padding:8px">Chưa có bản ghi sử dụng (usage record).</div>';
 
   window.sfResourceIntel?.switchTab("registry");
   setResViewMode('detail');
@@ -1998,6 +2118,11 @@ async function showResDetail(id){
             </div>
           </div>
           <div style="margin:12px 0;font-size:13px;line-height:1.5;color:var(--text)">${escapeHtml(res.description||'')}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0;font-size:11px">
+            <span class="kz-pill ${evidence.usage_status==='observed'?'is-ok':evidence.usage_status==='recorded_evidence'?'is-cyan':'is-warn'}">${escapeHtml(evidenceUsageLabel)}</span>
+            <span class="kz-pill ${['winner','compared'].includes(evidence.benchmark?.status)?'is-ok':'is-warn'}">${escapeHtml(benchmarkLabel)}</span>
+            <span class="kz-pill ${scoreBasisInfo.tone}">${escapeHtml(scoreBasisInfo.label)}</span>
+          </div>
           <div style="display:flex;flex-wrap:wrap;gap:4px;margin:8px 0">${(res.tags||[]).map(t=>`<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>
           <div style="font-size:12px;margin-top:12px;display:flex;flex-direction:column;gap:5px;color:var(--muted)">
             <div>📎 <a href="${escapeHtml(safeHref(res.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(res.url||'—')}</a></div>
@@ -2030,9 +2155,12 @@ async function showResDetail(id){
               ${(fp.main_dirs||[]).length?`<div style="margin-bottom:6px;color:var(--muted)">📁 Cấu trúc code: ${fp.main_dirs.map(d=>`<code>${escapeHtml(d)}</code>`).join(' ')}</div>`:''}
               ${how.quick_start_cmd?`<div style="margin-bottom:6px">⚡ Cài/chạy nhanh (<code>${escapeHtml(how.mode||'apply')}</code>): <code style="background:var(--bg2);padding:2px 6px;border-radius:4px">${escapeHtml(how.quick_start_cmd)}</code></div>`:''}
               ${fit.length?`<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border)">
-                <div style="font-weight:600;margin-bottom:5px;color:var(--cyan)">🤖 Dự án AI tự động ưu tiên khớp khi làm việc:</div>
+                <div style="font-weight:600;margin-bottom:5px;color:var(--cyan)">🔎 Fit suy luận từ README/metadata (chưa phải bằng chứng đã dùng):</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  ${fit.map(f=>`<span class="tag" title="${escapeHtml(f.reason||'')}">🎯 ${escapeHtml(f.project)} (${escapeHtml(f.status)})</span>`).join('')}
+                  ${fit.map(f=>{
+                    const isObs=obsSet.has(String(f.project||'').toLowerCase());
+                    return `<span class="tag" title="${escapeHtml(f.reason||'')}${isObs?' · Đã thấy dấu vết scanner':' · Chỉ là fit suy luận, chưa xác nhận đã dùng'}">${isObs?'✓':'🔎'} ${escapeHtml(f.project)} (${escapeHtml(f.status)})</span>`;
+                  }).join('')}
                 </div>
               </div>`:''}
               ${fut.length?`<div style="margin-top:7px;font-size:11px;color:var(--muted)">🔮 Ứng dụng tương lai: ${fut.map(u=>`<span class="tag">${escapeHtml(u)}</span>`).join(' ')}</div>`:''}
@@ -2046,8 +2174,12 @@ async function showResDetail(id){
                 ${(autoSel.recent||[]).slice(0,5).map(ev=>`<div style="margin-top:4px;color:var(--muted)"><span class="mono">${escapeHtml((ev.created_at||'').slice(0,16).replace('T',' '))}</span> · <strong>${escapeHtml(ev.project_slug||'factory')}</strong> (<code>${escapeHtml(ev.surface||'chat')}</code>)${ev.query_snippet?` — "${escapeHtml(ev.query_snippet.slice(0,80))}"`:''}</div>`).join('')}
               </div>`;
             }
-            const eligible=res.leverage_tier!=='baseline'&&res.verdict!=='replaced'&&res.verdict!=='ineffective'&&!(amData&&amData.archived);
-            return eligible?`<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px;color:var(--muted)">🤖 <strong>AI Auto-Select sẵn sàng:</strong> AI trong Chat, Planning, Director, Review, Fix &amp; Mission sẽ tự động rút tài nguyên này khi yêu cầu liên quan (không cần bấm Apply thủ công).</div>`:'';
+            const eligible=res.auto_pickable!=null
+              ? Boolean(res.auto_pickable)
+              : (res.leverage_tier!=='baseline'&&['essential','effective'].includes(String(res.verdict||''))&&!(amData&&amData.archived));
+            return eligible
+              ? `<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px;color:var(--muted)">🤖 <strong>AI Auto-Select đủ điều kiện:</strong> AI trong Chat, Planning, Director, Review, Fix &amp; Mission có thể tự động gợi ý tài nguyên này khi khớp tác vụ.</div>`
+              : `<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px;color:var(--muted)">⏸️ <strong>Không tự đưa vào AI Auto-Select:</strong> trạng thái hiện tại là <code>${escapeHtml(res.verdict||'not_tested')}</code>${res.leverage_tier==='baseline'?' (nhóm baseline chỉ chọn khi gọi đích danh)':''}.</div>`;
           })()}
           ${(res.applied_gates||[]).length?`<div style="margin-top:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;font-size:11.5px">
             <strong>🚀 Lịch sử cổng Apply (${res.applied_gates.length}):</strong>
@@ -2057,13 +2189,13 @@ async function showResDetail(id){
             <strong>🔧 Lịch sử Fix Drift / CVE (${res.drift_remediations.length}):</strong>
             ${res.drift_remediations.slice(0,4).map(g=>`<div style="margin-top:4px;display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap"><span>${escapeHtml(g.date)} · <strong>${escapeHtml(g.target_project)}</strong> (<code>${escapeHtml(g.current_version||'?')} → ${escapeHtml(g.target_version||'?')}</code>)</span>${g.conversation_id?`<button type="button" class="btn btn-xs" data-sf-action="open-conv" data-conv-id="${escapeHtml(g.conversation_id)}">💬 Mở Chat ↗</button>`:''}</div>`).join('')}
           </div>`:''}
-          ${sc.autoOnly?`<div style="margin-top:12px;padding:10px 12px;background:rgba(210,153,34,.1);border:1px solid var(--yellow);border-radius:6px;font-size:12px;color:var(--yellow)">⚡ <strong>Auto only</strong> — Chưa phát hiện dùng thực tế trong project nào. Hệ thống không bao giờ bịa điểm Experience.</div>`:''}
+          ${sc.autoOnly?`<div style="margin-top:12px;padding:10px 12px;background:rgba(210,153,34,.1);border:1px solid var(--yellow);border-radius:6px;font-size:12px;color:var(--yellow)">⚡ <strong>Chỉ điểm hệ sinh thái (Ecosystem only)</strong> — Chưa có lớp trải nghiệm thực tế (scanner hoặc đánh giá thủ công). Hệ thống không tự tạo điểm tổng hợp.</div>`:''}
         </div>
 
         <!-- Layer 2: Auto Experience -->
         <div class="card">
-          <h3>🔬 Layer 2: Auto-Experience (60%) — ${ae.experience_score!=null?ae.experience_score+'/10':'Chưa có dữ liệu dùng'}</h3>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${ae.scanned_at?'Auto-scanned: '+escapeHtml(ae.scanned_at):'Sẽ tự động cập nhật khi bạn cài/dùng trong bất kỳ project nào'}</div>
+          <h3>🔬 Layer 2: Trải nghiệm từ Scanner (60% cùng Layer 1; 45% nếu có đánh giá thủ công) — ${ae.experience_score!=null?ae.experience_score+'/10':'Chưa có dữ liệu scanner'}</h3>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${ae.scanned_at?'Auto-scanned: '+escapeHtml(ae.scanned_at):'Sẽ tự động cập nhật khi scanner thấy dấu vết trong project'}</div>
           ${ae.experience_score!=null?`
             <div class="meta-grid">
               <div class="meta-box"><div class="k">Projects</div><div class="v">${ae.usage_spread||0}</div></div>
@@ -2083,15 +2215,18 @@ async function showResDetail(id){
               <div style="margin-bottom:4px">📁 Projects: ${(ae.projects_list||[]).map(p=>`<span class="tag">${escapeHtml(p)}</span>`).join(' ')||'—'}</div>
               <div style="color:var(--muted)">🏷️ Versions: ${escapeHtml((ae.versions_used||[]).join(', '))||'—'}</div>
             </div>
-          `:'<div style="color:var(--muted);font-size:12px">Chưa phát hiện trong 15 projects hoặc plugins.</div>'}
+          `:'<div style="color:var(--muted);font-size:12px">Chưa phát hiện dấu vết dùng trong lần scan project gần nhất.</div>'}
+          <div style="margin-top:12px;padding:9px 11px;background:rgba(210,153,34,.08);border:1px solid rgba(210,153,34,.35);border-radius:6px;font-size:11.5px;color:var(--muted)">
+            🧪 <strong style="color:var(--text)">Task benchmark kiểu Harness²:</strong> ${escapeHtml(benchmarkLabel)}. Điểm hiện tại không tự chạy cùng một task trên nhiều biến thể, không đo chất lượng đầu ra hay chi phí đầy đủ. Dùng Trial Protocol để có bằng chứng so sánh.
+          </div>
         </div>
       </div>
 
       <!-- Right: Layer 1 Auto Metrics + Manual Evidence -->
       <div>
         <div class="card" style="margin-bottom:16px">
-          <h3>⚡ Layer 1: Auto Metrics (40%) — ${auto.auto_score!=null?auto.auto_score+'/10':'Chưa fetch'}</h3>
-          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${auto.fetched_at?'Fetched from GitHub/npm/PyPI: '+escapeHtml(auto.fetched_at):'Click "⚡ Refresh GitHub/npm" ở góc trên để lấy dữ liệu'}</div>
+          <h3>⚡ Layer 1: Điểm hệ sinh thái (40%) — ${auto.auto_score!=null?auto.auto_score+'/10':'Chưa fetch'}</h3>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:10px">${auto.fetched_at?'GitHub/npm/PyPI popularity &amp; health signals · '+escapeHtml(auto.fetched_at):'Mở menu "⋯ → Làm mới GitHub / npm" ở góc trên để lấy dữ liệu'} · chưa phải task benchmark</div>
           ${amData.archived?`<div style="margin-bottom:10px;padding:8px;background:rgba(248,81,73,.12);border:1px solid var(--red);border-radius:6px;font-size:12px;color:var(--red)">⚠️ Repo đã bị ARCHIVED trên GitHub!</div>`:''}
           ${auto.auto_score!=null?`
             <div class="meta-grid">
@@ -2132,11 +2267,11 @@ async function showResDetail(id){
                 <div class="bar"><div class="bar-fill" style="width:${Math.min(100,Number(v)*10||0)}%;background:${scoreColor(v)}"></div></div>
               </div>
             `).join('')}
-          `:'<div style="color:var(--muted);font-size:12px">Chưa có dữ liệu GitHub/npm (click "⚡ Refresh GitHub/npm" phía trên).</div>'}
+          `:'<div style="color:var(--muted);font-size:12px">Chưa có dữ liệu GitHub/npm (mở menu "⋯ → Làm mới GitHub / npm" ở góc trên).</div>'}
         </div>
 
         <div class="card">
-          <h3>🧪 Optional Manual Evidence — ${exp.experience_score!=null?exp.experience_score+'/10':'None'}</h3>
+          <h3>🧪 Đánh giá thủ công (55% của Layer 2 khi có cả Scanner) — ${exp.experience_score!=null?exp.experience_score+'/10':'Chưa có'}</h3>
           ${exp.experience_score!=null?`
             <div class="meta-grid">
               <div class="meta-box"><div class="k">Setup Time</div><div class="v">${exp.setup_time_minutes!=null?exp.setup_time_minutes+'m':'—'}</div></div>
@@ -2146,12 +2281,12 @@ async function showResDetail(id){
               <div class="meta-box"><div class="k">Reuse?</div><div class="v">${exp.would_use_again===true?'✅ Yes':exp.would_use_again===false?'❌ No':'—'}</div></div>
             </div>
             ${exp.evidence_notes?`<div style="margin-top:8px;padding:8px;background:var(--bg);border-radius:4px;font-size:12px">📝 ${escapeHtml(exp.evidence_notes)}</div>`:''}
-          `:`<div style="color:var(--muted);font-size:12px">Không bắt buộc — hệ thống đã chấm tự động. Dùng nút "🧪 Add Manual Evidence" nếu muốn bổ sung số đo thực tế.</div>`}
+          `:`<div style="color:var(--muted);font-size:12px">Không bắt buộc. Mở menu "⋯ → Ghi chú đánh giá thủ công" ở góc trên nếu muốn bổ sung số đo thực tế.</div>`}
         </div>
       </div>
     </div>
 
-    <div class="card"><h3>📊 Usage & Footprint History (${(res.usage||[]).length})</h3>${usageHtml}</div>
+    <div class="card"><h3>📊 Lịch sử ghi nhận (Usage Records · ${(res.usage||[]).length})</h3>${usageHtml}</div>
   `;
   window.sfResourceIntel?.updateComponentDetail?.();
 }
@@ -2168,14 +2303,14 @@ async function showComparison(){
 
   // Helper to highlight winning cells per row
   const rowSpec=[
-    {label:'🎯 Combined / Best Score', higher:true, val:r=>getScore(r).val, fmt:(v,r)=>v!=null?`${v}/10 (${getScore(r).label})`:'—'},
-    {label:'⚡ Layer 1: Auto Score', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.auto_score, fmt:v=>v!=null?v+'/10':'—'},
+    {label:'🎯 Điểm hiển thị', higher:true, val:r=>getScore(r).val, fmt:(v,r)=>v!=null?`${v}/10 (${getScore(r).label})`:'—'},
+    {label:'⚡ Layer 1: Điểm hệ sinh thái (40%)', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.auto_score, fmt:v=>v!=null?v+'/10':'—'},
     {label:'⭐ GitHub Stars', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.stars, fmt:v=>v!=null?fmtNum(v):'—'},
     {label:'👥 Contributors', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.contributors, fmt:v=>v!=null?fmtNum(v):'—'},
     {label:'📦 Releases / yr', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.releases_per_year, fmt:v=>v!=null?v:'—'},
     {label:'📥 npm Downloads / wk', higher:true, val:r=>r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.npm_weekly_downloads, fmt:v=>v!=null?fmtNum(v):'—'},
-    {label:'🔬 Layer 2: Auto-Experience', higher:true, val:r=>r.auto_experience&&r.auto_experience.experience_score, fmt:v=>v!=null?v+'/10':'—'},
-    {label:'📁 Projects Used', higher:true, val:r=>r.auto_experience&&r.auto_experience.usage_spread, fmt:v=>v!=null?v:'0'},
+    {label:'🔬 Layer 2: Trải nghiệm Scanner', higher:true, val:r=>r.auto_experience&&r.auto_experience.experience_score, fmt:v=>v!=null?v+'/10':'—'},
+    {label:'📁 Projects Scanner', higher:true, val:r=>r.auto_experience&&r.auto_experience.usage_spread, fmt:v=>v!=null?v:'0'},
     {label:'📥 Imports / Usage Depth', higher:true, val:r=>r.auto_experience&&r.auto_experience.total_imports, fmt:v=>v!=null?v:'0'},
     {label:'⏳ Longevity (days)', higher:true, val:r=>r.auto_experience&&r.auto_experience.max_age_days||null, fmt:v=>v!=null?v+'d':'—'},
     {label:'🐛 Fix Commits (lower=better)', higher:false, val:r=>r.auto_experience&&r.auto_experience.usage_spread?r.auto_experience.fix_commits:null, fmt:v=>v!=null?v:'—'},
@@ -2201,16 +2336,16 @@ async function showComparison(){
     </tr>`;
   }).join('');
 
-  // Recommendation banner based on Decision Framework
+  // Recommendation banner based on Decision Framework + provenance
   const ranked=resources.slice().sort((a,b)=>(winCounts[b.id]-winCounts[a.id])||((getScore(b).val||0)-(getScore(a).val||0)));
   const top=ranked[0], second=ranked[1];
-  const anyUntested=resources.some(r=>!(r.auto_experience&&r.auto_experience.usage_spread));
+  const anyUntested=resources.some(r=>(r.evidence&&r.evidence.usage_status?r.evidence.usage_status!=='observed':!(r.auto_experience&&r.auto_experience.usage_spread)));
   const gap=winCounts[top.id]-winCounts[second.id];
   const recText=gap>=3&&!anyUntested
-    ? `🏆 <strong>Clear Winner: ${escapeHtml(top.name)}</strong> (thắng ${winCounts[top.id]} chỉ số vs ${winCounts[second.id]} của ${escapeHtml(second.name)}).`
+    ? `🏆 <strong>Ưu thế theo chỉ số hiện tại: ${escapeHtml(top.name)}</strong> (thắng ${winCounts[top.id]} chỉ số vs ${winCounts[second.id]} của ${escapeHtml(second.name)}). Chạy Trial Protocol bên dưới nếu cần benchmark cùng một tác vụ.`
     : anyUntested
-      ? `🧪 <strong>Cần chạy Trial Protocol:</strong> Một số lựa chọn mới chỉ có ⚡ Auto Metrics (chưa dùng trong project nào). Hãy test cùng 1 task chuẩn rồi lưu Winner bên dưới.`
-      : `⚖️ <strong>Sát nút (${winCounts[top.id]} vs ${winCounts[second.id]}):</strong> Chạy Trial Protocol đo Setup Time, Task LOC, Issues Hit và Build Time để chốt Winner.`;
+      ? `🧪 <strong>Cần chạy Trial Protocol:</strong> Một số lựa chọn chưa có dấu vết sử dụng thực tế trong project scan (chỉ có điểm hệ sinh thái hoặc ghi nhận). Hãy đo cùng 1 tác vụ chuẩn với thời gian chạy dương cho từng bên.`
+      : `⚖️ <strong>Sát nút (${winCounts[top.id]} vs ${winCounts[second.id]}):</strong> Chạy Trial Protocol đo thời gian chạy dương, Setup Time, Task LOC và Issues Hit để chốt Winner.`;
 
   document.getElementById('res-compare').innerHTML=`
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
@@ -2236,6 +2371,14 @@ async function showComparison(){
               ${resources.map(r=>`<td style="text-align:center"><span class="badge ${verdictBadgeClass(r.verdict)}">${VERDICT_ICONS[r.verdict]||''} ${escapeHtml(r.verdict)}</span></td>`).join('')}
             </tr>
             <tr>
+              <td><strong>Nguồn bằng chứng dùng</strong></td>
+              ${resources.map(r=>`<td style="text-align:center;font-size:12px">${escapeHtml(usageStatusShort((r.evidence||{}).usage_status))}</td>`).join('')}
+            </tr>
+            <tr>
+              <td><strong>Task benchmark</strong></td>
+              ${resources.map(r=>`<td style="text-align:center;font-size:12px">${escapeHtml(benchmarkStatusLabel((r.evidence||{}).benchmark))}</td>`).join('')}
+            </tr>
+            <tr>
               <td><strong>📅 Last Commit</strong></td>
               ${resources.map(r=>`<td style="text-align:center;font-size:12px">${r.auto_metrics&&r.auto_metrics.data&&r.auto_metrics.data.last_commit?escapeHtml(String(r.auto_metrics.data.last_commit).slice(0,10)):'—'}</td>`).join('')}
             </tr>
@@ -2245,12 +2388,20 @@ async function showComparison(){
       </div>
     </div>
 
-    ${trials.length?`<div class="card" style="margin-bottom:16px"><h3>📋 Past Head-to-Head Trials (${trials.length})</h3>${trials.map(t=>`
-      <div class="release-item"><div class="release-dot" style="background:var(--accent)"></div><div class="release-info">
-        <div class="release-date">${escapeHtml(t.date)} — <strong>${escapeHtml(t.task)}</strong></div>
-        <div class="release-desc">🏆 Winner: <strong style="color:var(--green)">${escapeHtml(t.winner_id||'—')}</strong> ${t.notes?'· '+escapeHtml(t.notes):''}</div>
+    ${trials.length?`<div class="card" style="margin-bottom:16px"><h3>📋 Past Head-to-Head Trials (${trials.length})</h3>${trials.map(t=>{
+      const statusBadge=t.verified
+        ? '<span class="kz-pill is-ok">Benchmark xác minh</span>'
+        : t.winner_id
+          ? '<span class="kz-pill is-warn">Thiếu duration_ms xác minh</span>'
+          : '<span class="kz-pill">Bản nháp</span>';
+      const timing=(t.contenders||[]).map(c=>`${c.id}${c.duration_ms!=null?` (${c.duration_ms}ms)`:''}`).join(' vs ');
+      return `
+      <div class="release-item"><div class="release-dot" style="background:${t.verified?'var(--green)':'var(--yellow)'}"></div><div class="release-info">
+        <div class="release-date">${escapeHtml(t.date)} — <strong>${escapeHtml(t.task)}</strong> ${statusBadge}</div>
+        <div class="release-desc">🏆 Winner: <strong style="color:${t.verified?'var(--green)':'var(--muted)'}">${escapeHtml(t.winner_id||'— (nháp)')}</strong>${timing?' · '+escapeHtml(timing):''}${t.notes?' · '+escapeHtml(t.notes):''}</div>
       </div></div>
-    `).join('')}</div>`:''}
+    `;
+    }).join('')}</div>`:''}
 
     <div class="card">
       <h3>So sánh cùng tác vụ</h3>
@@ -7407,7 +7558,7 @@ document.addEventListener('keydown',e=>{
 <script type="module" src="/static/control-plane-pages.js?v=77"></script>
 <script type="module" src="/static/vscode-workspace.js?v=36"></script>
 <script type="module" src="/static/tools-hub.js?v=11"></script>
-<script type="module" src="/static/resource-intelligence.js?v=16"></script>
+<script type="module" src="/static/resource-intelligence.js?v=17"></script>
 <script type="module" src="/static/host-cleanup.js?v=4"></script>
 </body>
 </html>
