@@ -107,11 +107,21 @@ PLANNING_ROLE_PRESETS: dict[str, dict[str, str]] = {
 DEFAULT_ROLE_ORDER = ("architect", "critic", "pragmatist")
 _DEFAULT_MODEL_PLACEHOLDER = "(default)"
 _READONLY_RECOVERABLE_PHASES = frozenset({"debate", "clarification", "synthesis"})
+_HEADLESS_PERM_RETRY_PHASES = frozenset({"opening", "debate", "clarification", "synthesis"})
 
 
 def _readonly_tool_instruction(adapter_id: str) -> str:
-    if str(adapter_id or "").strip() == "codex_local":
+    aid = str(adapter_id or "").strip()
+    if aid == "codex_local":
         return "Tool policy: Read-only sandbox inspection is allowed, but NEVER run mutating, build, or test-runner commands."
+    if aid == "agy_local":
+        return (
+            "Tool policy: DO NOT invoke shell/terminal command tools (`run_command`, `bash`, terminal execution — "
+            "auto-denied in headless read-only mode). Prefer answering directly from the provided Context Pack; "
+            "only use read-only file/search tools (`read_file`, `view_file`, `grep_search`, `list_dir`) on relative "
+            "paths inside the current workspace when essential — NEVER read external/parent paths or hidden `.git` "
+            "files (auto-denied in headless mode)."
+        )
     return (
         "Tool policy: DO NOT invoke shell/terminal command tools (`run_command`, `bash`, terminal execution — "
         "auto-denied in headless read-only mode). Use ONLY read-only file/search tools "
@@ -274,6 +284,93 @@ def is_session_resume_not_found_failure(resp: Any, *, streamed_partial: bool = F
     return bool(_SESSION_RESUME_NOT_FOUND_RE.search(haystack))
 
 
+_HEADLESS_PERM_DENIED_RE = re.compile(
+    r"(?:jetski:\s*no\s+output\s+produced[^\n]*(?:auto-denied|headless\s+mode\s+cannot\s+prompt|permission)"
+    r"|permission\s+that\s+headless\s+mode\s+cannot\s+prompt"
+    r"|headless\s+mode\s+cannot\s+prompt"
+    r"|requires\s+permission\s+in\s+headless"
+    r"|auto-denied[^\n]*(?:permission|permissions\.allow))",
+    re.IGNORECASE,
+)
+_HEADLESS_PERM_PRIOR_RETRY_FLAGS = (
+    *_PRIOR_RETRY_FLAGS,
+    "context_only_retry",
+    "headless_permission_recovered",
+)
+
+
+def _extract_denied_permissions_list(resp: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+    for container in (resp, meta):
+        perm = container.get("permission_denied")
+        if isinstance(perm, dict):
+            for p in perm.get("permissions") or ():
+                ps = str(p or "").strip()
+                if ps and ps not in out:
+                    out.append(ps)
+    return out
+
+
+def is_headless_permission_denied_failure(resp: Any, *, streamed_partial: bool = False) -> bool:
+    """Strictly classify single-attempt headless tool permission auto-denial failures (never interactive/retried)."""
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("ok") is not False:
+        return False
+    meta = resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}
+    for container in (resp, meta):
+        if any(container.get(k) for k in _ABORT_OR_TIMEOUT_FLAGS):
+            return False
+        if any(container.get(k) for k in _HEADLESS_PERM_PRIOR_RETRY_FLAGS):
+            return False
+        if _exceeds_count_limit(container, _ATTEMPT_COUNT_KEYS, 1):
+            return False
+        if _exceeds_count_limit(container, (*_RETRY_COUNT_KEYS, "permission_retry_count"), 0):
+            return False
+    if _has_partial_output(resp, streamed_partial=streamed_partial):
+        return False
+
+    for container in (resp, meta):
+        if str(container.get("error_family") or "").strip().lower() == "headless_permission_denied":
+            return True
+
+    parts = [
+        str(resp.get(k) or "")
+        for k in ("error", "raw_stderr", "error_code", "error_family")
+    ]
+    for container in (resp, meta):
+        perm = container.get("permission_denied")
+        if isinstance(perm, dict) and perm.get("raw_message"):
+            parts.append(str(perm.get("raw_message") or ""))
+    haystack = "\n".join(p for p in parts if p)
+    if not haystack or _NON_RECOVERABLE_SESSION_ERR_RE.search(haystack):
+        return False
+    return bool(_HEADLESS_PERM_DENIED_RE.search(haystack))
+
+
+def build_context_only_fallback_prompt(
+    base_prompt: str,
+    denied_permissions: list[str] | None = None,
+) -> str:
+    """Append a strict no-tool context-only fallback directive for a single headless permission retry."""
+    perms_note = (
+        f" ({', '.join(str(p) for p in denied_permissions if str(p).strip())})"
+        if denied_permissions
+        else ""
+    )
+    directive = (
+        f"[HEADLESS CONTEXT-ONLY FALLBACK]: Headless tool permission was auto-denied{perms_note}. "
+        "DO NOT invoke ANY tool (no `read_file`, `view_file`, `grep_search`, `list_dir`, `run_command`, "
+        "`bash`, or MCP tools). Answer directly and concisely using ONLY the Context Pack and discussion "
+        "already provided above, preserving the exact required response/verdict format."
+    )
+    cleaned = str(base_prompt or "").strip()
+    if "[HEADLESS CONTEXT-ONLY FALLBACK]" in cleaned:
+        return cleaned
+    return f"{cleaned}\n\n{directive}" if cleaned else directive
+
+
 def has_time_budget_for_retry(
     resp: dict[str, Any],
     *,
@@ -331,6 +428,9 @@ def sanitize_planning_config_models(raw_config: dict[str, Any] | None) -> dict[s
         out["auto_execute"] = False
     if "executor_permission_mode" in out:
         out["executor_permission_mode"] = "auto"
+    for top_key in ("model", "default_model", "executor_model"):
+        if top_key in out:
+            out[top_key] = normalize_model_name(out.get(top_key), max_len=120)
     raw_participants = out.get("participants")
     if isinstance(raw_participants, list):
         sanitized_participants: list[Any] = []
@@ -1851,6 +1951,7 @@ def run_planning_discussion(
     participant_sessions: dict[str, str] = {}
     executor_session_id = ""
     participant_seen_indices: dict[str, set[int]] = {}
+    headless_perm_retry_used: set[str] = set()
 
     def _invoke_one(
         participant: dict[str, Any],
@@ -2055,6 +2156,55 @@ def run_planning_discussion(
                 if participant_sessions.get(pid) == resume_session_id:
                     participant_sessions.pop(pid, None)
 
+        is_readonly_headless_retry_eligible = (
+            bool(readonly)
+            and store_session_kind == "participant"
+            and turn_execution_mode == "review"
+            and phase in _HEADLESS_PERM_RETRY_PHASES
+        )
+        headless_perm_retried = False
+        if (
+            not recovery_attempted
+            and is_readonly_headless_retry_eligible
+            and chosen_responder is not None
+            and not _is_cancelled()
+            and is_headless_permission_denied_failure(resp, streamed_partial=streamed_partial_output)
+        ):
+            perm_count_fn = getattr(chat_service, "_permission_retry_count", None)
+            prior_perm_retries = int(perm_count_fn(conversation_id) or 0) if callable(perm_count_fn) else 0
+            with state_lock:
+                already_used_in_turn = pid in headless_perm_retry_used
+            has_budget, rem_budget = has_time_budget_for_retry(resp, deadline_mono=deadline_mono)
+            if prior_perm_retries == 0 and not already_used_in_turn and has_budget:
+                with state_lock:
+                    headless_perm_retry_used.add(pid)
+                    if resume_session_id and participant_sessions.get(pid) == resume_session_id:
+                        participant_sessions.pop(pid, None)
+                if not _is_cancelled():
+                    recovery_attempted = True
+                    headless_perm_retried = True
+                    base_fallback_prompt = fresh_prompt_builder() if fresh_prompt_builder is not None else prompt_text
+                    context_only_prompt = build_context_only_fallback_prompt(
+                        base_fallback_prompt,
+                        _extract_denied_permissions_list(resp),
+                    )
+                    retry_turn_ctx = {
+                        **turn_ctx,
+                        "prompt": context_only_prompt,
+                        "session_id": "",
+                        "context_only_retry": True,
+                        "permission_retry_count": 1,
+                    }
+                    if rem_budget is not None:
+                        retry_turn_ctx["remaining_budget_seconds"] = rem_budget
+                    try:
+                        resp = chosen_responder(retry_turn_ctx)
+                    except Exception as exc:
+                        resp = {
+                            "ok": False, "error": str(exc), "model": configured_model,
+                            "reply": f"**⚠️ Lỗi từ {participant['name']} (`{participant['adapter_id']}`)**: `{exc}`",
+                        }
+
         duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
         was_cancelled = bool(resp.get("cancelled")) or _is_cancelled()
         is_ok = bool(resp.get("ok", True)) and not was_cancelled and not resp.get("interrupted")
@@ -2126,6 +2276,16 @@ def run_planning_discussion(
                 msg_meta["is_exec_turn"] = True
             if isinstance(resp.get("metadata"), dict):
                 msg_meta.update(resp["metadata"])
+            if headless_perm_retried:
+                msg_meta["permission_retry_count"] = max(1, int(msg_meta.get("permission_retry_count") or 0))
+                if is_ok:
+                    msg_meta["headless_permission_recovered"] = True
+                elif not was_cancelled and not resp.get("timed_out"):
+                    msg_meta.setdefault("error_family", "headless_permission_denied")
+                    msg_meta.setdefault("error_kind", "permission_denied")
+            elif not is_ok and is_headless_permission_denied_failure(resp, streamed_partial=False):
+                msg_meta["error_family"] = "headless_permission_denied"
+                msg_meta.setdefault("error_kind", "permission_denied")
             if extra_metadata:
                 msg_meta.update(extra_metadata)
             if chosen_responder is None:

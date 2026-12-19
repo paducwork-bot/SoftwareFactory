@@ -32,6 +32,10 @@ import sys
 import tempfile
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -235,16 +239,175 @@ def _sanitize_agy_model(model: str | None) -> str:
     return _sanitize_model_name(model)
 
 
+_AGY_SESSION_FLAGS: tuple[str, ...] = ("--conversation", "--resume", "-r")
+_CODEX_BLOCKED_DEVTOOLS_SERVERS: tuple[str, ...] = (
+    "chrome-devtools",
+    "chrome-devtools-shared",
+    "chrome_devtools",
+)
+_HEADLESS_PERM_JETSKI_RE = re.compile(
+    r"jetski:\s*no\s+output\s+produced[^\n]*(?:auto-denied|headless\s+mode\s+cannot\s+prompt|permission)",
+    re.IGNORECASE,
+)
+_HEADLESS_PERM_GENERIC_RE = re.compile(
+    r"(?:permission\s+that\s+headless\s+mode\s+cannot\s+prompt"
+    r"|headless\s+mode\s+cannot\s+prompt"
+    r"|requires\s+permission\s+in\s+headless)",
+    re.IGNORECASE,
+)
+_CODEX_MCP_CONFIG_ERR_RE = re.compile(
+    r"in\s+[`\"']?mcp_servers\.([A-Za-z0-9_.-]+)[`\"']?",
+    re.IGNORECASE,
+)
+_INVALID_MODEL_SELECTION_RE = re.compile(r"invalid\s+model\s+selection", re.IGNORECASE)
+
+
+def _extract_error_haystack(run_or_error: dict[str, Any] | str, stderr_text: str = "") -> str:
+    if isinstance(run_or_error, dict):
+        parts = [
+            str(run_or_error.get("error") or ""),
+            str(stderr_text or run_or_error.get("raw_stderr") or ""),
+        ]
+        perm = run_or_error.get("permission_denied")
+        if isinstance(perm, dict) and perm.get("raw_message"):
+            parts.append(str(perm.get("raw_message") or ""))
+        return "\n".join(p for p in parts if p)
+    return "\n".join(p for p in (str(run_or_error or ""), str(stderr_text or "")) if p)
+
+
+def is_headless_permission_denied_error(run_or_error: dict[str, Any] | str, stderr_text: str = "") -> bool:
+    """Deterministically detect headless tool permission auto-denials (e.g. jetski read_file auto-denied)."""
+    if isinstance(run_or_error, dict):
+        if str(run_or_error.get("error_family") or "").strip().lower() == "headless_permission_denied":
+            return True
+    haystack = _extract_error_haystack(run_or_error, stderr_text)
+    if not haystack:
+        return False
+    if _HEADLESS_PERM_JETSKI_RE.search(haystack) or _HEADLESS_PERM_GENERIC_RE.search(haystack):
+        return True
+    low = haystack.lower()
+    return ("auto-denied" in low) and ("permission" in low or "permissions.allow" in low)
+
+
+def extract_codex_mcp_config_error_server(run_or_error: dict[str, Any] | str, stderr_text: str = "") -> str:
+    """Extract the offending `mcp_servers.<name>` entry from a Codex TOML/config parse failure."""
+    haystack = _extract_error_haystack(run_or_error, stderr_text)
+    if not haystack:
+        return ""
+    m = _CODEX_MCP_CONFIG_ERR_RE.search(haystack)
+    return str(m.group(1)).strip() if m else ""
+
+
+def classify_cli_error_family(run_or_error: dict[str, Any] | str, stderr_text: str = "") -> str:
+    """Deterministically classify recurring CLI error families without mutating error_kind contracts."""
+    if is_headless_permission_denied_error(run_or_error, stderr_text):
+        return "headless_permission_denied"
+    haystack = _extract_error_haystack(run_or_error, stderr_text)
+    if _INVALID_MODEL_SELECTION_RE.search(haystack):
+        return "invalid_model_selection"
+    if extract_codex_mcp_config_error_server(run_or_error, stderr_text):
+        return "codex_mcp_config_error"
+    return ""
+
+
+def _read_codex_declared_mcp_servers(env: dict[str, str]) -> set[str]:
+    """Read-only inspection of CODEX_HOME/config.toml to find validly declared `mcp_servers` tables."""
+    if tomllib is None:
+        return set()
+    home = Path(env.get("CODEX_HOME") or HOME_DIR / ".codex")
+    cfg_path = home / "config.toml"
+    try:
+        raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+        parsed = tomllib.loads(raw)
+    except (OSError, ValueError):
+        return set()
+    servers = parsed.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return set()
+    declared: set[str] = set()
+    for name, entry in servers.items():
+        if isinstance(name, str) and isinstance(entry, dict):
+            if str(entry.get("command") or "").strip() or str(entry.get("url") or "").strip():
+                declared.add(name)
+    return declared
+
+
+def _build_codex_mcp_overrides(
+    cli_broker_port: int | None,
+    *,
+    devtools_servers: tuple[str, ...] | list[str] = _CODEX_BLOCKED_DEVTOOLS_SERVERS,
+    include_broker: bool = True,
+) -> list[str]:
+    overrides: list[str] = []
+    if include_broker and cli_broker_port is not None:
+        overrides.extend([
+            "-c", f'mcp_servers.sf-tool-broker.url="http://127.0.0.1:{cli_broker_port}/mcp"',
+            "-c", 'mcp_servers.sf-tool-broker.bearer_token_env_var="SF_MCP_BROKER_TOKEN"',
+        ])
+    for name in devtools_servers:
+        clean_name = str(name or "").strip()
+        if clean_name:
+            overrides.extend(["-c", f"mcp_servers.{clean_name}.enabled=false"])
+    return overrides
+
+
+def _format_codex_mcp_config_error(offending_server: str, raw_error: str) -> str:
+    base = str(raw_error or "").strip()
+    marker = f"in `mcp_servers.{offending_server}`"
+    if marker not in base:
+        base = f"{base} ({marker})".strip()
+    return (
+        f"Codex MCP config error {marker}: kiểm tra bảng [mcp_servers.{offending_server}] "
+        f"trong config.toml thiếu transport hợp lệ (command/url) ({base[:240]})."
+    )[:600]
+
+
+def _sanitize_agy_effort(effort: str | None) -> str:
+    """Return `effort` only if it is a non-empty, non-placeholder, non-flag value."""
+    val = str(effort or "").strip()
+    if not val or val.lower() == _DEFAULT_MODEL_SENTINEL or val.startswith("-"):
+        return ""
+    return val
+
+
+def _strip_agy_session_flags(args: list[str]) -> list[str]:
+    """Strip `--conversation` / `--resume` / `-r` (split or `=` form, before `--`) from `agy_local` args."""
+    cleaned: list[str] = []
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            cleaned.extend(args[i:])
+            break
+        if arg in _AGY_SESSION_FLAGS:
+            if i + 1 < n and args[i + 1] != "--" and not args[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        key, sep, _ = arg.partition("=")
+        if sep and key in _AGY_SESSION_FLAGS:
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    return cleaned
+
+
 def _parse_agy_extra_args(extra_args: list[str]) -> tuple[list[str], str]:
-    """Parse and strip `--model` / `--model=...` flags (before `--`) from `agy_local` extra_args
-    without mutating saved user config. Returns `(cleaned_args, extra_model)`.
+    """Parse and sanitize `--model`, `--effort`, and session flags (before `--`) from `agy_local`
+    extra_args without mutating saved user config. Returns `(cleaned_args, extra_model)`.
 
     Handles:
-    - sentinel `(default)` (case-insensitive) -> dropped, yields no model
-    - empty/whitespace value (`--model=`, `--model ""`) -> dropped, yields no model
-    - missing value (trailing `--model`, `--model -- ...`, `--model --other-flag`) -> drops `--model` only, preserves following args
-    - valid model value -> stripped from `cleaned_args` and returned as `extra_model` (last valid wins)
-    - tokens at/after `--` -> preserved verbatim and never parsed as `--model`"""
+    - `--model` / `--model=...`: strips sentinel `(default)` (case-insensitive), empty/whitespace,
+      or dangling flag; extracts last valid model as `extra_model`
+    - `--effort` / `--effort=...`: drops empty/whitespace, sentinel `(default)`, flag-like, or
+      dangling flag; preserves valid non-empty effort values
+    - `--conversation` / `--resume` / `-r` (split or `=`): reuses `_sanitize_cli_session_id` to
+      drop synthetic (`plan_*`, `sess_*`), empty, flag-like, or dangling values while preserving
+      real external session IDs
+    - tokens at/after `--` -> preserved verbatim and never parsed as flags"""
     cleaned: list[str] = []
     extra_model = ""
     i = 0
@@ -272,6 +435,45 @@ def _parse_agy_extra_args(extra_args: list[str]) -> tuple[list[str], str]:
             candidate = _sanitize_agy_model(val)
             if candidate:
                 extra_model = candidate
+            i += 1
+            continue
+        if arg == "--effort":
+            if i + 1 >= n:
+                i += 1
+                continue
+            val = extra_args[i + 1]
+            if val == "--" or val.startswith("-"):
+                i += 1
+                continue
+            effort = _sanitize_agy_effort(val)
+            if effort:
+                cleaned.extend(["--effort", effort])
+            i += 2
+            continue
+        if arg.startswith("--effort="):
+            effort = _sanitize_agy_effort(arg.split("=", 1)[1])
+            if effort:
+                cleaned.append(f"--effort={effort}")
+            i += 1
+            continue
+        if arg in _AGY_SESSION_FLAGS:
+            if i + 1 >= n:
+                i += 1
+                continue
+            val = extra_args[i + 1]
+            if val == "--" or val.startswith("-"):
+                i += 1
+                continue
+            sid = _sanitize_cli_session_id(val)
+            if sid:
+                cleaned.extend([arg, sid])
+            i += 2
+            continue
+        key, sep, val = arg.partition("=")
+        if sep and key in _AGY_SESSION_FLAGS:
+            sid = _sanitize_cli_session_id(val)
+            if sid:
+                cleaned.append(f"{key}={sid}")
             i += 1
             continue
         cleaned.append(arg)
@@ -1809,6 +2011,7 @@ def build_command(
         if use_model:
             cmd += ["--model", use_model]
         if session_id:
+            extra_args = _strip_agy_session_flags(extra_args)
             cmd += ["--conversation", session_id]
         if probe_mode:
             cmd += ["--disable-slash-commands"]
@@ -3620,6 +3823,7 @@ class PersistentAgySessionPool:
         if clean_model:
             cmd += ["--model", clean_model]
         if session_id:
+            extra_args = _strip_agy_session_flags(extra_args)
             cmd += ["--conversation", session_id]
         return cmd + _agy_mode_flags(eff_mode, cfg, extra_args) + extra_args
 
@@ -3955,10 +4159,17 @@ class PersistentAgySessionPool:
             }
             if stream_tool_events:
                 run_res["tool_events"] = _trim_cli_tool_events(stream_tool_events)
-            if parsed.get("permission_denied"):
-                run_res["permission_denied"] = parsed["permission_denied"]
+            perm_info = parsed.get("permission_denied") or (
+                extract_permission_denial_info(run_res) if not ok else None
+            )
+            if perm_info:
+                run_res["permission_denied"] = perm_info
                 if not ok:
                     run_res["error_kind"] = "permission_denied"
+            if not ok and not timed_out and not cancelled:
+                err_fam = classify_cli_error_family(run_res)
+                if err_fam:
+                    run_res["error_family"] = err_fam
             return run_res
         finally:
             worker.last_used = time.monotonic()
@@ -4447,22 +4658,22 @@ def _execute_prompt_core(
         )
         cmd_preview = format_command_preview(cmd)
 
+    base_codex_cmd: list[str] | None = None
+    cx_mcp_overrides: list[str] = []
+    wrap_seatbelt_fn: Callable[..., tuple[list[str], Any]] | None = None
+    extra_read_dirs: list[str] = []
     if not probe_mode and not sandbox_disabled:
         try:
             from control_plane.sandbox import SandboxGateError, codex_uses_blocked_local_router, wrap_cmd_in_seatbelt
 
             if aid == "codex_local":
-                cx_mcp_overrides: list[str] = []
-                if cli_broker_port is not None:
-                    # Override only this invocation. The detached worker owns its
-                    # own loopback listener, not the dashboard's default port.
-                    cx_mcp_overrides.extend([
-                        "-c", f'mcp_servers.sf-tool-broker.url="http://127.0.0.1:{cli_broker_port}/mcp"',
-                        "-c", 'mcp_servers.sf-tool-broker.bearer_token_env_var="SF_MCP_BROKER_TOKEN"',
-                    ])
-                # Native DevTools bypasses the broker's per-token page ownership checks.
-                for name in ("chrome-devtools", "chrome-devtools-shared", "chrome_devtools"):
-                    cx_mcp_overrides.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+                base_codex_cmd = list(cmd)
+                # Override only this invocation (broker port + disable native DevTools).
+                cx_mcp_overrides = _build_codex_mcp_overrides(
+                    cli_broker_port,
+                    devtools_servers=_CODEX_BLOCKED_DEVTOOLS_SERVERS,
+                    include_broker=True,
+                )
                 cmd[2:2] = cx_mcp_overrides
             if aid == "codex_local" and codex_uses_blocked_local_router(env) and not _native_codex_provider(acfg, model):
                 if cli_broker_token and cli_broker_revoke:
@@ -4485,6 +4696,7 @@ def _execute_prompt_core(
                 pass
             if cli_broker_port is not None:
                 extra_read_dirs.append(str(SF_ROOT / "dashboard" / "mcp_servers" / "mcp_broker_bridge.py"))
+            wrap_seatbelt_fn = wrap_cmd_in_seatbelt
             spawn_cmd, _ = wrap_cmd_in_seatbelt(
                 cmd,
                 execution_cwd=cwd_path,
@@ -4516,169 +4728,244 @@ def _execute_prompt_core(
             }
 
     prompt_file = None
+    mcp_config_retry_count = 0
+    stream_tool_events: list[dict[str, str]] = []
+    stream_tool_idx: dict[str, int] = {}
     try:
         if stdin_payload is not None:
             # A seekable anonymous file avoids blocking cancellation on a full pipe.
             prompt_file = tempfile.TemporaryFile(dir=WD_BLACK_SYSTEM / "Temp")
             prompt_file.write(stdin_payload.encode("utf-8"))
             prompt_file.seek(0)
-        proc = subprocess.Popen(
-            spawn_cmd,
-            cwd=str(cwd_path),
-            env=env,
-            stdin=prompt_file if prompt_file is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            bufsize=1,
-            start_new_session=True,
-        )
 
-        stream_tool_events: list[dict[str, str]] = []
-        stream_tool_idx: dict[str, int] = {}
+        for _attempt in range(2):
+            if _attempt > 0:
+                if prompt_file is not None:
+                    prompt_file.seek(0)
+                stdout_capture = _BoundedStreamCapture(max_bytes=MAX_STDOUT_CAPTURE_BYTES, keep_head_lines=16)
+                stderr_capture = _BoundedStreamCapture(max_bytes=MAX_STDERR_CAPTURE_BYTES, keep_head_lines=4)
+                stream_tool_events = []
+                stream_tool_idx = {}
+                activity_state = {"last": time.monotonic(), "saw_output": False}
+                last_liveness_probe = activity_state["last"]
+                last_pg_cpu = None
+                child_io_grace_start = None
+                quota_abort_state = {"reason": ""}
+                timed_out = False
+                timeout_reason = ""
+                cancelled = False
+                exit_code = -1
 
-        def _drain_stdout() -> None:
-            assert proc.stdout is not None
-            last_stage = ""
-            try:
-                for line in proc.stdout:
-                    stdout_capture.append(line)
-                    if line.strip():
-                        activity_state["last"] = time.monotonic()
-                        activity_state["saw_output"] = True
-                        if not quota_abort_state["reason"]:
-                            q_msg = _detect_fatal_quota_line(line, is_stderr=False)
-                            if q_msg:
-                                quota_abort_state["reason"] = q_msg
-                    want_progress = on_progress is not None or (
-                        aid in ("agy_local", "codex_local")
-                        and any(k in line for k in ("step_update", "command_execution", "file_change", "mcp_tool_call"))
-                    )
-                    if want_progress:
-                        prog = _extract_progress_event(aid, line)
-                        if prog:
-                            te_raw = prog.get("tool_event")
-                            if isinstance(te_raw, dict):
-                                _record_cli_tool_event(stream_tool_events, stream_tool_idx, te_raw)
-                            if on_progress is not None:
-                                stage_val = str(prog.get("stage") or "")
-                                has_rich = bool(
-                                    prog.get("text_delta")
-                                    or prog.get("thought_delta")
-                                    or te_raw
-                                    or prog.get("step")
-                                    or prog.get("preview")
-                                )
-                                if not has_rich and stage_val == last_stage:
-                                    continue
-                                last_stage = stage_val
-                                try:
-                                    on_progress(prog)
-                                except Exception:
-                                    pass
-            except Exception:
-                pass
+            proc = subprocess.Popen(
+                spawn_cmd,
+                cwd=str(cwd_path),
+                env=env,
+                stdin=prompt_file if prompt_file is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
 
-        def _drain_stderr() -> None:
-            assert proc.stderr is not None
-            try:
-                for line in proc.stderr:
-                    stderr_capture.append(line)
-                    if not _is_startup_stderr_noise(line):
-                        activity_state["last"] = time.monotonic()
-                        activity_state["saw_output"] = True
-                        if not quota_abort_state["reason"]:
-                            q_msg = _detect_fatal_quota_line(line, is_stderr=True)
-                            if q_msg:
-                                quota_abort_state["reason"] = q_msg
-            except Exception:
-                pass
-
-        t_out = threading.Thread(target=_drain_stdout, daemon=True)
-        t_err = threading.Thread(target=_drain_stderr, daemon=True)
-        t_out.start()
-        t_err.start()
-
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                exit_code = int(rc)
-                break
-            if quota_abort_state["reason"]:
-                _terminate_proc_group(proc, grace_seconds=1.5)
-                exit_code = 1
-                break
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                _terminate_proc_group(proc, grace_seconds=3.0)
-                exit_code = -15
-                break
-            now_m = time.monotonic()
-            idle_elapsed = now_m - activity_state["last"]
-            wall_elapsed = now_m - started
-
-            if max_wall is not None and wall_elapsed >= max_wall:
-                timed_out = True
-                timeout_reason = "wall"
-                _terminate_proc_group(proc, grace_seconds=3.0)
-                exit_code = -15
-                break
-
-            effective_idle_limit = idle_timeout
-            liveness_check_after = min(idle_timeout * 0.5, 30.0)
-            liveness_interval = min(15.0, max(0.2, idle_timeout * 0.25))
-            if (max_wall is None or max_wall > idle_timeout) and idle_elapsed >= liveness_check_after:
-                if (now_m - last_liveness_probe) >= liveness_interval:
-                    pg = _probe_process_group_liveness(proc.pid)
-                    last_liveness_probe = now_m
-                    if pg is not None:
-                        proc_count, total_cpu = pg
-                        if last_pg_cpu is not None and (total_cpu - last_pg_cpu) >= 0.05:
-                            activity_state["last"] = now_m
+            def _drain_stdout() -> None:
+                assert proc.stdout is not None
+                last_stage = ""
+                try:
+                    for line in proc.stdout:
+                        stdout_capture.append(line)
+                        if line.strip():
+                            activity_state["last"] = time.monotonic()
                             activity_state["saw_output"] = True
-                            idle_elapsed = 0.0
-                            child_io_grace_start = None
-                            if on_progress is not None and (now_m - last_heartbeat_emit) >= 30.0 and wall_elapsed >= 30.0:
-                                last_heartbeat_emit = now_m
-                                try:
-                                    on_progress({"stage": "Đang chạy tác vụ nền (tiến trình CLI vẫn đang hoạt động)...", "step": False})
-                                except Exception:
-                                    pass
-                        elif proc_count > 1:
-                            if child_io_grace_start is None:
-                                child_io_grace_start = now_m
-                            if (now_m - child_io_grace_start) < idle_timeout:
-                                effective_idle_limit = idle_timeout * 2.0
-                        else:
-                            child_io_grace_start = None
-                        last_pg_cpu = total_cpu
-                elif child_io_grace_start is not None and (now_m - child_io_grace_start) < idle_timeout:
-                    effective_idle_limit = idle_timeout * 2.0
+                            if not quota_abort_state["reason"]:
+                                q_msg = _detect_fatal_quota_line(line, is_stderr=False)
+                                if q_msg:
+                                    quota_abort_state["reason"] = q_msg
+                        want_progress = on_progress is not None or (
+                            aid in ("agy_local", "codex_local")
+                            and any(k in line for k in ("step_update", "command_execution", "file_change", "mcp_tool_call"))
+                        )
+                        if want_progress:
+                            prog = _extract_progress_event(aid, line)
+                            if prog:
+                                te_raw = prog.get("tool_event")
+                                if isinstance(te_raw, dict):
+                                    _record_cli_tool_event(stream_tool_events, stream_tool_idx, te_raw)
+                                if on_progress is not None:
+                                    stage_val = str(prog.get("stage") or "")
+                                    has_rich = bool(
+                                        prog.get("text_delta")
+                                        or prog.get("thought_delta")
+                                        or te_raw
+                                        or prog.get("step")
+                                        or prog.get("preview")
+                                    )
+                                    if not has_rich and stage_val == last_stage:
+                                        continue
+                                    last_stage = stage_val
+                                    try:
+                                        on_progress(prog)
+                                    except Exception:
+                                        pass
+                except Exception:
+                    pass
 
-            if idle_elapsed >= effective_idle_limit:
-                timed_out = True
-                if activity_state["saw_output"] and (max_wall is None or max_wall > idle_timeout):
-                    timeout_reason = "idle"
-                else:
-                    timeout_reason = "silent"
-                _terminate_proc_group(proc, grace_seconds=3.0)
-                exit_code = -15
-                break
-            time.sleep(0.08)
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
+                try:
+                    for line in proc.stderr:
+                        stderr_capture.append(line)
+                        if not _is_startup_stderr_noise(line):
+                            activity_state["last"] = time.monotonic()
+                            activity_state["saw_output"] = True
+                            if not quota_abort_state["reason"]:
+                                q_msg = _detect_fatal_quota_line(line, is_stderr=True)
+                                if q_msg:
+                                    quota_abort_state["reason"] = q_msg
+                except Exception:
+                    pass
 
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        try:
-            if proc.stdout and not t_out.is_alive():
-                proc.stdout.close()
-        except Exception:
-            pass
-        try:
-            if proc.stderr and not t_err.is_alive():
-                proc.stderr.close()
-        except Exception:
-            pass
+            t_out = threading.Thread(target=_drain_stdout, daemon=True)
+            t_err = threading.Thread(target=_drain_stderr, daemon=True)
+            t_out.start()
+            t_err.start()
+
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    exit_code = int(rc)
+                    break
+                if quota_abort_state["reason"]:
+                    _terminate_proc_group(proc, grace_seconds=1.5)
+                    exit_code = 1
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    _terminate_proc_group(proc, grace_seconds=3.0)
+                    exit_code = -15
+                    break
+                now_m = time.monotonic()
+                idle_elapsed = now_m - activity_state["last"]
+                wall_elapsed = now_m - started
+
+                if max_wall is not None and wall_elapsed >= max_wall:
+                    timed_out = True
+                    timeout_reason = "wall"
+                    _terminate_proc_group(proc, grace_seconds=3.0)
+                    exit_code = -15
+                    break
+
+                effective_idle_limit = idle_timeout
+                liveness_check_after = min(idle_timeout * 0.5, 30.0)
+                liveness_interval = min(15.0, max(0.2, idle_timeout * 0.25))
+                if (max_wall is None or max_wall > idle_timeout) and idle_elapsed >= liveness_check_after:
+                    if (now_m - last_liveness_probe) >= liveness_interval:
+                        pg = _probe_process_group_liveness(proc.pid)
+                        last_liveness_probe = now_m
+                        if pg is not None:
+                            proc_count, total_cpu = pg
+                            if last_pg_cpu is not None and (total_cpu - last_pg_cpu) >= 0.05:
+                                activity_state["last"] = now_m
+                                activity_state["saw_output"] = True
+                                idle_elapsed = 0.0
+                                child_io_grace_start = None
+                                if on_progress is not None and (now_m - last_heartbeat_emit) >= 30.0 and wall_elapsed >= 30.0:
+                                    last_heartbeat_emit = now_m
+                                    try:
+                                        on_progress({"stage": "Đang chạy tác vụ nền (tiến trình CLI vẫn đang hoạt động)...", "step": False})
+                                    except Exception:
+                                        pass
+                            elif proc_count > 1:
+                                if child_io_grace_start is None:
+                                    child_io_grace_start = now_m
+                                if (now_m - child_io_grace_start) < idle_timeout:
+                                    effective_idle_limit = idle_timeout * 2.0
+                            else:
+                                child_io_grace_start = None
+                            last_pg_cpu = total_cpu
+                    elif child_io_grace_start is not None and (now_m - child_io_grace_start) < idle_timeout:
+                        effective_idle_limit = idle_timeout * 2.0
+
+                if idle_elapsed >= effective_idle_limit:
+                    timed_out = True
+                    if activity_state["saw_output"] and (max_wall is None or max_wall > idle_timeout):
+                        timeout_reason = "idle"
+                    else:
+                        timeout_reason = "silent"
+                    _terminate_proc_group(proc, grace_seconds=3.0)
+                    exit_code = -15
+                    break
+                time.sleep(0.08)
+
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            try:
+                if proc.stdout and not t_out.is_alive():
+                    proc.stdout.close()
+            except Exception:
+                pass
+            try:
+                if proc.stderr and not t_err.is_alive():
+                    proc.stderr.close()
+            except Exception:
+                pass
+
+            # Single budget-gated recovery for Codex startup MCP config parse failure
+            # (e.g. `-c mcp_servers.chrome-devtools-shared.enabled=false` when absent from config.toml).
+            if (
+                _attempt == 0
+                and aid == "codex_local"
+                and base_codex_cmd is not None
+                and wrap_seatbelt_fn is not None
+                and sb_scratch_td is not None
+                and not timed_out
+                and not cancelled
+                and not quota_abort_state["reason"]
+                and exit_code != 0
+                and not stdout_capture.getvalue().strip()
+                and not stream_tool_events
+            ):
+                offending_mcp = extract_codex_mcp_config_error_server(stderr_capture.getvalue())
+                elapsed_now = time.monotonic() - started
+                rem_budget = (max_wall - elapsed_now) if max_wall is not None else (idle_timeout - elapsed_now)
+                if offending_mcp and rem_budget > 1.0:
+                    declared_mcps = _read_codex_declared_mcp_servers(env)
+                    retry_devtools = tuple(
+                        s for s in _CODEX_BLOCKED_DEVTOOLS_SERVERS
+                        if s in declared_mcps and s != offending_mcp
+                    )
+                    retry_include_broker = offending_mcp != "sf-tool-broker"
+                    retry_overrides = _build_codex_mcp_overrides(
+                        cli_broker_port,
+                        devtools_servers=retry_devtools,
+                        include_broker=retry_include_broker,
+                    )
+                    if retry_overrides != cx_mcp_overrides:
+                        retry_cmd = list(base_codex_cmd)
+                        retry_cmd[2:2] = retry_overrides
+                        try:
+                            spawn_cmd, _ = wrap_seatbelt_fn(
+                                retry_cmd,
+                                execution_cwd=cwd_path,
+                                scratch_dir=sb_scratch_td.name,
+                                adapter_id=aid,
+                                readonly_workspace=is_effective_readonly,
+                                allow_docker_socket=bool(cli_caps.get("allow_docker_socket")),
+                                verify_port=verify_port,
+                                broker_port=cli_broker_port,
+                                chrome_cdp_ports=None,
+                                network_policy="adapter_only",
+                                extra_read_paths=extra_read_dirs,
+                            )
+                            cmd = retry_cmd
+                            cmd_preview = format_command_preview(cmd)
+                            cx_mcp_overrides = retry_overrides
+                            mcp_config_retry_count = 1
+                            continue
+                        except Exception:
+                            pass
+            break
     except Exception as exc:
         duration_ms = int((time.monotonic() - started) * 1000)
         return {
@@ -4756,10 +5043,23 @@ def _execute_prompt_core(
     }
     if stream_tool_events:
         run_record["tool_events"] = _trim_cli_tool_events(stream_tool_events)
-    if parsed.get("permission_denied"):
-        run_record["permission_denied"] = parsed["permission_denied"]
+    if mcp_config_retry_count > 0:
+        run_record["mcp_config_retry_count"] = mcp_config_retry_count
+    perm_info = parsed.get("permission_denied") or (
+        extract_permission_denial_info(run_record) if not ok else None
+    )
+    if perm_info:
+        run_record["permission_denied"] = perm_info
         if not ok:
             run_record["error_kind"] = "permission_denied"
+    if not ok and not timed_out and not cancelled:
+        err_fam = classify_cli_error_family(run_record)
+        if err_fam:
+            run_record["error_family"] = err_fam
+            if err_fam == "codex_mcp_config_error" and aid == "codex_local":
+                offending_mcp_final = extract_codex_mcp_config_error_server(run_record)
+                run_record["error_kind"] = "mcp_config_error"
+                run_record["error"] = _format_codex_mcp_config_error(offending_mcp_final, error_msg)
 
     _append_run(run_record)
     return run_record

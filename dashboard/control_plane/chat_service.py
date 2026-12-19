@@ -33,7 +33,9 @@ from .db import ControlPlaneDB
 from .governance_store import GovernanceStore
 from .goal_chat import run_goal_loop
 from .planning_chat import (
+    build_context_only_fallback_prompt,
     has_time_budget_for_retry,
+    is_headless_permission_denied_failure,
     is_session_resume_not_found_failure,
     normalize_model_name,
     resolve_effective_model,
@@ -73,7 +75,7 @@ def _hydrate_conversation(row: Any) -> dict[str, Any]:
 
 def _hydrate_message(row: Any) -> dict[str, Any]:
     d = dict(row)
-    d["model"] = str(d.get("model") or "")
+    d["model"] = normalize_model_name(d.get("model"), max_len=120)
     d["metadata"] = _parse_json_obj(d.get("metadata_json"))
     return d
 
@@ -431,7 +433,8 @@ class ChatService:
                     """SELECT COUNT(*) AS n FROM chat_messages
                        WHERE conversation_id = ? AND sender = 'agent'
                          AND (metadata_json LIKE '%\"error_kind\":\"permission_denied\"%'
-                              OR metadata_json LIKE '%\"permission_denied\"%')""",
+                              OR metadata_json LIKE '%\"permission_denied\"%'
+                              OR metadata_json LIKE '%\"headless_permission_denied\"%')""",
                     (conversation_id,),
                 ).fetchone()
                 return max(0, int(row["n"] if row else 0))
@@ -871,6 +874,7 @@ class ChatService:
             model_used = req_model
             skip_session_upsert = False
             recovery_attempted = False
+            headless_perm_retried = False
             resp: dict[str, Any] = {}
             msg_metadata: dict[str, Any] = {"execution_mode": exec_mode}
             if is_single_plan:
@@ -930,6 +934,57 @@ class ChatService:
                                 retry_handoff_ctx["remaining_budget_seconds"] = rem_budget
                             recovery_attempted = True
                             resp = qa_responder(retry_handoff_ctx)
+                if (
+                    not recovery_attempted
+                    and is_strictly_readonly_turn
+                    and is_headless_permission_denied_failure(resp)
+                    and not (cancel_event is not None and cancel_event.is_set())
+                    and self._permission_retry_count(conversation_id) == 0
+                ):
+                    has_budget, rem_budget = has_time_budget_for_retry(resp, deadline_mono=deadline_mono)
+                    if has_budget:
+                        if not str(compiled.get("prompt_context") or "").strip():
+                            compiled = self.compiler.compile_context(
+                                project_dir=proj["canonical_path"],
+                                project_slug=proj["slug"],
+                                feature_id=eff_feature_id,
+                                execution_profile=eff_profile,
+                                conversation_history=history,
+                                token_budget=token_budget,
+                                resource_query=human_msg["content"],
+                                resource_surface="chat",
+                            )
+                        denied_perms: list[str] = []
+                        for _c in (resp, resp.get("metadata") if isinstance(resp.get("metadata"), dict) else {}):
+                            _pd = _c.get("permission_denied")
+                            if isinstance(_pd, dict):
+                                for _p in _pd.get("permissions") or ():
+                                    _ps = str(_p or "").strip()
+                                    if _ps and _ps not in denied_perms:
+                                        denied_perms.append(_ps)
+                        fallback_compiled = {
+                            **compiled,
+                            "prompt_context": build_context_only_fallback_prompt(
+                                str(compiled.get("prompt_context") or ""),
+                                denied_perms,
+                            ),
+                        }
+                        context_mode = "context_only_permission_fallback"
+                        handoff_native_session_id = ""
+                        native_session_id = new_id(f"sess_{adapter_id}")
+                        retry_handoff_ctx = {
+                            **handoff_ctx,
+                            "native_session_id": "",
+                            "context_mode": context_mode,
+                            "compiled_context": fallback_compiled,
+                            "context_only_retry": True,
+                            "permission_retry_count": 1,
+                        }
+                        if rem_budget is not None:
+                            retry_handoff_ctx["remaining_budget_seconds"] = rem_budget
+                        recovery_attempted = True
+                        headless_perm_retried = True
+                        resp = qa_responder(retry_handoff_ctx)
                 reply_text = str(resp.get("reply") or "")
                 resp_sid = str(resp.get("native_session_id") or "").strip()
                 skip_session_upsert = bool(resp.get("cancelled")) or bool(resp.get("interrupted")) or (resp.get("ok") is False)
@@ -951,6 +1006,16 @@ class ChatService:
             interrupted = bool(resp.get("interrupted"))
             failed = (resp.get("ok") is False or msg_metadata.get("status") == "error" or not reply_text.strip())
             msg_metadata["execution_mode"] = exec_mode
+            if headless_perm_retried:
+                msg_metadata["permission_retry_count"] = max(1, int(msg_metadata.get("permission_retry_count") or 0))
+                if not (failed or cancelled or interrupted):
+                    msg_metadata["headless_permission_recovered"] = True
+                elif not (cancelled or interrupted):
+                    msg_metadata.setdefault("error_family", "headless_permission_denied")
+                    msg_metadata.setdefault("error_kind", "permission_denied")
+            elif failed and is_headless_permission_denied_failure(resp):
+                msg_metadata.setdefault("error_family", "headless_permission_denied")
+                msg_metadata.setdefault("error_kind", "permission_denied")
             # Some CLI responders report permission_denied without the retry count.
             # Derive the count from durable *prior* turns. The first denial stays at
             # zero so the UI offers one deliberate retry, then suppresses loops.
