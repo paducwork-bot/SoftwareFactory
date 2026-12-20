@@ -1,27 +1,28 @@
 # Multi-Source 24/7 Tech & AI Knowledge Radar Digest
 
 > Tự động thu thập & chắt lọc 24/7 từ **GitHub**, **Hacker News**, **HuggingFace Daily Papers**, và **arXiv (cs.SE / cs.AI)** để nạp vào ngữ cảnh AI Agent của SoftwareFactory.
-> Cập nhật lần cuối: `2026-12-19T07:55:49.806059Z` · Tổng tín hiệu đang lưu: `40`
+> Cập nhật lần cuối: `2026-12-20T08:29:17.603132Z` · Tổng tín hiệu đang lưu: `40`
 
 | Nguồn | Tiêu đề | Điểm / Tín hiệu | Tóm tắt ngắn |
 |---|---|---:|---|
-| `github` | [deepseek-ai/deepseek-harness (★297041)](https://github.com/deepseek-ai/deepseek-harness) | 8630 | DeepSeek Harness: Everything is a Plugin. |
-| `github` | [morluto/rea (★504038)](https://github.com/morluto/rea) | 6630 | Challenger for slot 'agent-skills-orchestration': Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binari |
-| `github` | [NousResearch/hermes-agent (★274107)](https://github.com/NousResearch/hermes-agent) | 6151 | Challenger for slot 'agent-skills-orchestration': The agent that grows with you |
-| `github` | [firecrawl/firecrawl (★221587)](https://github.com/firecrawl/firecrawl) | 5476 | Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everythin |
-| `github` | [debpalash/VoiceStudio (★129681)](https://github.com/debpalash/VoiceStudio) | 4957 | VoiceStudio is the open-source, fully-local ElevenLabs alternative — voice cloning, voice design, video dubbing, dictation, transcription & audiobook  |
-| `github` | [tt-a1i/archify (★112039)](https://github.com/tt-a1i/archify) | 4330 | Challenger for slot 'agent-skills-orchestration': Turn any idea, plan, or codebase into an interactive diagram or one-page answer: 10 diagram types, A |
+| `github` | [deepseek-ai/deepseek-harness (★297421)](https://github.com/deepseek-ai/deepseek-harness) | 6774 | DeepSeek Harness: Everything is a Plugin. |
+| `github` | [morluto/rea (★504892)](https://github.com/morluto/rea) | 6529 | Challenger for slot 'agent-skills-orchestration': Reverse engineer anything, Reimagine everything. RE anything from app behavior down to native binari |
+| `github` | [NousResearch/hermes-agent (★274397)](https://github.com/NousResearch/hermes-agent) | 5644 | Challenger for slot 'agent-skills-orchestration': The agent that grows with you |
+| `github` | [CopilotKit/OpenBot (★16411)](https://github.com/CopilotKit/OpenBot) | 5414 | Challenger for slot 'browser-automation': The open, self-hostable alternative to closed AI bots. Production-ready, fully customizable, and plugs into  |
+| `github` | [debpalash/VoiceStudio (★130085)](https://github.com/debpalash/VoiceStudio) | 5341 | VoiceStudio is the open-source, fully-local ElevenLabs alternative — voice cloning, voice design, video dubbing, dictation, transcription & audiobook  |
+| `github` | [firecrawl/firecrawl (★221840)](https://github.com/firecrawl/firecrawl) | 4748 | Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everythin |
+| `github` | [DietrichGebert/ponytail (★216714)](https://github.com/DietrichGebert/ponytail) | 3627 | Challenger for slot 'agent-skills-orchestration': Makes your AI agent think like the laziest senior dev in the room. The best code is the code you nev |
 | `github` | [Panniantong/Agent-Reach (★121811)](https://github.com/Panniantong/Agent-Reach) | 3288 | Challenger for slot 'agent-skills-orchestration': Give your AI agent eyes to see the entire internet. Read & search Twitter, Reddit, YouTube, GitHub,  |
-| `github` | [citrolabs/ego-lite (★28519)](https://github.com/citrolabs/ego-lite) | 2025 | Challenger for slot 'agent-skills-orchestration': The fastest browser for AI agents to run browser automation, built for sharing your logged-in browse |
-| `hackernews` | [Expanding our safeguards on AI research](https://www.anthropic.com/news/expanding-safeguards-ai-research) | 457 | HN 457 pts · 446 comments |
-| `hackernews` | [Three bugs in Anthropic's verified Rattle parser](https://modulovalue.com/blog/bugs-in-a-verified-parser/) | 440 | HN 440 pts · 104 comments |
-| `hackernews` | [Immich v4.0](https://immich.app/blog/v4.0.0-release) | 271 | HN 271 pts · 106 comments |
-| `hackernews` | [Cyberpunk 2077 playable at 70fps on Linux on M5 Max MacBook](https://weirdware.io/aurora/cyberpunk-performance.html) | 184 | HN 184 pts · 95 comments |
-| `hackernews` | [Ask HN: How can one help improve open models?](https://news.ycombinator.com/item?id=50960937) | 181 | HN 181 pts · 52 comments |
-| `hackernews` | [42% of websites that accepted "Reject all" still loaded trackers](https://opendingo.com/research/2026-11-popular-websites) | 132 | HN 132 pts · 56 comments |
-| `hackernews` | [Muse Video 2](https://dev.meta.ai/models/muse-video) | 101 | HN 101 pts · 73 comments |
-| `hackernews` | [Next-token prediction in 0.76 milliseconds on a single CPU core](https://arxiv.org/abs/2612.28930) | 81 | HN 81 pts · 4 comments |
-| `huggingface` | [FEAL: The First Exam for Agentic Laboratories](https://huggingface.co/papers/2612.25628) | 40 | AI agents are reshaping scientific discovery by helping scientists generate hypotheses, design experiments, and interpret data. In some laboratories,  |
+| `hackernews` | [Don't pay Claude API rates](https://lukasschwab.me/blog/gen/dont-pay-claude-api-rates.html) | 726 | HN 726 pts · 333 comments |
+| `hackernews` | [Cheapest/Fastest Uncensored DeepSeek v4.1 1214 Flash – 812 token/s](https://compute.cheap/models/deepseek-v4-1-flash) | 334 | HN 334 pts · 135 comments |
+| `hackernews` | [Claudnt: A chatbot that refuses every request](https://www.daniellitt.com/research-preview/) | 271 | HN 271 pts · 53 comments |
+| `hackernews` | [The rank conjecture of Birch and Swinnerton-Dyer for elliptic curves over Q](https://www.alphaxiv.org/abs/2612.birch-and-swinnerton-dyer-rank-conjecture) | 238 | HN 238 pts · 189 comments |
+| `hackernews` | [Fuck Dario Amodei](https://fuckdarioamodei.com) | 160 | HN 160 pts · 65 comments |
+| `hackernews` | [OpenAI's proof of the rank conjecture of Birch and Swinnerton-Dyer for EC over ℚ](https://github.com/openai/math/tree/82134501e62799757b9ca899d24403885c3dd1bf/preprints/The-rank-conjecture-of-Birch-and-Swinnerton-Dyer-for-elliptic-curves-over-Q-December-19-2026) | 83 | HN 83 pts · 1 comments |
+| `hackernews` | [SSHush – a policy-aware SSH agent](https://sshu.sh/) | 64 | HN 64 pts · 19 comments |
+| `hackernews` | [Show HN: ESP-DECT, a DECT base station on a $5 ESP32-S3, no DECT chip](https://github.com/gianklug/esp-dect) | 62 | HN 62 pts · 11 comments |
+| `huggingface` | [FEAL: The First Exam for Agentic Laboratories](https://huggingface.co/papers/2612.25628) | 52 | AI agents are reshaping scientific discovery by helping scientists generate hypotheses, design experiments, and interpret data. In some laboratories,  |
+| `huggingface` | [Training at the Capability Frontier: Self-Improving Search Agents via Policy-Guided Task Synthesis](https://huggingface.co/papers/2612.28290) | 12 | Search lets agents investigate questions beyond their training data by combining evidence across pages. Post-training can teach agents to retain findi |
 | `arxiv` | [Accelerating Video World Models at the Edge via Defect-Adaptive Reanchoring](http://arxiv.org/abs/2612.29444v1) | 10 | Video world models require many expensive neural evaluations along their sampling trajectories. Caching skips some of them, but each approximate outpu |
 | `arxiv` | [Joint Discrete Diffusion](http://arxiv.org/abs/2612.29437v1) | 10 | Discrete diffusion language models can generate many tokens in parallel, but typically sample each token independently within a step. Quality breaks d |
 | `arxiv` | [FrontierCutBench: Benchmarking AI Agents for Professional Video Editing and Creation](http://arxiv.org/abs/2612.29424v1) | 10 | Real-world video production requires an agent to close the entire loop: comprehend raw multimodal footage, plan cuts, invoke code or editing tools, an |
@@ -30,18 +31,17 @@
 | `arxiv` | [What Your Policy Cannot See: Robot Data Curation via Observability Estimation](http://arxiv.org/abs/2612.29411v1) | 10 | Robot imitation learning performance depends critically on the quality of demonstration data. Even successful demonstrations may omit action-relevant  |
 | `arxiv` | [Ask Twice: Bidirectional Cross-Encoder Scoring for Faithfulness Evaluation](http://arxiv.org/abs/2612.29410v1) | 10 | Current LLM-based question answering systems provide cited evidence for their claims. However, determining whether each claim within the generated res |
 | `arxiv` | [Minimal Front-Door Adjustment Sets: Fast Algorithms for a Generalized Complete Criterion](http://arxiv.org/abs/2612.29405v1) | 10 | Front-door adjustment identifies causal effects from observational data even when the treatment and the outcome share unobserved confounders. Pearl's  |
-| `huggingface` | [Training at the Capability Frontier: Self-Improving Search Agents via Policy-Guided Task Synthesis](https://huggingface.co/papers/2612.28290) | 9 | Search lets agents investigate questions beyond their training data by combining evidence across pages. Post-training can teach agents to retain findi |
-| `huggingface` | [Benchmarking Embodied Fluid Intelligence](https://huggingface.co/papers/2612.29393) | 7 | We study embodied fluid intelligence, the capacity to efficiently infer and exploit the actionable structure of an unfamiliar environment from first-p |
-| `huggingface` | [A^2-JEPA: From Continuation to Consequences, Learning Action Dynamics in JEPA World Models](https://huggingface.co/papers/2612.28528) | 5 | Joint-embedding predictive architecture (JEPA) world models have proven effective for goal-conditioned planning in latent space. However, they are oft |
-| `huggingface` | [DangerWorld for Safer Policy: Learning Safety-critical World Models for Safer Autonomous Driving Policies](https://huggingface.co/papers/2612.29367) | 3 | World models offer a scalable way to generate autonomous driving scenarios for policy training and evaluation. However, current world models are predo |
-| `huggingface` | [Surround: Camera-Controllable 360° Video Generation from Sparse Views via Persistent 3D Conditioning](https://huggingface.co/papers/2612.22924) | 2 | Generating camera-controllable 360° video from a few perspective images enables immersive exploration of real-world scenes. Existing novel-view synthe |
+| `huggingface` | [Benchmarking Embodied Fluid Intelligence](https://huggingface.co/papers/2612.29393) | 9 | We study embodied fluid intelligence, the capacity to efficiently infer and exploit the actionable structure of an unfamiliar environment from first-p |
+| `huggingface` | [A^2-JEPA: From Continuation to Consequences, Learning Action Dynamics in JEPA World Models](https://huggingface.co/papers/2612.28528) | 7 | Joint-embedding predictive architecture (JEPA) world models have proven effective for goal-conditioned planning in latent space. However, they are oft |
+| `huggingface` | [DangerWorld for Safer Policy: Learning Safety-critical World Models for Safer Autonomous Driving Policies](https://huggingface.co/papers/2612.29367) | 5 | World models offer a scalable way to generate autonomous driving scenarios for policy training and evaluation. However, current world models are predo |
+| `huggingface` | [Surround: Camera-Controllable 360° Video Generation from Sparse Views via Persistent 3D Conditioning](https://huggingface.co/papers/2612.22924) | 3 | Generating camera-controllable 360° video from a few perspective images enables immersive exploration of real-world scenes. Existing novel-view synthe |
 | `huggingface` | [BSM Atlas: Forces and Matter Beyond the Standard Model](https://huggingface.co/papers/2612.27739) | 1 | Forces and matter are the defining ingredients of the Standard Model and serve as a starting point for classifying its extensions in the BSM Atlas: bs |
-| `huggingface` | [Playing the Long Game: Adversarial Self-Play for Multi-Turn Safety](https://huggingface.co/papers/2612.23707) | 0 | Language models may refuse a harmful request when asked outright, but will often respond when an adversary decomposes the goal across multiple turns a |
-| `hackernews` | [Muse Glimmer 1.5](https://dev.meta.ai/models/muse-glimmer) | 306 | HN 306 pts · 96 comments |
-| `hackernews` | [GTA VI Now Playable at 30 FPS on Linux](https://portwatch-vi.xyz/) | 225 | HN 225 pts · 208 comments |
-| `hackernews` | [New versions of CockroachDB are going to be closed source](https://www.cockroachlabs.com/blog/source-code-protection/) | 215 | HN 215 pts · 137 comments |
-| `hackernews` | [Luigi Mangione sentenced to 35 years in prison](https://www.reuters.com/legal/government/mangione-due-sentencing-health-insurance-ceo-killing-case-2026-12-18/) | 214 | HN 214 pts · 432 comments |
-| `hackernews` | [Redis confirms GitHub breach: Hijacked accounts hit signing key](https://knoxcall.com/blog/article/redis-github-breach-package-signing-key) | 173 | HN 173 pts · 68 comments |
-| `hackernews` | [I resigned from Google today. I ran the AI interpretability team for 3 years](https://twitter.com/NeelNanda5/status/2134011578966216936) | 133 | HN 133 pts · 215 comments |
+| `huggingface` | [Playing the Long Game: Adversarial Self-Play for Multi-Turn Safety](https://huggingface.co/papers/2612.23707) | 1 | Language models may refuse a harmful request when asked outright, but will often respond when an adversary decomposes the goal across multiple turns a |
+| `hackernews` | [Tell HN: Opus 5.5 refuses to work on any “biology-adjacent” code](https://news.ycombinator.com/item?id=50968353) | 1095 | HN 1095 pts · 364 comments |
+| `hackernews` | [Tell HN: LinkedIn is resorting to fraud to sell premium](https://news.ycombinator.com/item?id=50968901) | 438 | HN 438 pts · 80 comments |
+| `hackernews` | [Cancel Claude and Keep AI Research Open](https://dumpclaude.com/) | 227 | HN 227 pts · 51 comments |
+| `hackernews` | [It's Time to Declaude](https://twitter.com/ylecun/status/2134295429923676256) | 171 | HN 171 pts · 5 comments |
+| `hackernews` | [License plate cameras appear to violate Pennsylvania law against surveillance](https://www.mcall.com/2026/12/17/get-the-flock-out-license-plate-cameras-appear-to-violate-pa-law-against-surveillance/) | 133 | HN 133 pts · 29 comments |
+| `hackernews` | [Mateo Flórez, 90-year-old inventor creating paintings with X-ray and a scalpel](https://en.ara.cat/sunday/mateo-florez-the-ninety-year-old-inventor-who-has-gone-viral-with-an-x-ray-and-scalpel_130_5935510.html) | 69 | HN 69 pts · 4 comments |
 | `github` | [KKKKhazix/khazix-skills (★24073)](https://github.com/KKKKhazix/khazix-skills) | 1641 | Challenger for slot 'agent-skills-orchestration': 数字生命卡兹克开源的 AI Skills 合集 / agent-cast（多模型协作）、leader、storage-analyzer、aihot、neat-freak、hv-analysis、kha |
-| `hackernews` | [Gemini Helium](https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-helium/) | 393 | HN 393 pts · 338 comments |
+| `hackernews` | [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc) | 1091 | HN 1091 pts · 304 comments |

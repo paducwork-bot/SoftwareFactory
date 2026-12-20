@@ -124,8 +124,8 @@ Chromium `SQLitePersistentCookieStore` flush cookie theo chu kỳ (~30s) hoặc 
 3. **Bước 2 (macOS) — AppKit `NSRunningApplication.terminate()` (tương đương `Cmd+Q`, timeout `10.0s`)**: nếu CDP không phản hồi, gửi yêu cầu thoát chuẩn macOS cho main Chrome PID (có kiểm tra bundle identifier là Chrome/Chromium). Khác với `SIGTERM`, AppKit terminate ghi `exit_type: "Normal"` và xoá sạch `Singleton*` locks.
 4. **Bước 3 — `SIGTERM` chỉ cho main browser PID (timeout `10.0s`)**: chỉ dùng khi cả CDP lẫn AppKit đều không đóng được (lưu ý trên macOS Chrome `SIGTERM` ghi `exit_type: "SessionEnded"`). Lọc bỏ toàn bộ helper chứa `--type=*` như `--type=utility`, `--type=renderer`, `--type=gpu-process`.
 5. **Bước 4 — `SIGKILL` (phương án cuối)**: chỉ dùng sau khi `SIGTERM` main PID đã timeout.
-6. **Chờ helper flush & gỡ kẹt sticky-crash**: sau khi main PID đã thoát, chờ thụ động tối đa ~`3s` cho các helper (`NetworkService`/`StorageService`) tự kết thúc. Chỉ khi đóng êm thành công (Bước 1 hoặc Bước 2, 0 main PID còn sống), chuẩn hoá lại `Default/Preferences` (`profile.exit_type: "Normal"`) nếu phiên trước bị dính cờ Chromium `waiting_for_user_to_ack_crash`.
-7. **Dọn stale lock an toàn**: chỉ xoá `SingletonLock`/`SingletonSocket`/`SingletonCookie`/`DevToolsActivePort` khi cả tiến trình chính và helper đã thoát. Nếu PID thay đổi hoặc helper còn ghi, giữ nguyên dữ liệu và báo lỗi.
+6. **Chờ helper flush & gỡ kẹt sticky-crash**: sau khi main PID đã thoát, chờ thụ động tối đa ~`3s` cho các helper (`NetworkService`/`StorageService`) tự kết thúc. Chỉ khi đóng êm thành công (Bước 1 nhận JSON response `Browser.close` hợp lệ — không tính ngắt socket/timeout — hoặc Bước 2 AppKit terminate thành công, **0 main/helper PID còn sống**, và Chrome đã tự xóa sạch 4 khóa `Singleton*`/`RunningChromeVersion`), mới chuẩn hoá lại `Default/Preferences` (`profile.exit_type: "Normal"`) qua `dir_fd` + `O_NOFOLLOW` nếu phiên trước bị dính cờ Chromium `waiting_for_user_to_ack_crash`.
+7. **Dọn stale lock & phục hồi tường minh (`sf chrome repair`)**: `sf chrome doctor` luôn chỉ đọc (read-only) và `sf chrome open` không tự sửa `Preferences` để giữ nguyên bằng chứng nếu phiên trước tắt đột ngột. Khi hồ sơ đã dừng nhưng còn stale lock hoặc cảnh báo `unclean_last_exit:Crashed` / `SessionEnded`, dùng `sf chrome repair <profile>` hoặc nút **Khắc phục** trên Dashboard (`POST /api/chrome-profiles/repair`). Lệnh chạy trong `lifecycle_lock`, kiểm tra 0 lease, 0 main/helper PID, không có symlink trên toàn đường dẫn (`dir_fd` + `O_NOFOLLOW`), dọn stale lock và reset `exit_type` về `Normal` (ghi audit metadata-only, không che các cảnh báo khác như `cookies_mtime_lag_hours`).
 8. **Restart cooldown (`restart_cooldown_seconds: 2.5s`)**: sau khi đóng profile, chờ tối thiểu `2.5s` trước khi mở lại cùng profile để tránh race lock SQLite/OS.
 
 ---
@@ -173,6 +173,7 @@ Chạy định kỳ hoặc sau bất kỳ lỗi bất thường nào:
 ```bash
 sf chrome doctor
 sf chrome status
+sf chrome repair shared   # Phục hồi an toàn sau reboot/crash khi Chrome đã dừng
 ```
 
 Các dấu hiệu cảnh báo sớm profile bị lỗi session:

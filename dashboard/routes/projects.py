@@ -661,6 +661,11 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         res = srv.api_chrome_close(body)
         handler._json_response(res, status=200 if res.get("ok") else 400)
         return True
+    if path == "/api/chrome-profiles/repair":
+        res = srv.api_chrome_repair(body)
+        status = int(res.get("status") or (200 if res.get("ok") else 400))
+        handler._json_response(res, status=status)
+        return True
     if path == "/api/chrome-profiles/routes":
         res = srv.api_chrome_save_routes(body)
         handler._json_response(res, status=200 if res.get("ok") else 400)

@@ -60,6 +60,8 @@ sf chrome verify
 
 - `knowledge-base/patterns/chrome-automation.md`
 - `knowledge-base/postmortems/2026-11-30_chrome-session-loss-feedcontrolbot.md`
+- `knowledge-base/postmortems/2026-12-20_chrome-sticky-crash-and-repair.md`
+- `knowledge-base/lessons-learned/2026-12_chrome-sticky-crash-and-fail-closed-repair.md`
 
 ## Impact
 

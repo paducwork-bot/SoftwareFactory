@@ -1,95 +1,21 @@
-"""SoftwareFactory Black-Box Chrome Web QA Flow (100% URL-first, zero project-code access)."""
+"""Backward-compatibility alias package for `blackbox_login` (`projects/automation/blackbox-login`).
 
-from .account_vault import (
-    AccountVault,
-    BlackBoxBoundaryError,
-    ensure_non_project_path,
-    generate_synthetic_account,
-    get_sf_root,
-    redact_secrets_in_obj,
-    redact_text,
-    sanitize_url_for_log,
-    validate_target_url,
-)
-from .blackbox_engine import BlackBoxWebQAFlow, FlowConfig
-from .cdp_driver import AuxCDPTab, ChromeTabDriver, TelemetryRecorder, resolve_default_qa_profile
-from .dom_inspector import INSPECT_PAGE_JS
-from .google_oauth import (
-    INSPECT_CHROME_GMAIL_SESSION_JS,
-    INSPECT_GOOGLE_AUTH_JS,
-    execute_google_oauth_login,
-    inspect_chrome_profile_gmail_session,
-    interactive_setup_chrome_gmail_session,
-)
-from .mail_verifier import (
-    CHROME_GMAIL_CLICK_FIRST_ROW_JS,
-    CHROME_GMAIL_READ_OPEN_MESSAGE_JS,
-    CHROME_GMAIL_SEARCH_EXTRACT_JS,
-    GmailVerificationFetcher,
-    VerificationArtifact,
-    detect_gmail_cli_account,
-    extract_verification_from_email,
-    load_mail_config,
-    save_mail_config,
-)
-from .onboarding_handler import (
-    INSPECT_ONBOARDING_JS,
-    INSPECT_OPEN_LISTBOX_OPTIONS_JS,
-    complete_onboarding_flow,
-)
-from .totp import (
-    INSPECT_TOTP_SETUP_JS,
-    TotpCode,
-    TotpConfig,
-    extract_totp_secret_from_text,
-    generate_totp,
-    normalize_totp_secret,
-    parse_totp_config,
-    redaction_variants,
-    wait_and_generate_totp,
-)
+Preserves `web_qa` as a real package while aliasing every submodule (`web_qa.cdp_driver`,
+`web_qa.totp`, `web_qa.account_vault`, ...) directly to `blackbox_login.<submod>` in `sys.modules`
+so module identity and `mock.patch` targets remain 100% identical.
+"""
 
-__all__ = [
-    "AccountVault",
-    "AuxCDPTab",
-    "BlackBoxBoundaryError",
-    "BlackBoxWebQAFlow",
-    "CHROME_GMAIL_CLICK_FIRST_ROW_JS",
-    "CHROME_GMAIL_READ_OPEN_MESSAGE_JS",
-    "CHROME_GMAIL_SEARCH_EXTRACT_JS",
-    "ChromeTabDriver",
-    "FlowConfig",
-    "GmailVerificationFetcher",
-    "INSPECT_CHROME_GMAIL_SESSION_JS",
-    "INSPECT_GOOGLE_AUTH_JS",
-    "INSPECT_ONBOARDING_JS",
-    "INSPECT_OPEN_LISTBOX_OPTIONS_JS",
-    "INSPECT_PAGE_JS",
-    "INSPECT_TOTP_SETUP_JS",
-    "TelemetryRecorder",
-    "TotpCode",
-    "TotpConfig",
-    "VerificationArtifact",
-    "complete_onboarding_flow",
-    "detect_gmail_cli_account",
-    "ensure_non_project_path",
-    "execute_google_oauth_login",
-    "extract_totp_secret_from_text",
-    "extract_verification_from_email",
-    "generate_synthetic_account",
-    "generate_totp",
-    "get_sf_root",
-    "inspect_chrome_profile_gmail_session",
-    "interactive_setup_chrome_gmail_session",
-    "load_mail_config",
-    "normalize_totp_secret",
-    "parse_totp_config",
-    "redact_secrets_in_obj",
-    "redact_text",
-    "redaction_variants",
-    "resolve_default_qa_profile",
-    "sanitize_url_for_log",
-    "save_mail_config",
-    "validate_target_url",
-    "wait_and_generate_totp",
-]
+from __future__ import annotations
+
+from ._bridge import CANONICAL_SUBMODULES, alias_submodule, ensure_canonical_package
+
+_CANONICAL_PKG, _BLACKBOX_SOURCE = ensure_canonical_package()
+
+for _submod in CANONICAL_SUBMODULES:
+    alias_submodule(_submod)
+
+__version__ = getattr(_CANONICAL_PKG, "__version__", "0.1.0")
+__all__ = list(getattr(_CANONICAL_PKG, "__all__", []))
+
+for _sym in __all__:
+    globals()[_sym] = getattr(_CANONICAL_PKG, _sym)

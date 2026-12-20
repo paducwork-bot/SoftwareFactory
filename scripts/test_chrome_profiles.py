@@ -11,6 +11,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1047,6 +1048,493 @@ class ChromeSessionLibraryTest(IsolatedState):
                 with ex1:
                     with self.assertRaises(cs.ProfileLockError):
                         ex2.__enter__()
+
+
+class ChromeRepairAndStrictCloseTests(IsolatedState):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _make_factory(self.root)
+        self.pdir = cp.resolve_profile_dir(self.root, "shared")
+        _seed_valid_profile(self.pdir)
+        os.chmod(self.pdir, 0o700)
+
+    @staticmethod
+    def _run_ws_server(behavior: str):
+        """Spawn a one-shot local WebSocket test server for cdp_call_detailed semantics."""
+        import threading
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _serve():
+            try:
+                srv.settimeout(3.0)
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(3.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        buf += chunk
+                    if behavior == "bad_handshake":
+                        conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                        return
+                    conn.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\n"
+                        b"Upgrade: websocket\r\n"
+                        b"Connection: Upgrade\r\n\r\n"
+                    )
+                    # Read client RPC frame header + masked payload
+                    hdr = conn.recv(2)
+                    if len(hdr) < 2:
+                        return
+                    length = hdr[1] & 0x7F
+                    if length == 126:
+                        length = int.from_bytes(conn.recv(2), "big")
+                    elif length == 127:
+                        length = int.from_bytes(conn.recv(8), "big")
+                    _ = conn.recv(4 + length)
+
+                    if behavior == "response":
+                        payload = b'{"id":1,"result":{}}'
+                        conn.sendall(bytes([0x81, len(payload)]) + payload)
+                    elif behavior == "cdp_error":
+                        payload = b'{"id":1,"error":{"code":-32000,"message":"denied"}}'
+                        conn.sendall(bytes([0x81, len(payload)]) + payload)
+                    elif behavior == "disconnect":
+                        return  # Close socket without sending JSON response
+                    elif behavior == "timeout":
+                        time.sleep(1.0)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        return port, t
+
+    def test_cdp_call_detailed_distinguishes_response_disconnect_timeout_and_connect_failed(self):
+        port, t = self._run_ws_server("response")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        status, payload = cp.cdp_call_detailed(ws, "Browser.close", timeout=2.0)
+        t.join(timeout=2.0)
+        self.assertEqual(status, "response")
+        self.assertEqual(payload, {})
+
+        port, t = self._run_ws_server("disconnect")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        self.assertEqual(cp._send_cdp_browser_close_status(ws, timeout=2.0), "sent_disconnected")
+        t.join(timeout=2.0)
+
+        port, t = self._run_ws_server("disconnect")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        self.assertFalse(cp._send_cdp_browser_close(ws, timeout=2.0))
+        t.join(timeout=2.0)
+
+        port, t = self._run_ws_server("timeout")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        self.assertEqual(cp._send_cdp_browser_close_status(ws, timeout=0.25), "timeout")
+        t.join(timeout=2.0)
+
+        port, t = self._run_ws_server("bad_handshake")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        self.assertEqual(cp._send_cdp_browser_close_status(ws, timeout=2.0), "connect_failed")
+        t.join(timeout=2.0)
+
+        port, t = self._run_ws_server("cdp_error")
+        ws = f"ws://127.0.0.1:{port}/devtools/browser/test"
+        self.assertEqual(cp._send_cdp_browser_close_status(ws, timeout=2.0), "error")
+        t.join(timeout=2.0)
+
+    def test_close_profile_refuses_to_normalize_when_singleton_lock_remains_after_exit(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        # Simulate unclean death mid-close: Chrome left SingletonLock behind (dead PID).
+        os.symlink("localhost-999999", self.pdir / "SingletonLock")
+        running_proc = [{
+            "pid": 5151,
+            "debug_port": 9220,
+            "command": f"Chrome --user-data-dir={self.pdir} --use-mock-keychain --profile-directory=Default",
+        }]
+        exited = {"done": False}
+
+        def fake_find(path, *, include_helpers=False, ps_snapshot=None):
+            return [] if exited["done"] else running_proc
+
+        def fake_cdp_close(ws_url, timeout=5.0):
+            exited["done"] = True
+            return True
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", side_effect=fake_find),
+            mock.patch.object(cp.time, "sleep"),
+            mock.patch.object(cp, "check_cdp_port", return_value={"port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/x"}),
+            mock.patch.object(cp, "_owns_listener", return_value=True),
+            mock.patch.object(cp, "_send_cdp_browser_close", side_effect=fake_cdp_close),
+        ):
+            res = cp.close_profile(self.root, "shared", settle_seconds=0.0)
+
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["graceful"])
+        self.assertFalse(res["normalized_exit_type"])
+        self.assertIn("SingletonLock", res["cleaned_locks"])
+        self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Crashed")
+
+    def test_repair_profile_cleans_locks_normalizes_exit_writes_audit_and_is_idempotent(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(
+            _json.dumps({"profile": {"exit_type": "Crashed", "exited_cleanly": False, "keep": "yes"}}),
+            encoding="utf-8",
+        )
+        os.chmod(prefs, 0o600)
+        os.symlink("localhost-999999", self.pdir / "SingletonLock")
+        (self.pdir / "DevToolsActivePort").write_text("9220\n/devtools/browser/x\n", encoding="utf-8")
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp, "check_cdp_port", return_value=None),
+        ):
+            first = cp.repair_profile(self.root, "shared")
+            second = cp.repair_profile(self.root, "shared")
+
+        self.assertTrue(first["ok"])
+        self.assertTrue(first["repaired"])
+        self.assertTrue(first["clean"])
+        self.assertEqual(first["previous_exit_type"], "Crashed")
+        self.assertEqual(first["last_exit_type"], "Normal")
+        self.assertTrue(first["normalized_exit_type"])
+        self.assertIn("SingletonLock", first["cleaned_locks"])
+        self.assertIn("DevToolsActivePort", first["cleaned_locks"])
+        self.assertEqual(first["remaining_warnings"], [])
+        self.assertEqual(first["remaining_issues"], [])
+        updated = _json.loads(prefs.read_text(encoding="utf-8"))
+        self.assertEqual(updated["profile"]["exit_type"], "Normal")
+        self.assertTrue(updated["profile"]["exited_cleanly"])
+        self.assertEqual(updated["profile"]["keep"], "yes")
+        self.assertEqual(prefs.stat().st_mode & 0o777, 0o600)
+
+        # Second repair is a clean idempotent no-op
+        self.assertTrue(second["ok"])
+        self.assertFalse(second["repaired"])
+        self.assertTrue(second["clean"])
+        self.assertFalse(second["normalized_exit_type"])
+        self.assertEqual(second["cleaned_locks"], [])
+
+        # Metadata-only audit log written without secrets
+        audit_file = cp.runtime_state_dir() / "recovery" / "shared.history.jsonl"
+        self.assertTrue(audit_file.is_file())
+        entries = [_json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["previous_exit_type"], "Crashed")
+        self.assertTrue(entries[0]["normalized_exit_type"])
+
+    def test_repair_profile_preserves_non_repairable_warnings_and_reports_clean_false(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "SessionEnded"}}), encoding="utf-8")
+        # Simulate frozen Cookies (> 48h older than Local State) -> must NOT be masked!
+        now = time.time()
+        os.utime(self.pdir / "Default/Cookies", (now - 48 * 3600, now - 48 * 3600))
+        os.utime(self.pdir / "Local State", (now, now))
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp, "check_cdp_port", return_value=None),
+        ):
+            res = cp.repair_profile(self.root, "shared")
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["repaired"])
+        self.assertFalse(res["clean"])
+        self.assertTrue(res["normalized_exit_type"])
+        self.assertTrue(any(w.startswith("cookies_mtime_lag_hours:") for w in res["remaining_warnings"]))
+
+    def test_repair_profile_fail_closed_guards_and_symlink_protection(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+
+        # 1. Unregistered profile -> 404 not_found
+        with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+            cp.repair_profile(self.root, "ghost-profile")
+        self.assertEqual(ctx.exception.error_code, "not_found")
+        self.assertEqual(ctx.exception.status_code, 404)
+
+        # 2. Running main or helper process -> 409 busy
+        with mock.patch.object(cp, "find_profile_processes", return_value=[{"pid": 777, "command": "Chrome --type=utility"}]):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "shared")
+        self.assertEqual(ctx.exception.error_code, "busy")
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        # 3. Active lease -> 409 busy
+        with (
+            mock.patch.object(cp, "active_profile_leases", return_value=[{"pid": os.getpid()}]),
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+        ):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "shared")
+        self.assertEqual(ctx.exception.error_code, "busy")
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        # 4. Live SingletonLock PID -> 409 live_lock, Preferences untouched
+        os.symlink(f"localhost-{os.getpid()}", self.pdir / "SingletonLock")
+        try:
+            with mock.patch.object(cp, "find_profile_processes", return_value=[]):
+                with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                    cp.repair_profile(self.root, "shared")
+            self.assertEqual(ctx.exception.error_code, "live_lock")
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Crashed")
+        finally:
+            (self.pdir / "SingletonLock").unlink(missing_ok=True)
+
+        # 5. Symlink on Preferences -> 400 symlink_blocked, external target untouched
+        outside = self.root / "outside-prefs.json"
+        outside.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        prefs.unlink()
+        os.symlink(outside, prefs)
+        with mock.patch.object(cp, "find_profile_processes", return_value=[]):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "shared")
+        self.assertEqual(ctx.exception.error_code, "symlink_blocked")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(_json.loads(outside.read_text(encoding="utf-8"))["profile"]["exit_type"], "Crashed")
+
+        # 6. Symlink on parent directory Default -> 400 symlink_blocked, external target untouched
+        outside_dir = self.root / "outside-default"
+        outside_dir.mkdir()
+        (outside_dir / "Preferences").write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        import shutil as _shutil
+        _shutil.rmtree(self.pdir / "Default")
+        os.symlink(outside_dir, self.pdir / "Default")
+        with mock.patch.object(cp, "find_profile_processes", return_value=[]):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "shared")
+        self.assertEqual(ctx.exception.error_code, "symlink_blocked")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(
+            _json.loads((outside_dir / "Preferences").read_text(encoding="utf-8"))["profile"]["exit_type"],
+            "Crashed",
+        )
+
+        # 7. Invalid nested profile structure -> 400 invalid_structure
+        bad_dir = self.root / "shared/chrome-profiles/feedcontrolbot"
+        (bad_dir / "nested-inner").mkdir(parents=True, exist_ok=True)
+        (bad_dir / "nested-inner/Local State").write_text("{}", encoding="utf-8")
+        with mock.patch.object(cp, "find_profile_processes", return_value=[]):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "feedcontrolbot")
+        self.assertEqual(ctx.exception.error_code, "invalid_structure")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_open_profile_preserves_unclean_exit_without_auto_normalizing(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        fake_proc = mock.MagicMock(pid=9191)
+        fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp.subprocess, "Popen", return_value=fake_proc),
+        ):
+            res = cp.open_profile(self.root, "shared", wait_ready=False)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["exit_type"], "Crashed")
+
+    def test_dashboard_repair_route_scope_and_status_mapping(self):
+        dashboard_dir = str(Path(__file__).resolve().parent.parent / "dashboard")
+        if dashboard_dir not in sys.path:
+            sys.path.insert(0, dashboard_dir)
+        import auth_store
+        from routes import projects as projects_routes
+
+        # POST /api/chrome-profiles/repair must require admin scope for Bearer tokens
+        for low_scope in (frozenset({"read"}), frozenset({"health"}), frozenset({"control_plane"}), frozenset({"deploy"})):
+            allowed, req = auth_store.bearer_scope_allows(low_scope, "POST", "/api/chrome-profiles/repair")
+            self.assertFalse(allowed)
+            self.assertEqual(req, "admin")
+        allowed, _ = auth_store.bearer_scope_allows(frozenset({"admin"}), "POST", "/api/chrome-profiles/repair")
+        self.assertTrue(allowed)
+
+        # Route dispatcher maps ok/409/404 status codes accurately
+        captured = []
+
+        class _DummyHandler:
+            def _json_response(self, payload, status=200):
+                captured.append((status, payload))
+
+        class _DummySrv:
+            def __init__(self, result):
+                self._result = result
+
+            def api_chrome_repair(self, body):
+                return self._result
+
+        handled = projects_routes.handle_projects_post(
+            _DummyHandler(),
+            "/api/chrome-profiles/repair",
+            {"profile": "shared"},
+            _DummySrv({"ok": True, "result": {"clean": True}}),
+        )
+        self.assertTrue(handled)
+        self.assertEqual(captured[-1][0], 200)
+
+        handled_busy = projects_routes.handle_projects_post(
+            _DummyHandler(),
+            "/api/chrome-profiles/repair",
+            {"profile": "shared"},
+            _DummySrv({"ok": False, "status": 409, "error_code": "busy", "error": "busy"}),
+        )
+        self.assertTrue(handled_busy)
+        self.assertEqual(captured[-1][0], 409)
+
+    def test_strict_clean_locks_and_normalize_fail_closed_on_fsync_or_unlink_io_error(self):
+        import errno as _errno
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        os.symlink("localhost-999999", self.pdir / "SingletonLock")
+
+        # strict=True must raise ChromeProfileRepairError if unlink fails with EACCES
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp.os, "unlink", side_effect=OSError(_errno.EACCES, "denied")),
+        ):
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.clean_stale_locks(self.pdir, strict=True)
+        self.assertEqual(ctx.exception.error_code, "repair_failed")
+        (self.pdir / "SingletonLock").unlink(missing_ok=True)
+
+        # _normalize_clean_exit_preferences must fail closed (return False) if dir fsync raises EIO
+        real_fsync = os.fsync
+        fsync_calls = {"n": 0}
+
+        def fail_second_fsync(fd):
+            fsync_calls["n"] += 1
+            if fsync_calls["n"] >= 2:
+                raise OSError(_errno.EIO, "io error")
+            return real_fsync(fd)
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp.os, "fsync", side_effect=fail_second_fsync),
+        ):
+            self.assertFalse(cp._normalize_clean_exit_preferences(self.pdir))
+
+    def test_close_profile_fails_closed_on_normalize_or_lock_cleanup_error(self):
+        import errno as _errno
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed"}}), encoding="utf-8")
+        running_proc = [{
+            "pid": 5252,
+            "debug_port": 9220,
+            "command": f"Chrome --user-data-dir={self.pdir} --use-mock-keychain --profile-directory=Default",
+        }]
+        exited = {"done": False}
+
+        def fake_find(path, *, include_helpers=False, ps_snapshot=None):
+            return [] if exited["done"] else running_proc
+
+        def fake_cdp_close(ws_url, timeout=5.0):
+            exited["done"] = True
+            return True
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", side_effect=fake_find),
+            mock.patch.object(cp.time, "sleep"),
+            mock.patch.object(cp, "check_cdp_port", return_value={"port": 9220, "ws_url": "ws://127.0.0.1:9220/devtools/browser/x"}),
+            mock.patch.object(cp, "_owns_listener", return_value=True),
+            mock.patch.object(cp, "_send_cdp_browser_close", side_effect=fake_cdp_close),
+            mock.patch.object(cp, "_normalize_clean_exit_preferences", return_value=False),
+        ):
+            res = cp.close_profile(self.root, "shared", settle_seconds=0.0)
+        self.assertFalse(res["ok"])
+        self.assertIn("Preferences", res["error"])
+
+        # Also fail closed if strict lock cleanup fails
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Normal"}}), encoding="utf-8")
+        os.symlink("localhost-999999", self.pdir / "SingletonLock")
+        try:
+            with (
+                mock.patch.object(cp, "find_profile_processes", return_value=[]),
+                mock.patch.object(cp.os, "unlink", side_effect=OSError(_errno.EACCES, "denied")),
+            ):
+                res2 = cp.close_profile(self.root, "shared", settle_seconds=0.0)
+            self.assertFalse(res2["ok"])
+            self.assertIn("error", res2)
+        finally:
+            (self.pdir / "SingletonLock").unlink(missing_ok=True)
+
+    def test_normalize_aborts_on_preferences_inode_swap_and_lock_rejects_symlink(self):
+        import json as _json
+
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text(_json.dumps({"profile": {"exit_type": "Crashed", "v": 1}}), encoding="utf-8")
+        swapped = {"done": False}
+        orig_find = cp.find_profile_processes
+
+        def swap_mid_flight(path, *, include_helpers=False, ps_snapshot=None):
+            # On the 3rd check (just before os.replace), swap Preferences to a new file inode!
+            swap_mid_flight.calls += 1
+            if swap_mid_flight.calls == 3 and not swapped["done"]:
+                swapped["done"] = True
+                replacement = self.pdir / "Default/.swap-new"
+                replacement.write_text(_json.dumps({"profile": {"exit_type": "Crashed", "v": 2}}), encoding="utf-8")
+                os.replace(replacement, prefs)
+            return []
+
+        swap_mid_flight.calls = 0
+        with mock.patch.object(cp, "find_profile_processes", side_effect=swap_mid_flight):
+            self.assertFalse(cp._normalize_clean_exit_preferences(self.pdir))
+        # The swapped-in file must NOT have been overwritten
+        self.assertEqual(_json.loads(prefs.read_text(encoding="utf-8"))["profile"]["v"], 2)
+
+        # lifecycle_lock must reject symlinked lock file via O_NOFOLLOW
+        locks_dir = cp.runtime_state_dir() / "locks"
+        locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        outside = self.root / "outside-lock-target"
+        outside.write_text("keep", encoding="utf-8")
+        sym_lock = locks_dir / "symlinked_prof.lifecycle.flock"
+        os.symlink(outside, sym_lock)
+        with self.assertRaises(OSError):
+            with cp.lifecycle_lock("symlinked_prof"):
+                pass
+
+    def test_repair_rejects_corrupted_preferences_json_instead_of_reporting_clean(self):
+        prefs = self.pdir / "Default/Preferences"
+        prefs.write_text("{corrupted-json", encoding="utf-8")
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=[]),
+            mock.patch.object(cp, "check_cdp_port", return_value=None),
+        ):
+            inspected = cp.inspect_profile(self.root, "shared", {"debug_port": 9220}, include_size=False)
+            self.assertIn("preferences_invalid_json", inspected["warnings"])
+            with self.assertRaises(cp.ChromeProfileRepairError) as ctx:
+                cp.repair_profile(self.root, "shared")
+            self.assertEqual(ctx.exception.error_code, "invalid_structure")
+            self.assertEqual(ctx.exception.status_code, 400)
 
 
 if __name__ == "__main__":

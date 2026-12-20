@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import http.client
 import json
@@ -35,6 +36,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -74,11 +76,14 @@ DEFAULT_LIFECYCLE_POLICY: dict[str, Any] = {
 
 _PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 _DEBUG_PORT_PATTERN = re.compile(r"--remote-debugging-port=(\d+)")
-_LOCK_FILES = (
+_SINGLETON_LOCK_FILES = (
     "SingletonLock",
     "SingletonSocket",
     "SingletonCookie",
     "RunningChromeVersion",
+)
+_LOCK_FILES = (
+    *_SINGLETON_LOCK_FILES,
     "DevToolsActivePort",
 )
 STRAY_PROFILE_DIR_NAMES = frozenset({
@@ -296,24 +301,56 @@ class ProfileLockError(RuntimeError):
     """Chrome is busy or already in use by an exclusive session."""
 
 
+class ChromeProfileRepairError(RuntimeError):
+    """Fail-closed error raised when a Chrome profile cannot be safely repaired."""
+
+    def __init__(self, message: str, *, error_code: str = "repair_failed", status_code: int = 400):
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+
+
 @contextlib.contextmanager
 def lifecycle_lock(name: str, *, state_root: Path | None = None, wait_timeout: float = 45.0) -> Iterator[None]:
-    """Serialize launch/attach, lease changes and shutdown across CLI, dashboard and workers."""
-    locks = (state_root or runtime_state_dir()) / "locks"
+    """Serialize launch/attach, lease changes and shutdown across CLI, dashboard and workers (O_NOFOLLOW)."""
+    base = state_root or runtime_state_dir()
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    locks = base / "locks"
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
-    # Keep the inode stable. The kernel releases flock even if the holder crashes.
-    with (locks / f"{safe}.lifecycle.flock").open("a") as guard:
+    base_fd = os.open(str(base.resolve(strict=True)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        locks_fd = os.open("locks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base_fd)
+    finally:
+        os.close(base_fd)
+    lock_fd = -1
+    try:
+        # Keep the inode stable. O_NOFOLLOW prevents symlink substitution; kernel releases flock on crash.
+        lock_fd = os.open(
+            f"{safe}.lifecycle.flock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=locks_fd,
+        )
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise ProfileLockError(f"Chrome lifecycle lock for '{name}' is not a regular file")
         deadline = time.monotonic() + max(0.0, wait_timeout)
         while True:
             try:
-                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise ProfileLockError(f"Chrome profile '{name}' is busy")
                 time.sleep(0.08)
         yield
+    finally:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        os.close(locks_fd)
 
 
 def _last_closed_marker(name: str) -> Path:
@@ -710,11 +747,24 @@ def _ws_read_text_frame(sock: socket.socket) -> str | None:
             return payload.decode("utf-8", errors="ignore")
 
 
-def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any] | None:
-    """Minimal pure-stdlib RFC 6455 WebSocket RPC helper for Chrome DevTools Protocol."""
+def cdp_call_detailed(
+    ws_url: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = 5.0,
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Minimal pure-stdlib RFC 6455 WebSocket RPC helper returning explicit outcome status:
+      - ("response", result_dict): Chrome returned JSON response for id=1 without "error".
+      - ("error", msg_or_none): invalid URL, CDP error payload, or unexpected socket error.
+      - ("connect_failed", None): TCP connect or HTTP 101 WebSocket handshake failed.
+      - ("sent_disconnected", None): RPC frame sent, then peer closed/reset socket before response.
+      - ("timeout", None): timed out waiting for response after sending RPC frame.
+    """
     m = re.match(r"^ws://([^:/]+)(?::(\d+))?(/.*)$", ws_url)
     if not m:
-        return None
+        return ("error", None)
     host = m.group(1)
     port = int(m.group(2) or 80)
     path = m.group(3)
@@ -728,6 +778,7 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
         f"Sec-WebSocket-Version: 13\r\n\r\n"
     ).encode("ascii")
 
+    sent = False
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
@@ -736,10 +787,10 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
             while b"\r\n\r\n" not in buf:
                 chunk = sock.recv(4096)
                 if not chunk:
-                    return None
+                    return ("connect_failed", None)
                 buf += chunk
             if b"101" not in buf.split(b"\r\n", 1)[0]:
-                return None
+                return ("connect_failed", None)
 
             body: dict[str, Any] = {"id": 1, "method": method}
             if params:
@@ -759,31 +810,56 @@ def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, 
             header.extend(mask)
             masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
             sock.sendall(bytes(header) + masked)
+            sent = True
 
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                sock.settimeout(remaining)
                 try:
                     raw = _ws_read_text_frame(sock)
-                except (EOFError, ConnectionResetError):
-                    return {} if method == "Browser.close" else None
+                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    return ("sent_disconnected", None)
+                except TimeoutError:
+                    return ("timeout", None)
                 except OSError:
-                    return None
+                    return ("error", None)
                 if raw is None:
-                    return {} if method == "Browser.close" else None
+                    return ("sent_disconnected", None)
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if isinstance(msg, dict) and msg.get("id") == 1:
-                    return msg.get("result") if "result" in msg else msg
-            return None
+                    if "error" in msg:
+                        return ("error", msg)
+                    return ("response", msg.get("result") if "result" in msg else msg)
+            return ("timeout", None)
+    except TimeoutError:
+        return ("timeout" if sent else "connect_failed", None)
     except OSError:
-        return None
+        return ("sent_disconnected" if sent else "connect_failed", None)
+
+
+def cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any] | None:
+    """Minimal pure-stdlib RFC 6455 WebSocket RPC helper for Chrome DevTools Protocol."""
+    status, payload = cdp_call_detailed(ws_url, method, params, timeout=timeout)
+    if status == "response":
+        return payload if isinstance(payload, dict) else {}
+    if status == "error" and isinstance(payload, dict):
+        return payload
+    return None
+
+
+def _send_cdp_browser_close_status(ws_url: str, timeout: float = 5.0) -> str:
+    """Send CDP `Browser.close` and return explicit status (`response`, `sent_disconnected`, `timeout`, `connect_failed`, `error`)."""
+    status, _ = cdp_call_detailed(ws_url, "Browser.close", timeout=timeout)
+    return status
 
 
 def _send_cdp_browser_close(ws_url: str, timeout: float = 5.0) -> bool:
-    result = cdp_call(ws_url, "Browser.close", timeout=timeout)
-    return result is not None and "error" not in result
+    """Return True ONLY when Chrome explicitly confirmed `Browser.close` with a valid JSON response."""
+    return _send_cdp_browser_close_status(ws_url, timeout=timeout) == "response"
 
 
 def list_cdp_targets(port: int, *, timeout: float = 2.0) -> list[dict[str, Any]]:
@@ -956,83 +1032,284 @@ def _wait_for_helpers_exit(
     return not find_profile_processes(profile_dir, include_helpers=True)
 
 
+def _validate_path_segment(segment: str, label: str) -> str:
+    clean = str(segment or "").strip()
+    if not clean or "/" in clean or "\\" in clean or "\x00" in clean or clean in (".", ".."):
+        raise ChromeProfileRepairError(f"Invalid {label}: {segment!r}", error_code="invalid_structure", status_code=400)
+    return clean
+
+
+def _open_profile_dir_fd(profile_dir: Path, *, profiles_root_path: Path | None = None) -> int:
+    """Open `profile_dir` safely via resolved parent + O_DIRECTORY|O_NOFOLLOW (anti-symlink TOCTOU)."""
+    prof_name = _validate_path_segment(profile_dir.name, "profile directory name")
+    try:
+        parent_resolved = profile_dir.parent.resolve(strict=True)
+    except OSError as exc:
+        raise ChromeProfileRepairError(
+            f"Profile parent directory is unavailable: {profile_dir.parent}",
+            error_code="invalid_structure",
+            status_code=400,
+        ) from exc
+    if profiles_root_path is not None:
+        try:
+            root_resolved = profiles_root_path.resolve(strict=True)
+        except OSError as exc:
+            raise ChromeProfileRepairError(
+                f"Profiles root is unavailable: {profiles_root_path}",
+                error_code="invalid_structure",
+                status_code=400,
+            ) from exc
+        if parent_resolved != root_resolved:
+            raise ChromeProfileRepairError(
+                f"Chrome profile escapes profiles root: {prof_name}",
+                error_code="symlink_blocked",
+                status_code=400,
+            )
+    parent_fd = os.open(str(parent_resolved), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            return os.open(prof_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ChromeProfileRepairError(
+                    f"Chrome profile directory must not be a symlink: {prof_name}",
+                    error_code="symlink_blocked",
+                    status_code=400,
+                ) from exc
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise ChromeProfileRepairError(
+                    f"Chrome profile directory missing or invalid: {prof_name}",
+                    error_code="invalid_structure",
+                    status_code=400,
+                ) from exc
+            raise
+    finally:
+        os.close(parent_fd)
+
+
+def _open_profile_subdir_fd(
+    profile_dir: Path,
+    profile_directory: str = DEFAULT_PROFILE_DIRECTORY,
+    *,
+    profiles_root_path: Path | None = None,
+) -> int:
+    """Open `<profile_dir>/<profile_directory>` via chained O_DIRECTORY|O_NOFOLLOW dir_fds."""
+    sub_name = _validate_path_segment(profile_directory or DEFAULT_PROFILE_DIRECTORY, "profile_directory")
+    pdir_fd = _open_profile_dir_fd(profile_dir, profiles_root_path=profiles_root_path)
+    try:
+        try:
+            return os.open(sub_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pdir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ChromeProfileRepairError(
+                    f"Chrome profile subdirectory must not be a symlink: {sub_name}",
+                    error_code="symlink_blocked",
+                    status_code=400,
+                ) from exc
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                raise ChromeProfileRepairError(
+                    f"Chrome profile subdirectory missing or invalid: {sub_name}",
+                    error_code="invalid_structure",
+                    status_code=400,
+                ) from exc
+            raise
+    finally:
+        os.close(pdir_fd)
+
+
+def _inspect_profile_exit_type(
+    profile_dir: Path,
+    profile_directory: str = DEFAULT_PROFILE_DIRECTORY,
+) -> tuple[str, str | None]:
+    """
+    Read ONLY `profile.exit_type` metadata via dir_fd + O_NOFOLLOW (never exposes secrets).
+    Returns `(state, exit_type)` where `state` is one of: `"missing"`, `"valid"`, `"unreadable"`, `"invalid"`.
+    """
+    try:
+        sub_fd = _open_profile_subdir_fd(profile_dir, profile_directory)
+    except ChromeProfileRepairError as exc:
+        return ("missing", None) if exc.error_code == "invalid_structure" else ("unreadable", None)
+    except OSError:
+        return ("unreadable", None)
+    try:
+        rfd = os.open("Preferences", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sub_fd)
+    except FileNotFoundError:
+        return ("missing", None)
+    except OSError:
+        return ("unreadable", None)
+    finally:
+        try:
+            os.close(sub_fd)
+        except OSError:
+            pass
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode):
+            return ("invalid", None)
+        with os.fdopen(rfd, "rb") as fh:
+            rfd = -1
+            raw = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return ("unreadable", None)
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ("invalid", None)
+    if not isinstance(data, dict):
+        return ("invalid", None)
+    prof = data.get("profile")
+    if prof is not None and not isinstance(prof, dict):
+        return ("invalid", None)
+    val = prof.get("exit_type") if isinstance(prof, dict) else None
+    return ("valid", str(val) if isinstance(val, str) and val else None)
+
+
 def _read_profile_exit_type(
     profile_dir: Path,
     profile_directory: str = DEFAULT_PROFILE_DIRECTORY,
 ) -> str | None:
-    """Read ONLY `profile.exit_type` metadata from Preferences (never reads or exposes secrets)."""
-    prefs_path = profile_dir / (profile_directory or DEFAULT_PROFILE_DIRECTORY) / "Preferences"
-    if not prefs_path.is_file() or prefs_path.is_symlink():
-        return None
-    try:
-        data = json.loads(prefs_path.read_text(encoding="utf-8", errors="ignore"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    prof = data.get("profile")
-    if not isinstance(prof, dict):
-        return None
-    val = prof.get("exit_type")
-    return str(val) if isinstance(val, str) and val else None
+    """Read ONLY `profile.exit_type` metadata from Preferences via dir_fd + O_NOFOLLOW (never exposes secrets)."""
+    state, val = _inspect_profile_exit_type(profile_dir, profile_directory)
+    return val if state == "valid" else None
 
 
 def _normalize_clean_exit_preferences(
     profile_dir: Path,
     profile_directory: str = DEFAULT_PROFILE_DIRECTORY,
+    *,
+    profiles_root_path: Path | None = None,
+    raise_on_symlink: bool = False,
 ) -> bool:
-    """Clear Chromium sticky-crash `profile.exit_type` ONLY after a verified graceful exit with 0 main PIDs."""
-    if find_profile_processes(profile_dir, include_helpers=False):
-        return False
-    prefs_path = profile_dir / (profile_directory or DEFAULT_PROFILE_DIRECTORY) / "Preferences"
-    if not prefs_path.is_file() or prefs_path.is_symlink():
+    """Clear Chromium sticky-crash `profile.exit_type` via dir_fd + O_NOFOLLOW ONLY with 0 main/helper PIDs."""
+    if find_profile_processes(profile_dir, include_helpers=True):
         return False
     try:
-        st = prefs_path.stat()
-        orig_mode = (st.st_mode & 0o777) or 0o600
-        data = json.loads(prefs_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        sub_fd = _open_profile_subdir_fd(
+            profile_dir,
+            profile_directory,
+            profiles_root_path=profiles_root_path,
+        )
+    except ChromeProfileRepairError:
+        if raise_on_symlink:
+            raise
         return False
-    if not isinstance(data, dict):
-        return False
-    prof = data.get("profile")
-    if not isinstance(prof, dict):
-        return False
-
-    changed = False
-    if prof.get("exit_type") in ("Crashed", "SessionEnded"):
-        prof["exit_type"] = "Normal"
-        changed = True
-    if prof.get("exited_cleanly") is False:
-        prof["exited_cleanly"] = True
-        changed = True
-    if not changed:
+    except OSError:
         return False
 
-    tmp_path = prefs_path.parent / f".Preferences.sf_tmp.{os.getpid()}.{time.time_ns()}"
+    tmp_name = f".Preferences.sf_tmp.{os.getpid()}.{time.time_ns()}"
+    tmp_created = False
     try:
-        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, orig_mode)
         try:
-            with os.fdopen(fd, "wb") as fh:
+            rfd = os.open("Preferences", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sub_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP and raise_on_symlink:
+                raise ChromeProfileRepairError(
+                    "Chrome Preferences must not be a symlink",
+                    error_code="symlink_blocked",
+                    status_code=400,
+                ) from exc
+            return False
+
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode):
+                if raise_on_symlink:
+                    raise ChromeProfileRepairError(
+                        "Chrome Preferences must be a regular file",
+                        error_code="invalid_structure",
+                        status_code=400,
+                    )
+                return False
+            orig_mode = (st.st_mode & 0o777) or 0o600
+            orig_identity = (st.st_dev, st.st_ino)
+            with os.fdopen(rfd, "rb") as fh:
+                rfd = -1
+                data = json.loads(fh.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return False
+        finally:
+            if rfd >= 0:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+
+        if not isinstance(data, dict):
+            return False
+        prof = data.get("profile")
+        if not isinstance(prof, dict):
+            return False
+
+        changed = False
+        if prof.get("exit_type") in ("Crashed", "SessionEnded"):
+            prof["exit_type"] = "Normal"
+            changed = True
+        if prof.get("exited_cleanly") is False:
+            prof["exited_cleanly"] = True
+            changed = True
+        if not changed:
+            return False
+
+        # Re-verify no process appeared while parsing Preferences.
+        if find_profile_processes(profile_dir, include_helpers=True):
+            return False
+
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        wfd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            orig_mode,
+            dir_fd=sub_fd,
+        )
+        tmp_created = True
+        try:
+            os.fchmod(wfd, orig_mode)
+            with os.fdopen(wfd, "wb") as fh:
+                wfd = -1
                 fh.write(encoded)
                 fh.flush()
                 os.fsync(fh.fileno())
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        os.chmod(tmp_path, orig_mode)
-        os.replace(tmp_path, prefs_path)
+        finally:
+            if wfd >= 0:
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
+
+        if find_profile_processes(profile_dir, include_helpers=True):
+            return False
+        try:
+            cur_st = os.stat("Preferences", dir_fd=sub_fd, follow_symlinks=False)
+        except OSError:
+            return False
+        if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != orig_identity:
+            return False
+        os.replace(tmp_name, "Preferences", src_dir_fd=sub_fd, dst_dir_fd=sub_fd)
+        tmp_created = False
+        try:
+            os.fsync(sub_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                return False
         return True
     except OSError:
+        return False
+    finally:
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=sub_fd)
+            except OSError:
+                pass
         try:
-            tmp_path.unlink(missing_ok=True)
+            os.close(sub_fd)
         except OSError:
             pass
-        return False
 
 
 def validate_chrome_start_url(url: str | None) -> str:
@@ -1083,6 +1360,16 @@ def build_chrome_args(
     return args
 
 
+def _has_singleton_locks(profile_dir: Path) -> list[str]:
+    """Return real Chromium ProcessSingleton locks currently on disk (excludes DevToolsActivePort)."""
+    found: list[str] = []
+    for name in _SINGLETON_LOCK_FILES:
+        p = profile_dir / name
+        if p.exists() or p.is_symlink():
+            found.append(name)
+    return found
+
+
 def _has_lock_files(profile_dir: Path) -> list[str]:
     found: list[str] = []
     for name in _LOCK_FILES:
@@ -1092,31 +1379,63 @@ def _has_lock_files(profile_dir: Path) -> list[str]:
     return found
 
 
-def clean_stale_locks(profile_dir: Path) -> list[str]:
-    """Remove stale Singleton* / DevToolsActivePort locks ONLY if no main Chrome process is running."""
+def clean_stale_locks(
+    profile_dir: Path,
+    *,
+    profiles_root_path: Path | None = None,
+    strict: bool = False,
+) -> list[str]:
+    """Remove stale Singleton* / DevToolsActivePort locks via dir_fd ONLY if no Chrome process is alive."""
     if find_profile_processes(profile_dir, include_helpers=True):
         return []
-    # An unrecognized binary or a separate launcher may already own Chromium's singleton.
-    singleton = profile_dir / "SingletonLock"
-    if singleton.is_symlink():
-        match = re.search(r"-(\d+)$", os.readlink(singleton))
-        if match:
+    try:
+        pdir_fd = _open_profile_dir_fd(profile_dir, profiles_root_path=profiles_root_path)
+    except (OSError, ChromeProfileRepairError):
+        if strict:
+            raise
+        return []
+    try:
+        # An unrecognized binary or a separate launcher may already own Chromium's singleton.
+        try:
+            target = os.readlink("SingletonLock", dir_fd=pdir_fd)
+        except OSError:
+            target = ""
+        if target:
+            match = re.search(r"-(\d+)$", target)
+            if match:
+                try:
+                    os.kill(int(match.group(1)), 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    raise ProfileLockError("Chrome SingletonLock is owned by a live process")
+        removed: list[str] = []
+        for name in _LOCK_FILES:
             try:
-                os.kill(int(match.group(1)), 0)
-            except ProcessLookupError:
-                pass
-            else:
-                raise ProfileLockError("Chrome SingletonLock is owned by a live process")
-    removed: list[str] = []
-    for name in _LOCK_FILES:
-        p = profile_dir / name
-        if p.exists() or p.is_symlink():
-            try:
-                p.unlink()
+                os.unlink(name, dir_fd=pdir_fd)
                 removed.append(name)
-            except OSError:
+            except FileNotFoundError:
                 pass
-    return removed
+            except OSError as exc:
+                if strict:
+                    raise ChromeProfileRepairError(
+                        f"Không thể xóa file khóa cũ '{name}': {exc}",
+                        error_code="repair_failed",
+                        status_code=500,
+                    ) from exc
+        if removed:
+            try:
+                os.fsync(pdir_fd)
+            except OSError as exc:
+                if strict and exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    raise ChromeProfileRepairError(
+                        f"Không thể fsync thư mục profile sau khi dọn khóa: {exc}",
+                        error_code="repair_failed",
+                        status_code=500,
+                    ) from exc
+        return removed
+    finally:
+        os.close(pdir_fd)
 
 
 def allocate_next_debug_port(sf_root: Path, *, start_port: int = 9226) -> int:
@@ -1641,7 +1960,11 @@ def inspect_profile(
         cdp = _find_active_cdp(pdir, procs, debug_port, timeout=0.6)
     running = bool(procs)
     orphaned_temps = _count_orphaned_chrome_temps(pdir, profile_directory) if exists else 0
-    last_exit_type = _read_profile_exit_type(pdir, profile_directory) if (exists and not running) else None
+    prefs_state, last_exit_type = (
+        _inspect_profile_exit_type(pdir, profile_directory)
+        if (exists and not running)
+        else ("missing", None)
+    )
 
     issues: list[str] = []
     warnings: list[str] = []
@@ -1667,6 +1990,10 @@ def inspect_profile(
             warnings.append(f"orphaned_crash_temp_files:{orphaned_temps}")
         if last_exit_type in ("Crashed", "SessionEnded"):
             warnings.append(f"unclean_last_exit:{last_exit_type}")
+        elif prefs_state == "invalid":
+            warnings.append("preferences_invalid_json")
+        elif prefs_state == "unreadable":
+            warnings.append("preferences_unreadable")
         try:
             dir_mode = pdir.stat().st_mode & 0o777
             if (dir_mode & 0o077) != 0:
@@ -2142,11 +2469,26 @@ def _close_locked(
             result["error"] = f"Chrome '{name}' còn tiến trình ghi dữ liệu. Đã giữ nguyên khóa."
             return result
         result["helpers_exited"] = True
+        singleton_locks = _has_singleton_locks(pdir)
+        if graceful and singleton_locks:
+            # A genuine graceful exit removes Chrome's ProcessSingleton locks.
+            # Remaining singleton locks indicate an unclean exit/kill race -> never mask exit_type.
+            graceful = False
+            result["graceful"] = False
+        profile_dir_sub = meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY
         if graceful:
-            result["normalized_exit_type"] = _normalize_clean_exit_preferences(
-                pdir, meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY,
-            )
-        result["cleaned_locks"] = clean_stale_locks(pdir)
+            prev_exit = _read_profile_exit_type(pdir, profile_dir_sub)
+            needs_norm = prev_exit in ("Crashed", "SessionEnded")
+            normalized = _normalize_clean_exit_preferences(pdir, profile_dir_sub)
+            result["normalized_exit_type"] = normalized
+            if needs_norm and not normalized:
+                result["error"] = f"Không thể cập nhật trạng thái thoát sạch trong Preferences cho '{name}'."
+                return result
+        try:
+            result["cleaned_locks"] = clean_stale_locks(pdir, strict=True)
+        except (ProfileLockError, ChromeProfileRepairError, OSError) as exc:
+            result["error"] = str(exc)
+            return result
         if method != "not_running":
             record_profile_closed(name)
         result["ok"] = True
@@ -2192,6 +2534,276 @@ def _close_locked(
         if wait_exit(timeout):
             break
     return finish(method)
+
+
+def _append_recovery_audit(profile_name: str, entry: dict[str, Any]) -> bool:
+    """Best-effort bounded metadata-only repair audit log via dir_fd + O_NOFOLLOW (caller holds lifecycle_lock; 0 secrets)."""
+    try:
+        state_root = runtime_state_dir()
+        rec_dir = state_root / "recovery"
+        rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root_fd = os.open(str(state_root.resolve(strict=True)), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            rec_fd = os.open("recovery", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        finally:
+            os.close(root_fd)
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", profile_name)
+        hist_name = f"{safe}.history.jsonl"
+        tmp_name = f".{safe}.history.tmp.{os.getpid()}.{time.time_ns()}"
+        tmp_created = False
+        try:
+            lines: list[str] = []
+            try:
+                rfd = os.open(hist_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=rec_fd)
+                try:
+                    if stat.S_ISREG(os.fstat(rfd).st_mode):
+                        with os.fdopen(rfd, "rb") as fh:
+                            rfd = -1
+                            lines = [
+                                ln
+                                for ln in fh.read().decode("utf-8", errors="ignore").splitlines()
+                                if ln.strip()
+                            ]
+                finally:
+                    if rfd >= 0:
+                        os.close(rfd)
+            except FileNotFoundError:
+                pass
+
+            record = {
+                "ts": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                **entry,
+            }
+            lines.append(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+            lines = lines[-50:]
+
+            wfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=rec_fd)
+            tmp_created = True
+            try:
+                os.fchmod(wfd, 0o600)
+                with os.fdopen(wfd, "wb") as fh:
+                    wfd = -1
+                    fh.write(("\n".join(lines) + "\n").encode("utf-8"))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+            os.replace(tmp_name, hist_name, src_dir_fd=rec_fd, dst_dir_fd=rec_fd)
+            tmp_created = False
+            try:
+                os.fsync(rec_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    return False
+            return True
+        finally:
+            if tmp_created:
+                try:
+                    os.unlink(tmp_name, dir_fd=rec_fd)
+                except OSError:
+                    pass
+            os.close(rec_fd)
+    except OSError:
+        return False
+
+
+def repair_profile(
+    sf_root: Path,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """
+    Explicit, fail-closed recovery for a STOPPED registered Chrome profile.
+
+    Cleans verified stale lock files and resets sticky-crash `profile.exit_type`
+    (`Crashed`/`SessionEnded` -> `Normal`) under `lifecycle_lock` using `dir_fd` + `O_NOFOLLOW`.
+    Never deletes user/temp data files, never reads/exposes secrets, and never masks
+    non-repairable warnings (such as `cookies_mtime_lag_hours`, `orphaned_crash_temp_files`,
+    or `permissive_dir_mode`).
+    """
+    manifest = parse_chrome_profiles_manifest(sf_root)
+    target = (name or manifest["default_profile"]).strip()
+    meta = manifest["profiles"].get(target)
+    if not meta:
+        raise ChromeProfileRepairError(
+            f"Profile {target!r} is not registered in factory.yaml",
+            error_code="not_found",
+            status_code=404,
+        )
+
+    proot = profiles_root(sf_root)
+    profile_directory = meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY
+
+    with lifecycle_lock(target):
+        try:
+            pdir = resolve_profile_dir(sf_root, target)
+        except ValueError as exc:
+            code = "symlink_blocked" if "symlink" in str(exc).lower() else "invalid_structure"
+            raise ChromeProfileRepairError(str(exc), error_code=code, status_code=400) from exc
+
+        if active_profile_leases(target):
+            raise ChromeProfileRepairError(
+                f"Chrome profile '{target}' đang có tác vụ giữ phiên. Hãy đợi tác vụ kết thúc trước khi khắc phục.",
+                error_code="busy",
+                status_code=409,
+            )
+        if find_profile_processes(pdir, include_helpers=True):
+            raise ChromeProfileRepairError(
+                f"Chrome profile '{target}' đang chạy (hoặc còn helper). Hãy Đóng êm trước khi khắc phục.",
+                error_code="busy",
+                status_code=409,
+            )
+
+        # Validate profile dir via dir_fd + O_NOFOLLOW (rejects symlink or missing/non-dir).
+        pdir_fd = _open_profile_dir_fd(pdir, profiles_root_path=proot)
+        os.close(pdir_fd)
+
+        # Reject invalid nested structure so repair never masks structural corruption.
+        local_state = pdir / "Local State"
+        if not local_state.is_file():
+            nested = [
+                child.name
+                for child in sorted(pdir.iterdir())
+                if child.is_dir() and not child.is_symlink() and (child / "Local State").is_file()
+            ]
+            if nested:
+                raise ChromeProfileRepairError(
+                    f"Chrome profile '{target}' có cấu trúc lồng không hợp lệ ({', '.join(nested)}).",
+                    error_code="invalid_structure",
+                    status_code=400,
+                )
+
+        # Verify subdirectory and Preferences (if present) are not symlinks before mutating anything.
+        sub_path = pdir / profile_directory
+        if sub_path.is_symlink():
+            raise ChromeProfileRepairError(
+                f"Chrome profile subdirectory must not be a symlink: {profile_directory}",
+                error_code="symlink_blocked",
+                status_code=400,
+            )
+        if sub_path.exists():
+            sub_fd = _open_profile_subdir_fd(pdir, profile_directory, profiles_root_path=proot)
+            try:
+                try:
+                    pfd = os.open("Preferences", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sub_fd)
+                    try:
+                        if not stat.S_ISREG(os.fstat(pfd).st_mode):
+                            raise ChromeProfileRepairError(
+                                "Chrome Preferences must be a regular file",
+                                error_code="invalid_structure",
+                                status_code=400,
+                            )
+                    finally:
+                        os.close(pfd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ChromeProfileRepairError(
+                            "Chrome Preferences must not be a symlink",
+                            error_code="symlink_blocked",
+                            status_code=400,
+                        ) from exc
+                    raise
+            finally:
+                os.close(sub_fd)
+
+        prefs_state, previous_exit_type = _inspect_profile_exit_type(pdir, profile_directory)
+        if prefs_state in ("invalid", "unreadable"):
+            raise ChromeProfileRepairError(
+                f"Chrome Preferences của '{target}' bị hỏng hoặc không đọc được ({prefs_state}) — không tự sửa.",
+                error_code="invalid_structure",
+                status_code=400,
+            )
+
+        try:
+            cleaned_locks = clean_stale_locks(pdir, profiles_root_path=proot, strict=True)
+        except ProfileLockError as exc:
+            raise ChromeProfileRepairError(
+                str(exc),
+                error_code="live_lock",
+                status_code=409,
+            ) from exc
+
+        # Re-verify idle state and zero singleton locks immediately before Preferences normalization.
+        if active_profile_leases(target) or find_profile_processes(pdir, include_helpers=True):
+            raise ChromeProfileRepairError(
+                f"Chrome profile '{target}' trở nên bận trong lúc khắc phục. Đã hủy sửa Preferences.",
+                error_code="busy",
+                status_code=409,
+            )
+        if _has_singleton_locks(pdir):
+            raise ChromeProfileRepairError(
+                f"Chrome profile '{target}' vẫn còn khóa Singleton sau khi dọn. Đã hủy sửa Preferences.",
+                error_code="live_lock",
+                status_code=409,
+            )
+
+        normalized = False
+        if previous_exit_type in ("Crashed", "SessionEnded"):
+            normalized = _normalize_clean_exit_preferences(
+                pdir,
+                profile_directory,
+                profiles_root_path=proot,
+                raise_on_symlink=True,
+            )
+            if not normalized:
+                raise ChromeProfileRepairError(
+                    f"Không thể cập nhật trạng thái thoát sạch trong Preferences cho '{target}'.",
+                    error_code="repair_failed",
+                    status_code=500,
+                )
+
+        repaired = bool(cleaned_locks or normalized)
+        observation_error: str | None = None
+        concurrent_procs: list[dict[str, Any]] = []
+        try:
+            concurrent_procs = find_profile_processes(pdir, include_helpers=True)
+            after = inspect_profile(sf_root, target, meta, include_size=False, proot=proot)
+            remaining_warnings = list(after.get("warnings") or [])
+            remaining_issues = list(after.get("issues") or [])
+            last_exit_type = after.get("last_exit_type")
+            if concurrent_procs:
+                observation_error = f"Phát hiện tiến trình Chrome '{target}' khởi chạy xen kẽ sau khi khắc phục."
+                if "concurrent_process_detected" not in remaining_warnings:
+                    remaining_warnings.append("concurrent_process_detected")
+            clean = not remaining_warnings and not remaining_issues and not concurrent_procs
+        except (OSError, RuntimeError, ValueError) as exc:
+            observation_error = str(exc)
+            remaining_warnings = [f"post_repair_inspect_failed:{exc}"]
+            remaining_issues = []
+            last_exit_type = _read_profile_exit_type(pdir, profile_directory)
+            clean = False
+
+        audit_recorded = _append_recovery_audit(
+            target,
+            {
+                "action": "repair",
+                "profile": target,
+                "previous_exit_type": previous_exit_type,
+                "normalized_exit_type": normalized,
+                "cleaned_locks": cleaned_locks,
+                "clean": clean,
+                "remaining_warnings": remaining_warnings,
+            },
+        )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "profile": target,
+            "repaired": repaired,
+            "clean": clean,
+            "audit_recorded": audit_recorded,
+            "previous_exit_type": previous_exit_type,
+            "last_exit_type": last_exit_type,
+            "normalized_exit_type": normalized,
+            "cleaned_locks": cleaned_locks,
+            "remaining_warnings": remaining_warnings,
+            "remaining_issues": remaining_issues,
+        }
+        if observation_error:
+            out["observation_error"] = observation_error
+        return out
 
 
 def _cmd_list(sf_root: Path, as_json: bool) -> int:
@@ -2323,6 +2935,11 @@ def main(argv: list[str] | None = None) -> int:
     p_close.add_argument("--settle-seconds", type=float, default=None)
     p_close.add_argument("--json", action="store_true")
 
+    p_repair = sub.add_parser("repair")
+    p_repair.add_argument("profile", nargs="?")
+    p_repair.add_argument("--project", default=None, help="Repair the stopped Chrome profile routed to this project")
+    p_repair.add_argument("--json", action="store_true")
+
     p_create = sub.add_parser("create")
     p_create.add_argument("name", help="New profile name (e.g. my-project)")
     p_create.add_argument("--project", default="", help="Owning project relative path (e.g. projects/tools/my-project)")
@@ -2403,6 +3020,27 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Chrome profile '{res['profile']}' close result: ok={res['ok']} method={res['method']}")
         return 0 if res["ok"] else 1
+    if args.cmd == "repair":
+        target_profile = resolve_project_chrome(sf_root, args.project)["profile"] if args.project else args.profile
+        try:
+            res = repair_profile(sf_root, target_profile)
+        except ChromeProfileRepairError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc), "error_code": exc.error_code}, ensure_ascii=False))
+            else:
+                print(f"[{exc.error_code}] {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError, RuntimeError) as exc:
+            return _command_error(exc, args.json)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            status_txt = "CLEAN" if res["clean"] else f"REMAINING WARNINGS: {', '.join(res['remaining_warnings'])}"
+            print(
+                f"Chrome profile '{res['profile']}' repair: repaired={res['repaired']} "
+                f"locks={len(res['cleaned_locks'])} normalized_exit={res['normalized_exit_type']} ({status_txt})"
+            )
+        return 0
     if args.cmd == "create":
         res = create_profile(
             sf_root,

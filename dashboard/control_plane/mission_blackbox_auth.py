@@ -36,13 +36,17 @@ _VALID_MAIL_SOURCES = frozenset({"auto", "gmail-cli", "imap", "chrome-gmail", "n
 
 def _ensure_web_qa_paths(sf_root: Path) -> Path:
     root = Path(sf_root).resolve()
+    project_src = root / "projects" / "automation" / "blackbox-login" / "src"
     web_qa_dir = root / "shared" / "libs" / "web-qa"
     scripts_dir = root / "scripts"
-    for p in (web_qa_dir, scripts_dir):
+    # Insert scripts/web_qa first, then project_src at index 0 so local canonical project always wins
+    for p in (scripts_dir, web_qa_dir, project_src):
         ps = str(p)
-        if p.is_dir() and ps not in sys.path:
+        if p.is_dir():
+            if ps in sys.path:
+                sys.path.remove(ps)
             sys.path.insert(0, ps)
-    return web_qa_dir
+    return project_src if (project_src / "blackbox_login").is_dir() else web_qa_dir
 
 
 def _import_web_qa(sf_root: Path) -> Any:
@@ -63,16 +67,42 @@ def inspect_blackbox_login_readiness(
     """Fast, non-intrusive readiness check for Black-Box Login toolchain (never opens Chrome)."""
     root = Path(sf_root).resolve()
     canonical_root = Path(__file__).resolve().parent.parent.parent
+    local_proj = (
+        root / "projects" / "automation" / "blackbox-login"
+        if (root / "projects" / "automation" / "blackbox-login" / "src" / "blackbox_login").is_dir()
+        else canonical_root / "projects" / "automation" / "blackbox-login"
+    )
     lib_dir = (
-        root / "shared" / "libs" / "web-qa"
-        if (root / "shared" / "libs" / "web-qa" / "web_qa").is_dir()
-        else canonical_root / "shared" / "libs" / "web-qa"
+        local_proj
+        if (local_proj / "src" / "blackbox_login").is_dir()
+        else (
+            root / "shared" / "libs" / "web-qa"
+            if (root / "shared" / "libs" / "web-qa" / "web_qa").is_dir()
+            else canonical_root / "shared" / "libs" / "web-qa"
+        )
     )
     try:
         wqa = _import_web_qa(root)
+    except ModuleNotFoundError as exc:
+        return {
+            "installed": False,
+            "source": "missing",
+            "error_kind": "missing_package",
+            "path": str(lib_dir),
+            "version": "",
+            "error": str(exc)[:200],
+            "default_profile": "shared",
+            "gmail_cli_binary": False,
+            "imap_configured": False,
+            "default_email_base": "",
+            "mail_ready": False,
+            "vault_accounts_count": 0,
+        }
     except Exception as exc:
         return {
             "installed": False,
+            "source": "error",
+            "error_kind": "import_error",
             "path": str(lib_dir),
             "version": "",
             "error": str(exc)[:200],
@@ -146,6 +176,8 @@ def inspect_blackbox_login_readiness(
     )
     return {
         "installed": True,
+        "source": str(getattr(wqa, "_BLACKBOX_SOURCE", "local_project")),
+        "error_kind": "",
         "path": str(lib_dir),
         "version": "cdp+otp+oauth",
         "default_profile": default_profile,

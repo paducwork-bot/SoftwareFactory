@@ -34,8 +34,9 @@ shared/chrome-profiles/
 sf chrome list
 sf chrome open shared                       # Dùng profile chung (port 9220)
 sf chrome create my-bot --project projects/automation/my-bot --write-launcher projects/automation/my-bot/bin/open-chrome-profile.sh
-sf chrome close my-bot                      # Đóng êm (settle + CDP Browser.close + main PID fallback)
-sf chrome doctor                            # Kiểm tra cấu trúc, crash temp, lock & stray profiles
+sf chrome close my-bot                      # Đóng êm (settle + CDP Browser.close + AppKit + main PID fallback)
+sf chrome repair my-bot                     # Phục hồi tường minh khi profile dừng bị stale lock / unclean_last_exit
+sf chrome doctor                            # Kiểm tra chỉ đọc (cấu trúc, crash temp, lock, exit_type & stray profiles)
 ```
 
 - Tiêu chuẩn đầy đủ về session, tắt/mở và delay: `standards/chrome-profile-standard.md`
@@ -102,4 +103,6 @@ Chromium `SQLitePersistentCookieStore` commit cookie theo chu kỳ ~30s hoặc k
 ## References
 
 - `knowledge-base/lessons-learned/2026-11_chrome-profile-management.md`
+- `knowledge-base/lessons-learned/2026-12_chrome-sticky-crash-and-fail-closed-repair.md`
 - `knowledge-base/postmortems/2026-11-30_chrome-session-loss-feedcontrolbot.md`
+- `knowledge-base/postmortems/2026-12-20_chrome-sticky-crash-and-repair.md`

@@ -555,7 +555,7 @@ _sf_chrome() {
     shift 2>/dev/null || true
 
     case "$subcmd" in
-        list|ls|status|path|open|close|create|route|routes|route-set|verify|doctor)
+        list|ls|status|path|open|close|repair|create|route|routes|route-set|verify|doctor)
             SF_ROOT="$SF_ROOT" python3 "$SF_ROOT/scripts/chrome_profiles.py" "$subcmd" "$@"
             ;;
         use)
@@ -577,7 +577,7 @@ _sf_chrome() {
             echo -e "${_sf_green}Canonical path:${_sf_reset} $profile_path"
             ;;
         *)
-            echo -e "${_sf_red}Usage: sf chrome [list|status|path|open|close|create|doctor|verify] ...${_sf_reset}"
+            echo -e "${_sf_red}Usage: sf chrome [list|status|path|open|close|repair|create|doctor|verify] ...${_sf_reset}"
             return 1
             ;;
     esac

@@ -2566,23 +2566,46 @@ function renderChromeOverview(data){
     routesByProfile[r.profile].push(r.project);
   }
 
+  const formatChromeWarning=(w)=>{
+    const raw=String(w||'');
+    if(raw==='unclean_last_exit:Crashed') return 'Phiên trước tắt đột ngột (Crashed · reboot/crash) — bấm Khắc phục để reset cờ Crash';
+    if(raw==='unclean_last_exit:SessionEnded') return 'Phiên trước kết thúc chưa êm (SessionEnded) — bấm Khắc phục để reset trạng thái';
+    if(raw==='stale_lock_files') return 'Tồn đọng file khóa Singleton — bấm Khắc phục để dọn khóa an toàn';
+    if(raw.startsWith('orphaned_crash_temp_files:')) return `Tồn đọng file tạm crash (${raw.split(':')[1]||'?'})`;
+    if(raw.startsWith('cookies_mtime_lag_hours:')) return `Cookies không cập nhật ${raw.split(':')[1]||'?'}h — kiểm tra cờ --use-mock-keychain`;
+    return raw;
+  };
+
   const grid=document.getElementById('chrome-grid');
   if(!profiles.length){
     grid.innerHTML='<div class="card"><div class="loading">Chưa có Chrome profile nào trong shared/chrome-profiles/</div></div>';
   }else{
     grid.innerHTML=profiles.map(p=>{
       const scopeBadge=p.scope==='shared'?'<span class="badge" style="background:rgba(33,150,243,.18);color:#64b5f6">SHARED</span>':'<span class="badge" style="background:rgba(156,39,176,.18);color:#ce93d8">DEDICATED</span>';
-      const statusBadge=p.running?'<span class="badge badge-active">🟢 RUNNING</span>':(!p.valid_structure?'<span class="badge badge-archived">INVALID</span>':(p.has_stale_lock?'<span class="badge badge-paused">STALE LOCK</span>':(!p.initialized?'<span class="badge" style="background:rgba(76,175,80,.15);color:#81c784">READY</span>':'<span class="badge badge-active">OK</span>')));
+      const hasUncleanExit=(p.last_exit_type==='Crashed'||p.last_exit_type==='SessionEnded');
+      const needsRepair=(!p.running&&p.valid_structure&&!p.active_leases&&(p.has_stale_lock||hasUncleanExit));
+      const statusBadge=p.running
+        ?'<span class="badge badge-active">🟢 RUNNING</span>'
+        :(!p.valid_structure
+          ?'<span class="badge badge-archived">INVALID</span>'
+          :(needsRepair
+            ?'<span class="badge badge-paused">CẦN KHẮC PHỤC</span>'
+            :(!p.initialized
+              ?'<span class="badge" style="background:rgba(76,175,80,.15);color:#81c784">READY</span>'
+              :'<span class="badge badge-active">OK</span>')));
       const portInfo=p.debug_port?`<span class="mono">CDP :${escapeHtml(p.debug_port)}</span>`:'';
       const routedList=routesByProfile[p.name]||[];
       const routedHtml=routedList.length
         ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:8px;align-items:center"><span style="font-size:11px;color:var(--muted)">Dự án:</span>${routedList.map(pn=>`<span class="tag" style="font-size:11px">${escapeHtml(pn)}</span>`).join('')}</div>`
         : `<div style="font-size:11px;color:var(--muted);margin-top:8px">Chưa gắn dự án</div>`;
-      const warnLine=(Array.isArray(p.warnings)&&p.warnings.length)?`<div style="font-size:11.5px;color:var(--yellow);margin-top:6px">⚠ ${escapeHtml(p.warnings.join(', '))}</div>`:'';
+      const warnList=Array.isArray(p.warnings)?p.warnings:[];
+      const warnTitle=warnList.map(formatChromeWarning).join('\n');
+      const warnLine=warnList.length?`<div style="font-size:11.5px;color:var(--yellow);margin-top:6px" title="${escapeHtml(warnTitle)}">⚠ ${escapeHtml(warnList.map(formatChromeWarning).join(' · '))}</div>`:'';
       const updatedLine=p.last_used?`<div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px">${escapeHtml(p.last_used)}${p.orphaned_temp_files?` · crash_tmp:${escapeHtml(p.orphaned_temp_files)}`:''}</div>`:'';
       const openLabel=p.running?(p.active_leases?'Mở cửa sổ riêng':'Mở tab mới'):'Mở Chrome';
-      const closeLabel=p.active_leases?`Đang dùng (${Number(p.active_leases)})`:(p.has_stale_lock?'Dọn Lock':'Đóng êm');
-      const closeDisabled=(p.active_leases||(!p.running&&!p.has_stale_lock))?'disabled':'';
+      const secondAction=needsRepair?'chrome-repair':'chrome-close';
+      const closeLabel=p.active_leases?`Đang dùng (${Number(p.active_leases)})`:(needsRepair?'Khắc phục':'Đóng êm');
+      const closeDisabled=(p.active_leases||(!p.running&&!needsRepair))?'disabled':'';
       return `<div class="card" style="display:flex;flex-direction:column;justify-content:space-between" title="${escapeHtml(p.path||'')}">
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 style="margin:0">${escapeHtml(p.name)}</h3><div style="display:flex;gap:5px">${scopeBadge}${statusBadge}</div></div>
@@ -2594,7 +2617,7 @@ function renderChromeOverview(data){
         </div>
         <div style="display:flex;gap:8px;margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
           <button type="button" class="btn btn-sm ${p.running?'':'btn-primary'}" style="flex:1" data-sf-action="chrome-open" data-profile="${escapeHtml(p.name)}">${openLabel}</button>
-          <button type="button" class="btn btn-sm" style="flex:1" data-sf-action="chrome-close" data-profile="${escapeHtml(p.name)}" ${closeDisabled}>${closeLabel}</button>
+          <button type="button" class="btn btn-sm" style="flex:1" data-sf-action="${secondAction}" data-profile="${escapeHtml(p.name)}" ${closeDisabled}>${closeLabel}</button>
         </div>
       </div>`;
     }).join('');
@@ -2763,6 +2786,38 @@ async function chromeCloseProfile(profile,triggerBtn){
       else await loadChrome();
     }else{
       toast('❌ '+((res&&(res.error||res.result?.error))||'Đóng Chrome thất bại'),'var(--red)');
+    }
+  }finally{
+    if(triggerBtn&&document.body.contains(triggerBtn)){triggerBtn.disabled=false;triggerBtn.textContent=orig;}
+  }
+}
+
+async function chromeRepairProfile(profile,triggerBtn){
+  const orig=triggerBtn?triggerBtn.textContent:'';
+  if(triggerBtn){triggerBtn.disabled=true;triggerBtn.textContent='⏳ Đang khắc phục...';}
+  try{
+    const res=await api('/api/chrome-profiles/repair',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({profile}),
+    });
+    if(res&&res.ok){
+      const r=res.result||{};
+      const parts=[];
+      if((r.cleaned_locks||[]).length) parts.push(`dọn ${r.cleaned_locks.length} khóa`);
+      if(r.normalized_exit_type) parts.push(`reset ${r.previous_exit_type||'Crash'}→Normal`);
+      const detail=parts.length?` (${parts.join(' · ')})`:'';
+      if(r.clean){
+        toast(`✅ Đã khắc phục '${r.profile}'${detail} — profile sạch`);
+      }else{
+        const rem=(r.remaining_warnings||[]).join(', ');
+        toast(`⚠️ Đã xử lý '${r.profile}'${detail}, còn cảnh báo: ${rem}`,'#ffb74d');
+      }
+      if(res.overview){chromeOverviewData=res.overview;renderChromeOverview(res.overview);}
+      else await loadChrome(true);
+    }else{
+      toast('❌ '+((res&&(res.error||res.result?.error))||'Khắc phục profile thất bại'),'var(--red)');
+      await loadChrome(true);
     }
   }finally{
     if(triggerBtn&&document.body.contains(triggerBtn)){triggerBtn.disabled=false;triggerBtn.textContent=orig;}
@@ -6550,6 +6605,9 @@ document.addEventListener('click',e=>{
       break;
     case 'chrome-close':
       chromeCloseProfile(el.dataset.profile,el);
+      break;
+    case 'chrome-repair':
+      chromeRepairProfile(el.dataset.profile,el);
       break;
     case 'chrome-stop-process':
       chromeStopLiveProcess(el.dataset.pid,el.dataset.label,el);

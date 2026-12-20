@@ -5416,7 +5416,54 @@ def api_chrome_close(body: dict):
     except (ValueError, OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
     _invalidate_chrome_overview_cache()
-    return {"ok": bool(res.get("ok")), "result": res, "overview": api_chrome_overview(force=True)}
+    overview = None
+    overview_error = None
+    try:
+        overview = api_chrome_overview(force=True)
+    except Exception as exc:
+        overview_error = str(exc)
+    out = {"ok": bool(res.get("ok")), "result": res, "overview": overview}
+    if overview_error:
+        out["overview_error"] = overview_error
+    return out
+
+
+def api_chrome_repair(body: dict):
+    try:
+        profile = str(body.get("profile") or "").strip() if isinstance(body, dict) else ""
+        project = str(body.get("project") or "").strip() if isinstance(body, dict) else ""
+        if not profile and project:
+            profile = chrome_profiles.resolve_project_chrome(SF_ROOT, project)["profile"]
+        if not profile:
+            profile = chrome_profiles.default_profile_name(SF_ROOT)
+        res = chrome_profiles.repair_profile(SF_ROOT, profile)
+    except chrome_profiles.ChromeProfileRepairError as exc:
+        return {
+            "ok": False,
+            "status": int(exc.status_code),
+            "error_code": exc.error_code,
+            "error": str(exc),
+        }
+    except chrome_profiles.ProfileLockError as exc:
+        return {
+            "ok": False,
+            "status": 409,
+            "error_code": "busy",
+            "error": str(exc),
+        }
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "status": 400, "error_code": "repair_failed", "error": str(exc)}
+    _invalidate_chrome_overview_cache()
+    overview = None
+    overview_error = None
+    try:
+        overview = api_chrome_overview(force=True)
+    except Exception as exc:
+        overview_error = str(exc)
+    out = {"ok": bool(res.get("ok")), "result": res, "overview": overview}
+    if overview_error:
+        out["overview_error"] = overview_error
+    return out
 
 
 def api_chrome_save_routes(body: dict):
