@@ -4952,10 +4952,13 @@ class GitHubScoutEngine:
                              f"{history['fallbacks']} lần tự xây lại")
             lines.append("")
 
+        content = "\n".join(lines)
+        if self._markdown_body_unchanged(self.ai_index_md_path, content):
+            return self.ai_index_md_path.relative_to(self.sf_root).as_posix()
         self.ai_index_md_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.ai_index_md_path.with_name(f".{self.ai_index_md_path.name}.{new_id('tmp')}")
         try:
-            tmp.write_text("\n".join(lines), encoding="utf-8")
+            tmp.write_text(content, encoding="utf-8")
             os.replace(tmp, self.ai_index_md_path)
         finally:
             if tmp.exists():
@@ -4964,6 +4967,21 @@ class GitHubScoutEngine:
                 except OSError:
                     pass
         return self.ai_index_md_path.relative_to(self.sf_root).as_posix()
+
+    @staticmethod
+    def _markdown_body_unchanged(path: Path, new_content: str) -> bool:
+        """Return True if *path* already exists with identical content ignoring the auto-update timestamp line."""
+        if not path.is_file():
+            return False
+        try:
+            old_content = path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+
+        def _strip_ts(text: str) -> list[str]:
+            return [ln for ln in text.splitlines() if not ln.startswith("> Cập nhật tự động:")]
+
+        return _strip_ts(old_content) == _strip_ts(new_content)
 
     # ── Clean Watchlist Markdown & Anti-Entropy Janitor ───────────────────────
 
@@ -5006,12 +5024,14 @@ class GitHubScoutEngine:
                 trig = str(r.get("future_trigger") or "—").replace("|", "/").replace("\n", " ")[:100]
                 lines.append(f"| [{name}]({url}) | {r['stars']} ({vel}) | `{lang}` | {why} | {trig} |")
         lines.append("")
-        tmp = self.watchlist_md_path.with_suffix("." + new_id("tmp"))
-        try:
-            tmp.write_text("\n".join(lines), encoding="utf-8")
-            os.replace(tmp, self.watchlist_md_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        content = "\n".join(lines)
+        if not self._markdown_body_unchanged(self.watchlist_md_path, content):
+            tmp = self.watchlist_md_path.with_suffix("." + new_id("tmp"))
+            try:
+                tmp.write_text(content, encoding="utf-8")
+                os.replace(tmp, self.watchlist_md_path)
+            finally:
+                tmp.unlink(missing_ok=True)
         try:
             self.sync_ai_tooling_index_markdown()
         except Exception:
