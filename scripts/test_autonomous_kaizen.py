@@ -712,6 +712,10 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                             "axis": "time",
                             "title": "Replace sync readFileSync in items GET route with cached async read",
                             "target_paths": ["src/app/api/items/route.ts"],
+                            "source_path": "src/app/api/items/route.ts",
+                            "symbol": "GET",
+                            "rationale": "GET currently blocks the event loop with fs.readFileSync on every request.",
+                            "acceptance_check": "GET uses cached async fs.promises.readFile and existing tests pass.",
                             "expected_gain_pct": 25.0,
                         }
                     ],
@@ -1216,10 +1220,11 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertNotIn(exp_branch, remote_heads)
 
         # 3) Single-button batch sync merges pending branches -> verifies H1 -> pushes origin/kaizen & origin/main together!
+        from control_plane.kaizen_governance import actor_from_auth_ctx
         sync_res = self.director.request_sync_merge_deploy(
             self.sample_slug,
             sync_target="main",
-            approved_by="human_reviewer",
+            actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "human_reviewer"}),
         )
         self.assertTrue(sync_res["ok"], f"Expected batch sync merge success, got: {sync_res}")
         self.assertEqual((sync_res.get("batch_merge") or {}).get("merged_count"), 1)
@@ -1521,9 +1526,14 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
         self.assertEqual(r_fix["cycle"]["pareto_verdict"]["verdict"], "reliability_verified")
 
         # Commit live repo cleanly, then approve_merge_cycle cherry-picks ONLY the Kaizen commit!
+        from control_plane.kaizen_governance import actor_from_auth_ctx
         run_git(self.tmp_root, ["add", "dashboard/control_plane/uncommitted_new_module.py"])
         run_git(self.tmp_root, ["commit", "-m", "chore: commit live module"])
-        appr_f = self.director.approve_merge_cycle(r_fix["cycle"]["id"], approved_by="human_owner", push_main=False)
+        appr_f = self.director.approve_merge_cycle(
+            r_fix["cycle"]["id"],
+            actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "human_owner"}),
+            push_main=False,
+        )
         self.assertTrue(appr_f["ok"] and appr_f["merged"], f"Expected cherry-pick merge, got: {appr_f}")
         self.assertIn("AUTH_FAILED_MODELS", (self.tmp_root / "dashboard" / "control_plane" / "mission_engine.py").read_text(encoding="utf-8"))
 
@@ -1802,20 +1812,22 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                     "estimated_tokens": 5000,
                     "roi_score": 9.0,
                 },
-                {
-                    "fingerprint": "col_wild",
-                    "axis": "energy",
-                    "playbook_key": "energy-architecture-hardener",
-                    "category": "dead_code_pruning",
-                    "title": "Wildcard Worker (empty target_paths)",
-                    "target_paths": [],
-                    "expected_gain_pct": 10.0,
-                    "estimated_tokens": 5000,
-                    "roi_score": 8.5,
-                },
             ],
         )
-        self.assertEqual(len(seeded), 3)
+        self.assertEqual(len(seeded), 2)
+        # Seed a legacy pre-037 wildcard row (empty target_paths) directly in DB to verify parallel lock safety
+        now_w = "2026-12-01T00:00:00Z"
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO kaizen_opportunities (
+                       id, project_slug, axis, playbook_key, category, title, target_paths_json,
+                       expected_gain_pct, estimated_tokens, roi_score, fingerprint, status,
+                       governance_tier, approval_state, writer_epoch, created_at, updated_at
+                   ) VALUES ('kopp_col_wild', ?, 'energy', 'energy-architecture-hardener', 'dead_code_pruning',
+                             'Wildcard Worker (empty target_paths)', '[]', 10.0, 5000, 8.5, 'col_wild', 'open',
+                             'auto', 'not_required', 37, ?, ?)""",
+                (self.sample_slug, now_w, now_w),
+            )
 
         worker_a_entered = threading.Event()
         release_worker_a = threading.Event()
@@ -3153,11 +3165,23 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
             return dict(fingerprint=key, axis="energy", title=title, category=category, playbook_key="test",
                         roi_score=score, target_paths=[key])
 
-        normal, core, legacy = d._upsert_opportunities("factory", [
+        normal, core = d._upsert_opportunities("factory", [
             suggestion("mission", "factory_reliability_fix", 99, "Mission"),
             suggestion("director", "factory_kaizen_meta_upgrade", 2, "Director"),
-            suggestion("bench", "critic_suggestion", 1, "[review] [Meta-Kaizen] benchmark"),
         ])
+        # Seed legacy pre-037 [Meta-Kaizen] critic_suggestion directly in DB to verify legacy SQL phase ordering
+        now_l = "2026-12-01T00:00:00Z"
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO kaizen_opportunities (
+                       id, project_slug, axis, playbook_key, category, title, target_paths_json,
+                       roi_score, fingerprint, status, governance_tier, approval_state, writer_epoch, created_at, updated_at
+                   ) VALUES ('kopp_legacy_mk', 'factory', 'energy', 'test', 'critic_suggestion',
+                             '[review] [Meta-Kaizen] benchmark', '["bench"]', 1, 'bench', 'open',
+                             'auto', 'not_required', 37, ?, ?)""",
+                (now_l, now_l),
+            )
+            legacy = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = 'kopp_legacy_mk'").fetchone())
         with self.db.transaction() as conn:
             planned, _ = d._plan_opportunities(conn, "factory", 4, set())
         self.assertEqual([r["id"] for r in planned], [core["id"], legacy["id"]])
@@ -3576,12 +3600,20 @@ class TestPhase10AutonomousKaizen(unittest.TestCase):
                     "axis": "energy",
                     "title": "Replace prefix-truncated review diffs in calc module",
                     "target_paths": ["src/lib/calc.mjs"],
+                    "source_path": "src/lib/calc.mjs",
+                    "symbol": "computeActiveScore",
+                    "rationale": "Avoid truncated diff context when modifying computeActiveScore.",
+                    "acceptance_check": "computeActiveScore tests pass cleanly after refactor.",
                     "expected_gain_pct": 12,
                 },
                 {
                     "axis": "energy",
                     "title": "Prevent truncated review diffs inside calc module",
                     "target_paths": ["src/lib/calc.mjs"],
+                    "source_path": "src/lib/calc.mjs",
+                    "symbol": "computeActiveScore",
+                    "rationale": "Avoid truncated diff context in computeActiveScore.",
+                    "acceptance_check": "computeActiveScore tests pass cleanly.",
                     "expected_gain_pct": 12,
                 },
             ],

@@ -20,10 +20,15 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 from .contracts import (
     DiskHeadroomMode,
@@ -185,9 +190,57 @@ class ControlPlaneDB:
         self._pooled_conns: set[sqlite3.Connection] = set()
         self._conn_locks: dict[int, threading.RLock] = {}
         self._conn_txn_depth: dict[int, int] = {}
+        self._conn_inodes: dict[int, tuple[int, int]] = {}
         self._wal_configured_path: str | None = None
         self._work_items_cols_cache: set[str] | None = None
         self._chat_jobs_cols_cache: set[str] | None = None
+
+    def _is_file_backed(self) -> bool:
+        s = str(self.db_path)
+        return bool(s) and s != ":memory:" and not s.startswith("file:")
+
+    def _current_db_inode(self) -> tuple[int, int] | None:
+        if not self._is_file_backed():
+            return None
+        try:
+            st = os.stat(self.db_path)
+            return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return None
+
+    @contextmanager
+    def _maint_shared_lock(self) -> Iterator[None]:
+        """Coordinate shared `LOCK_SH` on `<db_path>.maint.lock` with `sf_db_maintenance.restore_database()`.
+
+        Nested checkouts on the same thread reuse the outer lock without re-acquiring,
+        preventing deadlock while ensuring `restore_database()` (`LOCK_EX`) cannot swap the
+        DB file mid-transaction or mid-query.
+        """
+        if _fcntl is None or not self._is_file_backed():
+            yield
+            return
+        cur_depth = int(getattr(self._local, "maint_lock_depth", 0))
+        if cur_depth > 0:
+            self._local.maint_lock_depth = cur_depth + 1
+            try:
+                yield
+            finally:
+                self._local.maint_lock_depth = max(0, int(getattr(self._local, "maint_lock_depth", 1)) - 1)
+            return
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        target = self.db_path.resolve()
+        lock_path = target.with_name(target.name + ".maint.lock")
+        with lock_path.open("a+b") as lock_fh:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_SH)
+            self._local.maint_lock_depth = 1
+            try:
+                yield
+            finally:
+                self._local.maint_lock_depth = 0
+                try:
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
     def _get_conn_lock(self, conn: sqlite3.Connection) -> threading.RLock:
         cid = id(conn)
@@ -203,6 +256,7 @@ class ControlPlaneDB:
             self._pooled_conns.discard(conn)
             lk = self._conn_locks.pop(id(conn), None)
             self._conn_txn_depth.pop(id(conn), None)
+            self._conn_inodes.pop(id(conn), None)
         try:
             if lk is not None:
                 with lk:
@@ -213,8 +267,9 @@ class ControlPlaneDB:
             pass
 
     def _checkout_conn(self) -> sqlite3.Connection:
-        """Checkout a SQLite WAL connection from the bounded pool (re-entrant per thread)."""
+        """Checkout a SQLite WAL connection from the bounded pool (re-entrant per thread, inode-aware)."""
         target_str = str(self.db_path)
+        cur_inode = self._current_db_inode()
         with self._pool_lock:
             if self._closed:
                 raise sqlite3.ProgrammingError("Database is closed")
@@ -224,13 +279,18 @@ class ControlPlaneDB:
         if active_conn is not None and active_path == target_str:
             with self._pool_lock:
                 still_tracked = (not self._closed) and (active_conn in self._pooled_conns)
-            if still_tracked:
+                active_ino = self._conn_inodes.get(id(active_conn))
+            inode_changed = bool(cur_inode is not None and active_ino is not None and active_ino != cur_inode)
+            if still_tracked and not inode_changed:
                 self._local.checkout_depth = int(getattr(self._local, "checkout_depth", 0)) + 1
                 return active_conn
-            # Stale reference (e.g., closed concurrently)
+            # Stale reference (closed concurrently or underlying DB file replaced on disk)
             self._local.active_conn = None
             self._local.active_path = None
             self._local.checkout_depth = 0
+            if inode_changed:
+                self._close_single_conn(active_conn)
+                self._wal_configured_path = None
             with self._pool_lock:
                 if self._closed:
                     raise sqlite3.ProgrammingError("Database is closed")
@@ -245,8 +305,12 @@ class ControlPlaneDB:
                 self._close_single_conn(cand)
                 continue
             with self._pool_lock:
-                if self._closed or cand not in self._pooled_conns:
+                cand_ino = self._conn_inodes.get(id(cand))
+                inode_stale = bool(cur_inode is not None and cand_ino is not None and cand_ino != cur_inode)
+                if self._closed or cand not in self._pooled_conns or inode_stale:
                     cand_ok = False
+                    if inode_stale:
+                        self._wal_configured_path = None
                 else:
                     cand_ok = True
             if not cand_ok:
@@ -280,6 +344,7 @@ class ControlPlaneDB:
             conn.execute("PRAGMA cache_size = -64000;")
             conn.execute("PRAGMA mmap_size = 268435456;")
             conn.execute("PRAGMA journal_size_limit = 67108864;")
+            opened_inode = self._current_db_inode()
             with self._pool_lock:
                 if self._closed:
                     try:
@@ -290,6 +355,8 @@ class ControlPlaneDB:
                 self._pooled_conns.add(conn)
                 self._conn_locks[id(conn)] = threading.RLock()
                 self._conn_txn_depth[id(conn)] = 0
+                if opened_inode is not None:
+                    self._conn_inodes[id(conn)] = opened_inode
 
         self._local.active_conn = conn
         self._local.active_path = target_str
@@ -350,6 +417,7 @@ class ControlPlaneDB:
             conns = [(c, self._conn_locks.pop(id(c), None)) for c in list(self._pooled_conns)]
             self._pooled_conns.clear()
             self._conn_txn_depth.clear()
+            self._conn_inodes.clear()
         for c, lk in conns:
             try:
                 if lk is not None:
@@ -381,17 +449,18 @@ class ControlPlaneDB:
         *,
         check_headroom: DiskHeadroomMode | None = None,
     ) -> Iterator[sqlite3.Connection]:
-        conn = self._connect(check_headroom=check_headroom)
-        lk = self._get_conn_lock(conn)
-        discard = False
-        try:
-            with lk:
-                yield conn
-        except sqlite3.ProgrammingError:
-            discard = True
-            raise
-        finally:
-            self._checkin_conn(conn, discard=discard)
+        with self._maint_shared_lock():
+            conn = self._connect(check_headroom=check_headroom)
+            lk = self._get_conn_lock(conn)
+            discard = False
+            try:
+                with lk:
+                    yield conn
+            except sqlite3.ProgrammingError:
+                discard = True
+                raise
+            finally:
+                self._checkin_conn(conn, discard=discard)
 
     @contextmanager
     def transaction(
@@ -401,68 +470,94 @@ class ControlPlaneDB:
         max_busy_retries: int = 8,
     ) -> Iterator[sqlite3.Connection]:
         """Execute an atomic BEGIN IMMEDIATE transaction with SAVEPOINT nesting and bounded SQLITE_BUSY retry."""
-        conn = self._connect(check_headroom=check_headroom)
-        lk = self._get_conn_lock(conn)
-        cid = id(conn)
-        discard = False
-        try:
-            with lk:
-                with self._pool_lock:
-                    depth = self._conn_txn_depth.get(cid, 0)
-                if depth > 0 or conn.in_transaction:
-                    sp_name = f"sf_sp_{depth + 1}"
-                    conn.execute(f"SAVEPOINT {sp_name};")
+        with self._maint_shared_lock():
+            conn = self._connect(check_headroom=check_headroom)
+            lk = self._get_conn_lock(conn)
+            cid = id(conn)
+            discard = False
+            try:
+                with lk:
                     with self._pool_lock:
-                        self._conn_txn_depth[cid] = depth + 1
-                    try:
-                        yield conn
-                        conn.execute(f"RELEASE SAVEPOINT {sp_name};")
-                    except Exception:
+                        depth = self._conn_txn_depth.get(cid, 0)
+                    if depth > 0 or conn.in_transaction:
+                        sp_name = f"sf_sp_{depth + 1}"
+                        conn.execute(f"SAVEPOINT {sp_name};")
+                        with self._pool_lock:
+                            self._conn_txn_depth[cid] = depth + 1
                         try:
-                            conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                            yield conn
                             conn.execute(f"RELEASE SAVEPOINT {sp_name};")
-                        except sqlite3.Error:
-                            discard = True
-                        raise
-                    finally:
-                        with self._pool_lock:
-                            if cid in self._conn_txn_depth:
-                                self._conn_txn_depth[cid] = max(0, self._conn_txn_depth[cid] - 1)
-                else:
-                    attempt = 0
-                    while True:
-                        try:
-                            conn.execute("BEGIN IMMEDIATE;")
-                            break
-                        except sqlite3.OperationalError as exc:
-                            msg = str(exc).lower()
-                            if "locked" in msg or "busy" in msg:
-                                attempt += 1
-                                if attempt > max_busy_retries:
+                        except Exception:
+                            try:
+                                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                                conn.execute(f"RELEASE SAVEPOINT {sp_name};")
+                            except sqlite3.Error:
+                                discard = True
+                            raise
+                        finally:
+                            with self._pool_lock:
+                                if cid in self._conn_txn_depth:
+                                    self._conn_txn_depth[cid] = max(0, self._conn_txn_depth[cid] - 1)
+                    else:
+                        attempt = 0
+                        while True:
+                            try:
+                                conn.execute("BEGIN IMMEDIATE;")
+                                break
+                            except sqlite3.OperationalError as exc:
+                                msg = str(exc).lower()
+                                if "locked" in msg or "busy" in msg:
+                                    attempt += 1
+                                    if attempt > max_busy_retries:
+                                        raise
+                                    time.sleep(0.02 * attempt)
+                                else:
                                     raise
-                                time.sleep(0.02 * attempt)
-                            else:
-                                raise
-                    with self._pool_lock:
-                        self._conn_txn_depth[cid] = 1
-                    try:
-                        yield conn
-                        conn.execute("COMMIT;")
-                    except Exception:
-                        try:
-                            conn.execute("ROLLBACK;")
-                        except sqlite3.Error:
-                            discard = True
-                        raise
-                    finally:
                         with self._pool_lock:
-                            if cid in self._conn_txn_depth:
-                                self._conn_txn_depth[cid] = 0
-        except sqlite3.ProgrammingError:
-            discard = True
-            raise
-        finally:
-            self._checkin_conn(conn, discard=discard)
+                            self._conn_txn_depth[cid] = 1
+                        try:
+                            yield conn
+                            conn.execute("COMMIT;")
+                        except Exception:
+                            try:
+                                conn.execute("ROLLBACK;")
+                            except sqlite3.Error:
+                                discard = True
+                            raise
+                        finally:
+                            with self._pool_lock:
+                                if cid in self._conn_txn_depth:
+                                    self._conn_txn_depth[cid] = 0
+            except sqlite3.ProgrammingError:
+                discard = True
+                raise
+            finally:
+                self._checkin_conn(conn, discard=discard)
+
+    def get_schema_version(self) -> int:
+        """Return highest applied schema migration version."""
+        try:
+            with self.connection() as conn:
+                row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+                return int(row["v"] or 0) if row else 0
+        except sqlite3.Error:
+            return 0
+
+    def assert_schema_epoch_compatible(self, max_supported_epoch: int = 38) -> int:
+        """Refuse to boot older code against a database migrated to a newer schema epoch."""
+        with self.connection() as conn:
+            has_ep = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kaizen_schema_epoch'"
+            ).fetchone()
+            if not has_ep:
+                return 0
+            row = conn.execute("SELECT epoch FROM kaizen_schema_epoch WHERE id = 'global'").fetchone()
+            db_epoch = int(row["epoch"] or 0) if row else 0
+            if db_epoch > max_supported_epoch:
+                raise RuntimeError(
+                    f"Database schema epoch {db_epoch} exceeds supported app epoch {max_supported_epoch}; refusing boot"
+                )
+            return db_epoch
 
     def initialize(self, *, max_version: int | None = None) -> list[int]:
         """Verify WD_BLACK volume, create canonical dirs & sentinel, and apply pending migrations."""
@@ -471,6 +566,8 @@ class ControlPlaneDB:
                 self._closed = False
             self.guard.ensure_runtime_dirs()
             applied = self.migrate(max_version=max_version)
+            if max_version is None:
+                self.assert_schema_epoch_compatible()
             self._migrated = True
             return applied
 

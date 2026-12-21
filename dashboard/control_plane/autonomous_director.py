@@ -44,7 +44,7 @@ from .db import (
     ControlPlaneDB,
     ExecutionLeaseHeartbeat,
 )
-from .deploy_coordinator import DeployCoordinator
+from .deploy_coordinator import DeployCoordinator, resolve_deploy_barrier_path
 from .planning_chat import _readonly_tool_instruction
 from .factory_self_optimizer import (
     DEFAULT_FACTORY_MISSION_GOAL,
@@ -65,6 +65,17 @@ from .kaizen_benchmark import (
     run_3d_benchmark,
 )
 from .kaizen_pareto import DEFAULT_TOLERANCES, evaluate_pareto_ratchet
+from .kaizen_governance import (
+    ActorContext,
+    CLASSIFIER_VERSION,
+    CURRENT_SCHEMA_EPOCH,
+    KaizenGovernanceService,
+    _norm_paths as _gov_norm_paths,
+    classify_opportunity_governance,
+    compute_committed_evidence_digest,
+    evaluate_post_build_diff_policy,
+)
+from .knowledge_engine import KnowledgeBaseIndex, scan_project_pattern_proposals
 from . import kaizen_proposals as proposals
 from .mission_engine import (
     ACTIVE_MISSION_STATUSES,
@@ -102,6 +113,7 @@ from .worktree_manager import (
     parse_porcelain_z,
     resolve_git_root,
     run_git,
+    validate_canonical_project_root,
 )
 
 SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
@@ -4400,6 +4412,7 @@ class FactoryMetaDirector:
         mission_engine: Any = None,
         *,
         scout_engine: Any = None,
+        knowledge_index: KnowledgeBaseIndex | None = None,
         sf_root: Path = SF_ROOT,
         notifier: TelegramExceptionNotifier | None = None,
         min_free_ram_mb: int | None = None,
@@ -4412,6 +4425,8 @@ class FactoryMetaDirector:
         self.missions = mission_engine
         self.scout = scout_engine
         self.sf_root = Path(sf_root)
+        self.knowledge = knowledge_index or KnowledgeBaseIndex(self.sf_root, self.db)
+        self.governance = KaizenGovernanceService(self.db, self.sf_root)
         self.notifier = notifier or TelegramExceptionNotifier()
         self.compiler = ContextCompiler(
             resource_brief_provider=(
@@ -4419,10 +4434,11 @@ class FactoryMetaDirector:
                 if scout_engine is not None and hasattr(scout_engine, "build_agent_tooling_brief")
                 else None
             ),
+            knowledge_brief_provider=self.knowledge.build_knowledge_brief,
         )
         self.budget = BudgetReservationStore(self.db)
         self.deploy_coord = deploy_coordinator or DeployCoordinator(
-            barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
+            barrier_path=self.guard.config.deploy_barrier_path,
         )
         self.min_free_ram_mb = max(
             1024,
@@ -5084,27 +5100,111 @@ class FactoryMetaDirector:
     ) -> list[str]:
         """Extract plausible non-immutable production file paths cited in a baseline test traceback."""
         try:
-            pdir = self._resolve_project_dir(project_slug)
+            pdir = self._resolve_project_dir(project_slug).resolve()
         except Exception:
             return []
         imm_globs = list((profile or {}).get("immutable_test_globs") or [])
-        found: list[str] = []
-        for match in re.findall(r"([A-Za-z0-9_./-]+\.(?:py|js|mjs|ts|tsx|jsx))", str(output_tail or "")):
-            rel = match.lstrip("./")
-            if str(pdir) in match:
+
+        def _is_test_rel(rel_p: str) -> bool:
+            return any(glob.fnmatch.fnmatch(rel_p, g) for g in imm_globs) or Path(rel_p).name.startswith("test_")
+
+        def _resolve_repo_rel(raw_match: str) -> str:
+            rel = raw_match.lstrip("./")
+            if str(pdir) in raw_match:
                 try:
-                    rel = str(Path(match).resolve().relative_to(pdir.resolve())).replace("\\", "/")
+                    rel = str(Path(raw_match).resolve().relative_to(pdir)).replace("\\", "/")
                 except Exception:
-                    continue
+                    return ""
+            elif raw_match.startswith("/"):
+                # Worktree checkout path: match longest existing repo-relative suffix under pdir
+                parts = [p for p in raw_match.split("/") if p]
+                rel = ""
+                for idx in range(len(parts)):
+                    cand = "/".join(parts[idx:])
+                    if ".." not in cand.split("/") and (pdir / cand).is_file():
+                        rel = cand
+                        break
             if not rel or ".." in rel.split("/") or is_sensitive_path(rel):
+                return ""
+            try:
+                resolved = (pdir / rel).resolve()
+                resolved.relative_to(pdir)
+            except Exception:
+                return ""
+            return rel if resolved.is_file() else ""
+
+        found: list[str] = []
+        cited_tests: list[str] = []
+        for match in re.findall(r"([A-Za-z0-9_./-]+\.(?:py|js|mjs|ts|tsx|jsx))", str(output_tail or "")):
+            rel = _resolve_repo_rel(match)
+            if not rel:
                 continue
-            # Never target immutable test files so Builder fixes the real production cause
-            if any(glob.fnmatch.fnmatch(rel, g) for g in imm_globs) or Path(rel).name.startswith("test_"):
+            if _is_test_rel(rel):
+                if rel not in cited_tests and len(cited_tests) < 5:
+                    cited_tests.append(rel)
                 continue
-            if (pdir / rel).is_file() and rel not in found:
+            if rel not in found:
                 found.append(rel)
             if len(found) >= 5:
                 break
+
+        # When a baseline assertion fails inside a test file (e.g. unittest traceback only cites tests/test_app.py),
+        # trace direct local imports from the cited test file(s) to ground a narrow production target scope.
+        if not found and cited_tests:
+            for test_rel in cited_tests:
+                try:
+                    snippet = (pdir / test_rel).read_text(encoding="utf-8", errors="ignore")[:8192]
+                except OSError:
+                    continue
+                if test_rel.endswith(".py"):
+                    py_mods = re.findall(
+                        r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))",
+                        snippet,
+                        flags=re.M,
+                    )
+                    for m_from, m_imp in py_mods:
+                        mod = (m_from or m_imp or "").strip().lstrip(".")
+                        if not mod:
+                            continue
+                        parts = [p for p in mod.split(".") if p]
+                        candidates: list[str] = []
+                        if parts:
+                            candidates.append("/".join(parts) + ".py")
+                            candidates.append("/".join(parts) + "/__init__.py")
+                        if len(parts) > 1:
+                            candidates.append("/".join(parts[:-1]) + ".py")
+                        for cand in candidates:
+                            c_rel = _resolve_repo_rel(cand)
+                            if c_rel and not _is_test_rel(c_rel) and c_rel not in found:
+                                found.append(c_rel)
+                                break
+                        if len(found) >= 5:
+                            break
+                else:
+                    js_specs = re.findall(
+                        r"""(?:from\s+['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\))""",
+                        snippet,
+                    )
+                    test_parent = (pdir / test_rel).parent
+                    for s1, s2 in js_specs:
+                        spec = (s1 or s2 or "").strip()
+                        if not spec:
+                            continue
+                        base_cand = test_parent / spec
+                        for ext in ("", ".ts", ".tsx", ".js", ".mjs", ".jsx", "/index.ts", "/index.js"):
+                            try:
+                                rp = Path(str(base_cand) + ext).resolve()
+                                rel_c = str(rp.relative_to(pdir)).replace("\\", "/")
+                            except Exception:
+                                continue
+                            if rp.is_file() and not is_sensitive_path(rel_c) and not _is_test_rel(rel_c) and rel_c not in found:
+                                found.append(rel_c)
+                                break
+                        if len(found) >= 5:
+                            break
+                if len(found) >= 5:
+                    break
+
         if not found and project_slug == "factory":
             for fallback_p in (
                 "dashboard/control_plane/mission_playbooks.py",
@@ -5318,7 +5418,7 @@ class FactoryMetaDirector:
 
     @contextmanager
     def _clean_checkout(self, git_root: Path, project_slug: str, ref: str):
-        """Temporary committed snapshot. Never copy the live index or untracked files."""
+        """Temporary committed snapshot. Never copy the live index, untracked files, or live dependency symlinks."""
         info = self.wt.create_worktree(
             project_dir=git_root, project_id=project_slug, feature_id="kaizen-check",
             run_id=new_id("kcheck"), base_ref=ref, bootstrap_pnpm=False,
@@ -5356,7 +5456,19 @@ class FactoryMetaDirector:
         isolated = _factory_auto_merge(project_slug, profile)
         if isolated and (not cur_head or not _main_available(git_root)):
             return {"ok": True, "deferred": True, "reason": "main_unavailable"}
-        checkout = self._clean_checkout(git_root, project_slug, cur_head) if isolated else nullcontext(git_root)
+        use_ext_clean_recheck = bool(
+            not isolated
+            and project_slug != "factory"
+            and cur_head
+            and (git_root / ".git").exists()
+            and git_root.resolve() == pdir.resolve()
+        )
+        if isolated:
+            checkout = self._clean_checkout(git_root, project_slug, cur_head)
+        elif use_ext_clean_recheck:
+            checkout = self._clean_checkout(git_root, project_slug, cur_head)
+        else:
+            checkout = nullcontext(git_root)
         with checkout as check_path:
             verify = baseline_preflight_fn or self._run_baseline_verify_preflight
             pf = verify(
@@ -5528,8 +5640,29 @@ class FactoryMetaDirector:
     def _upsert_opportunities(self, project_slug: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         now = utc_now_iso()
         saved: list[dict[str, Any]] = []
+        try:
+            repo_root: Path | None = self._resolve_project_dir(project_slug)
+        except Exception:
+            repo_root = None
+
+        auto_items: list[tuple[dict[str, Any], dict[str, str]]] = []
+        for item in items:
+            cls = classify_opportunity_governance(item, project_slug=project_slug, repo_root=repo_root)
+            if cls["governance_tier"] == "proposal":
+                self.governance.upsert_proposal(
+                    project_slug,
+                    {**item, "classification_reason": cls["reason"]},
+                    repo_root=repo_root,
+                )
+                continue
+            auto_items.append((item, cls))
+
+        if not auto_items:
+            return saved
+
         with self.db.transaction() as conn:
-            for item in items:
+            epoch = self.governance.assert_writer_ready(conn)
+            for item, cls in auto_items:
                 fp = str(item["fingerprint"])
                 existing = conn.execute(
                     "SELECT * FROM kaizen_opportunities WHERE project_slug = ? AND fingerprint = ?",
@@ -5541,17 +5674,28 @@ class FactoryMetaDirector:
                 ):
                     # Never move a running worker's locks or reopen a final rejection.
                     continue
+                tpaths = _gov_norm_paths(item.get("target_paths") or [])
+                ev = item.get("evidence") or {}
+                digest_info = (
+                    compute_committed_evidence_digest(
+                        repo_root,
+                        target_paths=tpaths,
+                        evidence_payload=ev if isinstance(ev, dict) else {},
+                    )
+                    if repo_root is not None
+                    else {"base_sha": "", "base_tree_sha": "", "evidence_digest": ""}
+                )
                 root_cause = str(item.get("root_cause_key") or "").strip() or _extract_root_cause_key(
                     item["title"],
                     item.get("description") or "",
-                    item.get("target_paths") or [],
+                    tpaths,
                     item.get("category") or "",
                 )
                 values = (
                     item["title"],
                     item.get("description") or "",
-                    json.dumps(item.get("target_paths") or [], ensure_ascii=False),
-                    json.dumps(item.get("evidence") or {}, ensure_ascii=False, default=str),
+                    json.dumps(tpaths, ensure_ascii=False),
+                    json.dumps(ev, ensure_ascii=False, default=str),
                     float(item.get("expected_gain_pct") or 5.0),
                     int(item.get("estimated_tokens") or 15000),
                     float(item.get("roi_score") or 1.0),
@@ -5559,20 +5703,37 @@ class FactoryMetaDirector:
                 )
                 if existing:
                     oid = existing["id"]
+                    row = dict(existing)
+                    # Never downgrade an existing proposal-governed opportunity to `auto`!
+                    if str(row.get("governance_tier") or "") == "proposal":
+                        continue
                     status = "open" if existing["status"] == "superseded" else existing["status"]
                     columns = ("title", "description", "target_paths_json", "evidence_json",
                                "expected_gain_pct", "estimated_tokens", "roi_score", "root_cause_key")
-                    row = dict(existing)
                     if status != row["status"] or values != tuple(row.get(key) for key in columns):
                         conn.execute(
                             """
                             UPDATE kaizen_opportunities
                                SET title = ?, description = ?, target_paths_json = ?, evidence_json = ?,
                                    expected_gain_pct = ?, estimated_tokens = ?, roi_score = ?,
-                                   root_cause_key = ?, status = ?, updated_at = ?
-                             WHERE id = ?
+                                   root_cause_key = ?, status = ?,
+                                   base_sha = COALESCE(NULLIF(?, ''), base_sha),
+                                   base_tree_sha = COALESCE(NULLIF(?, ''), base_tree_sha),
+                                   evidence_digest = COALESCE(NULLIF(?, ''), evidence_digest),
+                                   classifier_version = ?, writer_epoch = ?, updated_at = ?
+                             WHERE id = ? AND governance_tier != 'proposal'
                             """,
-                            (*values, status, now, oid),
+                            (
+                                *values,
+                                status,
+                                digest_info["base_sha"],
+                                digest_info["base_tree_sha"],
+                                digest_info["evidence_digest"],
+                                cls["classifier_version"],
+                                epoch,
+                                now,
+                                oid,
+                            ),
                         )
                         row.update(zip(columns, values))
                         row.update(status=status, updated_at=now)
@@ -5583,10 +5744,28 @@ class FactoryMetaDirector:
                         INSERT INTO kaizen_opportunities (
                             id, project_slug, axis, playbook_key, category, title, description,
                             target_paths_json, evidence_json, expected_gain_pct, estimated_tokens,
-                            roi_score, root_cause_key, fingerprint, status, attempt_count, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, ?, ?)
+                            roi_score, root_cause_key, fingerprint, status, attempt_count,
+                            governance_tier, approval_state, base_sha, base_tree_sha, evidence_digest,
+                            classifier_version, writer_epoch, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0,
+                                  'auto', 'not_required', ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (oid, project_slug, item["axis"], item["playbook_key"], item["category"], *values, fp, now, now),
+                        (
+                            oid,
+                            project_slug,
+                            item["axis"],
+                            item["playbook_key"],
+                            item["category"],
+                            *values,
+                            fp,
+                            digest_info["base_sha"],
+                            digest_info["base_tree_sha"],
+                            digest_info["evidence_digest"],
+                            cls["classifier_version"],
+                            epoch,
+                            now,
+                            now,
+                        ),
                     )
                     row = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (oid,)).fetchone())
                 row["target_paths"] = _safe_json_loads(row.get("target_paths_json"), [])
@@ -6057,7 +6236,20 @@ class FactoryMetaDirector:
             isolated = _factory_auto_merge(project_slug, profile)
             if isolated and not _main_available(pdir):
                 return {"ok": True, "deferred": True, "reason": "main_unavailable"}
-            checkout = self._clean_checkout(pdir, project_slug, "refs/heads/main") if isolated else nullcontext(pdir)
+            ext_git_root = resolve_git_root(pdir) if (project_slug != "factory" and run_checks) else None
+            use_ext_clean = bool(
+                not isolated
+                and ext_git_root is not None
+                and ext_git_root.resolve() == pdir.resolve()
+                and (ext_git_root / ".git").exists()
+                and run_git(ext_git_root, ["rev-parse", "--verify", "HEAD"], timeout=5.0).returncode == 0
+            )
+            if isolated:
+                checkout = self._clean_checkout(pdir, project_slug, "refs/heads/main")
+            elif use_ext_clean and ext_git_root is not None:
+                checkout = self._clean_checkout(ext_git_root, project_slug, "HEAD")
+            else:
+                checkout = nullcontext(pdir)
             with checkout as check_path:
                 report = run_3d_benchmark(
                     check_path,
@@ -6599,6 +6791,7 @@ class FactoryMetaDirector:
             }
         git_sync = self.get_git_sync_status("factory")
         baseline_health = self.get_baseline_health("factory")
+        proposal_counts = self.governance.proposal_counts()
         if compact:
             for field in ("last_signal_digest", "last_signal_digest_json", "last_tick_summary_json"):
                 state.pop(field, None)
@@ -6632,6 +6825,9 @@ class FactoryMetaDirector:
             "profiles": profiles,
             "open_opportunities_count": open_opps,
             "factory_open_opportunities_count": factory_open_opps,
+            "proposals_counts": proposal_counts,
+            "pending_proposals_count": int(proposal_counts.get("pending_approval") or 0),
+            "active_projects": self.list_active_project_slugs(),
             "signal_counts": signal_digest.get("summary_counts") or {},
             "pending_merge_approvals": pending_approvals,
             "pending_merge_approvals_count": git_sync["pending_exported_count"] if compact else len(pending_approvals),
@@ -6691,6 +6887,7 @@ class FactoryMetaDirector:
         """One refresh of the Factory tab, without duplicate Git probes or review transcripts."""
         status = self.get_director_status(compact=True)
         status["project"] = self.get_project_dashboard("factory", compact=True)
+        status["proposals"] = self.governance.list_proposals(limit=40)
         if self.scout is not None:
             status["scout"] = self.scout.get_panel_summary()
         return status
@@ -7212,7 +7409,12 @@ class FactoryMetaDirector:
                     (now, project_slug, BASELINE_FIX_CATEGORY),
                 )
         factory_cutoff = None
-        filters = ["o.project_slug = ?", "o.status = 'open'", "lc.status IS NOT 'exported'"]
+        filters = [
+            "o.project_slug = ?",
+            "o.status = 'open'",
+            "lc.status IS NOT 'exported'",
+            "(COALESCE(o.governance_tier, 'auto') = 'auto' OR (o.governance_tier = 'proposal' AND o.approval_state = 'approved'))",
+        ]
         params: list[Any] = [project_slug]
         if baseline_fix_only:
             filters.append("o.category = ?")
@@ -7344,19 +7546,45 @@ class FactoryMetaDirector:
         axis: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         locked = self._live_owned_paths(project_slug, cycle_id)
+        try:
+            pdir: Path | None = self._resolve_project_dir(project_slug)
+        except Exception:
+            pdir = None
         with self.db.transaction() as conn:
             rows, reason = self._plan_opportunities(conn, project_slug, 1, locked, opportunity_id, axis)
             if not rows:
                 return None, reason
             chosen = rows[0]
+            chosen_full = conn.execute("SELECT * FROM kaizen_opportunities WHERE id = ?", (chosen["id"],)).fetchone()
+            if not chosen_full:
+                return None, "no_eligible_opportunity"
+            ok_claim, deny_reason, claim_meta = self.governance.validate_and_stamp_claim_tx(
+                conn,
+                dict(chosen_full),
+                cycle_id=cycle_id,
+                repo_root=pdir,
+            )
+            if not ok_claim:
+                return None, deny_reason or "governance_claim_denied"
             cur = conn.execute(
                 """
                 UPDATE kaizen_opportunities
                    SET status = 'running', cooldown_until = NULL, last_cycle_id = ?,
-                       attempt_count = attempt_count + 1, updated_at = ?
+                       attempt_count = attempt_count + 1,
+                       claim_token = ?, claimed_parent_sha = ?, claim_boot_id = ?,
+                       claim_expires_at = ?, writer_epoch = ?, updated_at = ?
                  WHERE id = ? AND status = 'open'
                 """,
-                (cycle_id, utc_now_iso(), chosen["id"]),
+                (
+                    cycle_id,
+                    claim_meta.get("claim_token", ""),
+                    claim_meta.get("claimed_parent_sha", ""),
+                    claim_meta.get("claim_boot_id", ""),
+                    claim_meta.get("claim_expires_at"),
+                    int(claim_meta.get("writer_epoch") or CURRENT_SCHEMA_EPOCH),
+                    utc_now_iso(),
+                    chosen["id"],
+                ),
             )
             if cur.rowcount != 1:
                 return None, "no_eligible_opportunity"
@@ -9993,7 +10221,18 @@ class FactoryMetaDirector:
                 axis=axis,
             )
             if opp is None:
-                return {"ok": True, "deferred": True, "reason": claim_reason or "no_eligible_opportunity"}
+                c_reason = claim_reason or "no_eligible_opportunity"
+                resp: dict[str, Any] = {"ok": True, "deferred": True, "reason": c_reason}
+                if c_reason in (
+                    "empty_target_paths_denied",
+                    "invalid_target_paths_denied",
+                    "proposal_approval_required",
+                    "proposal_only_category_blocked",
+                    "proposal_stale_expired",
+                ):
+                    resp["merged"] = False
+                    resp["outcome_class"] = OUTCOME_REJECTED
+                return resp
 
             # P0.4 — Atomic SQLite Budget Reservation before launching worktree/agents
             est_cost = max(0, int(opp.get("estimated_tokens") or 15000))
@@ -10175,14 +10414,16 @@ class FactoryMetaDirector:
             target_files_cnt = len(_norm_rel_paths(opp.get("target_paths") or []))
             builder_model_name = str(specialist.get("model_name") or specialist.get("model_gateway") or "")
             with self.db.transaction() as conn:
+                epoch = self.governance.assert_writer_ready(conn)
                 conn.execute(
                     """
                     INSERT INTO kaizen_cycles (
                         id, project_slug, opportunity_id, axis, playbook_key, merge_policy,
                         status, outcome_class, base_sha, worktree_path, spawned_agents_json,
                         baseline_snapshot_id, estimated_tokens_snapshot, target_files_count,
-                        builder_model, started_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        builder_model, governance_tier, proposal_id, claim_token, writer_epoch,
+                        started_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cycle_id,
@@ -10199,6 +10440,10 @@ class FactoryMetaDirector:
                         est_tok_snapshot,
                         target_files_cnt,
                         builder_model_name,
+                        str(opp.get("governance_tier") or "auto"),
+                        str(opp.get("proposal_id") or ""),
+                        str(opp.get("claim_token") or ""),
+                        epoch,
                         now,
                         now,
                     ),
@@ -10273,10 +10518,37 @@ class FactoryMetaDirector:
                         return OUTCOME_BASELINE_FAILED, str(rec.get("baseline_failed_reason") or "Stopped due to shared baseline failure")
                 return OUTCOME_CANCELLED, "Cancelled by operator"
 
-            # 0a) Zero-Token Baseline Health Preflight (keyed by content-addressed tree_sha + single-flight lock;
-            #     for `baseline_health_fix` tasks, verify baseline is STILL broken and this task is still current BEFORE calling AI!)
+            # 0a-bis) Zero-Token Target Existence Preflight (prevents burning tokens on deleted/renamed files)
             verify_cmd_preflight = str(profile.get("verify_command") or "").strip()
             is_baseline_fix_task = str(opp.get("category") or "") == BASELINE_FIX_CATEGORY
+            if not is_baseline_fix_task and executor_fn is None:
+                opp_targets = _norm_rel_paths(opp.get("target_paths") or [])
+                if opp_targets and all(not (wt_path / rel).exists() for rel in opp_targets):
+                    res_missing = self._finalize_discard(
+                        cycle_id,
+                        project_slug,
+                        opp,
+                        profile,
+                        status="discarded",
+                        outcome_class=OUTCOME_REJECTED,
+                        failure_reason="empty_diff_already_resolved",
+                        reason=f"Target files no longer exist on current checkout ({', '.join(opp_targets[:3])}) — closed at 0 tokens",
+                        tokens_used=0,
+                        t0=t0,
+                        usage_breakdown=cycle_usage,
+                    )
+                    try:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                "UPDATE kaizen_opportunities SET status = 'superseded', resolution_kind = 'direct_fixed', updated_at = ? WHERE id = ?",
+                                (utc_now_iso(), opp["id"]),
+                            )
+                    except Exception:
+                        pass
+                    return res_missing
+
+            # 0a) Zero-Token Baseline Health Preflight (keyed by content-addressed tree_sha + single-flight lock;
+            #     for `baseline_health_fix` tasks, verify baseline is STILL broken and this task is still current BEFORE calling AI!)
             if is_baseline_fix_task:
                 bh_now = self.get_baseline_health(project_slug)
                 bh_status_now = str(bh_now.get("status") or "healthy").strip().lower()
@@ -11609,6 +11881,10 @@ class FactoryMetaDirector:
                     prev_round_tree_sha if round_num > 1 else "",
                     cycle_id=cycle_id,
                 )
+                if cur_round_tree_sha:
+                    imm_guard["tested_tree_sha"] = cur_round_tree_sha
+                    if isinstance(cand_report.get("details"), dict):
+                        cand_report["details"]["tested_tree_sha"] = cur_round_tree_sha
                 if isolated:
                     imm_guard["review_tree"] = cur_round_tree_sha
                 post_impact = classify_kaizen_decision_impact(opp, diff_manifest=diff_manifest)
@@ -12638,12 +12914,13 @@ class FactoryMetaDirector:
         touched = _norm_rel_paths(changed.stdout.split("\0"))
         isolated = _factory_auto_merge(project_slug, profile)
         tip = run_git(wt_path, ["rev-parse", "--verify", "HEAD"]).stdout.strip()
+        commit_tree_sha = get_worktree_tree_sha(wt_path, tip) if tip else ""
         if isolated:
             # Bind publication to the exact tree reviewed by Council, including file modes.
             parent = run_git(wt_path, ["show", "-s", "--format=%P", tip])
             if (not tip or parent.returncode or parent.stdout.strip() != base_sha
                     or not imm_guard.get("ok") or not imm_guard.get("review_tree")
-                    or get_worktree_tree_sha(wt_path, tip) != imm_guard["review_tree"]
+                    or commit_tree_sha != imm_guard["review_tree"]
                     or not touched or set(touched) != set(imm_guard["touched_paths"])
                     or any(path.startswith(_FACTORY_OVERLAY_SKIP_PREFIXES) for path in touched)):
                 return integration_failure("review_tree_changed", "Commit differs from the reviewed Factory change")
@@ -12663,7 +12940,62 @@ class FactoryMetaDirector:
                 return defer_integration(
                     "lane_collision_deferred", f"Pending branch or live edits on {', '.join(collisions[:5])}",
                 )
-            if merge_policy == "auto_branch" or (dirty_paths and not isolated):
+
+            # Check main-head conflicts BEFORE deciding branch export vs auto-merge so conflicting
+            # direct-merge candidates defer cleanly instead of exporting a stale conflicting branch.
+            downgrade_reason = ""
+            effective_merge_policy = merge_policy
+            if merge_policy == "auto_merge_main" and (not dirty_paths or isolated):
+                pre_head_chk = run_git(git_root, ["rev-parse", "--verify", "HEAD"]).stdout.strip()
+                if pre_head_chk and pre_head_chk != base_sha:
+                    anc_chk = run_git(git_root, ["merge-base", "--is-ancestor", base_sha, pre_head_chk])
+                    up_chk = run_git(git_root, ["diff", "--no-renames", "--name-only", "-z", base_sha, pre_head_chk])
+                    if anc_chk.returncode or up_chk.returncode or _paths_conflict(touched, up_chk.stdout.split("\0")):
+                        return defer_integration("merge_conflict_deferred", "Reviewed paths or base changed on main")
+                # Post-Build Diff Risk Gate (Migration 037): approved proposals, risky diffs,
+                # or non-allowlisted Factory categories safely downgrade to `auto_branch`.
+                # Cryptographically bind executable test proof to the exact committed tree SHA.
+                tested_tree_sha = str(
+                    imm_guard.get("tested_tree_sha")
+                    or imm_guard.get("review_tree")
+                    or (cand_details.get("tested_tree_sha") if isinstance(cand_details, dict) else "")
+                    or ""
+                ).strip()
+                tree_matches_tested = bool(
+                    tested_tree_sha and commit_tree_sha and tested_tree_sha == commit_tree_sha
+                )
+                test_chk_detail = (cand_details.get("checks") or {}).get("test") if isinstance(cand_details, dict) else None
+                test_chk_failed = isinstance(test_chk_detail, dict) and test_chk_detail.get("ok") is False
+                has_test_proof = bool(
+                    int(cand_metrics.get("test_passed") or 0) > 0
+                    and int(cand_metrics.get("test_failed") or 0) == 0
+                    and not test_chk_failed
+                    and tree_matches_tested
+                )
+                effective_scope = list(opp.get("target_paths") or [])
+                for tr in (council_verdict.get("debate_transcript") or []):
+                    if isinstance(tr, dict) and tr.get("phase") == "scope_expansion_approved":
+                        for sp in (tr.get("approved_scope_paths") or tr.get("approved_extra_paths") or []):
+                            if isinstance(sp, str) and sp not in effective_scope:
+                                effective_scope.append(sp)
+                diff_policy = evaluate_post_build_diff_policy(
+                    wt_path,
+                    base_sha=base_sha,
+                    head_sha="HEAD",
+                    project_slug=project_slug,
+                    category=str(opp.get("category") or ""),
+                    approved_scope_paths=effective_scope,
+                    has_executable_test_proof=has_test_proof,
+                    tested_tree_sha=tested_tree_sha,
+                    commit_tree_sha=commit_tree_sha,
+                    governance_tier=str(opp.get("governance_tier") or "auto"),
+                    require_factory_for_auto_merge=False,
+                )
+                if not diff_policy["allow_auto_merge"]:
+                    effective_merge_policy = "auto_branch"
+                    downgrade_reason = ",".join(diff_policy["reasons"][:6])[:300]
+
+            if effective_merge_policy == "auto_branch" or (dirty_paths and not isolated):
                 # Staged local branch workflow: NEVER push individual `kaizen/*` branches or open
                 # per-optimization GitHub PRs! Stage locally and wait for the synchronized rest-round
                 # batch merge + deploy + GitHub push (auto `origin/kaizen` or 1-click `Merge tổng → main`).
@@ -12690,6 +13022,7 @@ class FactoryMetaDirector:
                 dur_ms = int((time.monotonic() - t0) * 1000.0)
                 reason = (
                     f"Đã lưu nhánh cục bộ {export_branch} — gom chờ lượt đồng bộ Deploy & Push GitHub"
+                    + (f" (hạ cấp an toàn từ auto_merge: {downgrade_reason})" if downgrade_reason else "")
                     + (f" (repo đang có {len(dirty_paths)} file chưa commit)" if dirty_paths else "")
                 )
                 with self.db.transaction() as conn:
@@ -12698,6 +13031,7 @@ class FactoryMetaDirector:
                         UPDATE kaizen_cycles
                            SET status = 'exported', outcome_class = ?, exported_branch = ?, pushed_remote = ?, pr_url = ?,
                                approval_status = 'awaiting_merge_approval',
+                               governance_downgrade_reason = ?,
                                candidate_snapshot_id = ?,
                                immutable_guard_json = ?, pareto_verdict_json = ?, council_verdict_json = ?,
                                tokens_used = ?, input_tokens = ?, output_tokens = ?,
@@ -12711,6 +13045,7 @@ class FactoryMetaDirector:
                             export_branch,
                             pushed_remote,
                             pr_url,
+                            downgrade_reason,
                             cand_snap["id"],
                             json.dumps(imm_guard, ensure_ascii=False),
                             json.dumps(pareto_verdict, ensure_ascii=False),
@@ -12728,6 +13063,18 @@ class FactoryMetaDirector:
                             cycle_id,
                         ),
                     )
+                    if downgrade_reason:
+                        self.governance.record_audit(
+                            conn,
+                            entity_type="cycle",
+                            entity_id=cycle_id,
+                            project_slug=project_slug,
+                            from_state="auto_merge_main",
+                            to_state="exported_auto_branch",
+                            actor=ActorContext("system:diff_risk_gate", "internal"),
+                            reason=downgrade_reason,
+                            observed_tree_sha=get_worktree_tree_sha(wt_path, "HEAD") or "",
+                        )
                     row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
                 self._clear_opportunity_checkpoint(str(opp.get("id") or ""))
                 # Put opportunity into long cooldown while staged for batch sync so Director moves on to next win
@@ -13009,7 +13356,13 @@ class FactoryMetaDirector:
                         }
         vcmd = str(profile.get("verify_command") or "").strip() or _detect_default_verify_command(git_root)
         if vcmd:
-            base_res = _run_timed_cmd(vcmd, git_root, timeout=180, shell=True)
+            base_res = _run_timed_cmd(
+                vcmd,
+                git_root,
+                timeout=180,
+                shell=True,
+                external_sandbox=(project_slug != "factory"),
+            )
             if not base_res.get("ok") or project_slug != "factory" or not touched_paths:
                 return base_res
             scoped_tests = select_scoped_verify_tests(git_root, list(touched_paths), base_verify_command=vcmd)
@@ -14458,7 +14811,7 @@ class FactoryMetaDirector:
             if prior >= AUTO_REQUEUE_MAX_CONFLICTS:
                 continue
             try:
-                res = self.requeue_conflict_cycle(str(r["id"]), requested_by="auto_kaizen")
+                res = self._auto_requeue_conflict_cycle_internal(str(r["id"]))
                 if res.get("requeued"):
                     requeued.append(str(r["id"]))
             except Exception:
@@ -14577,14 +14930,29 @@ class FactoryMetaDirector:
         project_slug: str = "factory",
         *,
         sync_target: str = "main",
-        approved_by: str = "dashboard_ui",
+        actor_ctx: ActorContext,
         push_fn: Callable[..., dict[str, Any]] | None = None,
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Single-button synchronized batch merge + rest-round deploy + GitHub push (`kaizen` or `main`)."""
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required for sync-merge-deploy")
+        resolved_actor = actor_ctx.validate_human()
+        approved_by = resolved_actor.principal
         norm_target = str(sync_target or "main").strip().lower()
         if norm_target not in ("kaizen", "main"):
             raise ValueError(f"Invalid sync_target: {sync_target!r} (expected 'kaizen' or 'main')")
+        with self.db.transaction() as conn:
+            self.governance.record_audit(
+                conn,
+                entity_type="cycle",
+                entity_id=f"sync:{project_slug}:{norm_target}",
+                project_slug=project_slug,
+                from_state="exported",
+                to_state=f"sync_merge_deploy:{norm_target}",
+                actor=resolved_actor,
+                reason=f"request_sync_merge_deploy:{norm_target}",
+            )
 
         pdir = self._resolve_project_dir(project_slug)
         git_root = resolve_git_root(pdir)
@@ -14743,11 +15111,15 @@ class FactoryMetaDirector:
         self,
         cycle_id: str,
         *,
-        approved_by: str = "operator",
+        actor_ctx: ActorContext,
         push_main: bool = True,
         post_merge_verify_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Human-approved merge of an exported Kaizen branch into `main` (+ Post-Merge H1 & automatic rollback)."""
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to approve merge")
+        resolved_actor = actor_ctx.validate_human()
+        approved_by = resolved_actor.principal
         with self.db.connection() as conn:
             raw = conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
         if not raw:
@@ -14944,6 +15316,17 @@ class FactoryMetaDirector:
                     "UPDATE kaizen_opportunities SET resolution_kind = 'auto_merged', checkpoint_path = '', checkpoint_cycle_id = '' WHERE id = ?",
                     (opp_row["id"],),
                 )
+            self.governance.record_audit(
+                conn,
+                entity_type="cycle",
+                entity_id=cycle_id,
+                project_slug=project_slug,
+                from_state="exported",
+                to_state="merged",
+                actor=resolved_actor,
+                reason=f"approve_merge_cycle:{merged_sha[:12]}",
+                observed_tree_sha=merged_sha,
+            )
         self._record_director_usage(merged_delta=1)
         return {
             "ok": True,
@@ -14958,10 +15341,14 @@ class FactoryMetaDirector:
         self,
         cycle_id: str,
         *,
-        rejected_by: str = "operator",
+        actor_ctx: ActorContext,
         reason: str = "",
     ) -> dict[str, Any]:
         """Human rejection of an exported Kaizen branch (never touches `main`, cleans local branch)."""
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to reject merge")
+        resolved_actor = actor_ctx.validate_human()
+        rejected_by = resolved_actor.principal
         with self.db.connection() as conn:
             raw = conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
         if not raw:
@@ -14993,6 +15380,16 @@ class FactoryMetaDirector:
                 (OUTCOME_REJECTED, rejected_by, now, rej_summary, cycle_id),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+            self.governance.record_audit(
+                conn,
+                entity_type="cycle",
+                entity_id=cycle_id,
+                project_slug=cyc["project_slug"],
+                from_state="exported",
+                to_state="rejected",
+                actor=resolved_actor,
+                reason=str(reason or "operator_rejected_branch")[:400],
+            )
         if cyc.get("opportunity_id"):
             # Operator explicitly rejected -> permanently retire (`superseded`), never auto-retry!
             self._set_opportunity_state(cyc["opportunity_id"], status="superseded", cycle_id=cycle_id, cooldown_minutes=None)
@@ -15004,9 +15401,28 @@ class FactoryMetaDirector:
         self,
         cycle_id: str,
         *,
-        requested_by: str = "operator",
+        actor_ctx: ActorContext,
     ) -> dict[str, Any]:
-        """Retire a conflicted/stale exported branch and reopen its opportunity to re-run cleanly on fresh HEAD."""
+        """Human-initiated retire of a conflicted exported branch and reopen on fresh HEAD."""
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to requeue conflicted cycle")
+        resolved_actor = actor_ctx.validate_human()
+        return self._requeue_conflict_cycle_impl(cycle_id, resolved_actor=resolved_actor)
+
+    def _auto_requeue_conflict_cycle_internal(self, cycle_id: str) -> dict[str, Any]:
+        """Explicitly non-human internal automation hook for bounded merge-conflict auto-requeue."""
+        return self._requeue_conflict_cycle_impl(
+            cycle_id,
+            resolved_actor=ActorContext(principal="director:auto_requeue", source="internal"),
+        )
+
+    def _requeue_conflict_cycle_impl(
+        self,
+        cycle_id: str,
+        *,
+        resolved_actor: ActorContext,
+    ) -> dict[str, Any]:
+        requested_by = resolved_actor.principal
         with self.db.connection() as conn:
             raw = conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone()
         if not raw:
@@ -15044,6 +15460,16 @@ class FactoryMetaDirector:
                 (OUTCOME_DEFERRED, requested_by, now, summary, cycle_id),
             )
             row = dict(conn.execute("SELECT * FROM kaizen_cycles WHERE id = ?", (cycle_id,)).fetchone())
+            self.governance.record_audit(
+                conn,
+                entity_type="cycle",
+                entity_id=cycle_id,
+                project_slug=cyc["project_slug"],
+                from_state="merge_conflict",
+                to_state="requeued_after_conflict",
+                actor=resolved_actor,
+                reason="requeue_conflict_cycle",
+            )
             if opp_id:
                 cur = conn.execute(
                     """
@@ -15065,6 +15491,177 @@ class FactoryMetaDirector:
             "opportunity_id": opp_id,
             "opportunity_reopened": reopened_opp,
             "cycle": self._hydrate_cycle(row),
+        }
+
+    # ── Two-Tier Governance Proposal Inbox & Multi-Project Read-Only Scanner ─
+
+    def list_active_project_slugs(self) -> list[str]:
+        """List active SoftwareFactory project slugs (always putting `factory` first)."""
+        slugs: list[str] = ["factory"]
+        try:
+            with self.db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT slug FROM projects_ref WHERE status = 'active' ORDER BY slug"
+                ).fetchall()
+            for r in rows:
+                s = str(r["slug"] or "").strip()
+                if s and s not in slugs:
+                    slugs.append(s)
+        except Exception:
+            pass
+        return slugs
+
+    def list_proposals(
+        self,
+        *,
+        project_slug: str = "",
+        state: str = "",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        items = self.governance.list_proposals(project_slug=project_slug, state=state, limit=limit)
+        counts = self.governance.proposal_counts(project_slug=project_slug)
+        return {
+            "ok": True,
+            "project_slug": project_slug or "all",
+            "state": state or "all",
+            "counts": counts,
+            "proposals": items,
+            "active_projects": self.list_active_project_slugs(),
+        }
+
+    def approve_proposal(
+        self,
+        proposal_id: str,
+        *,
+        actor_ctx: ActorContext,
+        expected_version: int | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to approve proposal")
+        actor_ctx.validate_human()
+        with self.db.connection() as conn:
+            row = conn.execute("SELECT project_slug FROM kaizen_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Unknown proposal: {proposal_id}")
+        slug = str(row["project_slug"])
+        try:
+            repo_root: Path | None = self._resolve_project_dir(slug)
+        except Exception:
+            repo_root = None
+        return self.governance.approve_proposal(
+            proposal_id,
+            actor=actor_ctx,
+            repo_root=repo_root,
+            expected_version=expected_version,
+            note=note,
+        )
+
+    def reject_proposal(
+        self,
+        proposal_id: str,
+        *,
+        actor_ctx: ActorContext,
+        reason: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to reject proposal")
+        actor_ctx.validate_human()
+        return self.governance.reject_proposal(
+            proposal_id,
+            actor=actor_ctx,
+            reason=reason,
+            expected_version=expected_version,
+        )
+
+    def reopen_proposal(
+        self,
+        proposal_id: str,
+        *,
+        actor_ctx: ActorContext,
+        reason: str = "reopened_by_operator",
+    ) -> dict[str, Any]:
+        if not isinstance(actor_ctx, ActorContext):
+            raise PermissionError("Authenticated ActorContext is required to reopen proposal")
+        actor_ctx.validate_human()
+        return self.governance.reopen_proposal(
+            proposal_id,
+            actor=actor_ctx,
+            reason=reason,
+        )
+
+    def list_governance_audit(self, *, project_slug: str = "", limit: int = 50) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "project_slug": project_slug or "all",
+            "audit": self.governance.list_audit(project_slug=project_slug, limit=limit),
+        }
+
+    def scan_active_projects_for_proposals(
+        self,
+        *,
+        project_slug: str = "",
+        include_factory: bool = True,
+        max_proposals_per_project: int = 3,
+    ) -> dict[str, Any]:
+        """Zero-token read-only multi-project scan emitting quarantined Tier 2 proposals (never auto-executes)."""
+        try:
+            self.db.sync_projects_from_manifest(self.sf_root)
+        except Exception:
+            pass
+        if project_slug and project_slug != "all":
+            targets = [project_slug]
+        else:
+            targets = self.list_active_project_slugs()
+            if not include_factory:
+                targets = [s for s in targets if s != "factory"]
+
+        scanned: list[dict[str, Any]] = []
+        total_upserted = 0
+        for slug in targets:
+            try:
+                pdir = self._resolve_project_dir(slug)
+                validate_canonical_project_root(pdir, allowed_roots=(self.sf_root,))
+            except Exception as exc:
+                scanned.append({"project_slug": slug, "ok": False, "skipped": True, "reason": str(exc)[:160], "proposals": 0})
+                continue
+
+            # Ensure external project profiles exist safely in `auto_branch` mode (never auto_merge_main)
+            if slug != "factory":
+                try:
+                    prof = self.get_or_create_profile(slug)
+                    if prof.get("merge_policy") == "auto_merge_main":
+                        self.upsert_profile(slug, {"merge_policy": "auto_branch"})
+                except Exception:
+                    pass
+
+            candidates = scan_project_pattern_proposals(
+                slug,
+                pdir,
+                max_proposals=max_proposals_per_project,
+            )
+            saved_ids: list[str] = []
+            for cand in candidates:
+                up = self.governance.upsert_proposal(slug, cand, repo_root=pdir)
+                if up is not None:
+                    saved_ids.append(up["id"])
+                    total_upserted += 1
+            scanned.append({
+                "project_slug": slug,
+                "ok": True,
+                "has_git": (pdir / ".git").exists(),
+                "proposals_found": len(candidates),
+                "proposals_saved": len(saved_ids),
+                "proposal_ids": saved_ids,
+            })
+
+        return {
+            "ok": True,
+            "projects_scanned": len(scanned),
+            "proposals_saved": total_upserted,
+            "counts": self.governance.proposal_counts(),
+            "results": scanned,
         }
 
     # ── Background Infinite Loop Scheduler & Heartbeat Tick ───────────────────

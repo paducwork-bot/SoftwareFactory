@@ -697,9 +697,11 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
         </div>
         <div class="actions">
           <input type="search" id="kb-search" class="input-dark" placeholder="Tìm tiêu đề, tên file, nội dung..." oninput="setKBSearch(this.value)" style="min-width:230px">
+          <button type="button" class="btn btn-sm" id="kb-mine-sessions-btn" onclick="mineAntigravityPatterns(this)" title="Quét tăng dần các phiên Antigravity mới (chỉ tổng hợp số liệu pattern, không lưu raw prompt)">🧠 Quét phiên mới</button>
           <button type="button" class="btn btn-sm" onclick="loadKB(true)" title="Tải lại danh sách tài liệu">↻ Refresh</button>
         </div>
       </div>
+      <div id="kb-patterns-banner" class="card" style="display:none;margin-bottom:14px;padding:12px 14px"></div>
       <div class="kb-filter-bar" id="kb-filters">
         <button type="button" class="btn btn-sm btn-primary" data-kb-filter="all" onclick="filterKB('all',this)">All <span class="kb-filter-count" data-kb-count="all"></span></button>
         <button type="button" class="btn btn-sm" data-kb-filter="standards" onclick="filterKB('standards',this)">📐 Standards <span class="kb-filter-count" data-kb-count="standards"></span></button>
@@ -2351,10 +2353,52 @@ async function loadKB(force=false){
     patterns:kbOk&&Array.isArray(kbResp.patterns)?kbResp.patterns:(kbData?.patterns||[]),
     tech_radar:kbOk&&Array.isArray(kbResp.tech_radar)?kbResp.tech_radar:(kbData?.tech_radar||[]),
     postmortems:kbOk&&Array.isArray(kbResp.postmortems)?kbResp.postmortems:(kbData?.postmortems||[]),
+    kb_index_version:kbOk&&kbResp.kb_index_version?kbResp.kb_index_version:(kbData?.kb_index_version||''),
+    antigravity_patterns:kbOk&&Array.isArray(kbResp.antigravity_patterns)?kbResp.antigravity_patterns:(kbData?.antigravity_patterns||[]),
   };
   updateKBCounts();
+  renderKBPatternsBanner();
   renderKB();
   if(force) toast('✅ Đã làm mới Knowledge & Standards');
+}
+function renderKBPatternsBanner(){
+  const el=document.getElementById('kb-patterns-banner');
+  if(!el||!kbData) return;
+  const pats=Array.isArray(kbData.antigravity_patterns)?kbData.antigravity_patterns:[];
+  const ver=kbData.kb_index_version||'';
+  if(!pats.length&&!ver){ el.style.display='none'; return; }
+  el.style.display='';
+  const activePats=pats.filter(p=>Number(p.frequency||0)>0).slice(0,6);
+  el.innerHTML=`
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:${activePats.length?'8px':'0'}">
+      <div>
+        <strong style="font-size:12.5px">🧠 Antigravity Patterns &amp; Active KB Injection</strong>
+        <span style="font-size:11px;color:var(--muted);margin-left:8px" class="mono">index=${escapeHtml(ver||'n/a')} · ${pats.length} patterns tracked</span>
+      </div>
+      <span style="font-size:11px;color:var(--muted)">Tổng hợp chỉ số lặp lại (không lưu raw chat) · Tự động nạp vào ContextCompiler</span>
+    </div>
+    ${activePats.length?`<div style="display:flex;flex-wrap:wrap;gap:6px">${activePats.map(p=>`
+      <span class="tag" title="${escapeHtml(p.summary||'')}" style="font-size:11px">
+        <strong>${escapeHtml(p.pattern_id)}</strong> · ${Number(p.frequency||0)}x · ${p.default_tier==='auto'?'Auto':'Duyệt'}
+      </span>
+    `).join('')}</div>`:''}
+  `;
+}
+async function mineAntigravityPatterns(btn){
+  if(btn) btn.disabled=true;
+  try{
+    const res=await api('/api/knowledge/mine-sessions',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(res&&res.ok){
+      toast(`🧠 Đã quét ${res.files_scanned||0} phiên mới · cập nhật ${res.patterns_updated||0} pattern`);
+      await loadKB(false);
+    }else{
+      toast(`❌ ${(res&&res.error)||'Quét phiên thất bại'}`,'var(--red)');
+    }
+  }catch(err){
+    toast('❌ Lỗi quét phiên Antigravity','var(--red)');
+  }finally{
+    if(btn) btn.disabled=false;
+  }
 }
 function filterKB(cat,btn){
   syncKBFilter(cat);
@@ -2381,7 +2425,7 @@ function renderKB(){
   if(kbSearchQ){
     items=items.filter(e=>{
       const meta=KB_CAT_META[e.category]||{};
-      const hay=`${e.title||''} ${e.file||''} ${meta.label||''} ${meta.dir||''} ${e.preview||''}`.toLowerCase();
+      const hay=`${e.title||''} ${e.file||''} ${e.rel_path||''} ${meta.label||''} ${meta.dir||''}`.toLowerCase();
       return hay.includes(kbSearchQ);
     });
   }
@@ -2393,14 +2437,16 @@ function renderKB(){
   grid.innerHTML=items.map(e=>{
     const meta=KB_CAT_META[e.category]||{icon:'',label:e.category};
     const tagCls=meta.tagClass?`tag ${meta.tagClass}`:'tag';
+    const docRef=e.rel_path||e.path||'';
+    const sizeKb=e.size?`${Math.max(1,Math.round(Number(e.size)/1024))} KB`:'';
     return `
-      <div class="kb-card" data-sf-action="view-doc" data-path="${escapeHtml(e.path)}">
+      <div class="kb-card" data-sf-action="view-doc" data-path="${escapeHtml(docRef)}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
           <span class="${tagCls}">${meta.icon} ${escapeHtml(meta.label)}</span>
           <span style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(e.file)}</span>
         </div>
         <h4>${escapeHtml(e.title)}</h4>
-        <div class="preview">${escapeHtml(e.preview||'').slice(0,200)}</div>
+        <div class="preview" style="font-size:11px;color:var(--muted)">${escapeHtml(docRef)}${sizeKb?` · ${escapeHtml(sizeKb)}`:''}</div>
       </div>
     `;
   }).join('');
@@ -2408,7 +2454,7 @@ function renderKB(){
 function findKBEntryByPath(path){
   if(!kbData||!path) return null;
   for(const cat of KB_CATEGORIES){
-    const hit=(kbData[cat]||[]).find(e=>e.path===path);
+    const hit=(kbData[cat]||[]).find(e=>(e.rel_path||e.path)===path);
     if(hit) return {...hit,category:cat};
   }
   return null;

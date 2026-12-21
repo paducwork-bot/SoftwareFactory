@@ -215,8 +215,11 @@ const kzState = {
   statusData: null,
   projectData: null,
   scoutData: null,
+  proposalsData: [],
   activeTab: 'cycles',
   cycleFilter: 'all',
+  proposalProjectFilter: 'all',
+  proposalStateFilter: 'pending_approval',
   busy: false,
   onMutated: null,
   pollTimer: null,
@@ -521,6 +524,9 @@ async function refreshKaizen() {
     kzState.statusData = data;
     kzState.scoutData = data.scout;
     kzState.projectData = data.project;
+    if (Array.isArray(data.proposals)) {
+      kzState.proposalsData = data.proposals;
+    }
     renderKaizenPanel();
   } catch (err) {
     if (!signal.aborted && root.isConnected) {
@@ -916,6 +922,119 @@ function renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked, total 
   `;
 }
 
+function renderProposalsTab({ proposals, activeProjects, proposalCounts }) {
+  const allProps = Array.isArray(proposals) ? proposals : [];
+  const stateFilter = kzState.proposalStateFilter || 'pending_approval';
+  const projFilter = kzState.proposalProjectFilter || 'all';
+
+  const projectOptions = Array.from(new Set([
+    'factory',
+    ...(Array.isArray(activeProjects) ? activeProjects : []),
+    ...allProps.map((p) => String(p.project_slug || '')).filter(Boolean),
+  ]));
+
+  const byProj = projFilter === 'all'
+    ? allProps
+    : allProps.filter((p) => String(p.project_slug || '') === projFilter);
+
+  const countByState = {
+    pending_approval: byProj.filter((p) => p.state === 'pending_approval').length,
+    promoted: byProj.filter((p) => p.state === 'promoted' || p.state === 'approved').length,
+    rejected: byProj.filter((p) => p.state === 'rejected').length,
+    expired: byProj.filter((p) => p.state === 'expired').length,
+    all: byProj.length,
+  };
+
+  const filtered = byProj.filter((p) => {
+    if (stateFilter === 'all') return true;
+    if (stateFilter === 'promoted') return p.state === 'promoted' || p.state === 'approved';
+    return p.state === stateFilter;
+  });
+
+  const stateLabels = {
+    pending_approval: { label: 'Chờ duyệt', tone: 'is-warn' },
+    approved: { label: 'Đã duyệt', tone: 'is-ok' },
+    promoted: { label: 'Đã vào hàng đợi', tone: 'is-ok' },
+    rejected: { label: 'Đã từ chối', tone: 'is-err' },
+    expired: { label: 'Cũ / Hết hạn', tone: '' },
+  };
+
+  const stateChips = [
+    { k: 'pending_approval', label: 'Chờ duyệt', count: countByState.pending_approval },
+    { k: 'promoted', label: 'Đã duyệt', count: countByState.promoted },
+    { k: 'rejected', label: 'Từ chối', count: countByState.rejected },
+    { k: 'expired', label: 'Hết hạn', count: countByState.expired },
+    { k: 'all', label: 'Tất cả', count: countByState.all },
+  ].filter((c) => c.k === 'pending_approval' || c.k === 'all' || c.count > 0 || stateFilter === c.k);
+
+  return `
+    <div class="kz-subbar" style="flex-wrap:wrap;gap:8px">
+      <div class="kz-filter-group" role="group" aria-label="Lọc trạng thái đề xuất">
+        ${stateChips.map((c) => `
+          <button
+            type="button"
+            class="kz-prop-state-chip kz-filter-chip ${stateFilter === c.k ? 'is-active' : ''}"
+            data-prop-state="${c.k}"
+            aria-pressed="${stateFilter === c.k ? 'true' : 'false'}"
+          >${esc(c.label)} <span class="mono">${c.count}</span></button>
+        `).join('')}
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <select id="kz-prop-project-filter" class="input-dark" style="min-width:130px;font-size:11.5px;padding:3px 8px" aria-label="Lọc dự án đề xuất">
+          <option value="all" ${projFilter === 'all' ? 'selected' : ''}>Tất cả dự án</option>
+          ${projectOptions.map((slug) => `<option value="${esc(slug)}" ${projFilter === slug ? 'selected' : ''}>${esc(slug)}</option>`).join('')}
+        </select>
+        <button type="button" class="btn btn-xs" id="kz-scan-projects-btn" ${kzState.busy ? 'disabled' : ''} title="Quét read-only 0-token các dự án active để tìm đề xuất theo pattern">
+          🔍 Quét đề xuất
+        </button>
+      </div>
+    </div>
+    <div style="font-size:11px;color:var(--muted);padding:0 2px 8px">
+      Tier 1 (fix bug · tốc độ · gộp logic trùng) chạy tự động an toàn. Tier 2 (thêm tính năng · fallback · pattern liên dự án) nằm tại đây (0 token cho đến khi bạn bấm <strong>Duyệt</strong>).
+    </div>
+    <div class="kz-scroll-list kz-list" data-kz-scroll="proposals">
+      ${filtered.map((p) => {
+        const stMeta = stateLabels[p.state] || { label: p.state || 'pending', tone: '' };
+        const parsed = parseTaskTitle(p.title || '');
+        const paths = Array.isArray(p.target_paths) ? p.target_paths : [];
+        const pathLabel = paths.length ? `${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ''}` : '';
+        const isPending = p.state === 'pending_approval';
+        const canReopen = p.state === 'rejected' || p.state === 'expired';
+        return `
+          <div class="kz-row kz-proposal-row" data-proposal-id="${esc(p.id)}">
+            <div class="kz-row-main">
+              <div class="kz-row-top">
+                ${kzPill(p.project_slug || 'factory', 'is-accent')}
+                ${kzPill(stMeta.label, stMeta.tone)}
+                ${axisBadge(p.axis)}
+                ${p.pattern_id ? kzPill(p.pattern_id, 'is-cyan') : kzPill(p.category || 'proposal', '')}
+                <span class="mono kz-subbar-hint">v${Number(p.version || 1)}</span>
+                ${renderTaskTags(parsed.tags)}
+              </div>
+              <div class="kz-row-title" title="${esc(p.title || '')}">${esc(parsed.title)}</div>
+              ${p.rationale || p.description ? `<div class="kz-row-summary">${esc(p.rationale || p.description)}</div>` : ''}
+              ${p.acceptance_check ? `<div class="kz-row-sub" style="color:var(--cyan)">Nghiệm thu: ${esc(p.acceptance_check)}</div>` : ''}
+              <div class="kz-row-meta-line">
+                <span class="kz-row-sub mono">ROI ${Number(p.roi_score || 0).toFixed(1)} · +${Number(p.expected_gain_pct || 0).toFixed(1)}% · ~${fmtTokens(p.estimated_tokens)} tok${pathLabel ? ` · ${esc(pathLabel)}` : ''}</span>
+                ${p.decision_reason ? `<span class="kz-row-sub mono">· ${esc(p.decision_actor || '')}: ${esc(p.decision_reason)}</span>` : ''}
+              </div>
+            </div>
+            <div class="kz-row-end" style="gap:6px">
+              ${isPending ? `
+                <button type="button" class="btn btn-xs btn-primary kz-approve-proposal-btn" data-proposal-id="${esc(p.id)}" data-proposal-version="${Number(p.version || 1)}" ${kzState.busy ? 'disabled' : ''}>✓ Duyệt</button>
+                <button type="button" class="btn btn-xs kz-reject-proposal-btn" data-proposal-id="${esc(p.id)}" data-proposal-version="${Number(p.version || 1)}" ${kzState.busy ? 'disabled' : ''}>✕ Từ chối</button>
+              ` : ''}
+              ${canReopen ? `
+                <button type="button" class="btn btn-xs kz-reopen-proposal-btn" data-proposal-id="${esc(p.id)}" ${kzState.busy ? 'disabled' : ''}>↺ Mở lại</button>
+              ` : ''}
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="kz-empty">Không có đề xuất nào trong bộ lọc hiện tại. Bấm "Quét đề xuất" để rà soát các dự án active (0 token).</div>'}
+    </div>
+  `;
+}
+
 function renderDirectorFeedback(data) {
   if (!data) return '';
   const stats = data.reflection?.window || {};
@@ -1159,11 +1278,24 @@ function renderKaizenPanel() {
 
   const renderNow = new Date();
   const queueTotal = Number(kzState.statusData.factory_open_opportunities_count ?? queuedOpps.length);
+  const proposalsList = Array.isArray(kzState.proposalsData) && kzState.proposalsData.length
+    ? kzState.proposalsData
+    : (Array.isArray(kzState.statusData.proposals) ? kzState.statusData.proposals : []);
+  const proposalCounts = kzState.statusData.proposals_counts || {};
+  const pendingProposalsCount = Number(
+    kzState.statusData.pending_proposals_count
+    ?? proposalCounts.pending_approval
+    ?? proposalsList.filter((p) => p.state === 'pending_approval').length
+  );
+  const activeProjects = Array.isArray(kzState.statusData.active_projects) ? kzState.statusData.active_projects : [];
+
   const tabBodyHtml = kzState.activeTab === 'queue'
     ? renderQueueTab({ queuedOpps, liveCycles, backlogStatus, blocked: tickSummary.blocked_opportunities || {}, total: queueTotal })
-    : (kzState.activeTab === 'system'
-      ? renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems })
-      : renderCyclesTab({ completedCycles, successfulCycles, liveById, renderNow }));
+    : (kzState.activeTab === 'proposals'
+      ? renderProposalsTab({ proposals: proposalsList, activeProjects, proposalCounts })
+      : (kzState.activeTab === 'system'
+        ? renderSystemTab({ missionGoal, sigCounts, dir, snap, slotMatrix, scout, scoutRuns, watchlist, knowledgeRadar, knowledgeItems })
+        : renderCyclesTab({ completedCycles, successfulCycles, liveById, renderNow })));
 
   el.innerHTML = `
     <div class="card kz-card ${dir.enabled ? 'is-active-loop' : ''}">
@@ -1298,6 +1430,13 @@ function renderKaizenPanel() {
           <button
             type="button"
             role="tab"
+            class="kz-tab ${kzState.activeTab === 'proposals' ? 'is-active' : ''}"
+            data-kz-tab="proposals"
+            aria-selected="${kzState.activeTab === 'proposals' ? 'true' : 'false'}"
+          >Đề xuất duyệt <span class="kz-tab-count mono">${pendingProposalsCount}</span></button>
+          <button
+            type="button"
+            role="tab"
             class="kz-tab ${kzState.activeTab === 'system' ? 'is-active' : ''}"
             data-kz-tab="system"
             aria-selected="${kzState.activeTab === 'system' ? 'true' : 'false'}"
@@ -1350,10 +1489,133 @@ function renderKaizenPanel() {
   });
 
   // Cycle status filter chips
-  el.querySelectorAll('.kz-filter-chip').forEach((btn) => {
+  el.querySelectorAll('.kz-filter-chip[data-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       kzState.cycleFilter = btn.getAttribute('data-filter') || 'all';
       renderKaizenPanel();
+    });
+  });
+
+  // Proposal state & project filters
+  el.querySelectorAll('.kz-prop-state-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      kzState.proposalStateFilter = btn.getAttribute('data-prop-state') || 'pending_approval';
+      renderKaizenPanel();
+    });
+  });
+
+  el.querySelector('#kz-prop-project-filter')?.addEventListener('change', (ev) => {
+    kzState.proposalProjectFilter = String(ev.target.value || 'all');
+    renderKaizenPanel();
+  });
+
+  el.querySelector('#kz-scan-projects-btn')?.addEventListener('click', async () => {
+    kzState.busy = true;
+    renderKaizenPanel();
+    try {
+      const targetProj = kzState.proposalProjectFilter && kzState.proposalProjectFilter !== 'all'
+        ? kzState.proposalProjectFilter
+        : '';
+      const { data } = await kzApi('/api/kaizen/scan-projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: targetProj, include_factory: true }),
+      });
+      if (typeof window.toast === 'function') {
+        window.toast(
+          data?.ok
+            ? `🔍 Quét xong ${data.projects_scanned || 0} dự án · +${data.proposals_saved || 0} đề xuất chờ duyệt (0 token)`
+            : `❌ ${data?.error || 'Quét đề xuất thất bại'}`
+        );
+      }
+    } finally {
+      kzState.busy = false;
+      await refreshKaizen();
+    }
+  });
+
+  el.querySelectorAll('.kz-approve-proposal-btn').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute('data-proposal-id') || '';
+      const ver = Number(btn.getAttribute('data-proposal-version') || 0);
+      if (!pid || kzState.busy) return;
+      kzState.busy = true;
+      renderKaizenPanel();
+      try {
+        const { data } = await kzApi(`/api/kaizen/proposals/${encodeURIComponent(pid)}/approve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_version: ver || undefined }),
+        });
+        if (typeof window.toast === 'function') {
+          window.toast(
+            data?.ok
+              ? '✅ Đã duyệt đề xuất và đưa vào hàng đợi thực thi (sẽ tạo nhánh kiểm thử trước khi gộp).'
+              : `⚠️ ${data?.error || 'Không thể duyệt đề xuất'}`
+          );
+        }
+        if (typeof kzState.onMutated === 'function') kzState.onMutated();
+      } finally {
+        kzState.busy = false;
+        await refreshKaizen();
+      }
+    });
+  });
+
+  el.querySelectorAll('.kz-reject-proposal-btn').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute('data-proposal-id') || '';
+      const ver = Number(btn.getAttribute('data-proposal-version') || 0);
+      if (!pid || kzState.busy) return;
+      const reason = typeof window.prompt === 'function'
+        ? (window.prompt('Lý do từ chối đề xuất này (tạm ẩn 14 ngày):', 'Chưa cần tính năng này') || '').trim()
+        : 'Từ chối từ Control Plane UI';
+      if (!reason) return;
+      kzState.busy = true;
+      renderKaizenPanel();
+      try {
+        const { data } = await kzApi(`/api/kaizen/proposals/${encodeURIComponent(pid)}/reject`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expected_version: ver || undefined, reason }),
+        });
+        if (typeof window.toast === 'function') {
+          window.toast(
+            data?.ok
+              ? '✕ Đã từ chối đề xuất (ẩn trong 14 ngày trừ khi mã nguồn thay đổi).'
+              : `⚠️ ${data?.error || 'Không thể từ chối đề xuất'}`
+          );
+        }
+        if (typeof kzState.onMutated === 'function') kzState.onMutated();
+      } finally {
+        kzState.busy = false;
+        await refreshKaizen();
+      }
+    });
+  });
+
+  el.querySelectorAll('.kz-reopen-proposal-btn').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute('data-proposal-id') || '';
+      if (!pid || kzState.busy) return;
+      kzState.busy = true;
+      renderKaizenPanel();
+      try {
+        const { data } = await kzApi(`/api/kaizen/proposals/${encodeURIComponent(pid)}/reopen`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'Mở lại từ Control Plane UI' }),
+        });
+        if (typeof window.toast === 'function') {
+          window.toast(data?.ok ? '↺ Đã mở lại đề xuất về trạng thái Chờ duyệt.' : `⚠️ ${data?.error || 'Không thể mở lại đề xuất'}`);
+        }
+      } finally {
+        kzState.busy = false;
+        await refreshKaizen();
+      }
     });
   });
 

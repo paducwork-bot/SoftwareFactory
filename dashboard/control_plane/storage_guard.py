@@ -88,7 +88,7 @@ class StorageGuardConfig:
 
     @property
     def db_path(self) -> Path:
-        env_db = os.environ.get("SF_DB_PATH", "").strip()
+        env_db = (os.environ.get("SF_DB_PATH") or os.environ.get("SF_FACTORY_DB") or "").strip()
         if env_db:
             return Path(env_db)
         return self.state_dir / "factory.db"
@@ -104,6 +104,19 @@ class StorageGuardConfig:
     @property
     def sentinel_path(self) -> Path:
         return self.state_dir / ".volume-identity.json"
+
+    @property
+    def deploy_barrier_path(self) -> Path:
+        """Canonical deploy barrier path matching `resolve_deploy_barrier_path()` in production,
+        while allowing isolated unit tests with custom temp `worktrees_dir` to stay sandboxed."""
+        from .deploy_coordinator import resolve_deploy_barrier_path
+
+        if str(os.environ.get("SF_DEPLOY_BARRIER_FILE") or "").strip():
+            return resolve_deploy_barrier_path()
+        default_wt = (self.volume_root / "System" / "Temp" / "sf-worktrees").resolve()
+        if self.worktrees_dir is not None and Path(self.worktrees_dir).resolve() != default_wt:
+            return (Path(self.worktrees_dir).resolve().parent / "sf-deploy-barrier.json").resolve()
+        return resolve_deploy_barrier_path(storage_volume=self.volume_root)
 
 
 def _default_diskutil_probe(volume_root: Path) -> dict[str, Any]:

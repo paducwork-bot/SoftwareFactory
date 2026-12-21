@@ -16,7 +16,7 @@ from pathlib import Path
 from . import resource_components, resource_feedback
 from .contracts import new_id, utc_now_iso
 from .db import ExecutionLeaseHeartbeat
-from .deploy_coordinator import DeployCoordinator
+from .deploy_coordinator import DeployCoordinator, resolve_deploy_barrier_path
 from .gateway_cooldowns import read_gateway_cooldown
 from .sandbox import _sbpl_quote, wrap_cmd_in_seatbelt
 from .storage_guard import wd_temp_root
@@ -52,8 +52,9 @@ class ResourceIntelligence:
         self.db = scout.db
         self.governor = governor
         guard = getattr(self.db,"guard",None)
-        self.deploy = DeployCoordinator(barrier_path=guard.config.worktrees_dir.parent / "sf-deploy-barrier.json"
-                                        if guard is not None else None)
+        self.deploy = DeployCoordinator(
+            barrier_path=guard.config.deploy_barrier_path if guard is not None else resolve_deploy_barrier_path(),
+        )
 
     def _fetch(self, url):
         # Stale fallback is useful for the news feed but cannot attest a repository revision.

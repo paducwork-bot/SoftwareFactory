@@ -334,6 +334,65 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
             _send_internal_error(handler, exc)
         return True
 
+    if path == "/api/kaizen/proposals":
+        try:
+            _resolve_authenticated_actor(handler, srv)
+            cp = handler._cp()
+            cp.ensure_initialized()
+            proj = str(params.get("project", [""])[0] or params.get("project_slug", [""])[0] or "").strip()
+            state = str(params.get("state", [""])[0] or "").strip()
+            lim = srv._parse_int_param(params.get("limit", ["50"])[0], 50, min_val=1, max_val=200, name="limit")
+            handler._json_response(cp.kaizen.list_proposals(project_slug=proj, state=state, limit=lim))
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send_internal_error(handler, exc)
+        return True
+
+    if path == "/api/kaizen/governance/audit":
+        try:
+            _resolve_authenticated_actor(handler, srv)
+            cp = handler._cp()
+            cp.ensure_initialized()
+            proj = str(params.get("project", [""])[0] or params.get("project_slug", [""])[0] or "").strip()
+            lim = srv._parse_int_param(params.get("limit", ["50"])[0], 50, min_val=1, max_val=200, name="limit")
+            handler._json_response(cp.kaizen.list_governance_audit(project_slug=proj, limit=lim))
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send_internal_error(handler, exc)
+        return True
+
+    if path == "/api/knowledge/patterns":
+        try:
+            _resolve_authenticated_actor(handler, srv)
+            from control_plane.antigravity_miner import list_knowledge_patterns
+
+            cp = handler._cp()
+            cp.ensure_initialized()
+            lim = srv._parse_int_param(params.get("limit", ["50"])[0], 50, min_val=1, max_val=100, name="limit")
+            handler._json_response({"ok": True, "patterns": list_knowledge_patterns(cp.db, limit=lim)})
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send_internal_error(handler, exc)
+        return True
+
     if path == "/api/kaizen/signals":
         try:
             cp = handler._cp()
@@ -374,6 +433,35 @@ def handle_control_plane_get(handler: Any, path: str, params: dict, srv: Any) ->
         return True
 
     return False
+
+
+_OPS_RATE_LIMIT_LOCK = __import__("threading").Lock()
+_OPS_LAST_TRIGGER: dict[tuple[str, str], float] = {}
+
+
+def _check_ops_rate_limit(action: str, principal: str, *, min_interval_seconds: float = 10.0) -> tuple[bool, float]:
+    """Simple per-principal cooldown rate limit for expensive scan/mine operations."""
+    import time as _time
+
+    now = _time.monotonic()
+    key = (action, principal)
+    with _OPS_RATE_LIMIT_LOCK:
+        prev = _OPS_LAST_TRIGGER.get(key)
+        if prev is not None and (now - prev) < min_interval_seconds:
+            return False, round(min_interval_seconds - (now - prev), 1)
+        _OPS_LAST_TRIGGER[key] = now
+    return True, 0.0
+
+
+def _resolve_authenticated_actor(handler: Any, srv: Any) -> Any:
+    """Resolve capability-sealed ActorContext strictly from server-side `_authenticate_request()` (fail-closed)."""
+    from control_plane.kaizen_governance import actor_from_auth_ctx
+
+    auth_fn = getattr(handler, "_authenticate_request", None)
+    if not callable(auth_fn):
+        raise PermissionError("Authenticated operator session or Bearer token required for governance actions")
+    auth_ctx = auth_fn()
+    return actor_from_auth_ctx(auth_ctx)
 
 
 def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
@@ -845,7 +933,10 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
                 cp = handler._cp()
                 cp.ensure_initialized()
                 # Security: never allow client HTTP body to supply arbitrary shell verify_command
+                # or escalate external repos to unattended auto_merge_main.
                 safe_patch = {k: v for k, v in body.items() if k != "verify_command"}
+                if parts[0] != "factory" and str(safe_patch.get("merge_policy") or "").strip() == "auto_merge_main":
+                    safe_patch["merge_policy"] = "auto_branch"
                 prof = cp.kaizen.upsert_profile(parts[0], safe_patch)
                 handler._json_response({"ok": True, "profile": prof})
             except (ValueError, TypeError) as exc:
@@ -960,20 +1051,120 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
             _send_internal_error(handler, exc)
         return True
 
+    if path == "/api/kaizen/scan-projects":
+        try:
+            actor = _resolve_authenticated_actor(handler, srv)
+            allowed, retry_after = _check_ops_rate_limit("scan_projects", actor.principal, min_interval_seconds=10.0)
+            if not allowed:
+                handler._json_response(
+                    {"ok": False, "error": f"Rate limited; retry after {retry_after}s", "retry_after_seconds": retry_after},
+                    status=429,
+                )
+                return True
+            cp = handler._cp()
+            cp.ensure_initialized()
+            slug = str(body.get("project") or body.get("project_slug") or "").strip()
+            include_factory = bool(body.get("include_factory", True))
+            res = cp.kaizen.scan_active_projects_for_proposals(
+                project_slug=slug,
+                include_factory=include_factory,
+            )
+            handler._json_response(res)
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send_internal_error(handler, exc)
+        return True
+
+    if path == "/api/knowledge/mine-sessions":
+        try:
+            actor = _resolve_authenticated_actor(handler, srv)
+            allowed, retry_after = _check_ops_rate_limit("mine_sessions", actor.principal, min_interval_seconds=10.0)
+            if not allowed:
+                handler._json_response(
+                    {"ok": False, "error": f"Rate limited; retry after {retry_after}s", "retry_after_seconds": retry_after},
+                    status=429,
+                )
+                return True
+            from control_plane.antigravity_miner import list_knowledge_patterns, mine_antigravity_sessions
+
+            cp = handler._cp()
+            cp.ensure_initialized()
+            # Security: NEVER accept app_data_dir from HTTP body — always use canonical allowlisted root.
+            res = mine_antigravity_sessions(cp.db)
+            res["patterns"] = list_knowledge_patterns(cp.db, limit=50)
+            handler._json_response(res)
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            _send_internal_error(handler, exc)
+        return True
+
+    if path.startswith("/api/kaizen/proposals/"):
+        rest = path[len("/api/kaizen/proposals/"):].strip("/")
+        parts = [unquote(p) for p in rest.split("/") if p]
+        if len(parts) == 2 and parts[1] in ("approve", "reject", "reopen"):
+            proposal_id, action = parts[0], parts[1]
+            try:
+                actor = _resolve_authenticated_actor(handler, srv)
+                cp = handler._cp()
+                cp.ensure_initialized()
+                exp_ver_raw = body.get("expected_version")
+                exp_ver = int(exp_ver_raw) if exp_ver_raw is not None and str(exp_ver_raw).strip() != "" else None
+                if action == "approve":
+                    res = cp.kaizen.approve_proposal(
+                        proposal_id,
+                        actor_ctx=actor,
+                        expected_version=exp_ver,
+                        note=str(body.get("note") or ""),
+                    )
+                elif action == "reject":
+                    res = cp.kaizen.reject_proposal(
+                        proposal_id,
+                        actor_ctx=actor,
+                        reason=str(body.get("reason") or ""),
+                        expected_version=exp_ver,
+                    )
+                else:
+                    res = cp.kaizen.reopen_proposal(
+                        proposal_id,
+                        actor_ctx=actor,
+                        reason=str(body.get("reason") or "reopened_from_ui"),
+                    )
+                handler._json_response(res, status=200 if res.get("ok") else 409)
+            except PermissionError as exc:
+                handler._json_response({"ok": False, "error": str(exc)}, status=403)
+            except (ValueError, TypeError) as exc:
+                handler._json_response({"ok": False, "error": str(exc)}, status=400)
+            except StorageGuardError as exc:
+                handler._json_response({"ok": False, "error": str(exc)}, status=503)
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                _send_internal_error(handler, exc)
+            return True
+
     if path == "/api/kaizen/sync-merge-deploy":
         try:
+            actor = _resolve_authenticated_actor(handler, srv)
             cp = handler._cp()
             cp.ensure_initialized()
             project_slug = str(body.get("project_slug") or body.get("project") or "factory").strip() or "factory"
             sync_target = str(body.get("sync_target") or "main").strip().lower()
-            approved_by = str(body.get("approved_by") or "dashboard_ui").strip() or "dashboard_ui"
             res = cp.kaizen.request_sync_merge_deploy(
                 project_slug,
                 sync_target=sync_target,
-                approved_by=approved_by,
+                actor_ctx=actor,
             )
             status_code = 200 if res.get("ok") else (409 if res.get("dirty_paths") else 409)
             handler._json_response(res, status=status_code)
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
         except (ValueError, FileNotFoundError) as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=400)
         except StorageGuardError as exc:
@@ -989,26 +1180,29 @@ def handle_control_plane_post(handler: Any, path: str, body: dict, srv: Any) -> 
         if len(parts) == 2 and parts[1] in ("approve", "reject", "requeue"):
             cycle_id, action = parts[0], parts[1]
             try:
+                actor = _resolve_authenticated_actor(handler, srv)
                 cp = handler._cp()
                 cp.ensure_initialized()
                 if action == "approve":
                     res = cp.kaizen.approve_merge_cycle(
                         cycle_id,
-                        approved_by=str(body.get("approved_by") or "dashboard_ui"),
+                        actor_ctx=actor,
                         push_main=bool(body.get("push_main", True)),
                     )
                 elif action == "requeue":
                     res = cp.kaizen.requeue_conflict_cycle(
                         cycle_id,
-                        requested_by=str(body.get("requested_by") or "dashboard_ui"),
+                        actor_ctx=actor,
                     )
                 else:
                     res = cp.kaizen.reject_merge_cycle(
                         cycle_id,
-                        rejected_by=str(body.get("rejected_by") or "dashboard_ui"),
+                        actor_ctx=actor,
                         reason=str(body.get("reason") or "Rejected from Control Plane UI"),
                     )
                 handler._json_response(res, status=200 if res.get("ok") else 409)
+            except PermissionError as exc:
+                handler._json_response({"ok": False, "error": str(exc)}, status=403)
             except (ValueError, FileNotFoundError) as exc:
                 handler._json_response({"ok": False, "error": str(exc)}, status=400)
             except StorageGuardError as exc:

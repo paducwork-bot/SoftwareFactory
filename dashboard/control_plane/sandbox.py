@@ -93,6 +93,7 @@ ADAPTER_SANDBOX_SCOPES: dict[str, dict[str, list[str]]] = {
     },
     "ollama_local": {"read_dirs": [], "write_dirs": []},
     "custom_cli": {"read_dirs": [], "write_dirs": []},
+    "verifier_external": {"read_dirs": [], "write_dirs": []},
 }
 
 
@@ -202,8 +203,9 @@ def build_sbpl_profile(
         str(vol / "System" / "Caches"),
         str(vol / ".pnpm-store"),
         str(vol / "System" / "Scripts" / "wd_black_env.sh"),
-        str(home / ".local" / "bin"),
     ]
+    if adapter_id != "verifier_external":
+        read_allow.append(str(home / ".local" / "bin"))
     read_allow.extend(scope.get("read_dirs", []))
     if extra_read_paths:
         read_allow.extend(extra_read_paths)
@@ -345,7 +347,10 @@ def build_sbpl_profile(
     lines.append(")")
     lines.append("")
     lines.append(";; 2. Default-deny reading user home data and external WD_BLACK volume data")
-    lines.append(f"(deny file-read-data (subpath {_sbpl_quote(str(home))}))")
+    if adapter_id == "verifier_external":
+        lines.append(f"(deny file-read* (subpath {_sbpl_quote(str(home))}))")
+    else:
+        lines.append(f"(deny file-read-data (subpath {_sbpl_quote(str(home))}))")
     lines.append(f"(deny file-read-data (subpath {_sbpl_quote(str(vol))}))")
     if cwd_inside_projects:
         lines.append(f"(deny file-read* (subpath {_sbpl_quote(str(projects_dir))}))")
@@ -855,3 +860,207 @@ class SandboxGate:
             raise SandboxGateError(
                 "Project policy has autonomy_repair=0; Unattended Proactive Repair is disabled for this project."
             )
+
+
+_SAFE_EXTERNAL_VERIFY_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "PNPM_HOME",
+    "PNPM_STORE_PATH",
+    "PIP_CACHE_DIR",
+    "UV_CACHE_DIR",
+    "PYTHONDONTWRITEBYTECODE",
+    "NODE_ENV",
+    "CI",
+)
+
+
+def _compute_workspace_integrity_digest(
+    root: Path,
+    *,
+    max_files: int = 4000,
+    max_total_bytes: int = 32 * 1024 * 1024,
+) -> tuple[str, bool]:
+    """Bounded SHA-256 content hash of regular workspace files (defense-in-depth alongside Seatbelt & clean checkout).
+
+    Returns ``(hex_digest, complete)`` where ``complete=False`` indicates the workspace exceeded
+    ``max_files`` or ``max_total_bytes`` (so callers never misreport partial checks as full).
+    """
+    import hashlib
+    import stat
+
+    h = hashlib.sha256()
+    skip = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".next", "dist", "build"}
+    count = 0
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(dn for dn in dirnames if dn not in skip and not (dp / dn).is_symlink())
+        for fn in sorted(filenames):
+            fp = dp / fn
+            try:
+                fd = os.open(str(fp), os.O_RDONLY | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                if total_bytes + int(fst.st_size) > max_total_bytes:
+                    return h.hexdigest(), False
+                rel = fp.relative_to(root).as_posix()
+                h.update(f"{rel}:{fst.st_size}\0".encode("utf-8"))
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > max_total_bytes:
+                            return h.hexdigest(), False
+                count += 1
+                if count >= max_files:
+                    return h.hexdigest(), False
+            except OSError:
+                continue
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return h.hexdigest(), True
+
+
+def run_in_external_verifier_sandbox(
+    cmd: list[str],
+    *,
+    cwd: Path | str,
+    scratch_dir: Path | str,
+    volume_root: Path | str = "/Volumes/WD_BLACK",
+    timeout_seconds: float = 120.0,
+    live_repo_root: Path | str | None = None,
+    disable_git_dir: bool = True,
+    readonly_workspace: bool = True,
+) -> dict[str, Any]:
+    """Execute a verification command for an external project under strict `verifier_external` Seatbelt isolation.
+
+    Guarantees:
+      - `network_policy="deny_all"` (zero outbound TCP/UDP or Docker socket access)
+      - `readonly_workspace=True` by default: kernel-level `(deny file-write* (subpath <cwd>))`
+        prevents external project tests/scripts from mutating source files (only `scratch_dir` is writable)
+      - Pre/post workspace integrity digest verification detects any unexpected mutation
+      - `$HOME`, Keychains, SSH/AWS/adapter credentials, and `factory.db` kernel-denied
+      - Secret env vars stripped; `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+        `GIT_ALLOW_PROTOCOL=""`, and `GIT_DIR=/dev/null` (when `disable_git_dir=True`)
+        prevent repo `.git/config`, hooks, smudge filters, or submodules from executing
+      - Process group killed completely via `os.killpg` on timeout
+    """
+    import signal
+
+    cwd_p = Path(cwd).resolve()
+    scratch_p = Path(scratch_dir).resolve()
+    scratch_p.mkdir(parents=True, exist_ok=True)
+    pre_digest, pre_complete = _compute_workspace_integrity_digest(cwd_p) if readonly_workspace else ("", False)
+    wrapped_cmd, profile_path = wrap_cmd_in_seatbelt(
+        cmd,
+        execution_cwd=cwd_p,
+        scratch_dir=scratch_p,
+        adapter_id="verifier_external",
+        readonly_workspace=readonly_workspace,
+        network_policy="deny_all",
+        live_repo_root=live_repo_root,
+        volume_root=volume_root,
+    )
+
+    clean_env: dict[str, str] = {}
+    for k in _SAFE_EXTERNAL_VERIFY_ENV_KEYS:
+        val = os.environ.get(k)
+        if val is not None:
+            clean_env[k] = val
+    # Ensure standard WD_BLACK & Homebrew tool paths exist without leaking any host secrets
+    vol = Path(volume_root)
+    extra_paths = [
+        str(vol / "System" / "Environments" / "npm-global" / "bin"),
+        str(vol / "System" / "Environments" / "pnpm"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    cur_parts = [p for p in clean_env.get("PATH", "").split(":") if p]
+    for p in reversed(extra_paths):
+        if p not in cur_parts:
+            cur_parts.insert(0, p)
+    clean_env["PATH"] = ":".join(cur_parts)
+    clean_env["HOME"] = str(scratch_p)
+    clean_env["TMPDIR"] = str(scratch_p)
+    clean_env["XDG_CONFIG_HOME"] = str(scratch_p)
+    clean_env["XDG_CACHE_HOME"] = str(scratch_p / "cache")
+    clean_env["NPM_CONFIG_CACHE"] = str(scratch_p / "npm_cache")
+    clean_env["PYTEST_ADDOPTS"] = f"-o cache_dir={scratch_p / 'pytest_cache'}"
+    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    clean_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    clean_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    clean_env["GIT_ALLOW_PROTOCOL"] = ""
+    clean_env["GIT_TERMINAL_PROMPT"] = "0"
+    if disable_git_dir:
+        clean_env["GIT_DIR"] = "/dev/null"
+
+    proc = subprocess.Popen(
+        wrapped_cmd,
+        cwd=str(cwd_p),
+        env=clean_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=max(1.0, float(timeout_seconds)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        stdout, stderr = proc.communicate(timeout=5.0)
+    finally:
+        if profile_path != scratch_p:
+            profile_path.unlink(missing_ok=True)
+
+    mutated_source = False
+    integrity_complete = not readonly_workspace
+    integrity_incomplete = False
+    if readonly_workspace:
+        post_digest, post_complete = _compute_workspace_integrity_digest(cwd_p)
+        integrity_complete = bool(pre_complete and post_complete)
+        if not integrity_complete:
+            integrity_incomplete = True
+        elif post_digest != pre_digest:
+            mutated_source = True
+
+    ok = (not timed_out) and (not mutated_source) and (not integrity_incomplete) and proc.returncode == 0
+    extra_err = ""
+    if mutated_source:
+        extra_err = "\n[verifier_external] Source tree mutated during readonly verification"
+    elif integrity_incomplete:
+        extra_err = "\n[verifier_external] Readonly integrity scan incomplete (workspace exceeded file/byte cap)"
+    return {
+        "ok": ok,
+        "returncode": 124 if timed_out else (126 if (mutated_source or integrity_incomplete) else int(proc.returncode)),
+        "timed_out": timed_out,
+        "mutated_source": mutated_source,
+        "integrity_check_complete": integrity_complete,
+        "stdout": (stdout or "")[-16384:],
+        "stderr": ((stderr or "") + extra_err)[-16384:],
+    }

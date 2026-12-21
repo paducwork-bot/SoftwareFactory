@@ -463,7 +463,8 @@ class TestKaizenConflictPrevention(unittest.TestCase):
             conn.execute("UPDATE kaizen_opportunities SET attempt_count = ?, last_cycle_id = 'cyc_b' WHERE id = 'opp_b'",
                          (_MAX_OPPORTUNITY_ATTEMPTS,))
         # Requeue retires stale branch and reopens opp_b cleanly on fresh HEAD
-        rq = self.director.requeue_conflict_cycle("cyc_b", requested_by="dashboard_ui")
+        from control_plane.kaizen_governance import actor_from_auth_ctx
+        rq = self.director.requeue_conflict_cycle("cyc_b", actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:dashboard_ui"}))
         self.assertTrue(rq["ok"] and rq["requeued"] and rq["opportunity_reopened"])
         self.assertEqual(rq["cycle"]["status"], "deferred")
         self.assertEqual(rq["cycle"]["approval_status"], "requeued_after_conflict")
@@ -491,7 +492,8 @@ class TestKaizenConflictPrevention(unittest.TestCase):
             approval_status="merge_conflict",
         )
 
-        rej = self.director.reject_merge_cycle("cyc_stale", rejected_by="dashboard_ui", reason="Superseded")
+        from control_plane.kaizen_governance import actor_from_auth_ctx
+        rej = self.director.reject_merge_cycle("cyc_stale", actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:dashboard_ui"}), reason="Superseded")
         self.assertTrue(rej["ok"] and rej["rejected"])
         self.assertEqual(rej["cycle"]["status"], "discarded")
         self.assertEqual(rej["cycle"]["approval_status"], "rejected")
@@ -515,8 +517,9 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self._seed_opp("opp_appr", paths=["src/shared.py"], status="cooldown")
         self._seed_exported_cycle("cyc_appr", "opp_appr", "kaizen/energy-apprconf", ["src/shared.py"])
 
+        from control_plane.kaizen_governance import actor_from_auth_ctx
         with mock.patch("control_plane.autonomous_director.run_git", wraps=run_git) as calls:
-            appr = self.director.approve_merge_cycle("cyc_appr", approved_by="operator", push_main=False)
+            appr = self.director.approve_merge_cycle("cyc_appr", actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:operator"}), push_main=False)
         self.assertFalse(any("cherry-pick" in c.args[1] for c in calls.call_args_list),
                          "A predictable overlay conflict must never touch the live index")
         self.assertFalse(appr["ok"])
@@ -541,6 +544,9 @@ class TestKaizenConflictPrevention(unittest.TestCase):
 
             def _cp(self):
                 return self._cp_inst
+
+            def _authenticate_request(self):
+                return {"authenticated": True, "method": "session", "principal": "session:dashboard_ui"}
 
             def _json_response(self, payload, status=200):
                 captured["status"] = status
@@ -664,8 +670,9 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         run_git(self.proj, ["branch", branch, "HEAD"])
         self._seed_opp("pending", paths=["src/hot.py"], status="cooldown")
         self._seed_exported_cycle("waiting", "pending", branch, ["src/hot.py"])
+        from control_plane.kaizen_governance import actor_from_auth_ctx
         with self.assertRaises(ValueError):
-            self.director.requeue_conflict_cycle("waiting")
+            self.director.requeue_conflict_cycle("waiting", actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:operator"}))
         self.assertEqual(run_git(self.proj, ["rev-parse", "--verify", branch]).returncode, 0)
 
     def test_11_applied_overlay_is_idempotent(self) -> None:
@@ -799,7 +806,8 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         self.assertEqual(bm.get("blocking_dirty_paths"), ["src/clean.py"])
         self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 'human_edit'\n")
 
-        appr = self.director.approve_merge_cycle("cyc_ov", approved_by="operator", push_main=False)
+        from control_plane.kaizen_governance import actor_from_auth_ctx
+        appr = self.director.approve_merge_cycle("cyc_ov", actor_ctx=actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:operator"}), push_main=False)
         self.assertFalse(appr["ok"])
         self.assertEqual(appr.get("blocking_dirty_paths"), ["src/clean.py"])
         self.assertEqual((self.proj / "src/clean.py").read_text(encoding="utf-8"), "CLEAN = 'human_edit'\n")
@@ -824,9 +832,11 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         (self.proj / "src/wip.py").write_text("WIP = 'do_not_clobber'\n", encoding="utf-8")
 
         # 1) Failing H1 rolls back ONLY inside worktree; live WIP untouched
+        from control_plane.kaizen_governance import actor_from_auth_ctx
+        _op = actor_from_auth_ctx({"authenticated": True, "method": "session", "principal": "session:operator"})
         r_bad = self.director.approve_merge_cycle(
             "cyc_ab",
-            approved_by="operator",
+            actor_ctx=_op,
             push_main=False,
             post_merge_verify_fn=lambda _wt, _prof: {"ok": False, "returncode": 1, "output": "boom"},
         )
@@ -837,7 +847,7 @@ class TestKaizenConflictPrevention(unittest.TestCase):
         # 2) Passing H1 fast-forwards live main cleanly; live WIP still untouched & uncommitted
         r_good = self.director.approve_merge_cycle(
             "cyc_ag",
-            approved_by="operator",
+            actor_ctx=_op,
             push_main=False,
             post_merge_verify_fn=lambda _wt, _prof: {"ok": True, "returncode": 0, "output": "OK"},
         )
@@ -857,6 +867,7 @@ class TestKaizenConflictPrevention(unittest.TestCase):
             "target_sha": "abc1234",
             "requested_by": "safe_reload_cli",
         }), encoding="utf-8")
+        barrier.chmod(0o600)
         dc = DeployCoordinator(barrier_path=barrier)
         dc.clear_on_boot(current_sha="abc1234")
         self.assertEqual(dc.get_status()["last_deployed"]["sync_target"], "local")

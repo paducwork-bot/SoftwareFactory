@@ -3220,6 +3220,25 @@ def collect_factory_self_signals(
     except Exception:
         pass
 
+    # Merge curated aggregate Antigravity session patterns (0-token read-only DB digest; never triggers audit storms)
+    antigravity_patterns_summary: list[dict[str, Any]] = []
+    try:
+        from .antigravity_miner import list_knowledge_patterns
+
+        for kp in list_knowledge_patterns(db, limit=10):
+            if int(kp.get("frequency") or 0) > 0:
+                antigravity_patterns_summary.append({
+                    "pattern_id": kp["pattern_id"],
+                    "domain": kp["domain"],
+                    "severity": kp["severity"],
+                    "default_tier": kp["default_tier"],
+                    "frequency": int(kp["frequency"]),
+                    "affected_projects": (kp.get("affected_projects") or [])[:6],
+                })
+    except Exception:
+        pass
+    feedback_info["antigravity_patterns_top"] = antigravity_patterns_summary
+
     sessions_info["mentioned_factory_files"] = filter_existing_factory_paths(root, mentioned_files, limit=12)
 
     chat_job_counts = sessions_info["chat_jobs_sample_counts"]
@@ -3251,6 +3270,7 @@ def collect_factory_self_signals(
         "website_missions_count": website_info["missions_count"],
         "website_failover_count": website_info["model_failover_total"],
         "website_consensus_rejects": website_info["consensus_rejected_total"],
+        "antigravity_patterns_count": len(antigravity_patterns_summary),
     }
 
     return {

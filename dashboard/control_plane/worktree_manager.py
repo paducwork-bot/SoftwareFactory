@@ -55,13 +55,72 @@ def get_git_bin() -> str:
     return shutil.which("git") or "git"
 
 
-def run_git(repo_dir: Path | str, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+def _isolated_git_env(*, allow_local_protocol: bool = False) -> dict[str, str]:
+    """Return a clean environment for Git commands that blocks host config/prompt/protocol escapes."""
+    env = dict(os.environ)
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if not allow_local_protocol:
+        env["GIT_ALLOW_PROTOCOL"] = ""
+    return env
+
+
+def run_git(
+    repo_dir: Path | str,
+    args: list[str],
+    *,
+    timeout: float = 30.0,
+    disable_hooks: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    prefix = [
+        get_git_bin(),
+        "-c", "submodule.recurse=false",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.ext.allow=never",
+    ]
+    if disable_hooks:
+        prefix.extend(["-c", "core.hooksPath=/dev/null"])
+    env = _isolated_git_env(allow_local_protocol=not disable_hooks) if disable_hooks else None
     return subprocess.run(
-        [get_git_bin(), "-C", str(repo_dir), *args],
+        [*prefix, "-C", str(repo_dir), *args],
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
+
+
+def run_git_isolated(
+    repo_dir: Path | str,
+    args: list[str],
+    *,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run Git with hooks, submodules, fsmonitor, external protocols, and host configs disabled."""
+    return run_git(repo_dir, args, timeout=timeout, disable_hooks=True)
+
+
+def validate_canonical_project_root(
+    project_dir: Path | str,
+    *,
+    allowed_roots: tuple[Path | str, ...] = (Path("/Volumes/WD_BLACK/Documents"),),
+) -> Path:
+    """Resolve `project_dir` strictly and verify it lies inside an allowlisted WD_BLACK root."""
+    raw = Path(project_dir)
+    if raw.is_symlink():
+        raise ValueError(f"Symlink project root rejected: {project_dir}")
+    resolved = raw.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"Project root is not a directory: {resolved}")
+    for root in allowed_roots:
+        try:
+            ar = Path(root).resolve()
+            if resolved == ar or resolved.is_relative_to(ar):
+                return resolved
+        except OSError:
+            continue
+    raise ValueError(f"Project root outside allowed WD_BLACK roots: {resolved}")
 
 
 def resolve_git_root(project_dir: Path) -> Path:

@@ -17,11 +17,12 @@ from .chat_service import ChatService
 from .context_compiler import ContextCompiler
 from .contracts import CompositeCursor, DiskHeadroomMode, ExecutionProfile, utc_now_iso
 from .db import ControlPlaneDB
-from .deploy_coordinator import DeployCoordinator
+from .deploy_coordinator import DeployCoordinator, resolve_deploy_barrier_path
 from .docker_manager import DockerEngineManager
 from .github_scout import GitHubScoutEngine
 from .governance_store import GovernanceStore
 from .host_cleanup import HostCleanupEngine
+from .knowledge_engine import KnowledgeBaseIndex
 from .kpi import KPIEngine
 from .mission_engine import MissionEngine
 from .mission_playbooks import inspect_toolchain_status
@@ -65,14 +66,16 @@ class ControlPlaneRuntime:
             attestation_path=self.guard.config.state_dir / ".sandbox-gate-verified.json",
         )
         self.compiler = ContextCompiler()
+        self.knowledge = KnowledgeBaseIndex(sf_root=sf_root, db=self.db)
         self.scout = GitHubScoutEngine(
             self.db,
             self.guard,
             sf_root=sf_root,
         )
         self.resources = ResourceIntelligence(self.scout, self.governor)
-        # Close the loop: inject task-aware Capability Champions, Auto-Selected Resources & Anti-list into all AI Agent contexts
+        # Close the loop: inject task-aware Capability Champions, Auto-Selected Resources & Curated KB into AI Agent contexts
         self.compiler.resource_brief_provider = self.scout.build_agent_tooling_brief
+        self.compiler.knowledge_brief_provider = self.knowledge.build_knowledge_brief
         self.chat = ChatService(self.db, self.gov, self.compiler, governor=self.governor)
         self.retention = RetentionManager(self.db, self.guard, self.gov, self.wt)
         self.host_cleanup = HostCleanupEngine(
@@ -152,7 +155,7 @@ class ControlPlaneRuntime:
             learning=self.learning,
         )
         self.deploy_coord = DeployCoordinator(
-            barrier_path=self.guard.config.worktrees_dir.parent / "sf-deploy-barrier.json",
+            barrier_path=self.guard.config.deploy_barrier_path,
         )
         self.missions = MissionEngine(
             self.db,
@@ -172,6 +175,7 @@ class ControlPlaneRuntime:
             self.wt,
             self.missions,
             scout_engine=self.scout,
+            knowledge_index=self.knowledge,
             sf_root=sf_root,
             notifier=self.notifier,
             deploy_coordinator=self.deploy_coord,

@@ -637,10 +637,17 @@ def _parse_safe_verify_steps(cmd: list[str] | str) -> tuple[list[list[str]], str
     return steps, ""
 
 
-def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell: bool = False) -> dict[str, Any]:
+def _run_timed_cmd(
+    cmd: list[str] | str,
+    cwd: Path,
+    *,
+    timeout: int = 120,
+    shell: bool = False,
+    external_sandbox: bool = False,
+) -> dict[str, Any]:
     """Execute benchmark/verify command strictly with `shell=False` inside Seatbelt sandbox (fail-closed)."""
     import tempfile as _tempfile
-    from .sandbox import SandboxGateError, wrap_cmd_in_seatbelt
+    from .sandbox import SandboxGateError, run_in_external_verifier_sandbox, wrap_cmd_in_seatbelt
 
     t0 = time.monotonic()
     steps, parse_err = _parse_safe_verify_steps(cmd)
@@ -666,6 +673,35 @@ def _run_timed_cmd(cmd: list[str] | str, cwd: Path, *, timeout: int = 120, shell
             )
             for argv in steps:
                 remaining = max(1.0, deadline - time.monotonic())
+                if external_sandbox:
+                    ext_res = run_in_external_verifier_sandbox(
+                        argv,
+                        cwd=cwd,
+                        scratch_dir=sb_dir,
+                        timeout_seconds=remaining,
+                        disable_git_dir=True,
+                    )
+                    step_out = _bounded_stdio(ext_res.get("stdout"), ext_res.get("stderr"), max_chars=4000)
+                    if step_out:
+                        outputs.append(step_out)
+                    if ext_res.get("timed_out"):
+                        return {
+                            "ok": False,
+                            "returncode": 124,
+                            "infra_error": True,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                            "output": f"Timed out after {timeout}s",
+                        }
+                    rc = int(ext_res.get("returncode") or 0)
+                    if rc != 0:
+                        return {
+                            "ok": False,
+                            "returncode": rc,
+                            "infra_error": rc in _INFRA_EXIT_CODES,
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                            "output": "\n".join(outputs)[-4000:],
+                        }
+                    continue
                 wrapped, _ = wrap_cmd_in_seatbelt(
                     argv,
                     execution_cwd=cwd,
@@ -1183,7 +1219,10 @@ def run_3d_benchmark(
                     "summary": noop_msg[:600],
                 }
             else:
-                vres = _run_timed_cmd(verify_cmd, pdir, timeout=timeout_seconds, shell=False)
+                vres = _run_timed_cmd(
+                    verify_cmd, pdir, timeout=timeout_seconds, shell=False,
+                    external_sandbox=(project_slug != "factory"),
+                )
                 test_ms = vres["elapsed_ms"]
                 v_output = vres["output"]
                 v_clean = _ANSI_ESCAPE_RE.sub("", v_output) if "\x1b" in v_output else v_output
@@ -1266,7 +1305,7 @@ def run_3d_benchmark(
                 }
         else:
             if "typecheck" in pkg_scripts:
-                r_tc = _run_timed_cmd(["npm", "run", "typecheck"], pdir, timeout=timeout_seconds)
+                r_tc = _run_timed_cmd(["npm", "run", "typecheck"], pdir, timeout=timeout_seconds, external_sandbox=(project_slug != "factory"))
                 typecheck_ms = r_tc["elapsed_ms"]
                 tc_clean = _ANSI_ESCAPE_RE.sub("", r_tc["output"])
                 type_errors = len(_TSC_ERR_RE.findall(tc_clean))
@@ -1312,7 +1351,7 @@ def run_3d_benchmark(
                         "summary": noop_msg[:600],
                     }
                 else:
-                    r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds)
+                    r_t = _run_timed_cmd(["npm", "test"], pdir, timeout=timeout_seconds, external_sandbox=(project_slug != "factory"))
                     test_ms = r_t["elapsed_ms"]
                     test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
                     test_returncode = r_t["returncode"]
@@ -1339,7 +1378,7 @@ def run_3d_benchmark(
                         **({"summary": t_summary} if not t_ok else {}),
                     }
             elif test_files and any(f.suffix == ".py" for f in test_files):
-                r_t = _run_timed_cmd(["python3", "-m", "unittest", "discover", "-s", "tests"], pdir, timeout=timeout_seconds)
+                r_t = _run_timed_cmd(["python3", "-m", "unittest", "discover", "-s", "tests"], pdir, timeout=timeout_seconds, external_sandbox=(project_slug != "factory"))
                 test_ms = r_t["elapsed_ms"]
                 test_passed, test_failed = _parse_test_counts(r_t["output"], r_t["returncode"])
                 test_returncode = r_t["returncode"]
@@ -1379,7 +1418,7 @@ def run_3d_benchmark(
 
             if run_lint:
                 if "lint" in pkg_scripts:
-                    r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds)
+                    r_l = _run_timed_cmd(["npm", "run", "lint"], pdir, timeout=timeout_seconds, external_sandbox=(project_slug != "factory"))
                     lint_ms = r_l["elapsed_ms"]
                     lint_clean = _ANSI_ESCAPE_RE.sub("", r_l["output"])
                     le_summary = [int(x) for x in _ESLINT_SUMMARY_RE.findall(lint_clean)]
@@ -1421,7 +1460,7 @@ def run_3d_benchmark(
 
             if run_build:
                 if "build" in pkg_scripts:
-                    r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds))
+                    r_b = _run_timed_cmd(["npm", "run", "build"], pdir, timeout=max(180, timeout_seconds), external_sandbox=(project_slug != "factory"))
                     build_ms = r_b["elapsed_ms"]
                     build_returncode = r_b["returncode"]
                     b_infra = bool(r_b.get("infra_error")) or (build_returncode in _INFRA_EXIT_CODES)
@@ -1645,21 +1684,40 @@ def discover_opportunities(
                     top_dup_files.append(f)
         eff_loc = max(1, int(m.get("effective_loc") or 1))
         gain = min(30.0, max(5.0, (int(m["duplicate_lines_est"]) / eff_loc) * 180.0))
-        _add(
-            axis="space",
-            playbook_key="subtractive-code-surgeon",
-            category="duplicate_code_consolidation",
-            title=f"Consolidate ~{m['duplicate_lines_est']} duplicate lines into shared helpers",
-            description=(
-                "Extract repeated code blocks detected across source modules into compact, zero-overhead "
-                "shared utilities to shrink LOC and maintenance surface."
-            ),
-            target_paths=top_dup_files[:6],
-            evidence={"duplicate_lines_est": m["duplicate_lines_est"], "clusters": dup_clusters[:5]},
-            expected_gain_pct=gain,
-            estimated_tokens=18000,
-            fp_key="duplicate_consolidation",
-        )
+        # High-overlap multi-file clusters indicate tangled/overlapping logic flows (P02 auto-consolidation)
+        multi_file_clusters = [cl for cl in dup_clusters[:5] if len(cl.get("files") or []) >= 2]
+        if multi_file_clusters and len(top_dup_files) >= 2:
+            _add(
+                axis="space",
+                playbook_key="subtractive-code-surgeon",
+                category="logic_consolidation",
+                title=f"Consolidate overlapping logic (~{m['duplicate_lines_est']} lines) across {len(top_dup_files)} module(s)",
+                description=(
+                    "Untangle and merge overlapping/duplicated logic flows shared across multiple modules "
+                    "into one canonical implementation so bug fixes apply everywhere consistently."
+                ),
+                target_paths=top_dup_files[:6],
+                evidence={"duplicate_lines_est": m["duplicate_lines_est"], "clusters": multi_file_clusters[:5]},
+                expected_gain_pct=gain,
+                estimated_tokens=18000,
+                fp_key="logic_consolidation:" + ",".join(sorted(top_dup_files[:3])),
+            )
+        else:
+            _add(
+                axis="space",
+                playbook_key="subtractive-code-surgeon",
+                category="duplicate_code_consolidation",
+                title=f"Consolidate ~{m['duplicate_lines_est']} duplicate lines into shared helpers",
+                description=(
+                    "Extract repeated code blocks detected across source modules into compact, zero-overhead "
+                    "shared utilities to shrink LOC and maintenance surface."
+                ),
+                target_paths=top_dup_files[:6],
+                evidence={"duplicate_lines_est": m["duplicate_lines_est"], "clusters": dup_clusters[:5]},
+                expected_gain_pct=gain,
+                estimated_tokens=18000,
+                fp_key="duplicate_consolidation",
+            )
 
     unused_deps = d.get("unused_dependencies") or []
     if unused_deps:

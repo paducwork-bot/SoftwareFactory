@@ -169,10 +169,12 @@ class ContextCompiler:
         compiler_version: str = COMPILER_VERSION,
         status_provider: Callable[[str], str] | None = None,
         resource_brief_provider: Callable[..., str] | None = None,
+        knowledge_brief_provider: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.compiler_version = compiler_version
         self.status_provider = status_provider
         self.resource_brief_provider = resource_brief_provider
+        self.knowledge_brief_provider = knowledge_brief_provider
 
     def compile_context(
         self,
@@ -206,12 +208,15 @@ class ContextCompiler:
         if redacted_instr:
             reserved_instr_bytes = min(len(redacted_instr.encode("utf-8")) + 40, max(400, int(byte_budget * 0.18)))
 
+        # Independent capped reservation for curated KB brief (only when budget has ample room, never starves core sections)
+        reserved_kb_bytes = min(1050, int(byte_budget * 0.08)) if (self.knowledge_brief_provider and byte_budget >= 6000) else 0
+
         def _append_section(name: str, header: str, body: str, max_share: float = 0.35, *, use_reserved: bool = False) -> None:
             nonlocal used_bytes
-            avail_budget = byte_budget if use_reserved or name in ("active_tools", "factory_tooling_brief") else max(0, byte_budget - reserved_instr_bytes)
+            avail_budget = byte_budget if use_reserved or name in ("active_tools", "factory_tooling_brief", "curated_knowledge_brief") else max(0, byte_budget - reserved_instr_bytes - reserved_kb_bytes)
             # Keep space for connected tools and the task-specific registry even
             # when history, live status and source excerpts fill their shares.
-            if name not in ("active_tools", "factory_tooling_brief"):
+            if name not in ("active_tools", "factory_tooling_brief", "curated_knowledge_brief"):
                 avail_budget -= min(3300, int(byte_budget * (0.18 if self.resource_brief_provider else 0.04)))
             remaining = avail_budget - used_bytes
             if remaining < 200 or not body.strip():
@@ -503,9 +508,54 @@ class ContextCompiler:
             except Exception:
                 pass
 
+        # 9) Curated Knowledge Base Reference Brief (strictly repo-tracked, untrusted-framed, independent cap <= 1000 chars)
+        kb_index_version = ""
+        if self.knowledge_brief_provider is not None:
+            try:
+                kb_query = " ".join(
+                    p for p in (
+                        redact_secrets(str(resource_query or "")).strip()[:400],
+                        redacted_instr[:300] if not str(resource_query or "").strip() else "",
+                        safe_fid or "",
+                    )
+                    if p
+                ).strip()[:600]
+                kb_res = self.knowledge_brief_provider(
+                    project_slug=project_slug,
+                    query=kb_query,
+                    target_paths=[p for p in (pinned_files or []) if p not in excluded_set],
+                    surface=f"context_compiler:{resource_surface or execution_profile}",
+                    max_chars=min(1000, max(240, byte_budget - used_bytes - 80)),
+                )
+                if isinstance(kb_res, dict):
+                    kb_index_version = str(kb_res.get("kb_index_version") or "")
+                    kb_brief = redact_secrets(str(kb_res.get("brief") or "")).strip()
+                    kb_refs = kb_res.get("refs") if isinstance(kb_res.get("refs"), list) else []
+                    if kb_brief:
+                        before_kb = len(sections)
+                        _append_section(
+                            "curated_knowledge_brief",
+                            "Curated Factory Knowledge & Pattern Guardrails",
+                            kb_brief,
+                            max_share=0.10,
+                            use_reserved=True,
+                        )
+                        if len(sections) > before_kb:
+                            for kr in kb_refs[:2]:
+                                if isinstance(kr, dict):
+                                    refs.append({
+                                        "kind": "knowledge_base_doc",
+                                        "path": str(kr.get("doc_path") or ""),
+                                        "sha256": str(kr.get("doc_sha256") or ""),
+                                        "kb_index_version": kb_index_version,
+                                    })
+            except Exception:
+                pass
+
         compiled_text = "\n\n".join(sections)
         est_tokens = estimate_tokens(compiled_text)
-        digest = hashlib.sha256(compiled_text.encode("utf-8")).hexdigest()
+        digest_payload = f"{compiled_text}\n__kb_ver__={kb_index_version}" if kb_index_version else compiled_text
+        digest = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
 
         return {
             "compiler_version": self.compiler_version,
@@ -514,6 +564,7 @@ class ContextCompiler:
             "budget_tokens": int(token_budget),
             "within_budget": est_tokens <= int(token_budget) + 64,
             "context_digest": digest,
+            "kb_index_version": kb_index_version,
             "injected_context_refs": refs,
             "truncated_sections": truncated_sections,
         }

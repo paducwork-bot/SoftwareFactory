@@ -3819,7 +3819,7 @@ REGISTRY_PATH = SF_ROOT / "shared/resource-registry/registry.json"
 STORAGE_HISTORY_PATH = SF_ROOT / "dashboard/data/storage-history.json"
 STORAGE_EXCEPTIONS_PATH = SF_ROOT / "dashboard/data/storage-exceptions.json"
 AUTH_CONFIG_PATH = SF_ROOT / "shared/credentials/dashboard-auth.json"
-PORT = 3456
+PORT = int(os.environ.get("SF_DASHBOARD_PORT", "3456") or "3456")
 BIND_HOST = os.environ.get("SF_DASHBOARD_BIND", "127.0.0.1")
 PREVIEW_PORT = int(os.environ.get("SF_PREVIEW_PORT", "3457") or "3457")
 PREVIEW_BIND_HOST = os.environ.get("SF_PREVIEW_BIND", "127.0.0.1")
@@ -5053,6 +5053,106 @@ def build_live_status_context_markdown(
     return "\n".join(lines)[:900]
 
 
+def _read_repo_head_sha() -> str:
+    try:
+        sh = subprocess.run(
+            ["/usr/bin/git", "rev-parse", "HEAD"],
+            cwd=str(SF_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if sh.returncode == 0:
+            return sh.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+# Captured ONCE at server process startup so `/api/health` and `/api/healthz` prove the
+# running Python process actually booted on the committed build (never reads HEAD lazily).
+_BOOT_BUILD_SHA: str = _read_repo_head_sha()
+_HEALTHZ_TOKEN: str = secrets.token_hex(32)
+_HEALTHZ_TOKEN_PATH: Path = Path(
+    os.environ.get("SF_HEALTHZ_TOKEN_FILE")
+    or "/Volumes/WD_BLACK/System/SoftwareFactory/.healthz.token"
+)
+
+
+def _write_healthz_token_file(token_path: Path | None = None) -> Path:
+    """Atomically write per-boot 0600 healthz capability token for local reload verifier (fail-loud)."""
+    target = Path(token_path) if token_path is not None else _HEALTHZ_TOKEN_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".healthz.token.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, f"{os.getpid()}:{_HEALTHZ_TOKEN}\n".encode("utf-8"))
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+    os.replace(tmp, target)
+    return target
+
+
+def _cleanup_healthz_token_file(token_path: Path | None = None) -> None:
+    """Remove healthz token file on clean shutdown if owned by current PID."""
+    target = Path(token_path) if token_path is not None else _HEALTHZ_TOKEN_PATH
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8").startswith(f"{os.getpid()}:"):
+            target.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def api_healthz() -> tuple[dict[str, Any], int]:
+    """Fail-closed loopback+token readiness & build/schema/DB identity payload (HTTP 200 or 503)."""
+    try:
+        from control_plane.run_shim import get_host_boot_id
+
+        boot_id = str(get_host_boot_id() or "").strip()
+        if not boot_id:
+            return {"ok": False, "error": "host boot_id unavailable"}, 503
+        if not _BOOT_BUILD_SHA:
+            return {"ok": False, "error": "build_sha unavailable"}, 503
+        cp = get_control_plane()
+        if cp is None or getattr(cp, "db", None) is None:
+            return {"ok": False, "error": "control_plane db unavailable"}, 503
+        db_path_str = str(Path(cp.db.db_path).resolve())
+        schema_version = int(cp.db.get_schema_version())
+        schema_epoch = 0
+        with cp.db.connection() as conn:
+            has_ep = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kaizen_schema_epoch'"
+            ).fetchone()
+            if has_ep:
+                er = conn.execute("SELECT epoch FROM kaizen_schema_epoch WHERE id = 'global'").fetchone()
+                if er:
+                    schema_epoch = int(er["epoch"] or 0)
+        if schema_version <= 0 or schema_epoch <= 0 or not db_path_str:
+            return {
+                "ok": False,
+                "error": f"control_plane schema not ready (version={schema_version}, epoch={schema_epoch})",
+            }, 503
+        return {
+            "ok": True,
+            "pid": os.getpid(),
+            "build_sha": _BOOT_BUILD_SHA,
+            "schema_version": schema_version,
+            "schema_epoch": schema_epoch,
+            "boot_id": boot_id,
+            "db_path": db_path_str,
+        }, 200
+    except Exception as exc:
+        return {"ok": False, "error": f"healthz_unavailable: {type(exc).__name__}"}, 503
+
+
 def api_health():
     """Unified factory-wide health report powered by scripts/factory_health.py."""
     storage_summary = api_storage_summary()
@@ -5090,6 +5190,13 @@ def api_health():
         if p["status"] != "archived"
     ]
     report["chat_job_durability"] = _get_chat_job_durability_status()
+    # Runtime build/schema fingerprint captured at boot for zero-ambiguity reload & deploy verification (P06)
+    hz, _hz_code = api_healthz()
+    report["build_sha"] = hz.get("build_sha", _BOOT_BUILD_SHA)
+    report["schema_version"] = hz.get("schema_version", 0)
+    report["schema_epoch"] = hz.get("schema_epoch", 0)
+    report["pid"] = hz.get("pid", os.getpid())
+    report["boot_id"] = hz.get("boot_id", "")
     report.pop("projects", None)
     return report
 
@@ -5214,34 +5321,29 @@ def api_security_revoke_token(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def api_knowledge():
-    kb = SF_ROOT / "knowledge-base"
-    result = {"lessons": [], "patterns": [], "tech_radar": [], "postmortems": []}
+    try:
+        from control_plane.knowledge_engine import KnowledgeBaseIndex
 
-    for category, folder in [
-        ("lessons", "lessons-learned"),
-        ("patterns", "patterns"),
-        ("tech_radar", "tech-radar"),
-        ("postmortems", "postmortems"),
-    ]:
-        folder_path = kb / folder
-        if not folder_path.exists():
-            continue
-        for f in sorted(folder_path.glob("*.md")):
-            content = f.read_text(errors="ignore")
-            title = f.stem
-            for line in content.splitlines():
-                if line.startswith("# "):
-                    title = line[2:].strip()
-                    break
-            result[category].append({
-                "file": f.name,
-                "title": title,
-                "path": str(f),
-                "size": len(content),
-                "preview": content[:500],
-            })
-
-    return result
+        cp = None
+        try:
+            cp = get_control_plane()
+        except Exception:
+            cp = None
+        idx = getattr(cp, "knowledge", None) if cp is not None else None
+        if idx is None:
+            idx = KnowledgeBaseIndex(SF_ROOT, db=getattr(cp, "db", None) if cp is not None else None)
+        return idx.scan_dashboard_payload()
+    except Exception as exc:
+        # Fail-closed: never fall back to unsanitized glob() that could read symlinks or secrets.
+        return {
+            "ok": False,
+            "error": f"Knowledge index unavailable: {str(exc)[:180]}",
+            "lessons": [],
+            "patterns": [],
+            "tech_radar": [],
+            "postmortems": [],
+            "antigravity_patterns": [],
+        }
 
 
 _CHROME_MANIFEST_LOCK = threading.Lock()
@@ -9779,6 +9881,26 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_html(LOGIN_PAGE_HTML)
             return
 
+        if path == "/api/healthz":
+            client_ip = str((getattr(self, "client_address", None) or ("",))[0] or "")
+            proxy_hdrs = (
+                "CF-Connecting-IP",
+                "X-Forwarded-For",
+                "Forwarded",
+                "X-Real-IP",
+                "True-Client-IP",
+                "Via",
+            )
+            has_fwd = any((self.headers.get(h) or "").strip() for h in proxy_hdrs)
+            provided_tok = (self.headers.get("X-SF-Healthz-Token") or "").strip()
+            token_ok = bool(provided_tok) and hmac.compare_digest(provided_tok, _HEALTHZ_TOKEN)
+            if client_ip not in ("127.0.0.1", "::1") or has_fwd or not token_ok:
+                self._json_response({"ok": False, "error": "Local authenticated healthz token required"}, status=403)
+                return
+            payload, status_code = api_healthz()
+            self._json_response(payload, status=status_code)
+            return
+
         if path == "/api/auth/status":
             credential, _ = _load_auth_config()
             ctx = self._authenticate_request()
@@ -11362,16 +11484,17 @@ if __name__ == "__main__":
         cp_rt.missions.start_scheduler(poll_interval_seconds=float(os.environ.get("SF_MISSION_POLL_SECONDS", "15")))
         cp_rt.kaizen.start_scheduler(poll_interval_seconds=float(os.environ.get("SF_KAIZEN_POLL_SECONDS", "30")))
         print(f"   Control Plane: ready ({cp_init.get('reconciliation', {})})")
-        try:
-            tg_cfg = tool_connectors.resolve_factory_telegram_agent_config()
-            if tg_cfg.get("configured") and tg_cfg.get("enabled"):
-                tg_start = get_telegram_agent().start(announce=False)
-                print(
-                    f"   Telegram Agent: {'active' if tg_start.get('ok') else 'deferred'} "
-                    f"({tg_cfg.get('username') or tg_cfg.get('profile_id') or 'env'} · admin={','.join(tg_cfg.get('admin_ids') or [])})"
-                )
-        except Exception as tg_exc:
-            print(f"   ⚠️ Telegram Agent auto-start skipped: {tg_exc}")
+        if os.environ.get("SF_DISABLE_TELEGRAM_AGENT", "").strip() != "1":
+            try:
+                tg_cfg = tool_connectors.resolve_factory_telegram_agent_config()
+                if tg_cfg.get("configured") and tg_cfg.get("enabled"):
+                    tg_start = get_telegram_agent().start(announce=False)
+                    print(
+                        f"   Telegram Agent: {'active' if tg_start.get('ok') else 'deferred'} "
+                        f"({tg_cfg.get('username') or tg_cfg.get('profile_id') or 'env'} · admin={','.join(tg_cfg.get('admin_ids') or [])})"
+                    )
+            except Exception as tg_exc:
+                print(f"   ⚠️ Telegram Agent auto-start skipped: {tg_exc}")
     except Exception as exc:
         print(f"   ⚠️ Control Plane init deferred: {exc}")
     print("🏭 Software Factory Dashboard v2")
@@ -11382,6 +11505,7 @@ if __name__ == "__main__":
     ThreadingHTTPServer.allow_reuse_address = True
     ThreadingHTTPServer.daemon_threads = True
     server = ThreadingHTTPServer((BIND_HOST, PORT), DashboardHandler)
+    _write_healthz_token_file()
     if "cp_init" in globals() and cp_init.get("ok"):
         cp_rt.deploy_coord.clear_on_boot(current_sha=cp_rt.boot_sha)
     preview_server = None
@@ -11429,4 +11553,5 @@ if __name__ == "__main__":
             _TELEGRAM_AGENT.stop(timeout=2.0)
         if _CONTROL_PLANE is not None:
             _CONTROL_PLANE.shutdown()
+        _cleanup_healthz_token_file()
         server.server_close()

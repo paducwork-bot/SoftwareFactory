@@ -199,16 +199,30 @@ def sync(db, project_id=None):
                 continue
             verified[f["id"]] = paths
             # Product projects run via RoutineRunner + FixRunner, never as Factory paths.
-            if f["slug"] != "factory":
+            if f["slug"] != "factory" or not paths:
                 continue
             fp = key(f["id"], current, f["evidence_json"])
-            conn.execute("""INSERT INTO kaizen_opportunities
-                (id,project_slug,axis,playbook_key,category,title,description,target_paths_json,
-                 evidence_json,fingerprint,created_at,updated_at,root_cause_key)
-                VALUES(?,'factory','energy','energy-architecture-hardener','verified_bug',?,?,?,?,?,?,?,?)
-                ON CONFLICT(project_slug,fingerprint) DO NOTHING""",
-                (new_id("kopp"), "Fix " + f["category"], "Reproduce and verify finding " + f["id"],
-                 json.dumps(paths), f["evidence_json"], fp, now, now, cause))
+            has_gov = any(
+                r[1] == "writer_epoch"
+                for r in conn.execute("PRAGMA table_info(kaizen_opportunities)").fetchall()
+            )
+            if has_gov:
+                conn.execute("""INSERT INTO kaizen_opportunities
+                    (id,project_slug,axis,playbook_key,category,title,description,target_paths_json,
+                     evidence_json,fingerprint,created_at,updated_at,root_cause_key,
+                     governance_tier,approval_state,classifier_version,writer_epoch)
+                    VALUES(?,'factory','energy','energy-architecture-hardener','verified_bug',?,?,?,?,?,?,?,?,'auto','not_required','gov-v1',37)
+                    ON CONFLICT(project_slug,fingerprint) DO NOTHING""",
+                    (new_id("kopp"), "Fix " + f["category"], "Reproduce and verify finding " + f["id"],
+                     json.dumps(paths), f["evidence_json"], fp, now, now, cause))
+            else:
+                conn.execute("""INSERT INTO kaizen_opportunities
+                    (id,project_slug,axis,playbook_key,category,title,description,target_paths_json,
+                     evidence_json,fingerprint,created_at,updated_at,root_cause_key)
+                    VALUES(?,'factory','energy','energy-architecture-hardener','verified_bug',?,?,?,?,?,?,?,?)
+                    ON CONFLICT(project_slug,fingerprint) DO NOTHING""",
+                    (new_id("kopp"), "Fix " + f["category"], "Reproduce and verify finding " + f["id"],
+                     json.dumps(paths), f["evidence_json"], fp, now, now, cause))
             conn.execute("""UPDATE director_remediations SET opportunity_id=(
                 SELECT id FROM kaizen_opportunities WHERE project_slug='factory' AND fingerprint=?)
                 WHERE remediation_key=? AND opportunity_id IS NULL""", (fp,current[0]))

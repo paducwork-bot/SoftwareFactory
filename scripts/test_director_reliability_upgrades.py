@@ -556,7 +556,16 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
             source_gateway="codex_local/gpt-6.3-astra",
             suggestions=[
                 {"axis": "energy", "title": "Empty paths should be dropped cleanly", "target_paths": [], "expected_gain_pct": 12},
-                {"axis": "energy", "title": "Truyền đầy đủ required_fixes giữa các vòng phản biện", "target_paths": ["src/app.py"], "expected_gain_pct": 15},
+                {
+                    "axis": "energy",
+                    "title": "Truyền đầy đủ required_fixes giữa các vòng phản biện",
+                    "target_paths": ["src/app.py"],
+                    "source_path": "src/app.py",
+                    "symbol": "add",
+                    "rationale": "Preserve required_fixes across review rounds for add().",
+                    "acceptance_check": "Unit tests for add() pass after consolidation.",
+                    "expected_gain_pct": 15,
+                },
             ],
         )
         self.assertEqual(ing_a, 1)
@@ -566,7 +575,16 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
             project_slug=self.sample_slug,
             source_gateway="claude_local/claude-sonnet-4-5",
             suggestions=[
-                {"axis": "energy", "title": "Preserve pinned_fixes checklist across revision_round handoffs", "target_paths": ["src/app.py"], "expected_gain_pct": 14},
+                {
+                    "axis": "energy",
+                    "title": "Preserve pinned_fixes checklist across revision_round handoffs",
+                    "target_paths": ["src/app.py"],
+                    "source_path": "src/app.py",
+                    "symbol": "add",
+                    "rationale": "Duplicate cluster hitting add() in src/app.py.",
+                    "acceptance_check": "Unit tests for add() pass.",
+                    "expected_gain_pct": 14,
+                },
             ],
         )
         self.assertEqual(ing_b, 0, "Root-cause duplicate must consolidate into existing open proposal!")
@@ -587,6 +605,10 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
                     "axis": "space",
                     "title": f"Distinct unrelated optimization zeta_{idx}_alpha_{idx * 17}",
                     "target_paths": ["src/app.py"],
+                    "source_path": "src/app.py",
+                    "symbol": "add",
+                    "rationale": f"Distinct grounded optimization #{idx} on add().",
+                    "acceptance_check": "Unit tests for add() pass.",
                     "expected_gain_pct": 10,
                 }],
             )
@@ -862,7 +884,30 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
         self.assertGreater(cold["estimated_tokens"], 100_000)
         self.assertLess(cold["estimated_billable_tokens"], cold["estimated_tokens"])
 
-        opp_h = self._seed_opp("p13_hist", category="critic_suggestion")
+        opp_h = self.director._upsert_opportunities(
+            self.sample_slug,
+            [{
+                "axis": "energy",
+                "playbook_key": "energy-architecture-hardener",
+                "category": "critic_suggestion",
+                "title": "Fix app logic",
+                "description": "Test reliability opportunity",
+                "target_paths": ["src/app.py"],
+                "evidence": {
+                    "opportunity_mode": "reliability_upgrade",
+                    "raw_suggestion": {
+                        "source_path": "src/app.py",
+                        "symbol": "add",
+                        "rationale": "Historical token calibration test on add().",
+                        "acceptance_check": "Tests for add() pass.",
+                    },
+                },
+                "expected_gain_pct": 15.0,
+                "estimated_tokens": 50000,
+                "roi_score": 5.0,
+                "fingerprint": "p13_hist",
+            }],
+        )[0]
         with self.db.transaction() as conn:
             for idx, (tot, bill) in enumerate([(420_000, 180_000), (480_000, 210_000), (450_000, 195_000)]):
                 conn.execute(
@@ -2001,22 +2046,21 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
         self._seed_gateways("agy_local", "codex_local")
 
         for idx, bad_base in enumerate((["./"], [""], ["*"], ["."], [])):
-            opp = self.director._upsert_opportunities(
-                self.sample_slug,
-                [{
-                    "axis": "space",
-                    "playbook_key": "space-lean-architect",
-                    "category": "dead_code_pruning",
-                    "title": f"Bad base scope {idx}",
-                    "description": "Invalid scope test",
-                    "target_paths": bad_base,
-                    "evidence": {},
-                    "expected_gain_pct": 5.0,
-                    "estimated_tokens": 10000,
-                    "roi_score": 2.0,
-                    "fingerprint": f"r4_bad_base_scope_{idx}",
-                }],
-            )[0]
+            # Seed malformed pre-037 scope row directly in DB to prove claim & pre-builder BOTH fail closed!
+            oid = f"kopp_r4_bad_{idx}"
+            now_b = "2026-12-01T00:00:00Z"
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """INSERT INTO kaizen_opportunities (
+                           id, project_slug, axis, playbook_key, category, title, description,
+                           target_paths_json, evidence_json, expected_gain_pct, estimated_tokens,
+                           roi_score, fingerprint, status, governance_tier, approval_state, writer_epoch,
+                           created_at, updated_at
+                       ) VALUES (?, ?, 'space', 'space-lean-architect', 'dead_code_pruning', ?, 'Invalid scope test',
+                                 ?, '{}', 5.0, 10000, 2.0, ?, 'open', 'auto', 'not_required', 37, ?, ?)""",
+                    (oid, self.sample_slug, f"Bad base scope {idx}", json.dumps(bad_base), f"r4_bad_base_scope_{idx}", now_b, now_b),
+                )
+            opp = {"id": oid}
             builder_ran = []
             r = self.director.run_cycle(
                 self.sample_slug,
@@ -2033,18 +2077,41 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
             self.assertFalse(r.get("merged"), f"Invalid base scope {bad_base!r} MUST NOT merge: {r}")
             self.assertEqual(builder_ran, [], f"Builder MUST NOT be called when base scope {bad_base!r} normalizes to empty!")
             self.assertEqual(r["outcome_class"], OUTCOME_REJECTED)
-            self.assertEqual(r["cycle"]["failure_reason"], "invalid_empty_target_scope")
+            self.assertIn(
+                r.get("reason") or (r.get("cycle") or {}).get("failure_reason"),
+                ("empty_target_paths_denied", "invalid_target_paths_denied", "invalid_empty_target_scope"),
+            )
 
-        # When explicit scope refinement defines a valid scope (`src/app.py`), Builder runs strictly locked to `src/app.py`!
+        # Invalid base scope `["./"]` is quarantined at upsert (never enters Tier 1 auto queue);
+        # valid base scope (`src/other.py`) with explicit scope expansion to `src/app.py` runs locked and merges!
+        self.assertEqual(
+            self.director._upsert_opportunities(
+                self.sample_slug,
+                [{
+                    "axis": "energy",
+                    "playbook_key": "energy-architecture-hardener",
+                    "category": "factory_reliability_fix",
+                    "title": "Invalid dot-slash base scope quarantined",
+                    "description": "Quarantined scope test",
+                    "target_paths": ["./"],
+                    "evidence": {"opportunity_mode": "reliability_upgrade"},
+                    "expected_gain_pct": 15.0,
+                    "estimated_tokens": 20000,
+                    "roi_score": 4.0,
+                    "fingerprint": "r4_bad_base_scope_quarantined",
+                }],
+            ),
+            [],
+        )
         opp_ref = self.director._upsert_opportunities(
             self.sample_slug,
             [{
                 "axis": "energy",
                 "playbook_key": "energy-architecture-hardener",
                 "category": "factory_reliability_fix",
-                "title": "Refined from invalid base scope",
+                "title": "Refined from valid base scope",
                 "description": "Refined scope test",
-                "target_paths": ["./"],
+                "target_paths": ["src/other.py"],
                 "evidence": {"opportunity_mode": "reliability_upgrade"},
                 "expected_gain_pct": 15.0,
                 "estimated_tokens": 20000,
@@ -2596,22 +2663,21 @@ class TestDirectorReliabilityUpgrades(unittest.TestCase):
         self.assertGreater(int(ov_snap["effective_loc"]), stale_loc + 80)
 
     def test_26_recalibrate_legacy_opportunity_estimates_idempotent(self) -> None:
-        opp_leg = self.director._upsert_opportunities(
-            self.sample_slug,
-            [{
-                "axis": "energy",
-                "playbook_key": "energy-architecture-hardener",
-                "category": "critic_suggestion",
-                "title": "[Meta-Kaizen] Legacy uncalibrated proposal",
-                "description": "Old 14000-token estimate",
-                "target_paths": ["src/app.py", "src/other.py"],
-                "evidence": {"source_critic_gateway": "codex_local/gpt-6.3-astra"},
-                "expected_gain_pct": 20.0,
-                "estimated_tokens": 14000,
-                "roi_score": 1.714,
-                "fingerprint": "r6_legacy_14k",
-            }],
-        )[0]
+        now_r = "2026-12-01T00:00:00Z"
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO kaizen_opportunities (
+                       id, project_slug, axis, playbook_key, category, title, description,
+                       target_paths_json, evidence_json, expected_gain_pct, estimated_tokens,
+                       roi_score, fingerprint, status, governance_tier, approval_state, writer_epoch,
+                       created_at, updated_at
+                   ) VALUES ('kopp_r6_leg', ?, 'energy', 'energy-architecture-hardener', 'critic_suggestion',
+                             '[Meta-Kaizen] Legacy uncalibrated proposal', 'Old 14000-token estimate',
+                             '["src/app.py", "src/other.py"]', '{"source_critic_gateway": "codex_local/gpt-6.3-astra"}',
+                             20.0, 14000, 1.714, 'r6_legacy_14k', 'open', 'auto', 'not_required', 37, ?, ?)""",
+                (self.sample_slug, now_r, now_r),
+            )
+            opp_leg = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = 'kopp_r6_leg'").fetchone())
         opp_bl = self._seed_opp("r6_bl_skip", category=BASELINE_FIX_CATEGORY, title="[Baseline Fix] Skip", paths=["src/app.py"], roi=999.0)
         res1 = self.director.recalibrate_legacy_opportunity_estimates(self.sample_slug)
         self.assertTrue(res1["ok"])

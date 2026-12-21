@@ -14,7 +14,7 @@ import {
   axisBadge,
   fmtCycleStart,
   fmtCycleTimingTitle,
-} from './kaizen-control.js?v=31';
+} from './kaizen-control.js?v=32';
 import { apiJson as cpApi } from './api-json.js?v=1';
 
 function esc(s) {

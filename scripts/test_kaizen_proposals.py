@@ -116,23 +116,46 @@ class ProposalTests(unittest.TestCase):
                 self.assertEqual(render(dict(row, failure_reason="other"))["summary"], "original")
 
     def test_saturation_does_not_create_false_support(self):
-        for i in range(fixtures.MAX_OPEN_SUGGESTIONS_PER_FILE):
-            self.d._upsert_opportunities("factory", [{
-                "title": f"Clean up obsolete metadata cache {i}", "category": "critic_suggestion",
-                "axis": "time", "playbook_key": "turbo-speed-optimizer", "target_paths": ["src/app.py"],
-                "fingerprint": f"legacy-{i}", "evidence": {},
-            }])
+        with self.f.db.transaction() as conn:
+            for i in range(fixtures.MAX_OPEN_SUGGESTIONS_PER_FILE):
+                conn.execute(
+                    """INSERT INTO kaizen_opportunities (
+                           id, project_slug, axis, playbook_key, category, title, target_paths_json,
+                           evidence_json, fingerprint, status, governance_tier, approval_state,
+                           writer_epoch, created_at, updated_at
+                       ) VALUES (?, 'factory', 'time', 'turbo-speed-optimizer', 'critic_suggestion',
+                                 ?, '["src/app.py"]', '{}', ?, 'open', 'auto', 'not_required',
+                                 37, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')""",
+                    (f"kopp_leg_sat_{i}", f"Clean up obsolete metadata cache {i}", f"legacy-{i}"),
+                )
         self.assertEqual(self.ingest(), 0)
         self.assertFalse(any("supporting_critiques" in r["evidence_json"] for r in self.rows()))
 
     def test_legacy_evidence_refresh_and_priority(self):
         legacy = {k: self.item[k] for k in ("title", "target_paths", "axis")}
-        base = dict(legacy, category="critic_suggestion", playbook_key="turbo-speed-optimizer",
-                    evidence={"raw_suggestion": legacy}, fingerprint="old")
-        old, other = self.d._upsert_opportunities("factory", [
-            base, dict(base, title="Unrelated cleanup", target_paths=["src/other.py"],
-                       fingerprint="other", roi_score=2000, evidence={}),
-        ])
+        with self.f.db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO kaizen_opportunities (
+                       id, project_slug, axis, playbook_key, category, title, target_paths_json,
+                       evidence_json, roi_score, fingerprint, status, governance_tier, approval_state,
+                       writer_epoch, created_at, updated_at
+                   ) VALUES ('kopp_leg_old', 'factory', ?, 'turbo-speed-optimizer', 'critic_suggestion',
+                             ?, ?, ?, 1.0, 'old', 'open', 'auto', 'not_required',
+                             37, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')""",
+                (legacy["axis"], legacy["title"], json.dumps(legacy["target_paths"]), json.dumps({"raw_suggestion": legacy})),
+            )
+            conn.execute(
+                """INSERT INTO kaizen_opportunities (
+                       id, project_slug, axis, playbook_key, category, title, target_paths_json,
+                       evidence_json, roi_score, fingerprint, status, governance_tier, approval_state,
+                       writer_epoch, created_at, updated_at
+                   ) VALUES ('kopp_leg_other', 'factory', ?, 'turbo-speed-optimizer', 'critic_suggestion',
+                             'Unrelated cleanup', '["src/other.py"]', '{}', 2000, 'other', 'open',
+                             'auto', 'not_required', 37, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')""",
+                (legacy["axis"],),
+            )
+            old = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = 'kopp_leg_old'").fetchone())
+            other = dict(conn.execute("SELECT * FROM kaizen_opportunities WHERE id = 'kopp_leg_other'").fetchone())
         self.assertEqual(self.ingest(), 0)
         self.assertEqual(len(self.rows()), 2)
         with self.f.db.transaction() as conn:

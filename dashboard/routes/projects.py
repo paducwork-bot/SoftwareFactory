@@ -237,6 +237,11 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
         handler._json_response(srv.api_storage_cleanup(force_refresh=force))
         return True
     if path == "/api/knowledge":
+        auth_fn = getattr(handler, "_authenticate_request", None)
+        auth_ctx = (auth_fn() or {}) if callable(auth_fn) else {}
+        if not callable(auth_fn) or not auth_ctx.get("authenticated"):
+            handler._json_response({"ok": False, "error": "Authentication required"}, status=403)
+            return True
         handler._json_response(srv.api_knowledge())
         return True
     if path == "/api/chrome-profiles":

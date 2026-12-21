@@ -414,7 +414,7 @@ test('Control Plane page unifies Kaizen into top Đang chạy card with detail b
   const cpSource = readFileSync(new URL('../dashboard/static/control-plane-pages.js', import.meta.url), 'utf8');
   assert.doesNotMatch(cpSource, /partitionActiveRuns/);
   assert.doesNotMatch(cpSource, /cp-live-kaizen-note/);
-  assert.match(cpSource, /kaizen-control\.js\?v=31/);
+  assert.match(cpSource, /kaizen-control\.js\?v=32/);
   const activeIdx = cpSource.indexOf('id="cp-active-runs-card"');
   const missionIdx = cpSource.indexOf('id="cp-mission-control-root"');
   const kaizenIdx = cpSource.indexOf('id="cp-kaizen-control-root"');
@@ -504,4 +504,70 @@ test('shows verified priority, reservation and escaped resource telemetry', () =
   sample.projectData.opportunities[1].priority_tier = 1;
   panel.renderKaizenPanel();
   assert.match(panel.root.innerHTML, />P1</);
+});
+
+test('Đề xuất duyệt tab renders quarantined Tier 2 proposals with filters and 1-click actions', () => {
+  const panel = loadKaizenPanel();
+  const sample = samplePanelData({ withConflict: false });
+  sample.statusData.pending_proposals_count = 2;
+  sample.statusData.proposals_counts = { pending_approval: 2, promoted: 1, rejected: 1, expired: 0, total: 4 };
+  sample.statusData.active_projects = ['factory', 'onlydict', 'bottradeforex-clone'];
+  sample.statusData.proposals = [
+    {
+      id: 'kprop_1',
+      project_slug: 'onlydict',
+      axis: 'energy',
+      category: 'pattern_missing_fallback',
+      pattern_id: 'P03_missing_fallback_chains',
+      title: '[Đề xuất P03] Thêm fallback/timeout cho API dịch (onlydict)',
+      rationale: 'Tránh treo luồng khi upstream gặp 429/502',
+      acceptance_check: 'Mọi lời gọi API có timeout tường minh và test',
+      target_paths: ['src/services/translate.ts'],
+      roi_score: 1.8,
+      expected_gain_pct: 14,
+      estimated_tokens: 22000,
+      state: 'pending_approval',
+      version: 1,
+    },
+    {
+      id: 'kprop_2',
+      project_slug: 'bottradeforex-clone',
+      axis: 'energy',
+      category: 'pattern_silent_drop',
+      pattern_id: 'P08_silent_partial_data_drops',
+      title: '[Đề xuất P08] Chặn nuốt lỗi âm thầm trong batch (bottradeforex-clone)',
+      rationale: 'Đếm failed_count rõ ràng',
+      target_paths: ['src/worker/sync.ts'],
+      roi_score: 1.9,
+      expected_gain_pct: 16,
+      estimated_tokens: 20000,
+      state: 'rejected',
+      version: 2,
+      decision_actor: 'session:owner',
+      decision_reason: 'Chưa cần đợt này',
+    },
+  ];
+  Object.assign(panel.kzState, sample, {
+    proposalsData: sample.statusData.proposals,
+    activeTab: 'proposals',
+    proposalStateFilter: 'pending_approval',
+    proposalProjectFilter: 'all',
+  });
+  panel.renderKaizenPanel();
+  const html = panel.root.innerHTML;
+  assert.match(html, /Đề xuất duyệt <span class="kz-tab-count mono">2<\/span>/);
+  assert.match(html, /kz-scan-projects-btn/);
+  assert.match(html, /kz-prop-project-filter/);
+  assert.match(html, /onlydict/);
+  assert.match(html, /kz-approve-proposal-btn/);
+  assert.match(html, /kz-reject-proposal-btn/);
+  assert.match(html, /data-proposal-version="1"/);
+  assert.doesNotMatch(html, /kprop_2/);
+
+  // Switch to rejected filter -> shows reopen action
+  panel.kzState.proposalStateFilter = 'rejected';
+  panel.renderKaizenPanel();
+  const rejHtml = panel.root.innerHTML;
+  assert.match(rejHtml, /kprop_2/);
+  assert.match(rejHtml, /kz-reopen-proposal-btn/);
 });

@@ -584,12 +584,14 @@ class SoftwareFactoryTelegramAgent:
             slug = data[len("cb:use:"):].strip()
             return self._dispatch_command_or_task(token, admin_id, f"/use {slug}")
         if data.startswith("cb:kaizen_sync_main:"):
+            from .kaizen_governance import actor_from_verified_telegram
             slug = data[len("cb:kaizen_sync_main:"):].strip() or "factory"
             try:
+                tg_actor = actor_from_verified_telegram(admin_id, cfg=cfg)
                 res = self.cp.kaizen.request_sync_merge_deploy(
                     slug,
                     sync_target="main",
-                    approved_by=f"telegram:{admin_id}",
+                    actor_ctx=tg_actor,
                 )
                 if res.get("queued"):
                     waiting = ", ".join(res.get("waiting_on") or [])
@@ -617,9 +619,11 @@ class SoftwareFactoryTelegramAgent:
             self._send_text(token, admin_id, msg)
             return {"ok": True, "handled": True, "callback_data": data}
         if data.startswith("cb:kaizen_approve:"):
+            from .kaizen_governance import actor_from_verified_telegram
             cid = data[len("cb:kaizen_approve:"):].strip()
             try:
-                res = self.cp.kaizen.approve_merge_cycle(cid, approved_by=f"telegram:{admin_id}")
+                tg_actor = actor_from_verified_telegram(admin_id, cfg=cfg)
+                res = self.cp.kaizen.approve_merge_cycle(cid, actor_ctx=tg_actor)
                 if res.get("merged"):
                     sha = str((res.get("cycle") or {}).get("merged_sha") or "")[:10]
                     msg = f"✅ Đã duyệt & merge Kaizen `{cid}` vào `main` (`{sha}`)."
@@ -636,9 +640,11 @@ class SoftwareFactoryTelegramAgent:
             self._send_text(token, admin_id, msg)
             return {"ok": True, "handled": True, "callback_data": data}
         if data.startswith("cb:kaizen_reject:"):
+            from .kaizen_governance import actor_from_verified_telegram
             cid = data[len("cb:kaizen_reject:"):].strip()
             try:
-                self.cp.kaizen.reject_merge_cycle(cid, rejected_by=f"telegram:{admin_id}", reason="Rejected via Telegram button")
+                tg_actor = actor_from_verified_telegram(admin_id, cfg=cfg)
+                self.cp.kaizen.reject_merge_cycle(cid, actor_ctx=tg_actor, reason="Rejected via Telegram button")
                 msg = f"✕ Đã từ chối nhánh Kaizen `{cid}` (giữ nguyên `main`)."
             except Exception as exc:
                 msg = f"❌ Lỗi từ chối Kaizen `{cid}`: {str(exc)[:240]}"

@@ -134,7 +134,89 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("decision", choices=["trial", "applied", "benefit", "failed", "rejected"])
     record.add_argument("--reason", required=True)
 
+    p_props = sub.add_parser("proposals", help="List quarantined Tier 2 Kaizen proposals awaiting approval")
+    p_props.add_argument("--project", default="", help="Optional project slug filter")
+    p_props.add_argument("--state", default="", help="Optional state filter (pending_approval|promoted|rejected|expired)")
+    p_props.add_argument("--limit", type=int, default=50)
+
+    p_ap = sub.add_parser("approve", help="Approve a quarantined proposal and promote it to executable queue")
+    p_ap.add_argument("proposal_id")
+    p_ap.add_argument("--version", type=int, default=None, dest="expected_version")
+    p_ap.add_argument("--note", default="")
+
+    p_rj = sub.add_parser("reject", help="Reject a quarantined proposal with mandatory reason (14d cooldown)")
+    p_rj.add_argument("proposal_id")
+    p_rj.add_argument("--reason", required=True)
+    p_rj.add_argument("--version", type=int, default=None, dest="expected_version")
+
+    p_ro = sub.add_parser("reopen", help="Reopen a rejected or expired proposal for fresh review")
+    p_ro.add_argument("proposal_id")
+    p_ro.add_argument("--reason", default="reopened_via_cli")
+
+    p_sc = sub.add_parser("scan", help="Run 0-token read-only multi-project pattern proposal scan")
+    p_sc.add_argument("--project", default="", help="Optional project slug (defaults to all active projects)")
+    p_sc.add_argument("--no-factory", action="store_true")
+
+    sub.add_parser("mine-sessions", help="Run safe incremental aggregate-only Antigravity session pattern miner")
+
     args = parser.parse_args(argv)
+    if args.cmd in ("proposals", "approve", "reject", "reopen", "scan", "mine-sessions"):
+        code_root = Path(__file__).resolve().parents[1]
+        sf_root = Path(os.environ.get("SF_ROOT") or str(code_root)).resolve()
+        db_path = Path(os.environ.get("SF_FACTORY_DB") or str(DEFAULT_DB_PATH)).resolve()
+        sys.path.insert(0, str(code_root / "dashboard"))
+        from control_plane.antigravity_miner import list_knowledge_patterns, mine_antigravity_sessions
+        from control_plane.kaizen_governance import actor_from_local_cli
+        from control_plane.runtime import ControlPlaneRuntime
+        from control_plane.db import ControlPlaneDB
+        from control_plane.storage_guard import StorageGuard, StorageGuardConfig
+
+        guard = StorageGuard(
+            StorageGuardConfig(
+                volume_root=Path(os.environ.get("SF_STORAGE_VOLUME") or "/Volumes/WD_BLACK"),
+                state_dir=db_path.parent,
+            )
+        )
+        db = ControlPlaneDB(guard, db_path=db_path)
+        cp = ControlPlaneRuntime(sf_root=sf_root, storage_guard=guard, db=db)
+        cp.ensure_initialized()
+        cli_actor = actor_from_local_cli()
+        try:
+            if args.cmd == "proposals":
+                res = cp.kaizen.list_proposals(project_slug=args.project, state=args.state, limit=args.limit)
+            elif args.cmd == "approve":
+                res = cp.kaizen.approve_proposal(
+                    args.proposal_id,
+                    actor_ctx=cli_actor,
+                    expected_version=args.expected_version,
+                    note=args.note,
+                )
+            elif args.cmd == "reject":
+                res = cp.kaizen.reject_proposal(
+                    args.proposal_id,
+                    actor_ctx=cli_actor,
+                    reason=args.reason,
+                    expected_version=args.expected_version,
+                )
+            elif args.cmd == "reopen":
+                res = cp.kaizen.reopen_proposal(
+                    args.proposal_id,
+                    actor_ctx=cli_actor,
+                    reason=args.reason,
+                )
+            elif args.cmd == "scan":
+                res = cp.kaizen.scan_active_projects_for_proposals(
+                    project_slug=args.project,
+                    include_factory=not args.no_factory,
+                )
+            else:
+                res = mine_antigravity_sessions(cp.db)
+                res["patterns"] = list_knowledge_patterns(cp.db, limit=50)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok", True) else 1
+        except (ValueError, PermissionError, sqlite3.Error) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     if args.cmd == "workflows":
         from contextlib import closing
         root = Path(__file__).resolve().parents[1]
