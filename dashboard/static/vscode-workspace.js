@@ -2,8 +2,8 @@
 // Full per-project IDE workspace with resizable panes, split editors, file explorer,
 // search, git diff/timeline, integrated scoped terminal, and docked multi-CLI AI Chat.
 
-import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=44';
-import { mountWorkspaceBrowser } from './workspace-browser.js?v=9';
+import { renderAntigravityChat, renderMarkdown } from './agent-chat.js?v=46';
+import { mountWorkspaceBrowser } from './workspace-browser.js?v=10';
 import { apiJson as wsApi } from './api-json.js?v=1';
 const LAYOUT_KEY = 'sf_vsc_layout_v1';
 const PROJ_KEY_PREFIX = 'sf_vsc_proj_v1:';
@@ -24,7 +24,6 @@ const DEFAULT_LAYOUT = {
   activity: 'explorer',
   bottomTab: 'problems',
   secTab: 'chat',
-  secAdapterId: '',
   outlineOpen: false,
   timelineOpen: false,
   fontSize: 13,
@@ -113,7 +112,7 @@ function loadProjectState(slug) {
     activeGroup: 0,
     expandedDirs: [],
     recentFiles: [],
-    activeConvId: null,
+    activeConv: null,
     terminalCwd: '',
     terminalHistory: [],
   };
@@ -129,12 +128,21 @@ function loadProjectState(slug) {
           activeKey: g.activeKey || null,
         }))
       : [{ tabs: [], activeKey: null }];
+    let activeConv = null;
+    if (parsed.activeConv && typeof parsed.activeConv === 'object' && parsed.activeConv.id) {
+      activeConv = {
+        id: String(parsed.activeConv.id),
+        projectSlug: String(parsed.activeConv.projectSlug || ''),
+      };
+    } else if (parsed.activeConvId) {
+      activeConv = { id: String(parsed.activeConvId), projectSlug: String(slug) };
+    }
     return {
       groups,
       activeGroup: parsed.activeGroup === 1 && groups.length > 1 ? 1 : 0,
       expandedDirs: Array.isArray(parsed.expandedDirs) ? parsed.expandedDirs : [],
       recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles.slice(0, 14) : [],
-      activeConvId: parsed.activeConvId || null,
+      activeConv,
       terminalCwd: typeof parsed.terminalCwd === 'string' ? parsed.terminalCwd : '',
       terminalHistory: Array.isArray(parsed.terminalHistory) ? parsed.terminalHistory.slice(-50) : [],
     };
@@ -146,6 +154,9 @@ function loadProjectState(slug) {
 function saveProjectState(slug, ps) {
   if (!slug || !ps) return;
   try {
+    const ac = ps.activeConv && ps.activeConv.id
+      ? { id: String(ps.activeConv.id), projectSlug: String(ps.activeConv.projectSlug || '') }
+      : null;
     localStorage.setItem(PROJ_KEY_PREFIX + slug, JSON.stringify({
       groups: ps.groups.map((g) => ({
         tabs: g.tabs.map((t) => ({
@@ -160,7 +171,8 @@ function saveProjectState(slug, ps) {
       activeGroup: ps.activeGroup,
       expandedDirs: Array.from(ps.expandedDirs || []),
       recentFiles: (ps.recentFiles || []).slice(0, 14),
-      activeConvId: ps.activeConvId || null,
+      activeConv: ac,
+      activeConvId: (ac && (!ac.projectSlug || ac.projectSlug === slug)) ? ac.id : null,
       terminalCwd: ps.terminalCwd || '',
       terminalHistory: (ps.terminalHistory || []).slice(-50),
     }));
@@ -669,11 +681,11 @@ export async function loadWorkspacePage(initialProject = null) {
         <!-- Right Resizable Sash -->
         <div class="vsc-sash-v" id="vsc-sash-right" role="separator" aria-orientation="vertical" title="Drag to resize AI panel · Double-click to reset"></div>
 
-        <!-- Secondary Sidebar (Codex / Claude Code Pill Tabs + AI Chat) -->
+        <!-- Secondary Sidebar (Unified Dashboard Agent Chat) -->
         <aside class="vsc-secondary-sidebar" id="vsc-secondary-sidebar" aria-label="AI Assistant Sidebar">
           <div class="vsc-sec-header">
-            <div class="vsc-sec-tabs" id="vsc-sec-tabs" role="tablist" aria-label="AI CLI Providers">
-              <button type="button" class="vsc-sec-tab active" data-sectab="chat">Chat</button>
+            <div class="vsc-sec-title" id="vsc-sec-title">
+              <span class="vsc-sec-title-text">Agent Chat</span>
             </div>
             <div class="vsc-pane-actions">
               <button type="button" class="vsc-icon-btn" id="vsc-sec-max" title="Maximize AI Side Bar" aria-label="Maximize AI Sidebar">${SVG.expandBox}</button>
@@ -731,7 +743,6 @@ export async function loadWorkspacePage(initialProject = null) {
   const centerEl = rootEl.querySelector('#vsc-center');
   const sashRightEl = rootEl.querySelector('#vsc-sash-right');
   const secondaryEl = rootEl.querySelector('#vsc-secondary-sidebar');
-  const secTabsEl = rootEl.querySelector('#vsc-sec-tabs');
   const chatHostEl = rootEl.querySelector('#vsc-chat-host');
   const runsHostEl = rootEl.querySelector('#vsc-runs-host');
   const paletteBackdropEl = rootEl.querySelector('#vsc-palette-backdrop');
@@ -804,19 +815,8 @@ export async function loadWorkspacePage(initialProject = null) {
       filterInput.style.display = (L.bottomTab === 'problems' || L.bottomTab === 'output') ? '' : 'none';
     }
 
-    // Secondary tabs (dynamic CLI provider pills + Runs)
-    if (secTabsEl) {
-      secTabsEl.querySelectorAll('.vsc-sec-tab').forEach((btn) => {
-        if (L.secTab === 'runs') {
-          btn.classList.toggle('active', btn.dataset.sectab === 'runs');
-        } else if (btn.dataset.cliAdapter) {
-          btn.classList.toggle('active', btn.dataset.cliAdapter === L.secAdapterId);
-        } else {
-          btn.classList.toggle('active', btn.dataset.sectab === 'chat');
-        }
-      });
-    }
-    chatHostEl.style.display = L.secTab === 'chat' ? 'flex' : 'none';
+    // Secondary sidebar view toggle (unified Agent Chat / Runs)
+    chatHostEl.style.display = L.secTab === 'runs' ? 'none' : 'flex';
     runsHostEl.style.display = L.secTab === 'runs' ? 'flex' : 'none';
 
     // Status bar toggles
@@ -979,30 +979,58 @@ export async function loadWorkspacePage(initialProject = null) {
 
   // ── Chat Dock Integration ────────────────────────────────────
 
-  function mentionInChat(text, attachments = []) {
+  async function mentionInChat(text, attachments = []) {
     if (!state.layout.rightVisible) {
       state.layout.rightVisible = true;
     }
     state.layout.secTab = 'chat';
     applyLayout();
     if (chatHostEl._agApi && typeof chatHostEl._agApi.insertPrompt === 'function') {
-      chatHostEl._agApi.insertPrompt(text, { focus: true, attachments });
-      if (typeof window.toast === 'function') window.toast(`✨ Đã chèn nội dung vào AI Chat`);
+      const res = await chatHostEl._agApi.insertPrompt(text, {
+        focus: true,
+        attachments,
+        targetProjectSlug: state.project || null,
+      });
+      if (res && res.ok === false) {
+        return { ok: false, error: res.error || 'Không chèn được vào AI Chat' };
+      }
+      if (typeof window.toast === 'function') window.toast('✨ Đã chèn nội dung vào AI Chat');
+      return { ok: true };
     }
+    return { ok: false, error: 'AI Chat chưa sẵn sàng' };
   }
 
-  function sendToChat(text, attachments = []) {
+  async function sendToChat(text, attachments = []) {
     if (!state.layout.rightVisible) {
       state.layout.rightVisible = true;
     }
     state.layout.secTab = 'chat';
     applyLayout();
     if (chatHostEl._agApi && typeof chatHostEl._agApi.sendPrompt === 'function') {
-      chatHostEl._agApi.sendPrompt(text, { attachments });
-      if (typeof window.toast === 'function') window.toast('⚡ Đã gửi UI review cho AI Chat');
-    } else if (chatHostEl._agApi && typeof chatHostEl._agApi.insertPrompt === 'function') {
-      chatHostEl._agApi.insertPrompt(text, { focus: true, attachments });
+      try {
+        const res = await chatHostEl._agApi.sendPrompt(text, {
+          attachments,
+          targetProjectSlug: state.project || null,
+        });
+        if (res && res.ok === false) {
+          return { ok: false, error: res.error || 'Gửi AI Chat thất bại' };
+        }
+        if (typeof window.toast === 'function') window.toast('⚡ Đã gửi UI review cho AI Chat');
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Lỗi gửi AI Chat' };
+      }
     }
+    if (chatHostEl._agApi && typeof chatHostEl._agApi.insertPrompt === 'function') {
+      const res = await chatHostEl._agApi.insertPrompt(text, {
+        focus: true,
+        attachments,
+        targetProjectSlug: state.project || null,
+      });
+      if (res && res.ok === false) return { ok: false, error: res.error || 'Không chèn được vào AI Chat' };
+      return { ok: true };
+    }
+    return { ok: false, error: 'AI Chat chưa sẵn sàng' };
   }
 
   function openSourceFromPreview(rawFilePath, lineNo = 1) {
@@ -1021,46 +1049,11 @@ export async function loadWorkspacePage(initialProject = null) {
     }
   }
 
-  function renderSecondaryCliTabs(info) {
-    if (!secTabsEl) return;
-    const adapters = (info && Array.isArray(info.adapters)) ? info.adapters : [];
-    const activeAid = (info && info.activeAdapterId) || state.layout.secAdapterId || (adapters[0]?.id || '');
-    if (activeAid && state.layout.secAdapterId !== activeAid) {
-      state.layout.secAdapterId = activeAid;
-      saveLayout(state.layout);
-    }
-
+  function updateSecondaryChatStatus(info) {
     const sbCliName = rootEl.querySelector('#vsc-sb-cli-name');
     if (sbCliName) {
       sbCliName.textContent = (info && info.activeAdapterLabel) || 'AI';
     }
-
-    if (!adapters.length) {
-      secTabsEl.innerHTML = `<button type="button" class="vsc-sec-tab ${state.layout.secTab === 'chat' ? 'active' : ''}" data-sectab="chat" role="tab">Chat</button>`;
-    } else {
-      secTabsEl.innerHTML = adapters.map((a) => {
-        const isAct = state.layout.secTab === 'chat' && a.id === activeAid;
-        return `<button type="button" class="vsc-sec-tab ${isAct ? 'active' : ''}" data-cli-adapter="${esc(a.id)}" role="tab" aria-selected="${isAct ? 'true' : 'false'}" title="${esc(a.fullLabel || a.label)}">${esc(a.label)}</button>`;
-      }).join('');
-    }
-
-    secTabsEl.querySelectorAll('[data-cli-adapter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const aid = btn.dataset.cliAdapter;
-        if (!aid) return;
-        state.layout.secTab = 'chat';
-        state.layout.secAdapterId = aid;
-        applyLayout();
-        chatHostEl._agApi?.setAdapter?.(aid);
-      });
-    });
-    secTabsEl.querySelectorAll('[data-sectab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.layout.secTab = btn.dataset.sectab;
-        applyLayout();
-        if (state.layout.secTab === 'runs') renderSecondaryRuns();
-      });
-    });
   }
 
   async function mountSecondaryChat(force = false) {
@@ -1068,15 +1061,24 @@ export async function loadWorkspacePage(initialProject = null) {
       chatHostEl.innerHTML = '<div style="padding:18px;color:var(--vsc-text-muted);font-size:12px">Chọn một project để bắt đầu AI Chat.</div>';
       return;
     }
-    if (!force && state.chatMountedProject === state.project && chatHostEl._agApi) return;
+    if (!force && state.chatMountedProject === state.project && chatHostEl._agApi) {
+      chatHostEl._agApi.refreshSessions?.();
+      return;
+    }
     state.chatMountedProject = state.project;
+    const savedConv = state.ps?.activeConv || null;
+    const initialConvId = (savedConv && savedConv.id && (!savedConv.projectSlug || savedConv.projectSlug === state.project))
+      ? savedConv.id
+      : null;
     await renderAntigravityChat(chatHostEl, {
-      fixedProjectSlug: state.project,
-      initialConvId: state.ps?.activeConvId || null,
-      initialAdapterId: state.layout.secAdapterId || '',
+      defaultProjectSlug: state.project,
+      initialConvId,
       workspaceDock: true,
-      getActiveFile: () => activeBuffer()?.path || '',
-      onAdaptersReady: (info) => renderSecondaryCliTabs(info),
+      getActiveFile: () => {
+        const buf = activeBuffer();
+        return (buf && buf.kind === 'file' && buf.path && buf.path !== 'browser:preview') ? buf.path : '';
+      },
+      onAdaptersReady: (info) => updateSecondaryChatStatus(info),
       onOpenFile: (rawPath, lineSpec) => {
         const cleaned = normalizeRelFromChat(rawPath);
         const lineMatch = String(lineSpec || '').match(/L?(\d+)/);
@@ -1085,9 +1087,13 @@ export async function loadWorkspacePage(initialProject = null) {
           openFileTab(cleaned, { line: targetLine });
         }
       },
-      onConvChange: (convId) => {
-        if (state.ps && state.ps.activeConvId !== convId) {
-          state.ps.activeConvId = convId || null;
+      onConvChange: (convId, meta) => {
+        if (!state.ps) return;
+        const nextSlug = String((meta && meta.projectSlug) || '');
+        const cur = state.ps.activeConv;
+        const nextVal = convId ? { id: String(convId), projectSlug: nextSlug } : null;
+        if ((cur?.id || null) !== (nextVal?.id || null) || (cur?.projectSlug || '') !== (nextVal?.projectSlug || '')) {
+          state.ps.activeConv = nextVal;
           persistCurrentProject();
         }
       },

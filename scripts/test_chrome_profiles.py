@@ -1536,6 +1536,182 @@ class ChromeRepairAndStrictCloseTests(IsolatedState):
             self.assertEqual(ctx.exception.error_code, "invalid_structure")
             self.assertEqual(ctx.exception.status_code, 400)
 
+    def test_cdp_state_and_inspect_detect_port_mismatch_and_owner_classification(self):
+        proc = [{
+            "pid": 5511,
+            "debug_port": 9227,
+            "command": f"Chrome --user-data-dir={self.pdir} --profile-directory=Default --use-mock-keychain --remote-debugging-address=127.0.0.1 --remote-debugging-port=9227",
+        }]
+        def fake_check(port, timeout=1.5):
+            if port == 9227:
+                return {"port": 9227, "browser": "Chrome/159", "ws_url": "ws://127.0.0.1:9227/devtools/browser/abc"}
+            return None
+
+        with (
+            mock.patch.object(cp, "find_profile_processes", return_value=proc),
+            mock.patch.object(cp, "check_cdp_port", side_effect=fake_check),
+            mock.patch.object(cp, "_owns_listener", side_effect=lambda pid, port: pid == 5511 and port == 9227),
+        ):
+            state = cp.get_profile_cdp_state(self.root, "shared")
+            self.assertEqual(state["configured_debug_port"], 9220)
+            self.assertEqual(state["live_debug_port"], 9227)
+            self.assertTrue(state["cdp_active"])
+            self.assertFalse(state["cdp_ready_on_configured_port"])
+            self.assertEqual(state["listener_pid"], 5511)
+            self.assertEqual(state["owner_classification"], "managed_port_mismatch")
+
+            inspected = cp.inspect_profile(self.root, "shared", {"debug_port": 9220}, include_size=False)
+            self.assertEqual(inspected["live_debug_port"], 9227)
+            self.assertFalse(inspected["cdp_ready_on_configured_port"])
+            self.assertEqual(inspected["owner_classification"], "managed_port_mismatch")
+            self.assertIn("cdp_port_mismatch:configured=9220,live=9227", inspected["warnings"])
+
+            # open_profile with require_configured_port=True must fail closed without killing Chrome
+            with mock.patch.object(cp, "_close_locked") as close_mock:
+                with self.assertRaises(RuntimeError) as ctx:
+                    cp.open_profile(self.root, "shared", wait_ready=True, require_configured_port=True)
+                self.assertIn("9227", str(ctx.exception))
+                self.assertIn("9220", str(ctx.exception))
+                close_mock.assert_not_called()
+
+    def test_resolve_mcp_binary_and_launcher_fail_closed_and_stdout_pure(self):
+        import inspect
+        import io
+        import sf_chrome_mcp_launcher as launcher
+
+        # build_launcher_command must NOT expose an extra_args escape hatch
+        self.assertNotIn("extra_args", inspect.signature(launcher.build_launcher_command).parameters)
+
+        # Missing volume fails closed (no PATH fallback)
+        missing_vol = self.root / "unmounted-vol"
+        with self.assertRaises(RuntimeError):
+            cp.resolve_chrome_devtools_mcp_binary(volume_root=missing_vol)
+
+        # Fake WD_BLACK volume containing both System/Environments and sf_root
+        fake_vol = self.root / "fake-wd"
+        fake_bin = fake_vol / "System" / "Environments" / "npm-global" / "bin" / "chrome-devtools-mcp"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bin, 0o755)
+        self.assertEqual(cp.resolve_chrome_devtools_mcp_binary(volume_root=fake_vol), fake_bin)
+
+        # Symlink escaping fake_vol/System/Environments at file level must be rejected
+        outside_dir = self.root / "outside-env"
+        outside_bin = outside_dir / "npm-global" / "bin" / "chrome-devtools-mcp"
+        outside_bin.parent.mkdir(parents=True, exist_ok=True)
+        outside_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(outside_bin, 0o755)
+        fake_bin.unlink()
+        os.symlink(outside_bin, fake_bin)
+        with self.assertRaises(RuntimeError):
+            cp.resolve_chrome_devtools_mcp_binary(volume_root=fake_vol)
+
+        # Parent-directory symlink bypass: Environments -> outside_dir must be rejected
+        sym_vol = self.root / "sym-wd"
+        (sym_vol / "System").mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_dir, sym_vol / "System" / "Environments")
+        with self.assertRaises(RuntimeError):
+            cp.resolve_chrome_devtools_mcp_binary(volume_root=sym_vol)
+
+        # Parent-directory symlink bypass: System -> outside_sys must be rejected
+        outside_sys = self.root / "outside-sys"
+        ob2 = outside_sys / "Environments" / "npm-global" / "bin" / "chrome-devtools-mcp"
+        ob2.parent.mkdir(parents=True, exist_ok=True)
+        ob2.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(ob2, 0o755)
+        sym_vol2 = self.root / "sym-wd2"
+        sym_vol2.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_sys, sym_vol2 / "System")
+        with self.assertRaises(RuntimeError):
+            cp.resolve_chrome_devtools_mcp_binary(volume_root=sym_vol2)
+
+        # Restore valid binary on fake_vol
+        fake_bin.unlink()
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bin, 0o755)
+
+        # sf_root outside volume_root must be rejected!
+        with self.assertRaises(RuntimeError):
+            launcher.build_launcher_command(self.root, "shared", volume_root=fake_vol)
+
+        # Create sf_root INSIDE fake_vol for valid launcher checks
+        sf_in_vol = fake_vol / "Documents" / "SoftwareFactory"
+        (sf_in_vol / "shared" / "chrome-profiles" / "shared").mkdir(parents=True, exist_ok=True)
+        (sf_in_vol / "factory.yaml").write_text(
+            (self.root / "factory.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        with mock.patch.object(
+            cp, "get_profile_cdp_state",
+            return_value={"configured_debug_port": 9220, "live_debug_port": None, "owner_classification": "stopped", "cdp_ready_on_configured_port": False},
+        ):
+            b, argv, env, _ = launcher.build_launcher_command(sf_in_vol, "shared", volume_root=fake_vol)
+            self.assertEqual(b, fake_bin)
+            self.assertIn("http://127.0.0.1:9220", argv)
+            self.assertEqual(env["PUPPETEER_SKIP_DOWNLOAD"], "true")
+
+        for bad_state in (
+            {"owner_classification": "managed_port_mismatch", "live_debug_port": 9227, "listener_pid": 99},
+            {"owner_classification": "foreign_listener"},
+            {"owner_classification": "unverified_launch", "launch_issues": ["missing_mock_keychain_flag"]},
+            {"owner_classification": "multiple_processes", "pids": [1, 2]},
+        ):
+            with mock.patch.object(cp, "get_profile_cdp_state", return_value=bad_state):
+                with self.assertRaises(RuntimeError):
+                    launcher.build_launcher_command(sf_in_vol, "shared", volume_root=fake_vol)
+
+        # CLI --check-only & rejected flags must keep stdout completely empty (JSON-RPC stdout purity)
+        with (
+            mock.patch.object(launcher, "build_launcher_command", return_value=(fake_bin, [str(fake_bin)], {}, {"configured_debug_port": 9220, "owner_classification": "stopped", "cdp_ready_on_configured_port": False})),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out_buf,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err_buf,
+        ):
+            rc = launcher.main(["--profile", "shared", "--check-only"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("ready_now=False", err_buf.getvalue())
+
+        # Override flags like --browserUrl and --sf-root must be rejected by argparse
+        for bad_cli in (
+            ["--profile", "shared", "--browserUrl", "http://127.0.0.1:9229"],
+            ["--profile", "shared", "--sf-root", "/tmp"],
+        ):
+            with (
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out_buf,
+                mock.patch("sys.stderr", new_callable=io.StringIO),
+            ):
+                with self.assertRaises(SystemExit) as ex:
+                    launcher.main(bad_cli)
+                self.assertNotEqual(ex.exception.code, 0)
+                self.assertEqual(out_buf.getvalue(), "")
+
+    def test_inspect_agent_mcp_readiness_detects_plugin_and_drift(self):
+        fake_home = self.root / "home"
+        fake_vol = self.root / "wd"
+        fake_bin = fake_vol / "System" / "Environments" / "npm-global" / "bin" / "chrome-devtools-mcp"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bin, 0o755)
+
+        pdir = fake_home / ".gemini" / "config" / "plugins" / "sf-chrome-qa"
+        (pdir / "rules").mkdir(parents=True, exist_ok=True)
+        (pdir / "plugin.json").write_text('{"name":"sf-chrome-qa"}\n', encoding="utf-8")
+        (pdir / "mcp_config.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        (pdir / "rules" / "AGENTS.md").write_text("# rule\n", encoding="utf-8")
+        (fake_home / ".gemini" / "config" / "config.json").write_text(
+            '{"plugins":{"sf-chrome-qa":{"enabled":true}}}\n', encoding="utf-8"
+        )
+        (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
+            '{"mcpServers":{"sf-tool-broker":{}}}\n', encoding="utf-8"
+        )
+
+        rep = cp.inspect_agent_mcp_readiness(self.root, home_dir=fake_home, volume_root=fake_vol)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["antigravity"]["plugin"], "sf-chrome-qa")
+        self.assertTrue(rep["antigravity"]["ready"])
+        self.assertNotIn("antigravity_chrome_plugin_missing", rep["warnings"])
+        self.assertNotIn("antigravity_duplicate_global_chrome_mcp", rep["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

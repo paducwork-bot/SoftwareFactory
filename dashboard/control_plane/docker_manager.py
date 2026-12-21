@@ -20,8 +20,11 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import inspect
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -34,6 +37,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 DOCKER_APP_PATH = Path("/Applications/Docker.app")
+DEFAULT_WD_BLACK_ROOT = Path("/Volumes/WD_BLACK")
+DEFAULT_WD_BLACK_VOLUME_UUID = "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6"
+_DEFAULT_SF_ROOT = Path(__file__).resolve().parent.parent.parent
+_DOCKER_APP_EXEC_PREFIX = "/Applications/Docker.app/"
+_APPLE_VZ_EXEC_PREFIX = "/System/Library/Frameworks/Virtualization.framework/"
+_APPLE_VZ_VM_MARKER = "com.apple.Virtualization.VirtualMachine"
 DOCKER_DESKTOP_CLI = DOCKER_APP_PATH / "Contents/Resources/bin/docker"
 DOCKER_FALLBACK_BINS: tuple[str, ...] = (
     "/opt/homebrew/bin/docker",
@@ -381,44 +390,375 @@ def _default_probe_daemon(docker_bin: str | None) -> dict[str, Any]:
     }
 
 
-def _active_vm_disk(raw: Path) -> bool:
-    """A running VM can be verified even when Desktop settings require macOS consent."""
+def _load_pinned_volume_uuid(sf_root: Path | None, volume_root: Path) -> str | None:
+    """Return immutable pinned WD_BLACK VolumeUUID for /Volumes/WD_BLACK.
+
+    Independent of mutable `SF_ROOT` and `os.environ` so forged environment or config paths
+    cannot redirect `/Volumes/WD_BLACK` authorization to another volume.
+    """
+    del sf_root
+    if volume_root != DEFAULT_WD_BLACK_ROOT:
+        return None
+    return DEFAULT_WD_BLACK_VOLUME_UUID
+
+
+_LIBSYSTEM_PROC_PIDPATH: Any = None
+
+
+def _proc_pidpath(pid: int) -> str:
+    """Query macOS kernel-direct executable path via libSystem `proc_pidpath` (best-effort)."""
+    global _LIBSYSTEM_PROC_PIDPATH
+    if sys.platform != "darwin" or pid <= 0:
+        return ""
     try:
-        if not raw.is_file() or raw.resolve() != raw:
-            return False
-        probe = subprocess.run(["/usr/sbin/lsof", "-nP", "-Fpcn", str(raw)],
-                               timeout=3, capture_output=True, text=True)
-        return probe.returncode == 0 and any(
-            line.startswith(("ccom.apple.Virtualization.", "ccom.docker.virtualization", "ccom.docker.backend"))
-            for line in probe.stdout.splitlines()
+        if _LIBSYSTEM_PROC_PIDPATH is None:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = lib.proc_pidpath
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            fn.restype = ctypes.c_int
+            _LIBSYSTEM_PROC_PIDPATH = fn
+        buf = ctypes.create_string_buffer(4096)
+        n = int(_LIBSYSTEM_PROC_PIDPATH(int(pid), buf, 4096))
+        if n > 0:
+            path = buf.value.decode("utf-8", errors="replace").strip()
+            return path if path.startswith("/") else ""
+    except (OSError, AttributeError, ValueError):
+        pass
+    return ""
+
+
+def _default_diskutil_info(volume_root: Path) -> dict[str, Any] | None:
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/diskutil", "info", "-plist", str(volume_root)],
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env={"PATH": "/usr/sbin:/usr/bin:/bin"},
         )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        parsed = plistlib.loads(res.stdout)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError, plistlib.InvalidFileException, subprocess.TimeoutExpired):
+        return None
+
+
+def _verify_volume_mount(
+    volume_root: Path,
+    docker_data: Path,
+    raw_path: Path,
+    *,
+    expected_volume_uuid: str | None = None,
+    sf_root: Path | None = None,
+    diskutil_probe: Callable[[Path], dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Verify WD_BLACK mountpoint, device boundary, non-symlink identity, and VolumeUUID."""
+    out: dict[str, Any] = {
+        "wd_black_mounted": False,
+        "docker_data_ready": False,
+        "raw_exists": False,
+        "raw_valid": True,
+        "raw_size_gb": None,
+        "volume_uuid": "",
+        "reason": "",
+    }
+    try:
+        if volume_root.is_symlink() or not volume_root.is_dir():
+            out["reason"] = f"Volume root `{volume_root}` missing or symlinked"
+            return out
+        if volume_root.resolve() != volume_root:
+            out["reason"] = f"Volume root `{volume_root}` does not resolve to itself"
+            return out
+        vol_stat = os.lstat(volume_root)
+    except OSError:
+        out["reason"] = f"Unable to stat volume root `{volume_root}`"
+        return out
+
+    requires_external_mount = (volume_root.parent == Path("/Volumes")) or (
+        expected_volume_uuid is not None
+    ) or (diskutil_probe is not None)
+    if requires_external_mount:
+        if volume_root.parent == Path("/Volumes"):
+            try:
+                parent_stat = os.lstat(volume_root.parent)
+                if not os.path.ismount(str(volume_root)) or vol_stat.st_dev == parent_stat.st_dev:
+                    out["reason"] = f"`{volume_root}` is not a mounted external volume"
+                    return out
+            except OSError:
+                out["reason"] = f"Unable to verify mountpoint `{volume_root}`"
+                return out
+        dinfo = diskutil_probe(volume_root) if diskutil_probe is not None else _default_diskutil_info(volume_root)
+        if not isinstance(dinfo, dict):
+            out["reason"] = f"Unable to verify volume identity for `{volume_root}` via diskutil"
+            return out
+        if dinfo.get("Internal") is not False:
+            out["reason"] = f"`{volume_root}` is reported as an internal volume, refusing"
+            return out
+        if dinfo.get("WritableVolume") is not True:
+            out["reason"] = f"`{volume_root}` is not writable"
+            return out
+        actual_uuid = str(dinfo.get("VolumeUUID") or "").strip()
+        out["volume_uuid"] = actual_uuid
+        if volume_root == DEFAULT_WD_BLACK_ROOT:
+            target_uuid = DEFAULT_WD_BLACK_VOLUME_UUID
+        else:
+            target_uuid = expected_volume_uuid
+        if target_uuid and actual_uuid.upper() != target_uuid.strip().upper():
+            out["reason"] = f"Volume UUID mismatch for `{volume_root}` (got `{actual_uuid or 'unknown'}`)"
+            return out
+
+    sys_dir = volume_root / "System"
+    try:
+        if sys_dir.is_symlink() or not sys_dir.is_dir() or os.lstat(sys_dir).st_dev != vol_stat.st_dev:
+            out["reason"] = f"`{sys_dir}` missing, symlinked, or on a different device"
+            return out
+    except OSError:
+        out["reason"] = f"Unable to inspect `{sys_dir}`"
+        return out
+    out["wd_black_mounted"] = True
+
+    try:
+        if (
+            docker_data.is_symlink()
+            or not docker_data.is_dir()
+            or docker_data.resolve() != docker_data
+            or os.lstat(docker_data).st_dev != vol_stat.st_dev
+        ):
+            out["reason"] = f"`{docker_data}` missing, symlinked, or outside `{volume_root}` device"
+            return out
+        out["docker_data_ready"] = True
+    except OSError:
+        out["reason"] = f"Unable to inspect `{docker_data}`"
+        return out
+
+    try:
+        if os.path.lexists(raw_path):
+            raw_stat = os.lstat(raw_path)
+            if (
+                raw_path.is_symlink()
+                or not raw_path.is_file()
+                or raw_path.resolve() != raw_path
+                or raw_stat.st_dev != vol_stat.st_dev
+            ):
+                out["raw_valid"] = False
+                out["raw_exists"] = False
+                out["reason"] = f"`{raw_path}` is symlinked or resides on another device"
+            else:
+                out["raw_exists"] = True
+                out["raw_size_gb"] = round(raw_stat.st_size / (1024 ** 3), 2)
+    except OSError:
+        out["raw_valid"] = False
+        out["reason"] = f"Unable to inspect `{raw_path}`"
+    return out
+
+
+def _parse_lsof_records(stdout: str) -> list[dict[str, Any]]:
+    """Parse `lsof -F pucn` output into per-PID records with UID, command, and open paths."""
+    records: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for line in (stdout or "").splitlines():
+        if not line:
+            continue
+        tag, val = line[0], line[1:]
+        if tag == "p":
+            if cur is not None:
+                records.append(cur)
+            try:
+                pid_val: int | None = int(val.strip())
+            except ValueError:
+                pid_val = None
+            cur = {"pid": pid_val, "uid": None, "cmd": "", "files": []}
+        elif cur is not None:
+            if tag == "u":
+                try:
+                    cur["uid"] = int(val.strip())
+                except ValueError:
+                    cur["uid"] = None
+            elif tag == "c":
+                cur["cmd"] = val
+            elif tag == "n":
+                cur["files"].append(val)
+    if cur is not None:
+        records.append(cur)
+    return records
+
+
+def _parse_ps_proc_table(stdout: str) -> dict[int, dict[str, Any]]:
+    """Parse `/bin/ps -ww -axo pid=,uid=,ppid=,comm=` into {pid: {uid, ppid, comm}}."""
+    table: dict[int, dict[str, Any]] = {}
+    for line in (stdout or "").splitlines():
+        m = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
+        if not m:
+            continue
+        table[int(m.group(1))] = {
+            "uid": int(m.group(2)),
+            "ppid": int(m.group(3)),
+            "comm": m.group(4).strip(),
+        }
+    return table
+
+
+def _active_vm_disk(raw: Path, *, expected_uid: int | None = None) -> bool:
+    """Runtime process-to-raw verification for a running Docker Desktop VM on WD_BLACK.
+
+    Verifies that:
+      1. `raw` is a non-symlink regular file resolving to itself.
+      2. A live process owned by `expected_uid` holds `raw` open (via `lsof -nP +c 0 -Fpucn`).
+      3. That PID's untruncated executable path (via `/bin/ps -ww`) is under `/Applications/Docker.app/`
+         or is Apple's `com.apple.Virtualization.VirtualMachine` XPC service while a same-UID
+         `/Applications/Docker.app/` process is active.
+      4. None of the user's live Docker.app or verified VM holder PIDs has any other `.raw` disk
+         open outside `raw` (catches simultaneous internal-SSD `Docker.raw` without touching
+         TCC-protected `~/Library/Containers` directories on disk).
+    """
+    try:
+        if raw.is_symlink() or not raw.is_file() or raw.resolve() != raw:
+            return False
+        uid = os.getuid() if expected_uid is None else int(expected_uid)
+        raw_str = os.path.normpath(str(raw))
+        clean_env = {"PATH": "/usr/sbin:/usr/bin:/bin", "COLUMNS": "4096"}
+
+        probe = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "+c", "0", "-Fpucn", raw_str],
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        if probe.returncode != 0:
+            return False
+
+        holders = _parse_lsof_records(probe.stdout)
+        candidate_pids = {
+            int(rec["pid"])
+            for rec in holders
+            if rec["pid"] is not None
+            and rec["uid"] == uid
+            and any(os.path.normpath(f) == raw_str for f in rec["files"])
+        }
+        if not candidate_pids:
+            return False
+
+        ps_res = subprocess.run(
+            ["/bin/ps", "-ww", "-axo", "pid=,uid=,ppid=,comm="],
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        if ps_res.returncode != 0:
+            return False
+        proc_table = _parse_ps_proc_table(ps_res.stdout)
+
+        def _exec_path(pid: int, info: dict[str, Any]) -> str:
+            # Prefer macOS kernel `proc_pidpath` for live PIDs; fall back to `ps -ww comm=`
+            # only when it is already an absolute path (fail closed on basename-only `comm`).
+            kernel_path = _proc_pidpath(pid)
+            if kernel_path:
+                return kernel_path
+            comm_val = str(info.get("comm") or "").strip()
+            return comm_val if comm_val.startswith("/") else ""
+
+        exec_paths: dict[int, str] = {
+            pid: _exec_path(pid, info)
+            for pid, info in proc_table.items()
+            if info["uid"] == uid
+        }
+
+        docker_app_pids = {
+            pid
+            for pid, path in exec_paths.items()
+            if path.startswith(_DOCKER_APP_EXEC_PREFIX)
+        }
+        all_vz_vm_pids = {
+            pid
+            for pid, path in exec_paths.items()
+            if path.startswith(_APPLE_VZ_EXEC_PREFIX) and _APPLE_VZ_VM_MARKER in path
+        }
+
+        def _has_docker_ancestor(pid: int) -> bool:
+            seen: set[int] = set()
+            cur_pid = pid
+            for _ in range(16):
+                if cur_pid in seen or cur_pid <= 1:
+                    return False
+                seen.add(cur_pid)
+                info = proc_table.get(cur_pid)
+                if info is None:
+                    return False
+                ppid = info["ppid"]
+                if ppid in docker_app_pids:
+                    return True
+                cur_pid = ppid
+            return False
+
+        verified_holders: set[int] = set()
+        for pid in candidate_pids:
+            path = exec_paths.get(pid, "")
+            if not path:
+                continue
+            if path.startswith(_DOCKER_APP_EXEC_PREFIX):
+                verified_holders.add(pid)
+            elif (
+                pid in all_vz_vm_pids
+                # On macOS, `com.apple.Virtualization.VirtualMachine.xpc` is launched by launchd
+                # (`ppid=1`) on behalf of `com.docker.virtualization`, so ancestry may terminate
+                # at PID 1; require either Docker ancestry or a live same-UID Docker.app process.
+                and (_has_docker_ancestor(pid) or bool(docker_app_pids))
+            ):
+                verified_holders.add(pid)
+
+        if not verified_holders:
+            return False
+
+        # Cross-check all live Docker.app, verified VM holders, AND any other same-UID Apple
+        # Virtualization.VirtualMachine PIDs so a second VM holding an internal Docker.raw
+        # cannot hide outside `verified_holders`.
+        strict_docker_pids = docker_app_pids | verified_holders
+        inspect_pids = sorted(strict_docker_pids | all_vz_vm_pids)
+        cross = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "+c", "0", "-a", "-p", ",".join(str(p) for p in inspect_pids), "-Fpucn"],
+            timeout=3,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=clean_env,
+        )
+        if cross.returncode != 0:
+            return False
+
+        inspect_set = set(inspect_pids)
+        saw_expected_raw = False
+        for rec in _parse_lsof_records(cross.stdout):
+            rpid = rec["pid"]
+            if rpid is None or rpid not in inspect_set or rec["uid"] != uid:
+                continue
+            is_strict_docker = rpid in strict_docker_pids
+            for fpath in rec["files"]:
+                if not fpath or not fpath.lower().endswith(".raw"):
+                    continue
+                norm = os.path.normpath(fpath)
+                if norm == raw_str:
+                    if rpid in verified_holders:
+                        saw_expected_raw = True
+                    continue
+                if is_strict_docker:
+                    return False
+                # For another same-UID Apple VZ VM (not holding WD_BLACK Docker.raw), fail closed
+                # if it holds any Docker raw disk (e.g., internal `Docker.raw` or `com.docker.*`).
+                low = norm.lower()
+                if os.path.basename(low) == "docker.raw" or "docker" in low:
+                    return False
+        return saw_expected_raw
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
 
 
-def _default_probe_storage(volume_root: Path, home_dir: Path, *, running=False) -> dict[str, Any]:
-    sys_dir = volume_root / "System"
-    docker_data = volume_root / "DockerData"
-    wd_mounted = sys_dir.is_dir()
-    data_dir_ready = docker_data.is_dir()
-    raw_path = docker_data / "Docker.raw"
-    raw_exists = False
-    raw_size_gb: float | None = None
-    if data_dir_ready:
-        try:
-            if raw_path.is_file():
-                raw_exists = True
-                raw_size_gb = round(raw_path.stat().st_size / (1024 ** 3), 2)
-        except OSError:
-            pass
-
-    cfg_path = home_dir / "Library/Group Containers/group.com.docker/settings-store.json"
-    data_folder_setting = ""
-    tcc_blocked = False
-    setting_verified = False
-    setting_note = ""
-    # macOS can block open() indefinitely while a privacy prompt is outstanding.
-    # Keep the read interruptible and return only DataFolder, never the full Desktop config.
+def _read_docker_data_folder_subprocess(cfg_path: Path, volume_root: Path) -> tuple[str, bool, bool, str]:
+    """Bounded subprocess reader for Docker settings-store.json (attended use only)."""
     reader = """
 import json, sys
 try:
@@ -432,46 +772,127 @@ except PermissionError:
 except (OSError, ValueError, AttributeError):
     sys.exit(3)
 """
-    active_disk = running and _active_vm_disk(raw_path)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-IBS", "-c", reader, str(cfg_path)],
+            timeout=2,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "TMPDIR": str(volume_root / "System/Temp")},
+        )
+        if result.returncode == 0:
+            folder = json.loads(result.stdout)
+            if isinstance(folder, str) and folder:
+                return folder, True, False, ""
+            return "", False, False, "Docker DataFolder is unavailable"
+        if result.returncode == 2:
+            return "", False, True, "macOS TCC blocked reading Docker settings-store.json"
+        return "", False, False, "Docker DataFolder is unavailable"
+    except subprocess.TimeoutExpired:
+        return "", False, False, "Docker DataFolder read timed out after 2s"
+    except (ValueError, OSError):
+        return "", False, False, "Docker DataFolder probe failed"
+
+
+def _default_probe_storage(
+    volume_root: Path,
+    home_dir: Path,
+    *,
+    running: bool = False,
+    allow_settings_probe: bool = False,
+    expected_volume_uuid: str | None = None,
+    sf_root: Path | None = None,
+    settings_reader: Callable[[Path], tuple[str, bool, bool, str]] | None = None,
+    mount_checker: Callable[[Path, Path, Path], dict[str, Any]] | None = None,
+    diskutil_probe: Callable[[Path], dict[str, Any] | None] | None = None,
+    active_vm_checker: Callable[[Path], bool] | None = None,
+) -> dict[str, Any]:
+    docker_data = volume_root / "DockerData"
+    raw_path = docker_data / "Docker.raw"
+    mount_info = (
+        mount_checker(volume_root, docker_data, raw_path)
+        if mount_checker is not None
+        else _verify_volume_mount(
+            volume_root,
+            docker_data,
+            raw_path,
+            expected_volume_uuid=expected_volume_uuid,
+            sf_root=sf_root,
+            diskutil_probe=diskutil_probe,
+        )
+    )
+    wd_mounted = bool(mount_info.get("wd_black_mounted"))
+    data_dir_ready = bool(mount_info.get("docker_data_ready"))
+    raw_exists = bool(mount_info.get("raw_exists"))
+    raw_valid = bool(mount_info.get("raw_valid", True))
+    raw_size_gb = mount_info.get("raw_size_gb")
+    volume_uuid = str(mount_info.get("volume_uuid") or "")
+    mount_reason = str(mount_info.get("reason") or "")
+
+    data_folder_setting = ""
+    tcc_blocked = False
+    setting_verified = False
+    setting_note = ""
+    verification_mode = "active_vm_disk" if running else "passive_skipped"
+
+    vm_checker = active_vm_checker or _active_vm_disk
+    active_disk = bool(running and wd_mounted and data_dir_ready and raw_valid and vm_checker(raw_path))
     if running:
-        setting_note = ("Verified active Docker.raw on WD_BLACK" if active_disk else
-                        "Docker.raw not currently open by the VM. Check again after wake.")
-    else:
-        try:
-            result = subprocess.run(
-                [sys.executable, "-IBS", "-c", reader, str(cfg_path)], timeout=2,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                env={"PATH":"/usr/bin:/bin", "TMPDIR":str(volume_root / "System/Temp")},
+        if active_disk:
+            setting_note = "Verified active Docker.raw on WD_BLACK (runtime process-to-raw check)"
+        else:
+            setting_note = (
+                mount_reason
+                or "Docker.raw on WD_BLACK is not verified as the exclusive active VM disk."
             )
-            if result.returncode == 0:
-                data_folder_setting = json.loads(result.stdout)
-                setting_verified = True
-            elif result.returncode == 2:
-                tcc_blocked = True
-                setting_note = "macOS TCC blocked reading Docker settings-store.json"
-            else:
-                setting_note = "Docker DataFolder is unavailable"
-        except subprocess.TimeoutExpired:
-            setting_note = "Docker DataFolder read timed out after 2s"
-        except (ValueError, OSError):
-            setting_note = "Docker DataFolder probe failed"
+    elif allow_settings_probe:
+        verification_mode = "attended_settings"
+        cfg_path = home_dir / "Library/Group Containers/group.com.docker/settings-store.json"
+        if settings_reader is not None:
+            data_folder_setting, setting_verified, tcc_blocked, setting_note = settings_reader(cfg_path)
+        else:
+            data_folder_setting, setting_verified, tcc_blocked, setting_note = _read_docker_data_folder_subprocess(
+                cfg_path, volume_root
+            )
+    else:
+        # Strict unattended TCC boundary: NEVER open, stat, resolve, or spawn a reader on
+        # `~/Library/Group Containers/group.com.docker/settings-store.json` in passive paths
+        # (even if a `settings_reader` callback was supplied).
+        setting_note = (
+            mount_reason
+            or "Passive probe skipped reading Docker settings-store.json to avoid unattended macOS TCC prompts. "
+               "Open Docker Desktop manually or run `sf docker start --allow-tcc-settings-probe` in a local desktop terminal."
+        )
 
     vol_prefix = str(volume_root)
-    setting_on_wd_black = (setting_verified and Path(os.path.normpath(data_folder_setting)) == docker_data
-                           and docker_data.resolve() == docker_data)
-    safe_to_start = wd_mounted and data_dir_ready and (active_disk if running else setting_on_wd_black)
+    try:
+        docker_data_resolved_ok = data_dir_ready and (not docker_data.is_symlink()) and (docker_data.resolve() == docker_data)
+    except OSError:
+        docker_data_resolved_ok = False
+    setting_on_wd_black = bool(
+        setting_verified
+        and docker_data_resolved_ok
+        and isinstance(data_folder_setting, str)
+        and data_folder_setting
+        and Path(os.path.normpath(data_folder_setting)) == docker_data
+    )
+    safe_to_start = bool(wd_mounted and data_dir_ready and raw_valid and (active_disk if running else setting_on_wd_black))
     return {
         "volume_root": vol_prefix,
+        "volume_uuid": volume_uuid,
         "wd_black_mounted": wd_mounted,
         "docker_data_dir": str(docker_data),
         "docker_data_ready": data_dir_ready,
         "docker_raw_exists": raw_exists,
+        "raw_valid": raw_valid,
         "active_disk_verified": active_disk,
         "docker_raw_size_gb": raw_size_gb,
         "data_folder_setting": data_folder_setting,
         "setting_verified": setting_verified,
         "setting_on_wd_black": setting_on_wd_black,
         "tcc_blocked": tcc_blocked,
+        "verification_mode": verification_mode,
         "note": setting_note,
         "safe_to_start": safe_to_start,
     }
@@ -580,7 +1001,7 @@ class DockerEngineManager:
         docker_bin_finder: Callable[[], str | None] | None = None,
         procs_probe: Callable[[], list[dict[str, Any]]] | None = None,
         daemon_probe: Callable[[str | None], dict[str, Any]] | None = None,
-        storage_probe: Callable[[], dict[str, Any]] | None = None,
+        storage_probe: Callable[..., dict[str, Any]] | None = None,
         ram_probe: Callable[[], dict[str, Any]] | None = None,
         launch_fn: Callable[[], tuple[bool, str]] | None = None,
         stop_containers_fn: Callable[[list[str]], tuple[bool, str]] | None = None,
@@ -588,6 +1009,7 @@ class DockerEngineManager:
         sleep_fn: Callable[[float], None] | None = None,
         now_fn: Callable[[], float] | None = None,
         current_user: str | None = None,
+        expected_volume_uuid: str | None = None,
     ) -> None:
         self.sf_root = Path(sf_root)
         self.storage_guard = storage_guard
@@ -599,9 +1021,10 @@ class DockerEngineManager:
         elif storage_guard is not None and getattr(storage_guard, "config", None) is not None:
             self.volume_root = Path(storage_guard.config.volume_root)
         else:
-            self.volume_root = Path("/Volumes/WD_BLACK")
+            self.volume_root = DEFAULT_WD_BLACK_ROOT
         self.app_path = Path(app_path) if app_path is not None else DOCKER_APP_PATH
         self._current_user = current_user or os.environ.get("USER") or self.home_dir.name
+        self._expected_volume_uuid = None if self.volume_root == DEFAULT_WD_BLACK_ROOT else expected_volume_uuid
 
         self.policy_path = self.data_dir / "docker-policy.json"
         self.history_path = self.data_dir / "docker-history.json"
@@ -749,11 +1172,34 @@ class DockerEngineManager:
             "heavy_workloads": [],
         }
 
-    def status(self, *, force: bool = False) -> dict[str, Any]:
+    def _run_storage_probe(self, *, running: bool, allow_settings_probe: bool) -> dict[str, Any]:
+        if self._storage_probe is None:
+            return _default_probe_storage(
+                self.volume_root,
+                self.home_dir,
+                running=running,
+                allow_settings_probe=allow_settings_probe,
+                expected_volume_uuid=self._expected_volume_uuid,
+                sf_root=self.sf_root,
+            )
+        try:
+            params = inspect.signature(self._storage_probe).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "running" in params:
+            kwargs["running"] = running
+        if has_var_kw or "allow_settings_probe" in params:
+            kwargs["allow_settings_probe"] = allow_settings_probe
+        return self._storage_probe(**kwargs) if kwargs else self._storage_probe()
+
+    def status(self, *, force: bool = False, allow_settings_probe: bool = False) -> dict[str, Any]:
         now = self._now()
         with self._lock:
             if (
                 not force
+                and not allow_settings_probe
                 and self._status_cache is not None
                 and (now - self._status_cache_ts) < self._status_cache_ttl
             ):
@@ -795,8 +1241,7 @@ class DockerEngineManager:
         else:
             state = "stopped"
 
-        storage = (self._storage_probe() if self._storage_probe else
-                   _default_probe_storage(self.volume_root, self.home_dir, running=daemon_ready))
+        storage = self._run_storage_probe(running=daemon_ready, allow_settings_probe=allow_settings_probe)
         ram = self._probe_ram()
         policy = self.get_policy()
 
@@ -847,13 +1292,77 @@ class DockerEngineManager:
             "cached": False,
         }
 
-        with self._lock:
-            self._status_cache = dict(payload)
-            self._status_cache_ts = now
+        if not allow_settings_probe:
+            with self._lock:
+                self._status_cache = dict(payload)
+                self._status_cache_ts = now
 
         return payload
 
     # ── Start / Stop Operations ───────────────────────────────────────────────
+
+    @staticmethod
+    def _running_storage_error(cur: dict[str, Any]) -> dict[str, Any] | None:
+        st = cur.get("storage") or {}
+        if st.get("wd_black_mounted") and st.get("docker_data_ready") and st.get("active_disk_verified"):
+            return None
+        return {
+            "ok": False,
+            "code": "docker_running_storage_unverified",
+            "already_running": True,
+            "started_by_call": False,
+            "error": (
+                "Docker Engine đang chạy nhưng chưa xác minh được VM disk độc quyền trên WD_BLACK "
+                f"(`{st.get('docker_data_dir') or '/Volumes/WD_BLACK/DockerData'}/Docker.raw`). "
+                "Từ chối xác nhận an toàn (không tự tắt Docker để bảo vệ workload hiện tại). "
+                + str(st.get("note") or "")
+            ).strip(),
+            "status": cur,
+        }
+
+    @staticmethod
+    def _stopped_storage_error(cur: dict[str, Any]) -> dict[str, Any] | None:
+        st = cur.get("storage") or {}
+        if not st.get("wd_black_mounted") or not st.get("docker_data_ready"):
+            return {
+                "ok": False,
+                "code": "wd_black_not_mounted",
+                "error": (
+                    f"Từ chối bật Docker: không tìm thấy `{st.get('docker_data_dir')}` hoặc "
+                    f"`{st.get('volume_root')}` chưa mount đúng volume WD_BLACK. "
+                    "Khởi động lúc này có thể khiến Docker tạo VM disk lên SSD nội bộ."
+                ),
+                "status": cur,
+            }
+        if st.get("raw_valid") is False:
+            return {
+                "ok": False,
+                "code": "docker_raw_invalid",
+                "error": (
+                    f"Từ chối bật Docker: `{st.get('docker_data_dir')}/Docker.raw` không hợp lệ "
+                    "(symlink hoặc nằm trên thiết bị khác WD_BLACK). "
+                    + str(st.get("note") or "")
+                ).strip(),
+                "status": cur,
+            }
+        if not st.get("setting_verified"):
+            return {
+                "ok": False,
+                "code": "docker_storage_unverified",
+                "error": "Chưa xác minh được Docker DataFolder trên WD_BLACK. " + str(st.get("note") or ""),
+                "status": cur,
+            }
+        if not st.get("setting_on_wd_black"):
+            return {
+                "ok": False,
+                "code": "docker_data_not_on_wd_black",
+                "error": (
+                    f"Từ chối bật Docker: Docker DataFolder đang trỏ tới "
+                    f"`{st.get('data_folder_setting')}` (ngoài `{st.get('volume_root')}`)."
+                ),
+                "status": cur,
+            }
+        return None
 
     def start(
         self,
@@ -863,11 +1372,19 @@ class DockerEngineManager:
         wait_ready: bool = True,
         force_ram: bool = False,
         timeout_seconds: int | None = None,
+        allow_settings_probe: bool = False,
     ) -> dict[str, Any]:
+        """Start Docker Desktop with best-effort WD_BLACK preflight & runtime verification.
+
+        Note: macOS Docker Desktop provides no OS/CLI flag to pin DataFolder at launch time, so a
+        small TOCTOU window remains between attended preflight and VM disk open. We narrow it by
+        re-verifying mount/settings immediately before launch and requiring post-ready runtime
+        process-to-raw verification before reporting success (never auto-stopping workloads).
+        """
         with self._op_lock:
             t0 = self._now()
             policy = self.get_policy()
-            cur = self.status(force=True)
+            cur = self.status(force=True, allow_settings_probe=allow_settings_probe)
 
             if not cur["installed"]:
                 return {
@@ -878,6 +1395,10 @@ class DockerEngineManager:
                 }
 
             if cur["daemon_ready"]:
+                if policy["require_wd_black_mount"]:
+                    err = self._running_storage_error(cur)
+                    if err is not None:
+                        return err
                 return {
                     "ok": True,
                     "already_running": True,
@@ -887,36 +1408,10 @@ class DockerEngineManager:
                 }
 
             # Preflight 1: Mandatory WD_BLACK mount & DataFolder guard
-            st = cur["storage"]
             if policy["require_wd_black_mount"]:
-                if not st["wd_black_mounted"] or not st["docker_data_ready"]:
-                    return {
-                        "ok": False,
-                        "code": "wd_black_not_mounted",
-                        "error": (
-                            f"Từ chối bật Docker: không tìm thấy `{st['docker_data_dir']}` hoặc "
-                            f"`{st['volume_root']}/System` chưa mount. "
-                            "Khởi động lúc này có thể khiến Docker tạo VM disk lên SSD nội bộ."
-                        ),
-                        "status": cur,
-                    }
-                if not st["setting_verified"]:
-                    return {
-                        "ok": False,
-                        "code": "docker_storage_unverified",
-                        "error": "Chưa xác minh được Docker DataFolder trên WD_BLACK. " + st.get("note", ""),
-                        "status": cur,
-                    }
-                if not st["setting_on_wd_black"]:
-                    return {
-                        "ok": False,
-                        "code": "docker_data_not_on_wd_black",
-                        "error": (
-                            f"Từ chối bật Docker: Docker DataFolder đang trỏ tới "
-                            f"`{st['data_folder_setting']}` (ngoài `{st['volume_root']}`)."
-                        ),
-                        "status": cur,
-                    }
+                err = self._stopped_storage_error(cur)
+                if err is not None:
+                    return err
 
             # Preflight 2: 24GB RAM headroom guard
             ram = cur["ram"]
@@ -938,6 +1433,34 @@ class DockerEngineManager:
                     ),
                     "status": cur,
                 }
+
+            # Immediate pre-launch re-verification to narrow TOCTOU window and detect external launch
+            if policy["require_wd_black_mount"] and not cur["app_running"]:
+                recheck = self.status(force=True, allow_settings_probe=allow_settings_probe)
+                if recheck["daemon_ready"]:
+                    err = self._running_storage_error(recheck)
+                    if err is not None:
+                        return err
+                    return {
+                        "ok": True,
+                        "already_running": True,
+                        "started_by_call": False,
+                        "message": f"Docker Engine {recheck['server_version'] or ''} đang chạy sẵn.".strip(),
+                        "status": recheck,
+                    }
+                if recheck["app_running"]:
+                    return {
+                        "ok": False,
+                        "code": "docker_started_externally_during_preflight",
+                        "error": (
+                            "Docker Desktop đã bắt đầu khởi động từ tiến trình bên ngoài trong lúc preflight. "
+                            "Tạm dừng để chờ daemon ổn định rồi xác minh active Docker.raw trên WD_BLACK."
+                        ),
+                        "status": recheck,
+                    }
+                err = self._stopped_storage_error(recheck)
+                if err is not None:
+                    return err
 
             # Launch Docker Desktop if processes aren't already booting
             launch_msg = "Docker Desktop đang khởi động"
@@ -967,6 +1490,68 @@ class DockerEngineManager:
 
             if not wait_ready:
                 st_now = self.status(force=True)
+                if st_now["daemon_ready"]:
+                    if policy["require_wd_black_mount"]:
+                        post_err = self._running_storage_error(st_now)
+                        if post_err is not None:
+                            self._append_history({
+                                "action": "start",
+                                "ok": False,
+                                "reason": reason,
+                                "project": project_slug,
+                                "wait_ready": False,
+                                "error": "docker_running_storage_unverified",
+                                "at": _utc_now_iso(),
+                            })
+                            return {
+                                **post_err,
+                                "already_running": False,
+                                "started_by_call": True,
+                                "ready": True,
+                                "wait_ready": False,
+                            }
+                    self._append_history({
+                        "action": "start",
+                        "ok": True,
+                        "reason": reason,
+                        "project": project_slug,
+                        "message": launch_msg,
+                        "wait_ready": False,
+                        "at": _utc_now_iso(),
+                    })
+                    return {
+                        "ok": True,
+                        "already_running": False,
+                        "started_by_call": True,
+                        "ready": True,
+                        "runtime_disk_verified": bool(st_now["storage"].get("active_disk_verified")),
+                        "message": launch_msg,
+                        "status": st_now,
+                    }
+                if policy["require_wd_black_mount"]:
+                    self._append_history({
+                        "action": "start",
+                        "ok": False,
+                        "reason": reason,
+                        "project": project_slug,
+                        "wait_ready": False,
+                        "error": "start_verification_pending",
+                        "at": _utc_now_iso(),
+                    })
+                    return {
+                        "ok": False,
+                        "code": "start_verification_pending",
+                        "pending": True,
+                        "already_running": False,
+                        "started_by_call": True,
+                        "ready": False,
+                        "runtime_disk_verified": False,
+                        "error": (
+                            "Docker Desktop đã được gửi lệnh mở (--no-wait) nhưng daemon chưa sẵn sàng nên "
+                            "chưa xác minh được active Docker.raw trên WD_BLACK. Chạy `sf docker status` sau khi daemon sẵn sàng."
+                        ),
+                        "status": st_now,
+                    }
                 self._append_history({
                     "action": "start",
                     "ok": True,
@@ -980,7 +1565,7 @@ class DockerEngineManager:
                     "ok": True,
                     "already_running": False,
                     "started_by_call": True,
-                    "ready": bool(st_now["daemon_ready"]),
+                    "ready": False,
                     "message": launch_msg,
                     "status": st_now,
                 }
@@ -993,6 +1578,25 @@ class DockerEngineManager:
 
             elapsed_s = round(max(0.0, self._now() - t0), 1)
             if st_now["daemon_ready"]:
+                if policy["require_wd_black_mount"]:
+                    post_err = self._running_storage_error(st_now)
+                    if post_err is not None:
+                        self._append_history({
+                            "action": "start",
+                            "ok": False,
+                            "reason": reason,
+                            "project": project_slug,
+                            "elapsed_seconds": elapsed_s,
+                            "error": "docker_running_storage_unverified",
+                            "at": _utc_now_iso(),
+                        })
+                        return {
+                            **post_err,
+                            "already_running": False,
+                            "started_by_call": True,
+                            "ready": True,
+                            "elapsed_seconds": elapsed_s,
+                        }
                 self._append_history({
                     "action": "start",
                     "ok": True,
@@ -1200,6 +1804,15 @@ class DockerEngineManager:
 
         cur = self.status(force=True)
         if cur["daemon_ready"]:
+            global_pol = self.get_policy()
+            if global_pol["require_wd_black_mount"]:
+                err = self._running_storage_error(cur)
+                if err is not None:
+                    return {
+                        **err,
+                        "allowed": True,
+                        "policy": pol,
+                    }
             if lease_id:
                 self.acquire_lease(lease_id, project_slug=project_slug, scope=scope)
             return {
@@ -1307,6 +1920,22 @@ class DockerEngineManager:
 # ── CLI Entrypoint (`sf docker status|start|stop`) ───────────────────────────
 
 
+def _is_local_attended_tty() -> tuple[bool, str]:
+    """Require a local non-SSH interactive TTY before opting into macOS TCC settings probing."""
+    for env_key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+        if os.environ.get(env_key):
+            return False, (
+                f"Từ chối `--allow-tcc-settings-probe` trong phiên SSH (`{env_key}` đang bật): "
+                "cần thao tác trực tiếp tại màn hình macOS để xử lý hộp thoại TCC nếu xuất hiện."
+            )
+    if not sys.stdin or not sys.stdin.isatty():
+        return False, (
+            "Từ chối `--allow-tcc-settings-probe` khi không có TTY tương tác: "
+            "chỉ chạy từ Terminal cục bộ có mặt người dùng tại desktop macOS."
+        )
+    return True, ""
+
+
 def _cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SoftwareFactory Docker Desktop Lifecycle Controller")
     parser.add_argument("action", choices=("status", "start", "stop"), nargs="?", default="status")
@@ -1315,15 +1944,35 @@ def _cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-wait", action="store_true", help="Do not wait for daemon readiness on start")
     parser.add_argument("--stop-containers", action="store_true", help="Stop running containers before quitting Docker")
     parser.add_argument("--force", action="store_true", help="Force stop even if leases exist")
+    parser.add_argument(
+        "--allow-tcc-settings-probe",
+        action="store_true",
+        help="Explicit attended opt-in (local macOS desktop / Screen Sharing TTY only; rejected over SSH) to probe Docker settings-store.json",
+    )
     args = parser.parse_args(argv)
+
+    if args.allow_tcc_settings_probe:
+        ok_tty, tty_err = _is_local_attended_tty()
+        if not ok_tty:
+            err_payload = {"ok": False, "code": "attended_desktop_required", "error": tty_err}
+            if args.as_json:
+                print(json.dumps(err_payload, indent=2, ensure_ascii=False))
+            else:
+                print(f"❌ {tty_err}")
+            return 2
 
     sf_root = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.parent.parent)
     mgr = DockerEngineManager(sf_root=sf_root)
 
     if args.action == "status":
-        res = mgr.status(force=True)
+        res = mgr.status(force=True, allow_settings_probe=args.allow_tcc_settings_probe)
     elif args.action == "start":
-        res = mgr.start(reason="cli", wait_ready=not args.no_wait, force_ram=args.force_ram)
+        res = mgr.start(
+            reason="cli",
+            wait_ready=not args.no_wait,
+            force_ram=args.force_ram,
+            allow_settings_probe=args.allow_tcc_settings_probe,
+        )
     else:
         res = mgr.stop(reason="cli", stop_containers=args.stop_containers, force=args.force)
 

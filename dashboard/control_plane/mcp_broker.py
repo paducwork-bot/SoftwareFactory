@@ -431,6 +431,10 @@ def _sanitize_chrome_profile_summary(item: dict[str, Any]) -> dict[str, Any]:
         "scope": str(item.get("scope") or ""),
         "security_zone": str(item.get("security_zone") or ""),
         "debug_port": item.get("debug_port"),
+        "configured_debug_port": item.get("configured_debug_port", item.get("debug_port")),
+        "live_debug_port": item.get("live_debug_port"),
+        "cdp_ready_on_configured_port": bool(item.get("cdp_ready_on_configured_port")),
+        "owner_classification": str(item.get("owner_classification") or ""),
         "running": bool(item.get("running")),
         "cdp_active": bool(item.get("cdp_active")),
         "active_leases": int(item.get("active_leases") or 0),
@@ -467,6 +471,7 @@ def _tool_chrome_open(targs: dict[str, Any]) -> dict[str, Any]:
         url="about:blank",
         wait_ready=True,
         new_window_if_running=False,
+        require_configured_port=True,
     )
     return {
         "ok": bool(res.get("ok")),
@@ -481,16 +486,29 @@ def _tool_chrome_open(targs: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_chrome_devtools_mcp_cmd(cfg: dict[str, Any]) -> tuple[list[str], int]:
-    """Pin the bridge endpoint. Never inherit another profile, CDP URL or launch flags."""
+    """Pin the bridge endpoint from factory.yaml + single canonical WD_BLACK binary resolver (no PATH fallback)."""
+    import chrome_profiles  # noqa: PLC0415
+
+    meta = _shared_chrome_meta()
+    port = int(meta["debug_port"])
     ccfg = (cfg.get("connectors") or {}).get("chrome_devtools_mcp") or {}
     ov = ccfg.get("mcp_override") if isinstance(ccfg.get("mcp_override"), dict) else {}
-    cmd_bin = str(ov.get("command") or "").strip()
-    if Path(cmd_bin).name != "chrome-devtools-mcp" or not Path(cmd_bin).is_file():
-        cmd_bin = shutil.which("chrome-devtools-mcp", path=tool_connectors._build_search_path()) or ""
-    args = ["--browserUrl", "http://127.0.0.1:9222", "--no-usage-statistics",
+    raw_override = str(ov.get("command") or "").strip()
+    cmd_bin = ""
+    if raw_override:
+        try:
+            cmd_bin = str(chrome_profiles.resolve_chrome_devtools_mcp_binary(override_path=raw_override))
+        except RuntimeError:
+            cmd_bin = ""
+    if not cmd_bin:
+        try:
+            cmd_bin = str(chrome_profiles.resolve_chrome_devtools_mcp_binary())
+        except RuntimeError:
+            cmd_bin = ""
+    args = ["--browserUrl", f"http://127.0.0.1:{port}", "--no-usage-statistics",
             "--no-javascript-evaluation", "--no-file-navigations", "--page-id-routing",
             "--experimental-structured-content"]
-    return ([cmd_bin, *args] if cmd_bin else []), 9222
+    return ([cmd_bin, *args] if cmd_bin else []), port
 
 
 def _sanitize_chrome_artifact_path(raw_name: str, *, default_ext: str = ".png") -> Path:
@@ -718,10 +736,27 @@ class _ChromeDevToolsBridge:
         """Ensure Chrome CDP is listening on `port`. Returns True if Chrome was newly started."""
         import chrome_profiles  # noqa: PLC0415
         _shared_chrome_meta()
+        state = chrome_profiles.get_profile_cdp_state(tool_connectors.SF_ROOT, "shared")
+        owner = state.get("owner_classification")
+        if owner == "managed_port_mismatch":
+            raise PermissionError(
+                f"Chrome 'shared' đang chạy lệch cổng CDP :{state.get('live_debug_port')} "
+                f"(chuẩn factory.yaml là :{port}, PID {state.get('listener_pid')}). "
+                "Không tự gắn nhầm cổng — chờ tác vụ hiện tại kết thúc hoặc kiểm tra bằng `sf chrome status`."
+            )
+        if owner == "foreign_listener":
+            raise PermissionError(
+                f"Cổng CDP :{port} đang bị tiến trình lạ chiếm dụng. Kiểm tra bằng `sf chrome doctor`."
+            )
+        if owner == "unverified_launch":
+            issues = ", ".join(state.get("launch_issues") or []) or "invalid_flags"
+            raise PermissionError(f"Chrome 'shared' đang chạy sai cờ khởi chạy ({issues}).")
+        if owner == "multiple_processes":
+            raise PermissionError("Phát hiện nhiều tiến trình Chrome 'shared' chạy cùng lúc. Từ chối kết nối.")
         # open_profile verifies process ownership of the CDP listener and launch flags.
         result = chrome_profiles.open_profile(
             tool_connectors.SF_ROOT, "shared", url="about:blank",
-            wait_ready=True, new_window_if_running=False,
+            wait_ready=True, new_window_if_running=False, require_configured_port=True,
         )
         if not result.get("ok") or result.get("debug_port") != port:
             raise PermissionError("Không xác minh được CDP của Chrome shared.")

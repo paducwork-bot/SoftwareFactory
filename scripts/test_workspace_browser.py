@@ -161,11 +161,14 @@ class TestPreviewBrowserUnit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 preview_browser.validate_preview_url(bad_url)
 
-    def test_inspector_bridge_js_syntax(self):
-        script_tag = preview_browser.build_inspector_bridge_script(3000, "http://127.0.0.1:3000")
-        m = re.search(r"<script[^>]*>([\s\S]*)</script>", script_tag)
-        self.assertIsNotNone(m)
-        js_body = m.group(1)
+    def test_inspector_bridge_js_syntax_and_zero_inline_style(self):
+        js_body = preview_browser.build_inspector_bridge_js()
+        self.assertNotIn("createElement('style')", js_body)
+        self.assertNotIn('createElement("style")', js_body)
+        self.assertIn("data-sf-inspector", js_body)
+        self.assertIn("region-picked", js_body)
+        self.assertIn("__sfExtractRegionInfo", js_body)
+        self.assertIn(".sf-insp-marquee", preview_browser.INSPECTOR_BRIDGE_CSS)
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
             tf.write(js_body)
             tmp_path = tf.name
@@ -174,6 +177,113 @@ class TestPreviewBrowserUnit(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"Inspector JS syntax error:\n{proc.stderr}")
         finally:
             os.unlink(tmp_path)
+
+    def test_csp_preparation_zero_broadening_and_edge_cases(self):
+        iso = "https://p-8080.mexxai.com"
+        nonce = "YWJjZGVmZ2hpamtsbW5vcA=="
+
+        # 1) script-src 'self'; style-src 'self' (like agent-browser-factory :8080) -> untouched, no broadening!
+        r1 = preview_browser._prepare_csp_for_inspector(
+            "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'",
+            isolated_origin=iso,
+            nonce=nonce,
+        )
+        self.assertFalse(r1["blocked"])
+        self.assertFalse(r1["used_script_nonce"])
+        self.assertFalse(r1["used_style_nonce"])
+        self.assertNotIn("frame-ancestors", r1["header"])
+        self.assertNotIn("unsafe-inline", r1["header"])
+        self.assertEqual(r1["header"], "default-src 'self'; script-src 'self'; style-src 'self'")
+
+        # 2) script-src 'none'; style-src 'none' -> allows ONLY exact virtual asset URLs, NEVER bare 'self'
+        r2 = preview_browser._prepare_csp_for_inspector(
+            "default-src 'none'; script-src 'none'; style-src 'none'",
+            isolated_origin=iso,
+            nonce=nonce,
+        )
+        self.assertFalse(r2["blocked"])
+        self.assertIn(f"{iso}{preview_browser.INSPECTOR_JS_PATH}", r2["header"])
+        self.assertIn(f"{iso}{preview_browser.INSPECTOR_CSS_PATH}", r2["header"])
+        self.assertNotIn("'self'", r2["header"])
+        self.assertNotIn("'unsafe-inline'", r2["header"])
+
+        # 3) 'strict-dynamic' + 'nonce-app' -> adds ONLY fresh nonce for our script (never breaks app policy)
+        r3 = preview_browser._prepare_csp_for_inspector(
+            "script-src 'nonce-app123' 'strict-dynamic'; style-src https://cdn.example",
+            isolated_origin=iso,
+            nonce=nonce,
+        )
+        self.assertFalse(r3["blocked"])
+        self.assertTrue(r3["used_script_nonce"])
+        self.assertIn(f"'nonce-{nonce}'", r3["header"])
+        self.assertIn(f"{iso}{preview_browser.INSPECTOR_CSS_PATH}", r3["header"])
+        self.assertNotIn("'self'", r3["header"])
+
+        # 4) script-src-elem precedence over script-src, plus duplicate directive first-wins
+        r4 = preview_browser._prepare_csp_for_inspector(
+            "script-src 'self'; script-src-elem https://cdn.example; script-src-elem 'self'",
+            isolated_origin=iso,
+            nonce=nonce,
+        )
+        self.assertFalse(r4["blocked"])
+        self.assertIn(f"script-src-elem https://cdn.example {iso}{preview_browser.INSPECTOR_JS_PATH}", r4["header"])
+
+        # 5) Comma-separated multiple policies in a single header are ALL adapted
+        r5 = preview_browser._prepare_csp_for_inspector(
+            "default-src 'self', script-src 'none'",
+            isolated_origin=iso,
+            nonce=nonce,
+        )
+        self.assertFalse(r5["blocked"])
+        self.assertIn(f"script-src {iso}{preview_browser.INSPECTOR_JS_PATH}", r5["header"])
+
+        # 6) Without isolated_origin, restrictive script-src 'none' MUST refuse instead of broadening to 'self'
+        r6 = preview_browser._prepare_csp_for_inspector(
+            "script-src 'none'",
+            isolated_origin="",
+            nonce=nonce,
+        )
+        self.assertTrue(r6["blocked"])
+        self.assertNotIn("'self'", r6["header"])
+
+        # 7) Meta CSP rewriting outside <script>, plus absolute URL injection immune to <base>
+        html_in = (
+            b'<!doctype html><html><head>'
+            b'<base href="https://evil.example/sub/">'
+            b'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'">'
+            b'<script>const lit = \'<meta http-equiv="Content-Security-Policy" content="script-src none">\';</script>'
+            b'</head><body><div id="app"></div></body></html>'
+        )
+        rewritten, used_sn, used_stn, blk, _ = preview_browser._rewrite_html_meta_csp(
+            html_in, isolated_origin=iso, nonce=nonce
+        )
+        self.assertFalse(blk)
+        self.assertFalse(used_sn)
+        self.assertFalse(used_stn)
+        self.assertIn(f"{iso}{preview_browser.INSPECTOR_JS_PATH}".encode("utf-8"), rewritten)
+        self.assertIn(b'const lit = \'<meta http-equiv="Content-Security-Policy" content="script-src none">\';', rewritten)
+
+        injected = preview_browser._inject_inspector_into_html(
+            rewritten, 8080, dashboard_origin="https://softwarefactory.mexxai.com", isolated_origin=iso
+        )
+        self.assertIn(f'href="{iso}{preview_browser.INSPECTOR_CSS_PATH}?v={preview_browser.INSPECTOR_ASSET_VERSION}"'.encode("utf-8"), injected)
+        self.assertIn(f'src="{iso}{preview_browser.INSPECTOR_JS_PATH}?v={preview_browser.INSPECTOR_ASSET_VERSION}"'.encode("utf-8"), injected)
+        self.assertIn(b'data-sf-dashboard-origin="https://softwarefactory.mexxai.com"', injected)
+
+        # 8) Empty or invalid isolated_origin (including userinfo) MUST fail closed (never emit relative URLs vulnerable to <base>)
+        self.assertEqual(preview_browser._normalize_origin("https://user:pass@p-8080.mexxai.com"), "")
+        with self.assertRaises(ValueError):
+            preview_browser.build_inspector_asset_tags(8080, "http://127.0.0.1:8080", dashboard_origin="https://softwarefactory.mexxai.com", isolated_origin="")
+        with self.assertRaises(ValueError):
+            preview_browser._inject_inspector_into_html(b"<html><body></body></html>", 8080, dashboard_origin="https://softwarefactory.mexxai.com", isolated_origin="javascript:alert(1)")
+
+        # 9) Bridge JS enforces exact top-level challenge+gen+bridgeVer (no conflicting payload) & exact proxy prefix boundary
+        js_body = preview_browser.build_inspector_bridge_js()
+        self.assertIn("if (!activeGen || !activeChallenge) return;", js_body)
+        self.assertIn("if (msg.gen !== activeGen || msg.challenge !== activeChallenge) return;", js_body)
+        self.assertIn("if (p.challenge !== undefined && String(p.challenge) !== msg.challenge) return;", js_body)
+        self.assertIn("u.pathname === prefix || u.pathname.indexOf(prefix + '/') === 0", js_body)
+        self.assertIn("scanTruncated", js_body)
 
     def test_extension_discovery_and_path_traversal(self):
         with tempfile.TemporaryDirectory(prefix="sf_ext_test_") as td:
@@ -335,6 +445,9 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
             set_ck = hdrs_boot.get("Set-Cookie", "")
             self.assertIn(f"{preview_browser.PREVIEW_COOKIE_NAME}=", set_ck)
             self.assertIn("HttpOnly", set_ck)
+            self.assertIn("SameSite=None", set_ck)
+            self.assertIn("Secure", set_ck)
+            self.assertIn("Partitioned", set_ck)
             self.assertNotIn("Domain=", set_ck)
             ticket_cookie = set_ck.split(";", 1)[0]
 
@@ -363,7 +476,7 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
             )
             self.assertEqual(st_wrong_port, 403)
 
-            # Authenticated isolated preview request succeeds, strips X-Frame-Options, injects dashboardOrigin, preserves isolated origin
+            # Authenticated isolated preview request succeeds, strips X-Frame-Options, injects external asset tags & dashboardOrigin
             st, hdrs, body = _dispatch_handler(
                 dash_server.IsolatedPreviewProxyHandler,
                 "GET",
@@ -375,8 +488,59 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
             self.assertNotIn("x-frame-options", low_hdrs)
             self.assertIn("frame-ancestors http://127.0.0.1:3456", low_hdrs.get("content-security-policy", ""))
             self.assertIn(b'data-sf-inspector="1"', body)
-            self.assertIn(b'"dashboardOrigin": "http://127.0.0.1:3456"', body)
+            self.assertIn(f'src="http://{preview_host}{preview_browser.INSPECTOR_JS_PATH}'.encode("utf-8"), body)
+            self.assertIn(f'href="http://{preview_host}{preview_browser.INSPECTOR_CSS_PATH}'.encode("utf-8"), body)
+            self.assertIn(b'data-sf-dashboard-origin="http://127.0.0.1:3456"', body)
             self.assertIn(b"<button id='cta'>Click</button>", body)
+
+            # Virtual inspector assets require valid host + ticket (403 without ticket, 421 wrong host, 200 with ticket)
+            for asset_path, expected_ct in (
+                (preview_browser.INSPECTOR_JS_PATH, "application/javascript"),
+                (preview_browser.INSPECTOR_CSS_PATH, "text/css"),
+            ):
+                st_unauth, _, _ = _dispatch_handler(
+                    dash_server.IsolatedPreviewProxyHandler,
+                    "GET",
+                    asset_path,
+                    headers={"Host": preview_host},
+                )
+                self.assertEqual(st_unauth, 403)
+                st_wrong_host, _, _ = _dispatch_handler(
+                    dash_server.IsolatedPreviewProxyHandler,
+                    "GET",
+                    asset_path,
+                    headers={"Host": f"127.0.0.1:{dash_server.PREVIEW_PORT}", "Cookie": ticket_cookie},
+                )
+                self.assertEqual(st_wrong_host, 421)
+                st_ok_asset, hdrs_asset, body_asset = _dispatch_handler(
+                    dash_server.IsolatedPreviewProxyHandler,
+                    "GET",
+                    f"{asset_path}?v={preview_browser.INSPECTOR_ASSET_VERSION}",
+                    headers={"Host": preview_host, "Cookie": ticket_cookie},
+                )
+                self.assertEqual(st_ok_asset, 200)
+                self.assertIn(expected_ct, hdrs_asset.get("Content-Type", ""))
+                self.assertGreater(len(body_asset), 200)
+                st_head_asset, _, body_head_asset = _dispatch_handler(
+                    dash_server.IsolatedPreviewProxyHandler,
+                    "HEAD",
+                    asset_path,
+                    headers={"Host": preview_host, "Cookie": ticket_cookie},
+                )
+                self.assertEqual(st_head_asset, 200)
+                self.assertEqual(body_head_asset, b"")
+
+            # Bridge diagnostic status endpoint reports injected HTML
+            st_bs, _, body_bs = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "GET",
+                f"/api/preview/bridge-status?port={self.demo_port}",
+                headers={"Host": "127.0.0.1:3456"},
+            )
+            self.assertEqual(st_bs, 200)
+            bs_data = json.loads(body_bs.decode("utf-8"))
+            self.assertTrue(bs_data.get("ok"))
+            self.assertEqual(bs_data.get("status"), "injected")
 
             # Redirect stays inside isolated origin root (/dashboard?tab=1)
             st2, hdrs2, _ = _dispatch_handler(
@@ -834,6 +998,181 @@ class TestPreviewProxyServerRoutes(unittest.TestCase):
         self.assertIn("page:Emulation.clearDeviceMetricsOverride", page_methods)
         self.assertIn("page:Emulation.setDeviceMetricsOverride", page_methods)
         self.assertIn("page:Page.startScreencast", page_methods)
+
+    def test_cdp_inspect_region_and_selector_hardening(self):
+        """Verify CDP inspect_region / inspect_selector validate inputs, clamp bounds, and serialize via JSON."""
+        eval_calls: list[str] = []
+
+        class _MockPageCDP:
+            _alive = True
+
+            def call(self, method: str, params=None, timeout: float = 12.0):
+                if method == "Runtime.evaluate":
+                    eval_calls.append(str((params or {}).get("expression") or ""))
+                    if "return __sfExtractRegionInfo(" in eval_calls[-1]:
+                        return {"result": {"value": {"type": "region", "rect": {"x": 10, "y": 20, "width": 100, "height": 50}, "elements": [], "elementsTotal": 0, "elementsTruncated": False}}}
+                    if "var el = __sfResolveSelector(" in eval_calls[-1]:
+                        return {"result": {"value": {"type": "element", "tag": "button", "selector": "#cta"}}}
+                    return {"result": {"value": {"rects": {"cm_1": {"x": 5, "y": 6, "width": 80, "height": 30}}, "scroll": {"x": 0, "y": 120}}}}
+                return {}
+
+        sess = preview_browser.CDPBrowserSession.__new__(preview_browser.CDPBrowserSession)
+        sess.width = 1280
+        sess.height = 800
+        sess.last_activity = 0.0
+        sess._page_cdp = _MockPageCDP()
+
+        # Region inspect clamps out-of-viewport coords cleanly
+        reg = sess.inspect_region({"x": -50, "y": 10, "width": 9999, "height": 2})
+        self.assertEqual(reg["type"], "region")
+        self.assertIn('"x": 0.0', eval_calls[-1])
+        self.assertIn('"width": 1280.0', eval_calls[-1])
+        self.assertIn('"height": 4.0', eval_calls[-1])
+
+        # Selector inspect passes payload as JSON (no raw interpolation) and rejects invalid selectors
+        tricky_sel = "button[data-x='foo'); alert(1);//']"
+        el = sess.inspect_selector(tricky_sel, shadow_host_selectors=["my-app"])
+        self.assertEqual(el["type"], "element")
+        self.assertIn(json.dumps({"selector": tricky_sel, "shadowHostSelectors": ["my-app"]}), eval_calls[-1])
+
+        with self.assertRaises(ValueError):
+            sess.inspect_selector("")
+        with self.assertRaises(ValueError):
+            sess.inspect_selector("a" * 600)
+        with self.assertRaises(ValueError):
+            sess.inspect_selector("div\x00bad")
+        with self.assertRaises(ValueError):
+            sess.inspect_selector("#ok", shadow_host_selectors=["x" * 300])
+
+        # Pin state returns both rects and scroll
+        pstate = sess.query_pin_state([{"key": "cm_1", "selector": "#cta", "shadowHostSelectors": []}])
+        self.assertEqual(pstate["scroll"], {"x": 0, "y": 120})
+        self.assertIn("cm_1", pstate["rects"])
+
+        # HTTP endpoint rejects unknown mode with 400 and supports region/selector modes
+        mgr = mock.Mock()
+        mgr.get_session.return_value = sess
+        with (
+            mock.patch.object(dash_server, "_load_auth_config", return_value=("", "")),
+            mock.patch.object(preview_browser, "get_cdp_manager", return_value=mgr),
+        ):
+            st_bad, _, _ = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/inspect",
+                headers={"Host": "127.0.0.1:3456", "X-SF-Requested-With": "SoftwareFactory", "Content-Type": "application/json"},
+                body=json.dumps({"mode": "eval"}).encode("utf-8"),
+            )
+            self.assertEqual(st_bad, 400)
+
+            st_reg, _, body_reg = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/inspect",
+                headers={"Host": "127.0.0.1:3456", "X-SF-Requested-With": "SoftwareFactory", "Content-Type": "application/json"},
+                body=json.dumps({"mode": "region", "rect": {"x": 10, "y": 20, "width": 100, "height": 50}}).encode("utf-8"),
+            )
+            self.assertEqual(st_reg, 200)
+            self.assertEqual(json.loads(body_reg.decode("utf-8"))["target"]["type"], "region")
+
+            st_sel, _, body_sel = _dispatch_handler(
+                dash_server.DashboardHandler,
+                "POST",
+                "/api/preview/cdp/inspect",
+                headers={"Host": "127.0.0.1:3456", "X-SF-Requested-With": "SoftwareFactory", "Content-Type": "application/json"},
+                body=json.dumps({"mode": "selector", "selector": "#cta"}).encode("utf-8"),
+            )
+            self.assertEqual(st_sel, 200)
+            self.assertEqual(json.loads(body_sel.decode("utf-8"))["target"]["selector"], "#cta")
+
+    def test_workspace_browser_js_formatter_and_target_schema(self):
+        """Verify workspace-browser.js exports normalizeTarget, getCommentTarget, and formatCommentsMarkdown for element & region."""
+        script = r"""
+import { normalizeTarget, getCommentTarget, formatCommentsMarkdown, safeScreenshotDataUrl } from './dashboard/static/workspace-browser.js';
+
+const legacy = { id: 'cm_1', comment: 'Đổi màu nút', element: { tag: 'button', id: 'save', selector: '#save', text: 'Lưu', rect: { x: 10, y: 20, width: 90, height: 32 } } };
+const t1 = getCommentTarget(legacy);
+if (!t1 || t1.type !== 'element' || t1.selector !== '#save') throw new Error('legacy element migration failed');
+
+// NaN/Infinity coordinate sanitization on element targets
+const badEl = normalizeTarget({ type: 'element', tag: 'div', selector: '#x', rect: { x: NaN, y: Infinity, width: -5, height: 'abc' }, pageRect: { x: Infinity, y: NaN, width: 10, height: 10 } });
+if (!Number.isFinite(badEl.rect.x) || !Number.isFinite(badEl.rect.y) || badEl.rect.width < 0) throw new Error('element rect sanitization failed');
+
+// XSS rejection on screenshotDataUrl
+if (safeScreenshotDataUrl('data:image/png;base64,abc" onerror="alert(1)') !== '') throw new Error('XSS data URL accepted');
+if (safeScreenshotDataUrl('javascript:alert(1)') !== '') throw new Error('js URI accepted');
+if (safeScreenshotDataUrl('data:image/svg+xml;base64,PHN2Zz4=') !== '') throw new Error('SVG data URL accepted');
+if (safeScreenshotDataUrl('data:image/png;base64,iVBORw0KGgo=') !== 'data:image/png;base64,iVBORw0KGgo=') throw new Error('valid PNG rejected');
+
+const regionComment = {
+  id: 'cm_2',
+  revision: 1,
+  comment: 'Căn đều khoảng cách 2 nút này',
+  target: normalizeTarget({
+    type: 'region',
+    rect: { x: 100, y: 80, width: 240, height: 60 },
+    pageRect: { x: 100, y: 280, width: 240, height: 60 },
+    elements: [{ tag: 'button', selector: '#a', text: 'A' }, { tag: 'button', selector: '#b', text: 'B' }],
+    elementsTotal: 5,
+    elementsTruncated: true,
+    url: 'http://127.0.0.1:8080/dashboard/',
+  }),
+};
+
+const md = formatCommentsMarkdown([legacy, regionComment], { url: 'http://127.0.0.1:8080/dashboard/', viewport: '1280×800' });
+if (!md.includes('UI Visual Review (2 comments)')) throw new Error('missing header');
+if (!md.includes('<button#save>')) throw new Error('missing element badge');
+if (!md.includes('Region 240×60')) throw new Error('missing region badge');
+if (!md.includes('(+3 thêm)')) throw new Error('missing truncation indicator');
+console.log('JS_FORMATTER_OK');
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            cwd=str(SF_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"JS formatter test failed:\n{proc.stderr}\n{proc.stdout}")
+        self.assertIn("JS_FORMATTER_OK", proc.stdout)
+
+    def test_browser_preview_theme_is_isolated_from_dashboard_dark_light_mode(self):
+        """Browser Preview shell and iframe must stay invariant regardless of html[data-theme]."""
+        import re
+
+        css_path = SF_ROOT / "dashboard" / "static" / "vscode-workspace.css"
+        js_path = SF_ROOT / "dashboard" / "static" / "workspace-browser.js"
+        css = css_path.read_text(encoding="utf-8")
+        js = js_path.read_text(encoding="utf-8")
+
+        bp_start = css.index(".vsc-bp-editor-body")
+        bp_css = css[bp_start:]
+
+        # Extract the .vsc-bp-slot/.vsc-bp-host/.vsc-bp-root block
+        root_match = re.search(
+            r"\.vsc-bp-slot,\s*\.vsc-bp-host,\s*\.vsc-bp-root\s*\{([^}]*)\}",
+            bp_css,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(root_match, "Missing .vsc-bp-root isolation rule")
+        root_block = root_match.group(1)
+        self.assertIn("color-scheme: light;", root_block)
+
+        # Every theme-sensitive CSS custom property referenced in .vsc-bp-* must be pinned locally
+        invariant_vars = {"--bp-inv-scale", "--vsc-mono", "--vsc-ui"}
+        used_vars = set(re.findall(r"var\((--[a-zA-Z0-9_-]+)", bp_css)) - invariant_vars
+        pinned_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", root_block))
+        missing_vars = sorted(used_vars - pinned_vars)
+        self.assertEqual(missing_vars, [], f"Unpinned theme variables inside .vsc-bp-*: {missing_vars}")
+
+        # Fast iframe, CDP surface, and extension dock must also pin color-scheme: light
+        for selector in (r"\.vsc-bp-iframe", r"\.vsc-bp-frame-wrap", r"\.vsc-bp-cdp-surface", r"\.vsc-bp-ext-dock-body"):
+            m = re.search(selector + r"\s*\{([^}]*)\}", bp_css, re.DOTALL)
+            self.assertIsNotNone(m, f"Missing {selector} block")
+            self.assertIn("color-scheme: light;", m.group(1), f"{selector} must pin color-scheme: light")
+
+        # No light-theme-only overrides targeting .vsc-bp-* and no DOM portals escaping .vsc-bp-root
+        self.assertNotRegex(css, r'data-theme="light"[^{]*\.vsc-bp-')
+        self.assertNotIn("document.body.appendChild", js)
 
 
 if __name__ == "__main__":

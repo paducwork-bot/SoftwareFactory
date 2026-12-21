@@ -7470,22 +7470,23 @@ def _check_storage_tools() -> list:
         bun_note = str(exc)[:120]
     add_tool("bun cache & global", bun_val, source="~/.bunfig.toml", verified=bun_verified, note=bun_note)
 
-    # Reuse the manager's bounded reader. A pending macOS privacy decision must
-    # never block the dashboard or turn a directory's presence into proof.
+    # Passive runtime check only: never open ~/Library/Group Containers/group.com.docker/settings-store.json
+    # in background dashboard paths, which triggers unattended macOS TCC modals on ad-hoc Python binaries.
     from control_plane.docker_manager import _default_probe_storage
-    storage = _default_probe_storage(WD_BLACK_ROOT, HOME_DIR, running=True)
-    if not storage["active_disk_verified"]:
-        storage = _default_probe_storage(WD_BLACK_ROOT, HOME_DIR)
-    active = storage["active_disk_verified"]
-    verified = active or storage["setting_verified"]
-    ok = bool(active or storage["setting_on_wd_black"])
+    storage = _default_probe_storage(WD_BLACK_ROOT, HOME_DIR, running=True, allow_settings_probe=False)
+    active = bool(storage.get("active_disk_verified"))
     tools.append({
         "name": "Docker DataFolder",
-        "value": storage["docker_data_dir"] if active else storage["data_folder_setting"] or "(unverified)",
-        "ok": ok, "verified": verified,
-        "status": "ok" if ok else ("leak" if verified else "unverified"),
-        "source": "Docker VM disk" if active else "Docker settings",
-        "note": storage["note"] or ("Verified on WD_BLACK" if ok else "Docker data directory mismatch"),
+        "value": storage["docker_data_dir"] if active else "(unverified — Docker stopped)",
+        "ok": active,
+        "verified": active,
+        "status": "ok" if active else "unverified",
+        "source": "Docker VM disk" if active else "Docker VM disk (passive)",
+        "note": storage.get("note") or (
+            "Verified active Docker.raw on WD_BLACK"
+            if active
+            else "Docker Desktop đang tắt — bỏ qua đọc settings-store.json trong nền để tránh popup TCC macOS."
+        ),
     })
 
     # Shell env guard (~/.zshrc -> wd_black_env.sh)
@@ -7672,18 +7673,63 @@ def _scan_wd_black_breakdown() -> dict:
     return {"zones": zones, "details": sub_items}
 
 
+def _read_host_automount_status(
+    plist_path: Path = Path("/Library/Preferences/SystemConfiguration/autodiskmount.plist"),
+) -> dict:
+    """Read-only defense-in-depth check for macOS AutomountDisksWithoutUserLogin (no subprocess, no TCC)."""
+    cmd = (
+        "sudo defaults write /Library/Preferences/SystemConfiguration/autodiskmount "
+        "AutomountDisksWithoutUserLogin -bool true"
+    )
+    try:
+        if not plist_path.is_file():
+            return {
+                "enabled": False,
+                "configured": False,
+                "plist_path": str(plist_path),
+                "command": cmd,
+                "note": "Chưa bật AutomountDisksWithoutUserLogin (defense-in-depth khi GUI logout).",
+            }
+        import plistlib
+
+        data = plistlib.loads(plist_path.read_bytes())
+        enabled = bool(isinstance(data, dict) and data.get("AutomountDisksWithoutUserLogin") is True)
+        return {
+            "enabled": enabled,
+            "configured": True,
+            "plist_path": str(plist_path),
+            "command": cmd,
+            "note": (
+                "AutomountDisksWithoutUserLogin đã bật (defense-in-depth)."
+                if enabled
+                else "AutomountDisksWithoutUserLogin đang tắt."
+            ),
+        }
+    except Exception as exc:
+        return {
+            "enabled": False,
+            "configured": False,
+            "plist_path": str(plist_path),
+            "command": cmd,
+            "note": f"Không đọc được autodiskmount.plist: {str(exc)[:100]}",
+        }
+
+
 def _scan_internal_heavy(min_mb: int = 150) -> list:
+    """Measure explicit non-TCC developer/AI directories on the internal SSD (on-demand only).
+
+    Never enumerates `~/Library/Application Support` or `~/Library/Caches` blindly to avoid
+    triggering macOS `kTCCServiceSystemPolicyAppData` prompts on third-party app containers.
+    """
     min_kb = min_mb * 1024
     notes_map = {
-        "Claude": "vm_bundles (~10 GiB) + Cache — offloaded manually if desired",
+        "vm_bundles": "Claude VM bundles on internal SSD — offload manually if desired",
         "CoreSimulator": "Xcode iOS Simulator devices (xcrun simctl erase all to trim)",
-        "com.openai.codex": "Codex Sparkle updater cache (quit Codex before clearing)",
+        "Xcode": "Xcode DerivedData / toolchains on internal SSD",
         "codex-runtimes": "Codex local runtime cache (active while Codex runs)",
-        "Codex": "Codex browser/app cache",
-        "com.microsoft.VSCode.ShipIt": "VS Code auto-update cache (quit VS Code to clear)",
-        "com.google.antigravity": "Antigravity app cache",
-        "Antigravity": "Antigravity app state",
-        "Google": "Google Chrome local profile/app support",
+        "Homebrew": "Homebrew local cache (should live on WD_BLACK)",
+        "pip": "Python pip cache (should live on WD_BLACK)",
+        "uv": "Python uv cache (should live on WD_BLACK)",
         "homebrew": "Apple Silicon core binaries (Homebrew cache is on WD_BLACK)",
         ".codex": "Codex CLI packages & history (~/.codex/sessions already on WD_BLACK)",
         ".gemini": "Antigravity / Gemini local state & artifacts",
@@ -7691,35 +7737,27 @@ def _scan_internal_heavy(min_mb: int = 150) -> list:
         ".docker": "Docker CLI plugins & config (VM disk is on WD_BLACK)",
     }
 
-    scan_roots = [
-        (HOME_DIR / "Library/Application Support", "App Data"),
-        (HOME_DIR / "Library/Caches", "App Cache"),
-        (HOME_DIR / "Library/Developer", "Xcode / Dev"),
-        (HOME_DIR / ".cache", "CLI Cache"),
-    ]
-    candidates = []
-    seen_paths = set()
-    for root, cat in scan_roots:
-        if not root.is_dir():
-            continue
-        for child in root.iterdir():
-            if child.is_symlink():
-                continue
-            sp = str(child)
-            if sp in seen_paths:
-                continue
-            seen_paths.add(sp)
-            candidates.append((child, cat))
-
-    extra_dirs = [
+    allowlisted_dirs = [
         (Path("/opt/homebrew"), "System Binaries"),
         (HOME_DIR / ".codex", "AI Tool"),
         (HOME_DIR / ".gemini", "AI Tool"),
         (HOME_DIR / ".local", "CLI Binaries"),
         (HOME_DIR / ".docker", "Dev Tool"),
+        (HOME_DIR / ".cache/codex-runtimes", "CLI Cache"),
+        (HOME_DIR / ".cache/pip", "CLI Cache"),
+        (HOME_DIR / ".cache/uv", "CLI Cache"),
+        (HOME_DIR / "Library/Caches/Homebrew", "App Cache"),
+        (HOME_DIR / "Library/Developer/CoreSimulator", "Xcode / Dev"),
+        (HOME_DIR / "Library/Developer/Xcode", "Xcode / Dev"),
+        (HOME_DIR / "Library/Application Support/Claude/vm_bundles", "App Data"),
     ]
-    for path, cat in extra_dirs:
-        if not path.exists() or path.is_symlink():
+    candidates = []
+    seen_paths = set()
+    for path, cat in allowlisted_dirs:
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+        except OSError:
             continue
         sp = str(path)
         if sp in seen_paths:
@@ -8002,6 +8040,7 @@ def api_storage_summary(*, force: bool = False) -> dict:
             out = {
                 "volumes": volumes,
                 "guard": guard,
+                "host_automount": _read_host_automount_status(),
                 "internal_exception": {
                     "path": str(sys_dir),
                     "size_kb": max(0, sys_kb),
@@ -8095,6 +8134,7 @@ def api_storage(force_refresh: bool = False) -> dict:
         payload = {
             "volumes": volumes,
             "guard": guard,
+            "host_automount": _read_host_automount_status(),
             "internal_exception": {
                 "path": str(sys_dir),
                 "size_kb": sys_kb,
@@ -9806,6 +9846,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 "cdp": cdp_stat,
             })
             return
+        if path == "/api/preview/bridge-status":
+            try:
+                req_port = _parse_int_param(params.get("port", ["0"])[0], 0, min_val=1024, max_val=65535, name="port")
+            except ValueError as exc:
+                self._json_response({"ok": False, "error": str(exc)}, status=400)
+                return
+            self._json_response({"ok": True, **preview_browser.get_preview_bridge_status(req_port)})
+            return
         if path == "/api/preview/cdp/status":
             self._json_response(preview_browser.get_cdp_manager().status())
             return
@@ -10535,14 +10583,36 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "No active Chrome preview session"}, status=404)
                 return
             try:
-                px = _parse_optional_finite_number(body.get("x"), "x")
-                py = _parse_optional_finite_number(body.get("y"), "y")
-                info = sess.inspect_point(
-                    0.0 if px is None else px,
-                    0.0 if py is None else py,
-                    light=bool(body.get("light", False)),
-                )
-                self._json_response({"ok": True, "element": info})
+                inspect_mode = str(body.get("mode") or "point").strip().lower()
+                if inspect_mode == "point":
+                    px = _parse_optional_finite_number(body.get("x"), "x")
+                    py = _parse_optional_finite_number(body.get("y"), "y")
+                    info = sess.inspect_point(
+                        0.0 if px is None else px,
+                        0.0 if py is None else py,
+                        light=bool(body.get("light", False)),
+                    )
+                    self._json_response({"ok": True, "element": info, "target": info})
+                elif inspect_mode == "region":
+                    raw_rect = body.get("rect")
+                    if not isinstance(raw_rect, dict):
+                        raise ValueError("rect object is required for region inspect")
+                    rx = _parse_optional_finite_number(raw_rect.get("x"), "rect.x")
+                    ry = _parse_optional_finite_number(raw_rect.get("y"), "rect.y")
+                    rw = _parse_optional_finite_number(raw_rect.get("width"), "rect.width")
+                    rh = _parse_optional_finite_number(raw_rect.get("height"), "rect.height")
+                    if rx is None or ry is None or rw is None or rh is None:
+                        raise ValueError("rect.x, rect.y, rect.width, rect.height are required")
+                    info = sess.inspect_region({"x": rx, "y": ry, "width": rw, "height": rh})
+                    self._json_response({"ok": True, "target": info, "region": info})
+                elif inspect_mode == "selector":
+                    sel = str(body.get("selector") or "").strip()
+                    raw_hosts = body.get("shadowHostSelectors")
+                    hosts = raw_hosts if isinstance(raw_hosts, list) else None
+                    info = sess.inspect_selector(sel, shadow_host_selectors=hosts)
+                    self._json_response({"ok": True, "element": info, "target": info})
+                else:
+                    raise ValueError(f"Unsupported inspect mode: {inspect_mode}")
             except (ValueError, TypeError) as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
@@ -10553,9 +10623,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response({"ok": False, "error": "No active Chrome preview session"}, status=404)
                 return
             try:
-                sels = body.get("selectors") if isinstance(body.get("selectors"), list) else []
-                rects = sess.query_pin_rects([str(s) for s in sels])
-                self._json_response({"ok": True, "rects": rects})
+                raw_items = body.get("items") if isinstance(body.get("items"), list) else None
+                if raw_items is None:
+                    raw_sels = body.get("selectors") if isinstance(body.get("selectors"), list) else []
+                    raw_items = [str(s) for s in raw_sels]
+                pin_state = sess.query_pin_state(raw_items)
+                self._json_response({"ok": True, "rects": pin_state["rects"], "scroll": pin_state["scroll"]})
             except Exception as exc:
                 self._json_response({"ok": False, "error": str(exc)}, status=500)
         elif parsed.path == "/api/preview/cdp/screenshot":
@@ -10700,7 +10773,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._json_response(res, status=200 if res.get("ok") else 400)
         elif parsed.path == "/api/docker/start":
             res = api_docker_start(body)
-            status_code = 200 if res.get("ok") else (409 if res.get("code") in ("ram_pressure_critical", "wd_black_not_mounted", "docker_data_not_on_wd_black") else 400)
+            status_code = 200 if res.get("ok") else (
+                409
+                if res.get("code") in (
+                    "ram_pressure_critical",
+                    "wd_black_not_mounted",
+                    "docker_raw_invalid",
+                    "docker_data_not_on_wd_black",
+                    "docker_storage_unverified",
+                    "docker_running_storage_unverified",
+                    "docker_started_externally_during_preflight",
+                    "start_verification_pending",
+                )
+                else 400
+            )
             self._json_response(res, status=status_code)
         elif parsed.path == "/api/docker/stop":
             res = api_docker_stop(body)
@@ -11122,15 +11208,19 @@ class IsolatedPreviewProxyHandler(BaseHTTPRequestHandler):
             is_https = peer_ip in ("127.0.0.1", "::1") and (
                 (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
             )
+            is_localhost_preview = clean_host.split(":", 1)[0].endswith(".localhost")
             cookie_parts = [
                 f"{preview_browser.PREVIEW_COOKIE_NAME}={query_ticket}",
                 "Path=/",
                 "HttpOnly",
-                "SameSite=Lax",
                 f"Max-Age={max(60, int(verified['exp'] - time.time()))}",
             ]
-            if is_https:
-                cookie_parts.append("Secure")
+            if is_localhost_preview:
+                cookie_parts.extend(["SameSite=None", "Secure", "Partitioned"])
+            else:
+                cookie_parts.append("SameSite=Lax")
+                if is_https:
+                    cookie_parts.append("Secure")
             self.send_response(302)
             self.send_header("Set-Cookie", "; ".join(cookie_parts))
             self.send_header("Location", clean_path)
@@ -11146,6 +11236,33 @@ class IsolatedPreviewProxyHandler(BaseHTTPRequestHandler):
         )
         if not verified:
             self._send_json({"ok": False, "error": "Preview authentication ticket required"}, status=403)
+            return
+
+        # Serve exact virtual inspector assets strictly AFTER host, port, and HMAC ticket verification
+        if method in ("GET", "HEAD") and parsed.path in (
+            preview_browser.INSPECTOR_JS_PATH,
+            preview_browser.INSPECTOR_CSS_PATH,
+        ):
+            is_js = parsed.path == preview_browser.INSPECTOR_JS_PATH
+            asset_bytes = (
+                preview_browser.build_inspector_bridge_js()
+                if is_js
+                else preview_browser.INSPECTOR_BRIDGE_CSS
+            ).encode("utf-8")
+            ctype = "application/javascript; charset=utf-8" if is_js else "text/css; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(asset_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if verified.get("dashboard_origin"):
+                self.send_header("Content-Security-Policy", f"frame-ancestors {verified['dashboard_origin']}")
+            self.end_headers()
+            if method != "HEAD":
+                try:
+                    self.wfile.write(asset_bytes)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
             return
 
         req_body: bytes | None = None
@@ -11220,7 +11337,7 @@ if __name__ == "__main__":
     _redirect_legacy_launchd_logs()
     start_auto_watcher()
     def _prewarm_boot_caches() -> None:
-        for _fn in (api_storage_summary, _get_factory_health_cached, lambda: api_storage(force_refresh=False)):
+        for _fn in (api_storage_summary, _get_factory_health_cached):
             try:
                 _fn()
             except Exception:

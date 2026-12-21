@@ -153,6 +153,21 @@ class ChatService:
         self.compiler = context_compiler
         self.governor = governor
 
+    def _fetch_hydrated_conversation(self, conn: Any, conversation_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT c.*,
+                   p.slug AS project_slug,
+                   p.display_name AS project_display_name,
+                   p.status AS project_status
+              FROM conversations c
+              LEFT JOIN projects_ref p ON p.project_id = c.project_id
+             WHERE c.id = ?
+            """,
+            (conversation_id,),
+        ).fetchone()
+        return _hydrate_conversation(row) if row else None
+
     def create_conversation(
         self,
         *,
@@ -182,8 +197,7 @@ class ChatService:
                 """,
                 (cid, project_id, feature_id, final_title, active_adapter, mode_clean, cfg_json, now, now),
             )
-            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
-            return _hydrate_conversation(row)
+            return self._fetch_hydrated_conversation(conn, cid)
 
     def update_conversation_planning_config(
         self,
@@ -215,8 +229,7 @@ class ChatService:
                 """,
                 (next_mode, next_cfg_json, now, conversation_id),
             )
-            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-            return _hydrate_conversation(row) if row else None
+            return self._fetch_hydrated_conversation(conn, conversation_id)
 
     def list_conversations(
         self,
@@ -351,8 +364,7 @@ class ChatService:
             )
             if cur.rowcount == 0:
                 return None
-            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-            return _hydrate_conversation(row) if row else None
+            return self._fetch_hydrated_conversation(conn, conversation_id)
 
     def archive_conversation(self, conversation_id: str) -> dict[str, Any] | None:
         now = utc_now_iso()
@@ -363,8 +375,7 @@ class ChatService:
             )
             if cur.rowcount == 0:
                 return None
-            row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-            return _hydrate_conversation(row) if row else None
+            return self._fetch_hydrated_conversation(conn, conversation_id)
 
     def delete_empty_conversation(self, conversation_id: str) -> bool:
         """Safely delete an orphan conversation ONLY if it has zero messages, jobs, sessions, and work items."""
@@ -393,7 +404,7 @@ class ChatService:
 
     def get_conversation_detail(self, conversation_id: str) -> dict[str, Any] | None:
         with self.db.connection() as conn:
-            conv = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            conv = self._fetch_hydrated_conversation(conn, conversation_id)
             if not conv:
                 return None
             msgs = conn.execute(
@@ -418,7 +429,7 @@ class ChatService:
                 ).fetchall()
                 runs = [dict(r) for r in rrows]
             return {
-                "conversation": _hydrate_conversation(conv),
+                "conversation": conv,
                 "messages": [_hydrate_message(m) for m in msgs],
                 "adapter_sessions": [dict(s) for s in sessions],
                 "work_items": [dict(w) for w in wis],

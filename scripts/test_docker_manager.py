@@ -65,6 +65,7 @@ class DockerManagerTestSuite(unittest.TestCase):
             "docker_data_dir": "/Volumes/WD_BLACK/DockerData",
             "docker_data_ready": True,
             "docker_raw_exists": True,
+            "active_disk_verified": True,
             "docker_raw_size_gb": 12.4,
             "data_folder_setting": "/Volumes/WD_BLACK/DockerData",
             "setting_verified": True,
@@ -213,36 +214,482 @@ class DockerManagerTestSuite(unittest.TestCase):
             self.assertEqual(self.mgr.maybe_auto_stop_idle()["reason"],"docker_inventory_unverified")
             self.assertEqual(self.mgr.stop()["code"],"docker_inventory_unverified")
 
-    def test_storage_probe_is_bounded_and_missing_settings_do_not_authorize_start(self):
+    def test_storage_probe_passive_never_touches_settings_and_attended_is_bounded(self):
+        import builtins
+        import os as _os
         from control_plane import docker_manager as manager
-        for name in ("System","DockerData"):
-            (self.root/name).mkdir()
-        settings = self.root/"Library/Group Containers/group.com.docker/settings-store.json"
+
+        for name in ("System", "DockerData"):
+            (self.root / name).mkdir()
+        settings = self.root / "Library/Group Containers/group.com.docker/settings-store.json"
         settings.parent.mkdir(parents=True)
-        settings.write_text(json.dumps(dict(DataFolder=str(self.root/"DockerData"),other="not-reported")))
-        status = manager._default_probe_storage(self.root,self.root)
+        settings.write_text(json.dumps(dict(DataFolder=str(self.root / "DockerData"), other="not-reported")))
+
+        # 1) Passive probe (default allow_settings_probe=False) MUST make ZERO open/stat/lstat/resolve/subprocess
+        #    calls touching Group Containers or settings-store.json — even if settings_reader is supplied!
+        real_open = builtins.open
+        real_stat = _os.stat
+        real_lstat = _os.lstat
+        real_resolve = Path.resolve
+
+        def _guard_path(path_arg):
+            s = str(path_arg)
+            if "Group Containers" in s or "settings-store.json" in s:
+                raise AssertionError(f"Passive probe illegally touched TCC path: {s}")
+
+        def guarded_open(file, *a, **kw):
+            _guard_path(file)
+            return real_open(file, *a, **kw)
+
+        def guarded_stat(path, *a, **kw):
+            _guard_path(path)
+            return real_stat(path, *a, **kw)
+
+        def guarded_lstat(path, *a, **kw):
+            _guard_path(path)
+            return real_lstat(path, *a, **kw)
+
+        def guarded_resolve(p, *a, **kw):
+            _guard_path(p)
+            return real_resolve(p, *a, **kw)
+
+        reader_spy = mock.Mock(return_value=(str(self.root / "DockerData"), True, False, ""))
+        with (
+            mock.patch.object(builtins, "open", side_effect=guarded_open),
+            mock.patch.object(_os, "stat", side_effect=guarded_stat),
+            mock.patch.object(_os, "lstat", side_effect=guarded_lstat),
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=guarded_resolve),
+            mock.patch.object(manager.subprocess, "run", side_effect=AssertionError("passive probe spawned subprocess")),
+        ):
+            passive = manager._default_probe_storage(self.root, self.root, settings_reader=reader_spy)
+        reader_spy.assert_not_called()
+        self.assertFalse(passive["setting_verified"])
+        self.assertFalse(passive["setting_on_wd_black"])
+        self.assertFalse(passive["safe_to_start"])
+        self.assertEqual(passive["verification_mode"], "passive_skipped")
+
+        # 2) Attended probe with injected settings_reader validates WD_BLACK DataFolder & rejects outside paths
+        good_reader = lambda _p: (str(self.root / "DockerData"), True, False, "")
+        status = manager._default_probe_storage(
+            self.root, self.root, allow_settings_probe=True, settings_reader=good_reader
+        )
         self.assertTrue(status["safe_to_start"])
-        self.assertNotIn("not-reported",json.dumps(status))
-        settings.write_text(json.dumps(dict(DataFolder=str(self.root/"../outside"))))
-        self.assertFalse(manager._default_probe_storage(self.root,self.root)["safe_to_start"])
-        with mock.patch.object(manager.subprocess,"run",side_effect=manager.subprocess.TimeoutExpired("reader",2)) as run:
-            status = manager._default_probe_storage(self.root,self.root)
-            self.assertEqual(run.call_args.kwargs["timeout"],2)
-            self.assertFalse(status["setting_verified"])
-            self.assertFalse(status["safe_to_start"])
-            self.assertIn("timed out",status["note"])
-        (self.root/"DockerData/Docker.raw").touch()
-        for process, expected in (("python",False),("com.apple.Virtualization.Virtua",True)):
-            with mock.patch.object(manager.subprocess,"run",return_value=mock.Mock(
-                    returncode=0,stdout="p42\nc"+process+"\n")) as run:
-                live = manager._default_probe_storage(self.root,self.root,running=True)
-                self.assertEqual(live["active_disk_verified"],expected)
-                self.assertFalse(live["setting_verified"])
-                self.assertEqual(run.call_count,1)
-                self.assertEqual(run.call_args.args[0][0],"/usr/sbin/lsof")
-        self.storage_state = status
-        self.assertEqual(self.mgr.start(reason="test")["code"],"docker_storage_unverified")
-        self.assertEqual(self.launch_calls,0)
+        self.assertTrue(status["setting_verified"])
+        self.assertTrue(status["setting_on_wd_black"])
+        self.assertEqual(status["verification_mode"], "attended_settings")
+        self.assertNotIn("not-reported", json.dumps(status))
+
+        outside_reader = lambda _p: (str(self.root / "../outside"), True, False, "")
+        bad_st = manager._default_probe_storage(
+            self.root, self.root, allow_settings_probe=True, settings_reader=outside_reader
+        )
+        self.assertFalse(bad_st["setting_on_wd_black"])
+        self.assertFalse(bad_st["safe_to_start"])
+
+        tcc_reader = lambda _p: ("", False, True, "macOS TCC blocked")
+        tcc_st = manager._default_probe_storage(
+            self.root, self.root, allow_settings_probe=True, settings_reader=tcc_reader
+        )
+        self.assertTrue(tcc_st["tcc_blocked"])
+        self.assertFalse(tcc_st["safe_to_start"])
+
+        # 3) Attended subprocess reader stays strictly bounded at timeout=2 and fails closed on timeout
+        with mock.patch.object(manager.subprocess, "run", side_effect=manager.subprocess.TimeoutExpired("reader", 2)) as run:
+            timed = manager._default_probe_storage(self.root, self.root, allow_settings_probe=True)
+            self.assertEqual(run.call_args.kwargs["timeout"], 2)
+            self.assertFalse(timed["setting_verified"])
+            self.assertFalse(timed["safe_to_start"])
+            self.assertIn("timed out", timed["note"])
+
+        self.storage_state = timed
+        self.assertEqual(self.mgr.start(reason="test")["code"], "docker_storage_unverified")
+        self.assertEqual(self.launch_calls, 0)
+
+    def test_active_vm_disk_adversarial_process_and_raw_verification(self):
+        import os as _os
+        from control_plane import docker_manager as manager
+
+        for name in ("System", "DockerData"):
+            (self.root / name).mkdir()
+        raw = self.root / "DockerData/Docker.raw"
+        raw.touch()
+        raw_str = str(raw)
+        uid = _os.getuid()
+
+        ps_with_docker = (
+            f"  100 {uid} 1 /Applications/Docker.app/Contents/MacOS/com.docker.backend\n"
+            f"  101 {uid} 100 /Applications/Docker.app/Contents/MacOS/com.docker.virtualization\n"
+            f"  200 {uid} 1 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+            f"com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n"
+            f"  300 {uid} 1 /opt/homebrew/bin/python3.14\n"
+            f"  400 {uid + 1} 1 /Applications/Docker.app/Contents/MacOS/com.docker.virtualization\n"
+        )
+        ps_without_docker = (
+            f"  200 {uid} 1 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+            f"com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n"
+        )
+
+        # Real macOS libSystem proc_pidpath resolves current Python executable cleanly
+        if sys.platform == "darwin":
+            self.assertTrue(manager._proc_pidpath(_os.getpid()).startswith("/"))
+
+        # Use synthetic PIDs isolated from live host PIDs via _proc_pidpath mock
+        with mock.patch.object(manager, "_proc_pidpath", return_value=""):
+            # 1) Valid: Apple Virtualization XPC VM (even with truncated lsof cmd) + live Docker.app + exclusive raw
+            lsof_holder_ok = f"p300\ncpython3.14\nu{uid}\nn{raw_str}\np200\nccom.apple.Virtualization.Virtua\nu{uid}\nn{raw_str}\n"
+            lsof_cross_ok = (
+                f"p100\nccom.docker.backend\nu{uid}\nn/Users/sever/.docker/run/docker.sock\n"
+                f"p200\nccom.apple.Virtualization.Virtua\nu{uid}\nn{raw_str}\n"
+            )
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_with_docker),
+                    mock.Mock(returncode=0, stdout=lsof_cross_ok),
+                ],
+            ) as run:
+                self.assertTrue(manager._active_vm_disk(raw))
+                self.assertIn("+c", run.call_args_list[0].args[0])
+                self.assertIn("0", run.call_args_list[0].args[0])
+                self.assertEqual(run.call_args_list[1].args[0][:2], ["/bin/ps", "-ww"])
+
+            # 2) Reject: simultaneous internal-SSD Docker.raw open by Docker backend/VM
+            lsof_cross_dual_raw = (
+                f"p100\nccom.docker.backend\nu{uid}\nn/Users/sever/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw\n"
+                f"p200\nccom.apple.Virtualization.Virtua\nu{uid}\nn{raw_str}\n"
+            )
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_with_docker),
+                    mock.Mock(returncode=0, stdout=lsof_cross_dual_raw),
+                ],
+            ):
+                self.assertFalse(manager._active_vm_disk(raw))
+
+            # 2b) Reject: a SECOND same-UID Virtualization.VirtualMachine PID (not holding WD_BLACK raw)
+            #     holds an internal-SSD Docker.raw simultaneously
+            ps_with_second_vm = (
+                ps_with_docker
+                + f"  250 {uid} 1 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/"
+                  f"com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n"
+            )
+            lsof_cross_second_vm_internal = (
+                f"p100\nccom.docker.backend\nu{uid}\nn/Users/sever/.docker/run/docker.sock\n"
+                f"p200\nccom.apple.Virtualization.Virtua\nu{uid}\nn{raw_str}\n"
+                f"p250\nccom.apple.Virtualization.Virtua\nu{uid}\nn/Users/sever/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw\n"
+            )
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_with_second_vm),
+                    mock.Mock(returncode=0, stdout=lsof_cross_second_vm_internal),
+                ],
+            ) as run2:
+                self.assertFalse(manager._active_vm_disk(raw))
+                self.assertIn("250", run2.call_args_list[2].args[0][6].split(","))
+
+            # 2c) End-to-end _default_probe_storage(running=True) returns active_disk_verified=True & raw_valid=True
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_with_docker),
+                    mock.Mock(returncode=0, stdout=lsof_cross_ok),
+                ],
+            ):
+                live_st = manager._default_probe_storage(self.root, self.root, running=True)
+            self.assertTrue(live_st["active_disk_verified"])
+            self.assertTrue(live_st["raw_valid"])
+            self.assertTrue(live_st["safe_to_start"])
+            self.assertFalse(live_st["setting_verified"])
+
+            # 3) Reject: wrong UID holder even with Docker executable path
+            lsof_wrong_uid = f"p400\nccom.docker.virtualization\nu{uid + 1}\nn{raw_str}\n"
+            with mock.patch.object(manager.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=lsof_wrong_uid)):
+                self.assertFalse(manager._active_vm_disk(raw))
+
+            # 4) Reject: Virtualization.VirtualMachine without any live Docker.app process
+            lsof_vz_only = f"p200\nccom.apple.Virtualization.Virtua\nu{uid}\nn{raw_str}\n"
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_vz_only),
+                    mock.Mock(returncode=0, stdout=ps_without_docker),
+                ],
+            ):
+                self.assertFalse(manager._active_vm_disk(raw))
+
+            # 5) Reject: basename-only `ps comm=` when proc_pidpath cannot resolve full path (fail closed)
+            ps_basename_only = (
+                f"  100 {uid} 1 com.docker.backend\n"
+                f"  200 {uid} 1 com.apple.Virtualization.VirtualMachine\n"
+            )
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_basename_only),
+                ],
+            ):
+                self.assertFalse(manager._active_vm_disk(raw))
+
+            # 6) Reject: cross-PID lsof fails (fail closed)
+            with mock.patch.object(
+                manager.subprocess,
+                "run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout=lsof_holder_ok),
+                    mock.Mock(returncode=0, stdout=ps_with_docker),
+                    mock.Mock(returncode=1, stdout=""),
+                ],
+            ):
+                self.assertFalse(manager._active_vm_disk(raw))
+
+        # 7) Reject: symlinked Docker.raw
+        real_elsewhere = self.root / "elsewhere.raw"
+        real_elsewhere.touch()
+        raw.unlink()
+        raw.symlink_to(real_elsewhere)
+        self.assertFalse(manager._active_vm_disk(raw))
+
+    def test_volume_mount_and_pinned_uuid_guards(self):
+        from control_plane import docker_manager as manager
+
+        vol = self.root / "vol"
+        (vol / "System").mkdir(parents=True)
+        (vol / "DockerData").mkdir(parents=True)
+        (vol / "DockerData/Docker.raw").touch()
+
+        # 1) Valid external diskutil info + matching UUID
+        ok_diskutil = lambda _p: {
+            "Internal": False,
+            "WritableVolume": True,
+            "VolumeUUID": "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6",
+        }
+        st_ok = manager._default_probe_storage(
+            vol,
+            self.root,
+            allow_settings_probe=True,
+            expected_volume_uuid="6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6",
+            settings_reader=lambda _p: (str(vol / "DockerData"), True, False, ""),
+            diskutil_probe=ok_diskutil,
+        )
+        self.assertTrue(st_ok["wd_black_mounted"])
+        self.assertTrue(st_ok["safe_to_start"])
+
+        # 2) UUID mismatch fails closed
+        st_bad_uuid = manager._default_probe_storage(
+            vol,
+            self.root,
+            allow_settings_probe=True,
+            expected_volume_uuid="AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            settings_reader=lambda _p: (str(vol / "DockerData"), True, False, ""),
+            diskutil_probe=ok_diskutil,
+        )
+        self.assertFalse(st_bad_uuid["wd_black_mounted"])
+        self.assertFalse(st_bad_uuid["safe_to_start"])
+
+        # 3) Internal=True or WritableVolume=False fails closed
+        st_internal = manager._default_probe_storage(
+            vol,
+            self.root,
+            diskutil_probe=lambda _p: {"Internal": True, "WritableVolume": True, "VolumeUUID": "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6"},
+        )
+        self.assertFalse(st_internal["wd_black_mounted"])
+
+        st_ro = manager._default_probe_storage(
+            vol,
+            self.root,
+            diskutil_probe=lambda _p: {"Internal": False, "WritableVolume": False, "VolumeUUID": "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6"},
+        )
+        self.assertFalse(st_ro["wd_black_mounted"])
+
+        # 4) Production pinned UUID ignores mutable env SF_WD_BLACK_VOLUME_UUID AND forged SF_ROOT/factory.yaml
+        forged_root = self.root / "forged_sf"
+        forged_root.mkdir()
+        (forged_root / "factory.yaml").write_text(
+            'storage:\n  volume_root: "/Volumes/WD_BLACK"\n  volume_uuid: "FORGED-UUID-0000"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(manager.os.environ, {"SF_WD_BLACK_VOLUME_UUID": "FAKE-ENV-UUID", "SF_ROOT": str(forged_root)}):
+            pinned = manager._load_pinned_volume_uuid(forged_root, Path("/Volumes/WD_BLACK"))
+        self.assertEqual(pinned, "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6")
+
+        # 4b) Live /Volumes/WD_BLACK integration check when mounted on this host
+        wd_real = Path("/Volumes/WD_BLACK")
+        if wd_real.is_dir() and (wd_real / "System").is_dir():
+            live_mount = manager._verify_volume_mount(wd_real, wd_real / "DockerData", wd_real / "DockerData/Docker.raw")
+            self.assertTrue(live_mount["wd_black_mounted"])
+            self.assertEqual(live_mount["volume_uuid"], "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6")
+
+        # 5) Symlinked Docker.raw sets raw_valid=False AND blocks DockerEngineManager.start()
+        elsewhere_raw = self.root / "internal_Docker.raw"
+        elsewhere_raw.touch()
+        (vol / "DockerData/Docker.raw").unlink()
+        (vol / "DockerData/Docker.raw").symlink_to(elsewhere_raw)
+        st_bad_raw = manager._default_probe_storage(
+            vol,
+            self.root,
+            allow_settings_probe=True,
+            expected_volume_uuid="6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6",
+            settings_reader=lambda _p: (str(vol / "DockerData"), True, False, ""),
+            diskutil_probe=ok_diskutil,
+        )
+        self.assertFalse(st_bad_raw["raw_valid"])
+        self.assertFalse(st_bad_raw["safe_to_start"])
+        self.storage_state = st_bad_raw
+        r_bad_raw = self.mgr.start(reason="manual", allow_settings_probe=True)
+        self.assertFalse(r_bad_raw["ok"])
+        self.assertEqual(r_bad_raw["code"], "docker_raw_invalid")
+        self.assertEqual(self.launch_calls, 0)
+
+        # 6) No stale diskutil cache: changing diskutil output on consecutive calls takes effect immediately
+        (vol / "DockerData/Docker.raw").unlink()
+        (vol / "DockerData/Docker.raw").touch()
+        seq = iter([
+            {"Internal": False, "WritableVolume": True, "VolumeUUID": "6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6"},
+            {"Internal": False, "WritableVolume": True, "VolumeUUID": "DEAD0000-0000-0000-0000-000000000000"},
+        ])
+        s1 = manager._default_probe_storage(
+            vol, self.root, expected_volume_uuid="6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6", diskutil_probe=lambda _p: next(seq)
+        )
+        s2 = manager._default_probe_storage(
+            vol, self.root, expected_volume_uuid="6730DFC0-C7D4-46BD-96EF-C8E90C5E86A6", diskutil_probe=lambda _p: next(seq)
+        )
+        self.assertTrue(s1["wd_black_mounted"])
+        self.assertFalse(s2["wd_black_mounted"])
+
+        # 7) Symlinked DockerData fails closed
+        real_dd = self.root / "real_dd"
+        real_dd.mkdir()
+        (vol / "DockerData/Docker.raw").unlink()
+        (vol / "DockerData").rmdir()
+        (vol / "DockerData").symlink_to(real_dd)
+        st_sym = manager._default_probe_storage(vol, self.root, diskutil_probe=ok_diskutil)
+        self.assertFalse(st_sym["docker_data_ready"])
+        self.assertFalse(st_sym["safe_to_start"])
+
+    def test_already_running_toctou_custom_probe_and_cli_attended_guards(self):
+        from control_plane import docker_manager as manager
+
+        # 1) Already running on unverified/internal SSD MUST fail closed in BOTH start() and ensure_running_for_project()
+        self.app_running = True
+        self.daemon_ready = True
+        self.storage_state["active_disk_verified"] = False
+        r_start = self.mgr.start(reason="manual")
+        self.assertFalse(r_start["ok"])
+        self.assertEqual(r_start["code"], "docker_running_storage_unverified")
+        self.assertTrue(r_start["already_running"])
+        self.assertEqual(self.quit_calls, 0)  # never auto-stop user workloads
+
+        r_ens = self.mgr.ensure_running_for_project(
+            "demo", {"access": "verify_only", "auto_start": True}, scope="verify", lease_id="lease-bad"
+        )
+        self.assertFalse(r_ens["ok"])
+        self.assertEqual(r_ens["code"], "docker_running_storage_unverified")
+        self.assertEqual(self.mgr.active_leases(), [])  # no lease acquired when storage unverified
+        self.assertEqual(self.quit_calls, 0)
+
+        # 2) TOCTOU: settings flip to internal SSD between initial preflight and pre-launch re-check -> abort before launch
+        self.app_running = False
+        self.daemon_ready = False
+        self.storage_state["active_disk_verified"] = True
+        calls = {"n": 0}
+
+        def flipping_probe(*, running=False, allow_settings_probe=False):
+            calls["n"] += 1
+            st = dict(self.storage_state)
+            if calls["n"] >= 2:
+                st["setting_on_wd_black"] = False
+                st["data_folder_setting"] = "/Users/sever/Library/Containers/com.docker.docker"
+                st["safe_to_start"] = False
+            return st
+
+        self.mgr._storage_probe = flipping_probe
+        r_flip = self.mgr.start(reason="manual", allow_settings_probe=True)
+        self.assertFalse(r_flip["ok"])
+        self.assertEqual(r_flip["code"], "docker_data_not_on_wd_black")
+        self.assertEqual(self.launch_calls, 0)
+
+        # 3) Custom probe receives allow_settings_probe, and attended status does NOT poison passive status cache
+        seen_flags: list[tuple[bool, bool]] = []
+
+        def spy_probe(*, running=False, allow_settings_probe=False):
+            seen_flags.append((running, allow_settings_probe))
+            return dict(self.storage_state, setting_verified=allow_settings_probe, setting_on_wd_black=allow_settings_probe)
+
+        self.mgr._storage_probe = spy_probe
+        self.mgr._status_cache = None
+        st_att = self.mgr.status(force=True, allow_settings_probe=True)
+        self.assertTrue(st_att["storage"]["setting_verified"])
+        self.assertIsNone(self.mgr._status_cache)
+        st_pass = self.mgr.status(force=False)
+        self.assertFalse(st_pass["storage"]["setting_verified"])
+        self.assertEqual(seen_flags, [(False, True), (False, False)])
+
+        # 4) Post-launch daemon_ready on unverified disk fails closed without auto-stop
+        self.mgr._storage_probe = lambda *, running=False, allow_settings_probe=False: dict(
+            self.storage_state, active_disk_verified=False if running else True
+        )
+        r_post = self.mgr.start(reason="manual", allow_settings_probe=True)
+        self.assertFalse(r_post["ok"])
+        self.assertEqual(r_post["code"], "docker_running_storage_unverified")
+        self.assertEqual(self.launch_calls, 1)
+        self.assertEqual(self.quit_calls, 0)
+
+        # 4b) wait_ready=False MUST NOT return ok=True before runtime active_disk verification completes
+        self.app_running = False
+        self.daemon_ready = False
+        r_nw_bad = self.mgr.start(reason="manual", wait_ready=False, allow_settings_probe=True)
+        self.assertFalse(r_nw_bad["ok"])
+        self.assertEqual(r_nw_bad["code"], "docker_running_storage_unverified")
+
+        self.app_running = False
+        self.daemon_ready = False
+        orig_launch = self.mgr._launch_fn
+
+        def launch_still_booting():
+            self.launch_calls += 1
+            self.app_running = True
+            self.daemon_ready = False
+            return True, "Launching..."
+
+        self.mgr._launch_fn = launch_still_booting
+        r_nw_pend = self.mgr.start(reason="manual", wait_ready=False, allow_settings_probe=True)
+        self.assertFalse(r_nw_pend["ok"])
+        self.assertTrue(r_nw_pend["pending"])
+        self.assertEqual(r_nw_pend["code"], "start_verification_pending")
+        self.mgr._launch_fn = orig_launch
+
+        # 5) CLI --allow-tcc-settings-probe rejects SSH env and non-TTY stdin
+        import contextlib
+        import io as _io
+
+        buf = _io.StringIO()
+        with mock.patch.dict(manager.os.environ, {"SSH_CONNECTION": "1.2.3.4 22 5.6.7.8 50000"}), contextlib.redirect_stdout(buf):
+            self.assertEqual(manager._cli_main(["start", "--allow-tcc-settings-probe", "--json"]), 2)
+        self.assertEqual(json.loads(buf.getvalue())["code"], "attended_desktop_required")
+
+        buf2 = _io.StringIO()
+        with (
+            mock.patch.dict(manager.os.environ, {}, clear=False),
+            mock.patch.object(manager.sys, "stdin", mock.Mock(isatty=lambda: False)),
+            contextlib.redirect_stdout(buf2),
+        ):
+            for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                manager.os.environ.pop(k, None)
+            self.assertEqual(manager._cli_main(["start", "--allow-tcc-settings-probe", "--json"]), 2)
+        self.assertEqual(json.loads(buf2.getvalue())["code"], "attended_desktop_required")
 
     def test_02_start_guards_wd_black_and_ram(self) -> None:
         # 1) Block when WD_BLACK/DockerData is unmounted
@@ -552,6 +999,20 @@ class DockerManagerTestSuite(unittest.TestCase):
                 self.assertEqual(body["state"], "stopped")
                 self.assertEqual(len(body["projects"]), 1)
                 self.assertEqual(body["projects"][0]["slug"], "api-demo")
+
+                # POST /api/docker/start when unverified -> 409 conflict
+                self.storage_state["setting_verified"] = False
+                st_unv, _, raw_unv = _dispatch_handler(
+                    dash_server.DashboardHandler,
+                    "POST",
+                    "/api/docker/start",
+                    headers=csrf_hdrs,
+                    body=json.dumps({"wait_ready": True}).encode("utf-8"),
+                )
+                b_unv = json.loads(raw_unv.decode("utf-8"))
+                self.assertEqual(st_unv, 409)
+                self.assertEqual(b_unv["code"], "docker_storage_unverified")
+                self.storage_state["setting_verified"] = True
 
                 # POST /api/docker/start (succeeds)
                 st2, _, raw2 = _dispatch_handler(

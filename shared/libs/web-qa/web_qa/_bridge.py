@@ -23,6 +23,7 @@ CANONICAL_SUBMODULES: tuple[str, ...] = (
     "totp",
     "mail_verifier",
     "google_oauth",
+    "microsoft_auth",
     "onboarding_handler",
     "reporting",
     "blackbox_engine",

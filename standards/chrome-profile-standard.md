@@ -139,14 +139,19 @@ source /Volumes/WD_BLACK/System/Scripts/wd_black_env.sh
 SF_CHROME_LIVE=1 python3 -B scripts/test_chrome_live.py -v
 ```
 
-### 4.5. Quyền & giao thức điều khiển Chrome cho AI Agent (`chrome-devtools-shared` MCP)
+### 4.5. Quyền & giao thức điều khiển Chrome cho AI Agent (`sf-chrome-qa` Zone 3 & `sf-tool-broker` Zone 2)
 
-Mọi AI Agent (Antigravity, Claude Code, Codex, Mission/QA agents) khi được người dùng yêu cầu mở hoặc thao tác trực tiếp trên Chrome **bắt buộc đi qua MCP `chrome-devtools-shared`** gắn với profile **`shared`** (`127.0.0.1:9222`, Zone 2 Automation):
+Để vừa dùng được xuyên mọi dự án độc lập (`.git` riêng như `onlydict`, `feedcontrolbot`, `app-clone`, `VideoContent`…) vừa tách biệt phiên QA khỏi phiên bot/OAuth:
 
-1. **Đúng kênh điều khiển:** Gọi trực tiếp các tool của MCP `chrome-devtools-shared` (`list_pages`, `new_page`, `select_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `close_page`). **Không** dùng subagent `browser` mặc định nếu nó tìm `/Users/sever/Library/Application Support/Google/Chrome/DevToolsActivePort` (Zone 1 Personal) và **không** yêu cầu người dùng bật `chrome://inspect/#remote-debugging` trên Chrome cá nhân.
-2. **Nếu Chrome `shared` chưa chạy:** Khởi chạy bằng `sf chrome open shared` (giữ đúng `--user-data-dir` trên `WD_BLACK` và `--use-mock-keychain`), không tự spawn Chrome trần.
-3. **Vệ sinh tab & phiên:** Luôn chạy `list_pages` trước; mở tab riêng (`new_page`) hoặc tái sử dụng `about:blank`, tuyệt đối không đè hoặc đóng nhầm các tab công việc khác; khi dừng/xong việc chỉ đóng đúng tab mình đã mở (`close_page`), không tắt cả tiến trình Chrome đang có tab khác hoạt động.
-4. **Giới hạn bảo mật & điểm dừng bàn giao cho người dùng:** Không đọc/in cookie, `Login Data`, token hay App Secret; không đăng nhập tài khoản Zone 1 cá nhân vào `shared`; luôn **dừng lại bàn giao cho người dùng thao tác tay** khi gặp màn hình đăng nhập, nhập lại mật khẩu, 2FA, SMS OTP, CAPTCHA, Business Verification, hoặc xác nhận điều khoản/thanh toán.
+1. **Kênh mặc định cho Antigravity toàn cục (`sf-chrome-qa` · Zone 3 `web-qa`):**
+   - Được đóng gói thành plugin toàn cục tại `~/.gemini/config/plugins/sf-chrome-qa/` (gồm `mcp_config.json` gọi `scripts/sf_chrome_mcp_launcher.py --profile web-qa`, `rules/AGENTS.md` và `skills/sf-chrome-qa/SKILL.md`), tự resolve cổng từ `factory.yaml` (`:9226`) và binary chuẩn trên `WD_BLACK` (fail-closed, không fallback `PATH`).
+   - Gọi trực tiếp các tool của MCP `sf-chrome-qa` (`list_pages`, `new_page`, `select_page`, `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `fill`, `close_page`). **Không** dùng subagent `browser` mặc định khi nó tìm `/Users/sever/Library/Application Support/Google/Chrome/DevToolsActivePort` (Zone 1 Personal) và **không** yêu cầu người dùng bật `chrome://inspect/#remote-debugging` trên Chrome cá nhân.
+2. **Kênh Zone 2 `shared` (`:9222`) khi cần phiên đã đăng nhập:**
+   - Dashboard Chat dùng `sf-tool-broker` (`mcp_broker.py`), tự kiểm tra `get_profile_cdp_state(..., "shared")` và fail-closed khi lệch cổng (`cdp_port_mismatch`) hoặc bị tiến trình lạ chiếm cổng.
+   - Các phiên độc lập chỉ dùng `shared` khi tác vụ thực sự cần phiên bot/OAuth đã đăng nhập (kiểm tra trước bằng `sf chrome cdp-state shared`).
+3. **Nếu Chrome `web-qa` chưa chạy:** Khởi chạy bằng `sf chrome open web-qa --wait-ready` (giữ đúng `--user-data-dir` trên `WD_BLACK` và `--use-mock-keychain`), không tự spawn Chrome trần. Kiểm tra sức khỏe toàn hệ thống bằng `sf chrome doctor --mcp`.
+4. **Vệ sinh tab & phiên:** Luôn chạy `list_pages` trước; mở tab riêng (`new_page`) hoặc tái sử dụng `about:blank`, tuyệt đối không đè hoặc đóng nhầm các tab công việc khác; khi dừng/xong việc chỉ đóng đúng tab mình đã mở (`close_page`), không tắt cả tiến trình Chrome đang có tab khác hoạt động.
+5. **Giới hạn bảo mật & điểm dừng bàn giao cho người dùng:** `rules/AGENTS.md` là hướng dẫn routing, không phải security boundary. Không đọc/in cookie, `Login Data`, token hay App Secret; không đăng nhập tài khoản Zone 1 cá nhân vào `web-qa` hay `shared`; luôn **dừng lại bàn giao cho người dùng thao tác tay** khi gặp màn hình đăng nhập, nhập lại mật khẩu, 2FA, SMS OTP, CAPTCHA, Business Verification, hoặc xác nhận điều khoản/thanh toán.
 
 ## 5. Quy tắc Delay, Pacing & Bảo vệ tài nguyên
 

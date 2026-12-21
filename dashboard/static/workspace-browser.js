@@ -92,11 +92,152 @@ function parseLocalPortInfo(urlStr) {
   return null;
 }
 
-function formatElementTagBadge(el) {
-  if (!el) return '<element>';
-  const tag = el.tag || 'div';
-  if (el.id) return `<${tag}#${el.id}>`;
-  if (el.classes && el.classes.length) return `<${tag}.${el.classes[0]}>`;
+const MAX_SEND_ATTACHMENTS = 4;
+const DRAG_THRESHOLD_PX = 8;
+const SAFE_SCREENSHOT_RE = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function safeScreenshotDataUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 8 * 1024 * 1024) return '';
+  return SAFE_SCREENSHOT_RE.test(s) ? s : '';
+}
+
+function sanitizeFiniteNumber(v, fallback = 0, min = -100000, max = 100000) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeRect(r, { minSize = 0 } = {}) {
+  if (!r || typeof r !== 'object') return null;
+  return {
+    x: sanitizeFiniteNumber(r.x, 0),
+    y: sanitizeFiniteNumber(r.y, 0),
+    width: Math.max(minSize, sanitizeFiniteNumber(r.width, minSize, 0, 20000)),
+    height: Math.max(minSize, sanitizeFiniteNumber(r.height, minSize, 0, 20000)),
+  };
+}
+
+function sanitizeScroll(s) {
+  if (!s || typeof s !== 'object') return { x: 0, y: 0 };
+  return {
+    x: sanitizeFiniteNumber(s.x, 0, -100000, 1000000),
+    y: sanitizeFiniteNumber(s.y, 0, -100000, 1000000),
+  };
+}
+
+function sanitizeViewport(vp) {
+  if (!vp || typeof vp !== 'object') return { width: 0, height: 0 };
+  return {
+    width: sanitizeFiniteNumber(vp.width, 0, 0, 20000),
+    height: sanitizeFiniteNumber(vp.height, 0, 0, 20000),
+  };
+}
+
+function makeBridgeChallenge() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch (_) {}
+  return `ch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function normalizeTarget(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type === 'region') {
+    const rect = sanitizeRect(raw.rect, { minSize: 1 }) || { x: 0, y: 0, width: 1, height: 1 };
+    const scroll = sanitizeScroll(raw.scroll);
+    const pageRect = sanitizeRect(raw.pageRect, { minSize: 1 })
+      || { x: rect.x + scroll.x, y: rect.y + scroll.y, width: rect.width, height: rect.height };
+    const elements = Array.isArray(raw.elements)
+      ? raw.elements.filter((it) => it && typeof it === 'object').map((it) => ({
+          tag: String(it.tag || 'div').toLowerCase(),
+          id: String(it.id || ''),
+          classes: Array.isArray(it.classes) ? it.classes.map(String) : [],
+          selector: String(it.selector || ''),
+          shadowHostSelectors: Array.isArray(it.shadowHostSelectors) ? it.shadowHostSelectors.map(String) : [],
+          text: String(it.text || ''),
+          rect: sanitizeRect(it.rect, { minSize: 0 }) || { x: 0, y: 0, width: 0, height: 0 },
+        }))
+      : [];
+    const total = Number.isFinite(Number(raw.elementsTotal)) ? Math.max(elements.length, Math.round(Number(raw.elementsTotal))) : elements.length;
+    return {
+      type: 'region',
+      rect,
+      pageRect,
+      scroll,
+      viewport: sanitizeViewport(raw.viewport),
+      elements,
+      elementsTotal: total,
+      elementsTruncated: Boolean(raw.elementsTruncated || raw.scanTruncated || total > elements.length),
+      scanTruncated: Boolean(raw.scanTruncated),
+      url: String(raw.url || ''),
+      pageTitle: String(raw.pageTitle || ''),
+    };
+  }
+
+  const rect = sanitizeRect(raw.rect, { minSize: 0 }) || { x: 0, y: 0, width: 0, height: 0 };
+  const scroll = sanitizeScroll(raw.scroll);
+  const pageRect = sanitizeRect(raw.pageRect, { minSize: 0 });
+  const ancestors = Array.isArray(raw.ancestors)
+    ? raw.ancestors.filter((a) => a && typeof a === 'object' && a.selector).map((a) => ({
+        tag: String(a.tag || 'div').toLowerCase(),
+        id: String(a.id || ''),
+        cls: String(a.cls || ''),
+        selector: String(a.selector || ''),
+        shadowHostSelectors: Array.isArray(a.shadowHostSelectors) ? a.shadowHostSelectors.map(String) : [],
+        rect: sanitizeRect(a.rect, { minSize: 0 }) || { x: 0, y: 0, width: 0, height: 0 },
+      }))
+    : [];
+
+  return {
+    ...raw,
+    type: 'element',
+    tag: String(raw.tag || 'div').toLowerCase(),
+    id: String(raw.id || ''),
+    classes: Array.isArray(raw.classes) ? raw.classes.map(String) : [],
+    selector: String(raw.selector || ''),
+    shadowHostSelectors: Array.isArray(raw.shadowHostSelectors) ? raw.shadowHostSelectors.map(String) : [],
+    inShadowDom: Boolean(raw.inShadowDom || (Array.isArray(raw.shadowHostSelectors) && raw.shadowHostSelectors.length > 0)),
+    crossOriginFrame: Boolean(raw.crossOriginFrame),
+    domPath: String(raw.domPath || ''),
+    ancestors,
+    text: String(raw.text || ''),
+    rect,
+    pageRect,
+    scroll,
+    viewport: sanitizeViewport(raw.viewport),
+    styles: raw.styles && typeof raw.styles === 'object' ? raw.styles : {},
+    component: raw.component && typeof raw.component === 'object' ? raw.component : null,
+    outerHTML: String(raw.outerHTML || ''),
+    url: String(raw.url || ''),
+    pageTitle: String(raw.pageTitle || ''),
+  };
+}
+
+export function getCommentTarget(commentObj) {
+  if (!commentObj || typeof commentObj !== 'object') return null;
+  if (commentObj.target && typeof commentObj.target === 'object') {
+    return normalizeTarget(commentObj.target);
+  }
+  if (commentObj.element && typeof commentObj.element === 'object') {
+    return normalizeTarget(commentObj.element);
+  }
+  return null;
+}
+
+function formatElementTagBadge(targetOrEl) {
+  const t = normalizeTarget(targetOrEl);
+  if (!t) return '<element>';
+  if (t.type === 'region') {
+    const w = t.rect?.width || 0;
+    const h = t.rect?.height || 0;
+    return `Region ${w}×${h}`;
+  }
+  const tag = t.tag || 'div';
+  if (t.id) return `<${tag}#${t.id}>`;
+  if (t.classes && t.classes.length) return `<${tag}.${t.classes[0]}>`;
   return `<${tag}>`;
 }
 
@@ -117,8 +258,9 @@ function formatStylesSummary(st) {
 export function formatCommentsMarkdown(comments, { url = '', viewport = '' } = {}) {
   const list = Array.isArray(comments) ? comments : [];
   if (!list.length) return '';
-  const headerUrl = url || list[0]?.element?.url || '';
-  const vp = viewport || (list[0]?.element?.viewport ? `${list[0].element.viewport.width}×${list[0].element.viewport.height}` : '');
+  const firstTarget = getCommentTarget(list[0]);
+  const headerUrl = url || firstTarget?.url || '';
+  const vp = viewport || (firstTarget?.viewport?.width ? `${firstTarget.viewport.width}×${firstTarget.viewport.height}` : '');
   const lines = [
     `### 🎯 UI Visual Review (${list.length} comment${list.length > 1 ? 's' : ''})`,
   ];
@@ -127,26 +269,50 @@ export function formatCommentsMarkdown(comments, { url = '', viewport = '' } = {
   lines.push('');
 
   list.forEach((c, idx) => {
-    const el = c.element || {};
-    const badge = formatElementTagBadge(el);
-    const textHint = el.text ? ` — "${el.text.slice(0, 72)}"` : '';
+    const t = getCommentTarget(c) || { type: 'element', tag: 'div' };
+    const badge = formatElementTagBadge(t);
+    if (t.type === 'region') {
+      const r = t.rect || {};
+      lines.push(`#### #${idx + 1} \`${badge}\` (${r.x || 0}, ${r.y || 0})`);
+      lines.push(`- **Comment**: ${c.comment}`);
+      lines.push(`- **Region**: \`x=${r.x || 0}, y=${r.y || 0}, width=${r.width || 0}, height=${r.height || 0}\` (page \`${t.pageRect?.x || 0}, ${t.pageRect?.y || 0}\`)`);
+      if (t.elements && t.elements.length) {
+        const summary = t.elements
+          .slice(0, 8)
+          .map((item) => {
+            const label = formatElementTagBadge(item);
+            const snippet = item.text ? ` "${item.text.slice(0, 36)}"` : '';
+            return `\`${label}\`${item.selector ? ` (\`${item.selector}\`)` : ''}${snippet}`;
+          })
+          .join('; ');
+        const truncNote = t.elementsTruncated ? ` (+${Math.max(0, (t.elementsTotal || 0) - t.elements.length)} thêm)` : '';
+        lines.push(`- **Elements in region (${t.elementsTotal || t.elements.length})**: ${summary}${truncNote}`);
+      }
+      lines.push('');
+      return;
+    }
+
+    const textHint = t.text ? ` — "${t.text.slice(0, 72)}"` : '';
     lines.push(`#### #${idx + 1} \`${badge}\`${textHint}`);
     lines.push(`- **Comment**: ${c.comment}`);
-    if (el.selector) lines.push(`- **Selector**: \`${el.selector}\``);
-    if (el.domPath && el.domPath !== el.selector) lines.push(`- **DOM Path**: \`${el.domPath}\``);
-    if (el.component && (el.component.name || el.component.fileName)) {
-      const compLoc = el.component.fileName
-        ? ` (\`${el.component.fileName}${el.component.lineNumber ? `:${el.component.lineNumber}` : ''}\`)`
-        : '';
-      lines.push(`- **Component**: \`${el.component.name || 'Component'}\`${compLoc}`);
+    if (t.selector) lines.push(`- **Selector**: \`${t.selector}\``);
+    if (t.inShadowDom && t.shadowHostSelectors?.length) {
+      lines.push(`- **Shadow DOM Hosts**: ${t.shadowHostSelectors.map((s) => `\`${s}\``).join(' → ')}`);
     }
-    const dim = el.rect ? `${el.rect.width}×${el.rect.height}px` : '';
-    const stSum = formatStylesSummary(el.styles);
+    if (t.domPath && t.domPath !== t.selector) lines.push(`- **DOM Path**: \`${t.domPath}\``);
+    if (t.component && (t.component.name || t.component.fileName)) {
+      const compLoc = t.component.fileName
+        ? ` (\`${t.component.fileName}${t.component.lineNumber ? `:${t.component.lineNumber}` : ''}\`)`
+        : '';
+      lines.push(`- **Component**: \`${t.component.name || 'Component'}\`${compLoc}`);
+    }
+    const dim = t.rect ? `${t.rect.width}×${t.rect.height}px` : '';
+    const stSum = formatStylesSummary(t.styles);
     if (dim || stSum) {
       lines.push(`- **Layout & Styles**: ${[dim, stSum].filter(Boolean).join(' · ')}`);
     }
-    if (el.outerHTML) {
-      lines.push(`- **HTML**: \`${el.outerHTML.slice(0, 220)}\``);
+    if (t.outerHTML) {
+      lines.push(`- **HTML**: \`${t.outerHTML.slice(0, 220)}\``);
     }
     lines.push('');
   });
@@ -196,16 +362,27 @@ export function mountWorkspaceBrowser(hostEl, {
     cdpMeta: null,
     cdpWidth: 1280,
     cdpHeight: 800,
+    cdpScroll: { x: 0, y: 0 },
     cdpHoverEl: null,
     cdpPinRects: {},
+    bridgeGen: 0,
+    bridgeChallenge: '',
+    docGen: 1,
+    bridgeState: 'idle', // 'idle' | 'connecting' | 'ready' | 'error'
+    bridgeError: '',
+    bridgeReason: '',
+    lastPreviewPort: 0,
+    iframeViewport: { width: 0, height: 0 },
     comments: [],
     nextCommentSeq: 1,
     activeCommentId: '',
+    batchSending: false,
+    batchError: '',
     drawerOpen: false,
     consoleOpen: false,
     consoleErrors: [],
     portsDropdownOpen: false,
-    popover: null, // { element, anchorX, anchorY, draft, attachScreenshot, screenshotDataUrl, screenshotLoading }
+    popover: null, // { mode: 'create'|'edit', commentId, target, anchorX, anchorY, draft, attachScreenshot, screenshotDataUrl, screenshotLoading, screenshotError, sending, sendError }
   };
 
   let metaPollTimer = null;
@@ -220,6 +397,8 @@ export function mountWorkspaceBrowser(hostEl, {
   let wheelTimer = null;
   let wheelInFlight = false;
   let pinSyncTimer = null;
+  let bridgeRetryTimers = [];
+  let lastErrorReportByOp = {};
   let activeResizeCleanup = null;
   let activePanCleanup = null;
   let activeSashCleanup = null;
@@ -321,9 +500,11 @@ export function mountWorkspaceBrowser(hostEl, {
               <div class="vsc-bp-cdp-surface" data-bp-cdp-surface>
                 <img class="vsc-bp-stream-img" data-bp-stream-img alt="Live Chrome Preview" draggable="false">
                 <div class="vsc-bp-cdp-overlay" data-bp-cdp-overlay tabindex="0">
+                  <div class="vsc-bp-cdp-pins" data-bp-cdp-pins></div>
                   <div class="vsc-bp-cdp-hover-box" data-bp-cdp-hover-box></div>
                   <div class="vsc-bp-cdp-hover-badge" data-bp-cdp-hover-badge></div>
-                  <div class="vsc-bp-cdp-pins" data-bp-cdp-pins></div>
+                  <div class="vsc-bp-cdp-marquee" data-bp-cdp-marquee></div>
+                  <div class="vsc-bp-cdp-marquee-size" data-bp-cdp-marquee-size></div>
                 </div>
               </div>
               <div class="vsc-bp-rh vsc-bp-rh-w" data-bp-rh="w" data-bp-rh-target="cdp" title="Kéo cạnh trái để chỉnh rộng/hẹp (nhấp đúp để khớp chiều rộng)"></div>
@@ -341,6 +522,15 @@ export function mountWorkspaceBrowser(hostEl, {
             <span class="vsc-bp-ctb-sep"></span>
             <button type="button" class="vsc-bp-ctb-btn" data-bp-zoom-fit title="Căn vừa khung nhìn (hoặc nhấp đúp nền chấm bi)">Fit</button>
           </div>
+
+          <!-- Top-Center Codex-style Select & Comment Hint Pill -->
+          <div class="vsc-bp-select-hint" data-bp-select-hint style="display:none"></div>
+
+          <!-- Bridge Diagnostic Banner (shown if Fast inspector is blocked / non-HTML / unreachable) -->
+          <div class="vsc-bp-bridge-banner" data-bp-bridge-banner style="display:none"></div>
+
+          <!-- Floating Bottom-Center Batch Comments Review Pill (Codex style) -->
+          <div class="vsc-bp-batch-bar" data-bp-batch-bar style="display:none"></div>
 
           <!-- Floating Inline Comment Popover -->
           <div class="vsc-bp-popover" data-bp-popover style="display:none"></div>
@@ -427,7 +617,12 @@ export function mountWorkspaceBrowser(hostEl, {
     cdpOverlay: hostEl.querySelector('[data-bp-cdp-overlay]'),
     cdpHoverBox: hostEl.querySelector('[data-bp-cdp-hover-box]'),
     cdpHoverBadge: hostEl.querySelector('[data-bp-cdp-hover-badge]'),
+    cdpMarquee: hostEl.querySelector('[data-bp-cdp-marquee]'),
+    cdpMarqueeSize: hostEl.querySelector('[data-bp-cdp-marquee-size]'),
     cdpPins: hostEl.querySelector('[data-bp-cdp-pins]'),
+    selectHint: hostEl.querySelector('[data-bp-select-hint]'),
+    bridgeBanner: hostEl.querySelector('[data-bp-bridge-banner]'),
+    batchBar: hostEl.querySelector('[data-bp-batch-bar]'),
     dimBox: hostEl.querySelector('[data-bp-dim-box]'),
     dimW: hostEl.querySelector('[data-bp-dim-w]'),
     dimH: hostEl.querySelector('[data-bp-dim-h]'),
@@ -624,11 +819,12 @@ export function mountWorkspaceBrowser(hostEl, {
     el.consoleCnt.textContent = String(st.consoleErrors.length);
     el.consoleBtn.classList.toggle('has-err', st.consoleErrors.length > 0);
     el.consoleBtn.classList.toggle('active', st.consoleOpen);
-    el.commentsCnt.textContent = String(st.comments.length);
+    const curComments = getActiveComments();
+    el.commentsCnt.textContent = String(curComments.length);
     el.commentsBtn.classList.toggle('active', st.drawerOpen);
-    el.commentsBtn.classList.toggle('has-items', st.comments.length > 0);
-    el.sendAllTop.style.display = st.comments.length > 0 ? '' : 'none';
-    el.sendAllTop.querySelector('span').textContent = `Send All (${st.comments.length})`;
+    el.commentsBtn.classList.toggle('has-items', curComments.length > 0);
+    el.sendAllTop.style.display = curComments.length > 0 ? '' : 'none';
+    el.sendAllTop.querySelector('span').textContent = `Send All (${curComments.length})`;
 
     const loadedCount = st.loadedExtensions.length;
     el.extToggle.classList.toggle('active', st.extMenuOpen || loadedCount > 0);
@@ -640,6 +836,10 @@ export function mountWorkspaceBrowser(hostEl, {
       el.urlInput.value = st.url;
     }
     el.cdpOverlay.classList.toggle('select-active', st.selectMode && st.engine === 'chrome');
+    el.stage.classList.toggle('is-select-mode', st.selectMode && Boolean(st.url));
+    renderSelectHint();
+    renderBridgeBanner();
+    renderBatchBar();
     syncDimInputs();
   }
 
@@ -708,37 +908,309 @@ export function mountWorkspaceBrowser(hostEl, {
     if (st.comments.length) renderCdpPins();
   }
 
+  // ── Unified Error Reporter & Coordinate Conversion Contract ──
+
+  function reportPreviewError(op, err, { toast = true, cooldownMs = 2500, statusText = '' } = {}) {
+    const msg = String(err?.message || err || 'Unknown preview error');
+    const now = Date.now();
+    const prevTs = lastErrorReportByOp[op] || 0;
+    log(`[${op}] ${msg}`);
+    if (statusText) setStatus(statusText, 'err');
+    if (toast && (now - prevTs) >= cooldownMs) {
+      lastErrorReportByOp[op] = now;
+      window.toast?.(`⚠️ Preview (${op}): ${msg}`, 'var(--yellow)');
+    }
+  }
+
+  function clientToStageCoords(clientX, clientY) {
+    const sr = el.stage.getBoundingClientRect();
+    const stageScaleX = sr.width / Math.max(1, el.stage.offsetWidth || sr.width || 1);
+    const stageScaleY = sr.height / Math.max(1, el.stage.offsetHeight || sr.height || 1);
+    return {
+      x: (clientX - sr.left) / stageScaleX - (el.stage.clientLeft || 0) + (el.stage.scrollLeft || 0),
+      y: (clientY - sr.top) / stageScaleY - (el.stage.clientTop || 0) + (el.stage.scrollTop || 0),
+    };
+  }
+
+  function surfacePointToStage(surfaceEl, logicalW, logicalH, lx, ly) {
+    const r = surfaceEl.getBoundingClientRect();
+    const lw = Math.max(1, Number(logicalW) || surfaceEl.offsetWidth || r.width || 1);
+    const lh = Math.max(1, Number(logicalH) || surfaceEl.offsetHeight || r.height || 1);
+    const rx = r.width / lw;
+    const ry = r.height / lh;
+    return clientToStageCoords(r.left + lx * rx, r.top + ly * ry);
+  }
+
+  function clearBridgeTimers() {
+    bridgeRetryTimers.forEach((tid) => clearTimeout(tid));
+    bridgeRetryTimers = [];
+  }
+
+  function resetBridgeSession({ state = 'idle' } = {}) {
+    clearBridgeTimers();
+    st.bridgeGen += 1;
+    st.bridgeChallenge = makeBridgeChallenge();
+    st.bridgeState = state;
+    st.bridgeError = '';
+    st.bridgeReason = '';
+    renderSelectHint();
+    renderBridgeBanner();
+  }
+
+  function canonicalizePageUrl(rawUrl) {
+    const norm = normalizeTargetUrl(rawUrl || '');
+    if (!norm) return '';
+    try {
+      const u = new URL(norm);
+      const p = (u.pathname || '/').replace(/\/+$/, '') || '/';
+      return `${u.origin.toLowerCase()}${p}${u.search || ''}`;
+    } catch (_) {
+      return norm;
+    }
+  }
+
+  function currentPageKey() {
+    return `${st.project || ''}|${canonicalizePageUrl(st.url)}`;
+  }
+
+  function currentPreviewKey() {
+    return `${st.project || ''}|${st.engine}|${canonicalizePageUrl(st.url)}`;
+  }
+
+  function getActiveComments() {
+    const pk = currentPageKey();
+    return st.comments.filter((c) => c.pageKey === pk);
+  }
+
+  function handleDocumentRouteChange(nextUrl, { syncInput = true } = {}) {
+    const normalized = normalizeTargetUrl(nextUrl || '');
+    if (!normalized) return false;
+    const prevKey = currentPageKey();
+    st.url = normalized;
+    if (syncInput && document.activeElement !== el.urlInput) {
+      el.urlInput.value = st.url;
+    }
+    const nextKey = currentPageKey();
+    if (prevKey !== nextKey) {
+      st.docGen += 1;
+      st.activeCommentId = '';
+      st.batchError = '';
+      st.cdpPinRects = {};
+      if (st.popover) hidePopover();
+      if (st.engine === 'fast') syncIframePins();
+      else renderCdpPins();
+      renderCommentsDrawer();
+      syncToolbarUi();
+      return true;
+    }
+    return false;
+  }
+
   function sendToIframe(type, payload = {}) {
     try {
-      if (el.iframe && el.iframe.contentWindow && st.activePreviewOrigin) {
-        el.iframe.contentWindow.postMessage(
-          { target: 'sf-preview-inspector', type, payload },
-          st.activePreviewOrigin
-        );
+      if (!el.iframe || !el.iframe.contentWindow || !st.activePreviewOrigin) return false;
+      el.iframe.contentWindow.postMessage(
+        {
+          target: 'sf-preview-inspector',
+          bridgeVer: 2,
+          gen: st.bridgeGen,
+          challenge: st.bridgeChallenge,
+          type,
+          payload: { ...payload, gen: st.bridgeGen, challenge: st.bridgeChallenge },
+        },
+        st.activePreviewOrigin
+      );
+      return true;
+    } catch (err) {
+      reportPreviewError('bridge-post', err, { toast: false });
+      return false;
+    }
+  }
+
+  async function inspectBridgeServerDiagnostic(expectedGen) {
+    if (st.disposed || st.engine !== 'fast' || st.bridgeGen !== expectedGen || st.bridgeState === 'ready') return;
+    let reason = 'timeout';
+    let detail = 'Inspector trong trang preview không phản hồi (có thể do trang không phải HTML hoặc bị CSP/mạng chặn).';
+    if (st.lastPreviewPort) {
+      try {
+        const { data } = await bpApi(`/api/preview/bridge-status?port=${encodeURIComponent(st.lastPreviewPort)}`);
+        if (st.disposed || st.bridgeGen !== expectedGen || st.bridgeState === 'ready') return;
+        if (data?.ok) {
+          if (data.status === 'csp_blocked') {
+            reason = 'csp_blocked';
+            detail = `CSP của ứng dụng chặn inspector (${data.reason || 'policy restricted'}).`;
+          } else if (data.status === 'non_html') {
+            reason = 'non_html';
+            detail = `Tài liệu đang mở không phải HTML (${data.content_type || 'non-HTML'}), không thể gắn DOM inspector.`;
+          } else if (data.status === 'upstream_error') {
+            reason = 'upstream_error';
+            detail = `Không kết nối được local server :${st.lastPreviewPort} (${data.reason || 'connection failed'}).`;
+          }
+        }
+      } catch (err) {
+        reportPreviewError('bridge-status', err, { toast: false });
       }
-    } catch (_) {}
+    }
+    if (st.disposed || st.bridgeGen !== expectedGen || st.bridgeState === 'ready') return;
+    st.bridgeState = 'error';
+    st.bridgeReason = reason;
+    st.bridgeError = detail;
+    renderSelectHint();
+    renderBridgeBanner();
+  }
+
+  function startBridgeHandshake({ resetChallenge = false } = {}) {
+    if (st.disposed || st.engine !== 'fast' || !st.activePreviewOrigin) return;
+    clearBridgeTimers();
+    if (resetChallenge || !st.bridgeChallenge) {
+      st.bridgeGen += 1;
+      st.bridgeChallenge = makeBridgeChallenge();
+    }
+    const gen = st.bridgeGen;
+    st.bridgeState = 'connecting';
+    st.bridgeError = '';
+    st.bridgeReason = '';
+    renderSelectHint();
+    renderBridgeBanner();
+
+    sendToIframe('ping', {});
+    const delays = [220, 650, 1400, 2800];
+    delays.forEach((ms) => {
+      const tid = setTimeout(() => {
+        if (st.disposed || st.engine !== 'fast' || st.bridgeGen !== gen || st.bridgeState === 'ready') return;
+        sendToIframe('ping', {});
+      }, ms);
+      bridgeRetryTimers.push(tid);
+    });
+    const failTid = setTimeout(() => {
+      inspectBridgeServerDiagnostic(gen);
+    }, 3600);
+    bridgeRetryTimers.push(failTid);
   }
 
   function syncIframePins() {
     sendToIframe('render-pins', {
-      pins: st.comments.map((c, i) => ({
-        id: c.id,
-        index: i + 1,
-        selector: c.element?.selector || '',
-        pageRect: c.element?.pageRect || null,
-        comment: c.comment,
-      })),
+      pins: getActiveComments().map((c, i) => {
+        const t = getCommentTarget(c) || {};
+        return {
+          id: c.id,
+          index: i + 1,
+          type: t.type || 'element',
+          selector: t.selector || '',
+          shadowHostSelectors: t.shadowHostSelectors || [],
+          pageRect: t.pageRect || null,
+          comment: c.comment,
+        };
+      }),
       activeId: st.activeCommentId,
     });
   }
 
+  function renderSelectHint() {
+    if (!el.selectHint) return;
+    const shouldShow = Boolean(st.selectMode && st.url && !st.popover && st.bridgeState !== 'error');
+    if (!shouldShow) {
+      el.selectHint.style.display = 'none';
+      return;
+    }
+    el.selectHint.style.display = 'inline-flex';
+    if (st.engine === 'fast' && st.bridgeState === 'connecting') {
+      el.selectHint.innerHTML = '<span class="vsc-bp-hint-dot busy"></span><span>Đang kết nối Select &amp; Comment...</span>';
+    } else {
+      el.selectHint.innerHTML = '<span class="vsc-bp-hint-dot"></span><span>Click phần tử hoặc kéo chọn vùng để bình luận</span><kbd>Esc</kbd>';
+    }
+  }
+
+  function renderBridgeBanner() {
+    if (!el.bridgeBanner) return;
+    const show = Boolean(st.engine === 'fast' && st.url && st.bridgeState === 'error' && st.selectMode);
+    if (!show) {
+      el.bridgeBanner.style.display = 'none';
+      el.bridgeBanner.innerHTML = '';
+      return;
+    }
+    el.bridgeBanner.style.display = 'flex';
+    el.bridgeBanner.innerHTML = `
+      <span class="vsc-bp-bridge-msg">⚠️ ${esc(st.bridgeError || 'Inspector chưa sẵn sàng trên trang này.')}</span>
+      <div class="vsc-bp-bridge-acts">
+        <button type="button" class="vsc-bp-mini-btn" data-bridge-retry>↻ Thử lại</button>
+        <button type="button" class="vsc-bp-mini-btn primary" data-bridge-chrome>Mở Chrome (CDP)</button>
+      </div>
+    `;
+    el.bridgeBanner.querySelector('[data-bridge-retry]')?.addEventListener('click', () => {
+      startBridgeHandshake({ resetChallenge: true });
+    });
+    el.bridgeBanner.querySelector('[data-bridge-chrome]')?.addEventListener('click', () => {
+      openUrl(st.url, { forceEngine: 'chrome' });
+    });
+  }
+
+  function renderBatchBar() {
+    if (!el.batchBar) return;
+    const curComments = getActiveComments();
+    if (!curComments.length || !st.url) {
+      el.batchBar.style.display = 'none';
+      el.batchBar.innerHTML = '';
+      return;
+    }
+    const shotCount = curComments.filter((c) => safeScreenshotDataUrl(c.screenshotDataUrl)).length;
+    const shotWarn = shotCount > MAX_SEND_ATTACHMENTS
+      ? `<span class="vsc-bp-batch-note" title="Chỉ đính kèm tối đa ${MAX_SEND_ATTACHMENTS} ảnh mỗi lần gửi">📎 ${MAX_SEND_ATTACHMENTS}/${shotCount} ảnh</span>`
+      : '';
+    el.batchBar.style.display = 'inline-flex';
+    el.batchBar.innerHTML = `
+      <button type="button" class="vsc-bp-batch-count" data-batch-drawer title="Xem danh sách comment đã ghim">
+        <span class="vsc-bp-batch-dot">${curComments.length}</span>
+        <span>comment${curComments.length > 1 ? 's' : ''}</span>
+      </button>
+      ${shotWarn}
+      ${st.batchError ? `<span class="vsc-bp-batch-err" title="${esc(st.batchError)}">⚠️ Lỗi gửi</span>` : ''}
+      <span class="vsc-bp-ctb-sep"></span>
+      <button type="button" class="vsc-bp-mini-btn" data-batch-insert ${st.batchSending ? 'disabled' : ''}>Chèn Chat</button>
+      <button type="button" class="vsc-bp-mini-btn primary" data-batch-send ${st.batchSending ? 'disabled' : ''}>
+        ${ICONS.send} <span>${st.batchSending ? 'Đang gửi...' : (st.batchError ? 'Thử gửi lại' : `Gửi tất cả (${curComments.length})`)}</span>
+      </button>
+      <button type="button" class="vsc-bp-icon-xs" data-batch-clear title="Xóa tất cả pin trên trang này" ${st.batchSending ? 'disabled' : ''}>${ICONS.close}</button>
+    `;
+    el.batchBar.querySelector('[data-batch-drawer]')?.addEventListener('click', () => {
+      st.drawerOpen = !st.drawerOpen;
+      renderCommentsDrawer();
+      syncToolbarUi();
+    });
+    el.batchBar.querySelector('[data-batch-insert]')?.addEventListener('click', () => sendAllComments({ sendNow: false }));
+    el.batchBar.querySelector('[data-batch-send]')?.addEventListener('click', () => sendAllComments({ sendNow: true }));
+    el.batchBar.querySelector('[data-batch-clear]')?.addEventListener('click', () => clearAllComments());
+  }
+
+  function clearAllComments() {
+    if (st.batchSending) return;
+    const pk = currentPageKey();
+    st.comments = st.comments.filter((c) => c.pageKey !== pk);
+    st.activeCommentId = '';
+    st.batchError = '';
+    if (st.popover?.mode === 'edit') hidePopover();
+    renderCommentsDrawer();
+    syncToolbarUi();
+    if (st.engine === 'fast') syncIframePins();
+    else renderCdpPins();
+  }
+
   function setSelectMode(enabled) {
     st.selectMode = Boolean(enabled);
+    if (!st.selectMode && st.popover?.mode === 'create') {
+      hidePopover();
+    }
     syncToolbarUi();
     if (st.engine === 'fast') {
+      if (st.selectMode && st.bridgeState !== 'ready' && st.activePreviewOrigin) {
+        startBridgeHandshake();
+      }
       sendToIframe('set-mode', { selectMode: st.selectMode });
     } else {
-      if (!st.selectMode) hideCdpHover();
+      if (!st.selectMode) {
+        cancelCdpDrag();
+        hideCdpHover();
+      }
     }
   }
 
@@ -1214,17 +1686,27 @@ export function mountWorkspaceBrowser(hostEl, {
       nextEngine = 'chrome';
     }
 
+    const prevKey = currentPageKey();
     st.engine = nextEngine;
     st.url = normalized;
+    if (prevKey !== currentPageKey()) {
+      st.docGen += 1;
+      st.activeCommentId = '';
+      st.batchError = '';
+      st.cdpPinRects = {};
+    }
     st.popover = null;
     hidePopover();
     savePrefs(st.project, { url: st.url, engine: st.engine, viewportId: st.viewportId });
     el.urlInput.value = st.url;
     el.launcher.style.display = 'none';
+    renderCommentsDrawer();
     syncToolbarUi();
 
     if (st.engine === 'fast') {
       detachCdpStream();
+      resetBridgeSession({ state: 'connecting' });
+      st.lastPreviewPort = localInfo.port;
       el.cdpShell.style.display = 'none';
       el.frameWrap.style.display = 'flex';
       applyViewportGeometry({ refit: !canvas.initialized });
@@ -1238,12 +1720,16 @@ export function mountWorkspaceBrowser(hostEl, {
         if (st.disposed || myNav !== navToken) return;
         if (!ticketData?.ok) {
           st.activePreviewOrigin = '';
+          resetBridgeSession({ state: 'error' });
+          st.bridgeError = ticketData?.error || 'Không cấp được vé Preview';
           setStatus(ticketData?.error || 'Không cấp được vé Preview', 'err');
           window.toast?.(`❌ Preview: ${ticketData?.error || 'blocked'}`, 'var(--red)');
+          renderBridgeBanner();
           return;
         }
         if (ticketData.mode === 'isolated_iframe' && ticketData.preview_url && ticketData.preview_origin) {
           st.activePreviewOrigin = ticketData.preview_origin;
+          resetBridgeSession({ state: 'connecting' });
           setStatus(`Isolated :${localInfo.port}`, 'ok');
           el.iframe.src = ticketData.preview_url;
           log(`Isolated Preview → ${normalized} (${ticketData.preview_origin})`);
@@ -1251,6 +1737,7 @@ export function mountWorkspaceBrowser(hostEl, {
         }
         // Fallback cleanly to Chrome CDP Stream on remote HTTPS/Tailscale without dedicated preview domain
         st.activePreviewOrigin = '';
+        resetBridgeSession({ state: 'idle' });
         st.engine = 'chrome';
         syncToolbarUi();
         window.toast?.('ℹ️ Host hiện tại chưa có domain Fast Preview — tự chuyển sang Chrome (CDP)', 'var(--yellow)');
@@ -1258,13 +1745,17 @@ export function mountWorkspaceBrowser(hostEl, {
       } catch (err) {
         if (st.disposed || myNav !== navToken) return;
         st.activePreviewOrigin = '';
+        resetBridgeSession({ state: 'error' });
+        st.bridgeError = err?.message || String(err);
         setStatus(`Lỗi Preview: ${err?.message || err}`, 'err');
+        renderBridgeBanner();
         return;
       }
     }
 
     // Real Chrome (CDP) mode
     st.activePreviewOrigin = '';
+    resetBridgeSession({ state: 'idle' });
     el.frameWrap.style.display = 'none';
     el.cdpShell.style.display = 'block';
     applyViewportGeometry({ refit: !canvas.initialized });
@@ -1684,52 +2175,98 @@ export function mountWorkspaceBrowser(hostEl, {
     };
   }
 
+  function cdpToStageCoords(cdpX, cdpY) {
+    return surfacePointToStage(el.cdpSurface, st.cdpWidth || 1280, st.cdpHeight || 800, cdpX, cdpY);
+  }
+
   function hideCdpHover() {
     st.cdpHoverEl = null;
     el.cdpHoverBox.style.display = 'none';
+    el.cdpHoverBox.classList.remove('is-locked');
     el.cdpHoverBadge.style.display = 'none';
+    el.cdpHoverBadge.classList.remove('is-locked');
   }
 
-  function showCdpHover(info, accent = '') {
+  function hideCdpMarquee() {
+    if (el.cdpMarquee) el.cdpMarquee.style.display = 'none';
+    if (el.cdpMarqueeSize) el.cdpMarqueeSize.style.display = 'none';
+  }
+
+  function updateCdpMarquee(x1, y1, x2, y2) {
+    if (!el.cdpMarquee || !el.cdpMarqueeSize) return;
+    const left = Math.min(x1, x2);
+    const top = Math.min(y1, y2);
+    const width = Math.max(1, Math.abs(x2 - x1));
+    const height = Math.max(1, Math.abs(y2 - y1));
+    const dr = cdpToDisplayRect({ x: left, y: top, width, height });
+    el.cdpMarquee.style.display = 'block';
+    el.cdpMarquee.style.left = `${dr.left}px`;
+    el.cdpMarquee.style.top = `${dr.top}px`;
+    el.cdpMarquee.style.width = `${dr.width}px`;
+    el.cdpMarquee.style.height = `${dr.height}px`;
+    el.cdpMarqueeSize.textContent = `${Math.round(width)} × ${Math.round(height)}`;
+    el.cdpMarqueeSize.style.display = 'block';
+    const ow = el.cdpSurface.offsetWidth || 1280;
+    const oh = el.cdpSurface.offsetHeight || 800;
+    el.cdpMarqueeSize.style.left = `${Math.max(6, Math.min(Math.max(6, ow - 86), dr.left + dr.width - 62))}px`;
+    el.cdpMarqueeSize.style.top = `${Math.max(6, Math.min(Math.max(6, oh - 24), dr.top + dr.height + 6))}px`;
+  }
+
+  function showCdpHover(targetOrInfo, locked = false) {
+    const info = normalizeTarget(targetOrInfo);
     if (!info || !info.rect) {
       hideCdpHover();
       return;
     }
     st.cdpHoverEl = info;
     const dr = cdpToDisplayRect(info.rect);
+    const isLocked = Boolean(locked);
     el.cdpHoverBox.style.display = 'block';
     el.cdpHoverBox.style.left = `${dr.left}px`;
     el.cdpHoverBox.style.top = `${dr.top}px`;
     el.cdpHoverBox.style.width = `${dr.width}px`;
     el.cdpHoverBox.style.height = `${dr.height}px`;
-    el.cdpHoverBox.style.borderColor = accent || '#0969da';
-    el.cdpHoverBox.style.background = accent ? 'rgba(249,115,22,0.14)' : 'rgba(9,105,218,0.12)';
+    el.cdpHoverBox.classList.toggle('is-locked', isLocked);
 
-    const lbl = `${formatElementTagBadge(info)}  ${info.rect.width}×${info.rect.height}`;
+    const lbl = info.type === 'region'
+      ? `Region  ${info.rect.width}×${info.rect.height}`
+      : `${formatElementTagBadge(info)}  ${info.rect.width}×${info.rect.height}`;
     el.cdpHoverBadge.textContent = lbl;
     el.cdpHoverBadge.style.display = 'block';
-    el.cdpHoverBadge.style.background = accent || '#0969da';
-    const topPos = dr.top >= 26 ? dr.top - 24 : dr.top + dr.height + 4;
+    el.cdpHoverBadge.classList.toggle('is-locked', isLocked);
+    const topPos = dr.top >= 28 ? dr.top - 26 : dr.top + dr.height + 6;
     el.cdpHoverBadge.style.left = `${Math.max(4, dr.left)}px`;
     el.cdpHoverBadge.style.top = `${Math.max(4, topPos)}px`;
   }
 
   async function refreshCdpPinRects() {
-    if (!st.cdpRunning || st.engine !== 'chrome' || !st.comments.length) {
+    const curComments = getActiveComments();
+    if (!st.cdpRunning || st.engine !== 'chrome' || !curComments.length) {
       renderCdpPins();
       return;
     }
     try {
-      const sels = st.comments.map((c) => c.element?.selector).filter(Boolean);
+      const items = curComments
+        .map((c) => {
+          const t = getCommentTarget(c);
+          if (!t || t.type !== 'element' || !t.selector) return null;
+          return { key: c.id, selector: t.selector, shadowHostSelectors: t.shadowHostSelectors || [] };
+        })
+        .filter(Boolean);
       const { data } = await bpApi('/api/preview/cdp/pins', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ selectors: sels }),
+        body: JSON.stringify({ items }),
       });
-      if (data?.ok && data.rects) {
-        st.cdpPinRects = data.rects;
+      if (data?.ok) {
+        if (data.rects && typeof data.rects === 'object') st.cdpPinRects = data.rects;
+        if (data.scroll && typeof data.scroll === 'object') {
+          st.cdpScroll = { x: Number(data.scroll.x || 0), y: Number(data.scroll.y || 0) };
+        }
       }
-    } catch (_) {}
+    } catch (err) {
+      reportPreviewError('cdp-pins', err, { toast: false });
+    }
     renderCdpPins();
   }
 
@@ -1738,17 +2275,58 @@ export function mountWorkspaceBrowser(hostEl, {
       el.cdpPins.innerHTML = '';
       return;
     }
-    el.cdpPins.innerHTML = st.comments.map((c, idx) => {
-      const rect = st.cdpPinRects[c.element?.selector] || c.element?.rect;
+    const sx = st.cdpScroll?.x || 0;
+    const sy = st.cdpScroll?.y || 0;
+    const ow = el.cdpSurface.offsetWidth || 1280;
+    const oh = el.cdpSurface.offsetHeight || 800;
+
+    el.cdpPins.innerHTML = getActiveComments().map((c, idx) => {
+      const t = getCommentTarget(c);
+      if (!t) return '';
+      const isActive = c.id === st.activeCommentId;
+      if (t.type === 'region') {
+        const pr = t.pageRect || t.rect;
+        if (!pr) return '';
+        const vx = pr.x - sx;
+        const vy = pr.y - sy;
+        const dr = cdpToDisplayRect({ x: vx, y: vy, width: pr.width, height: pr.height });
+        if (dr.left + dr.width < -24 || dr.top + dr.height < -24 || dr.left > ow + 24 || dr.top > oh + 24) return '';
+        const left = Math.max(14, Math.min(Math.max(14, ow - 14), dr.left + dr.width));
+        const top = Math.max(14, Math.min(Math.max(14, oh - 14), dr.top));
+        return `
+          <div class="vsc-bp-cdp-region-box ${isActive ? 'active' : ''}" style="left:${dr.left}px;top:${dr.top}px;width:${dr.width}px;height:${dr.height}px"></div>
+          <button
+            type="button"
+            class="vsc-bp-cdp-pin ${isActive ? 'active' : ''}"
+            data-cdp-pin-id="${esc(c.id)}"
+            data-pin-cdp-x="${Math.round(vx + pr.width)}"
+            data-pin-cdp-y="${Math.round(vy)}"
+            style="left:${left}px;top:${top}px"
+            title="#${idx + 1} ${esc(c.comment)}"
+          >${idx + 1}</button>
+        `;
+      }
+
+      const liveRect = st.cdpPinRects[c.id] !== undefined ? st.cdpPinRects[c.id] : st.cdpPinRects[t.selector];
+      let rect = liveRect;
+      let stale = false;
+      if (!rect && t.pageRect) {
+        stale = liveRect === null;
+        rect = { x: t.pageRect.x - sx, y: t.pageRect.y - sy, width: t.pageRect.width, height: t.pageRect.height };
+      } else if (!rect) {
+        rect = t.rect;
+      }
       if (!rect) return '';
       const dr = cdpToDisplayRect(rect);
-      const left = Math.max(12, dr.left + dr.width - 2);
-      const top = Math.max(12, dr.top + 2);
+      const left = Math.max(14, Math.min(Math.max(14, ow - 14), dr.left + dr.width - 2));
+      const top = Math.max(14, Math.min(Math.max(14, oh - 14), dr.top + 2));
       return `
         <button
           type="button"
-          class="vsc-bp-cdp-pin ${c.id === st.activeCommentId ? 'active' : ''}"
+          class="vsc-bp-cdp-pin ${isActive ? 'active' : ''} ${stale ? 'is-stale' : ''}"
           data-cdp-pin-id="${esc(c.id)}"
+          data-pin-cdp-x="${Math.round(rect.x + rect.width)}"
+          data-pin-cdp-y="${Math.round(rect.y)}"
           style="left:${left}px;top:${top}px"
           title="#${idx + 1} ${esc(c.comment)}"
         >${idx + 1}</button>
@@ -1756,75 +2334,226 @@ export function mountWorkspaceBrowser(hostEl, {
     }).join('');
 
     el.cdpPins.querySelectorAll('[data-cdp-pin-id]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+      });
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        focusComment(btn.dataset.cdpPinId);
+        const cid = btn.dataset.cdpPinId;
+        const pt = cdpToStageCoords(Number(btn.dataset.pinCdpX || 100), Number(btn.dataset.pinCdpY || 100));
+        openEditCommentPopover(cid, pt.x, pt.y);
       });
     });
   }
 
-  // ── Inline Floating Comment Popover (Antigravity / Codex UX) ──
+  // ── Inline Floating Comment Popover (ChatGPT / Codex Browser UX) ──
 
   function hidePopover() {
     st.popover = null;
     el.popover.style.display = 'none';
     el.popover.innerHTML = '';
-    if (st.engine === 'fast') sendToIframe('clear-highlight');
-    else if (!st.selectMode) hideCdpHover();
+    if (st.engine === 'fast') {
+      sendToIframe('lock-selection', { locked: false });
+      sendToIframe('clear-highlight');
+    } else if (!st.selectMode) {
+      hideCdpHover();
+    }
+    renderSelectHint();
   }
 
-  function openCommentPopover(elementInfo, stageAnchorX, stageAnchorY) {
-    if (!elementInfo) return;
-    st.popover = {
-      element: elementInfo,
+  function capturePopoverScreenshot(popRef) {
+    if (!popRef || st.engine !== 'chrome' || !st.cdpRunning) return;
+    const target = popRef.target;
+    popRef.screenshotLoading = true;
+    popRef.screenshotError = '';
+    updatePopoverScreenshotSlot();
+
+    bpApi('/api/preview/cdp/screenshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rect: target?.rect || null }),
+    }).then(({ data }) => {
+      if (!st.popover || st.popover !== popRef) return;
+      popRef.screenshotLoading = false;
+      if (data?.ok && data.data_url) {
+        const safeUrl = safeScreenshotDataUrl(data.data_url);
+        if (safeUrl) {
+          popRef.screenshotDataUrl = safeUrl;
+          popRef.screenshotError = '';
+        } else {
+          popRef.screenshotError = 'Ảnh chụp không hợp lệ (MIME bị từ chối)';
+          reportPreviewError('cdp-screenshot', popRef.screenshotError, { toast: false });
+        }
+      } else {
+        popRef.screenshotError = data?.error || 'Không chụp được ảnh vùng chọn';
+        reportPreviewError('cdp-screenshot', popRef.screenshotError, { toast: false });
+      }
+      updatePopoverScreenshotSlot();
+    }).catch((err) => {
+      if (!st.popover || st.popover !== popRef) return;
+      popRef.screenshotLoading = false;
+      popRef.screenshotError = err?.message || 'Lỗi chụp ảnh vùng chọn';
+      reportPreviewError('cdp-screenshot', err, { toast: false });
+      updatePopoverScreenshotSlot();
+    });
+  }
+
+  function openCommentPopover(rawTarget, stageAnchorX, stageAnchorY, { preserveDraft = '' } = {}) {
+    const target = normalizeTarget(rawTarget);
+    if (!target) return;
+    st.activeCommentId = '';
+    const popObj = {
+      mode: 'create',
+      commentId: '',
+      pageKey: currentPageKey(),
+      docGen: st.docGen,
+      target,
       anchorX: stageAnchorX,
       anchorY: stageAnchorY,
-      draft: '',
+      draft: preserveDraft,
       attachScreenshot: st.engine === 'chrome',
       screenshotDataUrl: '',
-      screenshotLoading: st.engine === 'chrome',
+      screenshotLoading: st.engine === 'chrome' && st.cdpRunning,
+      screenshotError: '',
+      sending: false,
+      sendError: '',
     };
+    st.popover = popObj;
+    if (st.engine === 'fast') {
+      sendToIframe('lock-selection', { locked: true });
+    }
+    renderSelectHint();
     renderPopover();
-
-    // Auto-capture cropped element screenshot in Chrome CDP mode!
     if (st.engine === 'chrome' && st.cdpRunning) {
-      bpApi('/api/preview/cdp/screenshot', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rect: elementInfo.rect || null }),
-      }).then(({ data }) => {
-        if (!st.popover || st.popover.element !== elementInfo) return;
-        st.popover.screenshotLoading = false;
-        if (data?.ok && data.data_url) {
-          st.popover.screenshotDataUrl = data.data_url;
-        }
-        updatePopoverScreenshotSlot();
-      }).catch(() => {
-        if (!st.popover || st.popover.element !== elementInfo) return;
-        st.popover.screenshotLoading = false;
-        updatePopoverScreenshotSlot();
+      capturePopoverScreenshot(popObj);
+    }
+  }
+
+  function openEditCommentPopover(commentId, stageAnchorX, stageAnchorY) {
+    const cm = st.comments.find((c) => c.id === commentId);
+    if (!cm) return;
+    const target = getCommentTarget(cm);
+    if (!target) return;
+    st.activeCommentId = cm.id;
+    st.popover = {
+      mode: 'edit',
+      commentId: cm.id,
+      pageKey: currentPageKey(),
+      docGen: st.docGen,
+      target,
+      anchorX: stageAnchorX,
+      anchorY: stageAnchorY,
+      draft: cm.comment || '',
+      attachScreenshot: Boolean(cm.screenshotDataUrl),
+      screenshotDataUrl: cm.screenshotDataUrl || '',
+      screenshotLoading: false,
+      screenshotError: '',
+      sending: false,
+      sendError: '',
+    };
+    if (st.engine === 'fast') {
+      sendToIframe('lock-selection', { locked: true });
+      syncIframePins();
+      sendToIframe('highlight-target', {
+        type: target.type,
+        selector: target.selector || '',
+        shadowHostSelectors: target.shadowHostSelectors || [],
+        pageRect: target.pageRect || null,
+        scroll: false,
       });
+    } else {
+      renderCdpPins();
+      showCdpHover(target, true);
+    }
+    renderCommentsDrawer();
+    renderSelectHint();
+    renderPopover();
+  }
+
+  async function stepToAncestor(ancestor) {
+    if (!ancestor || !ancestor.selector || !st.popover) return;
+    const curDraft = st.popover.draft || el.popover.querySelector('[data-pop-ta]')?.value || '';
+    if (st.engine === 'fast') {
+      // Remember draft so the incoming element-picked preserves what the user already typed
+      st._pendingStepDraft = curDraft;
+      sendToIframe('select-ancestor', {
+        selector: ancestor.selector,
+        shadowHostSelectors: ancestor.shadowHostSelectors || [],
+      });
+      return;
+    }
+    if (st.engine === 'chrome' && st.cdpRunning) {
+      try {
+        const { data } = await bpApi('/api/preview/cdp/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'selector',
+            selector: ancestor.selector,
+            shadowHostSelectors: ancestor.shadowHostSelectors || [],
+          }),
+        });
+        if (!data?.ok || !data.target) {
+          throw new Error(data?.error || 'Không tìm thấy phần tử cha trong DOM');
+        }
+        const nextTarget = normalizeTarget(data.target);
+        showCdpHover(nextTarget, true);
+        const pt = cdpToStageCoords(
+          (nextTarget.rect?.x || 0) + (nextTarget.rect?.width || 0),
+          nextTarget.rect?.y || 0
+        );
+        openCommentPopover(nextTarget, pt.x, pt.y, { preserveDraft: curDraft });
+      } catch (err) {
+        reportPreviewError('cdp-step-parent', err);
+      }
     }
   }
 
   function updatePopoverScreenshotSlot() {
     const slot = el.popover.querySelector('[data-pop-shot-slot]');
     if (!slot || !st.popover) return;
+    slot.innerHTML = '';
     if (st.popover.screenshotLoading) {
-      slot.innerHTML = '<span class="vsc-bp-shot-muted">Đang chụp vùng phần tử...</span>';
-    } else if (st.popover.screenshotDataUrl) {
-      slot.innerHTML = `
-        <label class="vsc-bp-shot-row">
-          <input type="checkbox" data-pop-shot-chk ${st.popover.attachScreenshot ? 'checked' : ''}>
-          <img class="vsc-bp-shot-thumb" src="${st.popover.screenshotDataUrl}" alt="Element preview">
-          <span>Đính kèm ảnh vùng chọn vào AI Chat</span>
-        </label>
-      `;
-      slot.querySelector('[data-pop-shot-chk]')?.addEventListener('change', (e) => {
+      const span = document.createElement('span');
+      span.className = 'vsc-bp-shot-muted';
+      span.textContent = 'Đang chụp vùng chọn...';
+      slot.appendChild(span);
+    } else if (st.popover.screenshotError) {
+      const box = document.createElement('div');
+      box.className = 'vsc-bp-shot-err';
+      const msg = document.createElement('span');
+      msg.textContent = `⚠️ ${st.popover.screenshotError}`;
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'vsc-bp-link-btn';
+      retryBtn.textContent = '↻ Thử chụp lại';
+      retryBtn.addEventListener('click', () => {
+        if (st.popover) capturePopoverScreenshot(st.popover);
+      });
+      box.appendChild(msg);
+      box.appendChild(retryBtn);
+      slot.appendChild(box);
+    } else {
+      const safeUrl = safeScreenshotDataUrl(st.popover.screenshotDataUrl);
+      if (!safeUrl) return;
+      const label = document.createElement('label');
+      label.className = 'vsc-bp-shot-row';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = Boolean(st.popover.attachScreenshot);
+      chk.addEventListener('change', (e) => {
         if (st.popover) st.popover.attachScreenshot = e.target.checked;
       });
-    } else {
-      slot.innerHTML = '';
+      const img = document.createElement('img');
+      img.className = 'vsc-bp-shot-thumb';
+      img.alt = 'Selected preview';
+      img.src = safeUrl;
+      const txt = document.createElement('span');
+      txt.textContent = 'Đính kèm ảnh vùng chọn vào AI Chat';
+      label.appendChild(chk);
+      label.appendChild(img);
+      label.appendChild(txt);
+      slot.appendChild(label);
     }
   }
 
@@ -1833,82 +2562,149 @@ export function mountWorkspaceBrowser(hostEl, {
       el.popover.style.display = 'none';
       return;
     }
-    const { element: info, anchorX, anchorY } = st.popover;
+    const pop = st.popover;
+    const info = pop.target;
+    const isEdit = pop.mode === 'edit';
+    const isRegion = info.type === 'region';
+    const curComments = getActiveComments();
+    const editIdx = isEdit ? curComments.findIndex((c) => c.id === pop.commentId) : -1;
+    const pinNumber = isEdit ? (editIdx >= 0 ? editIdx + 1 : 1) : (curComments.length + 1);
     const comp = info.component;
     const badge = formatElementTagBadge(info);
     const dim = info.rect ? `${info.rect.width}×${info.rect.height}` : '';
-    const stSum = formatStylesSummary(info.styles);
-    const nextPinNum = st.comments.length + 1;
+    const stSum = !isRegion ? formatStylesSummary(info.styles) : '';
+    const ancestors = !isRegion && Array.isArray(info.ancestors) ? info.ancestors : [];
+    const immediateParent = ancestors[0] || null;
+    const regionCount = isRegion ? (info.elementsTotal || info.elements?.length || 0) : 0;
 
     el.popover.innerHTML = `
       <div class="vsc-bp-pop-head">
         <div class="vsc-bp-pop-ident">
-          <span class="vsc-bp-pop-tag">${esc(badge)}</span>
-          ${dim ? `<span class="vsc-bp-pop-dim">${esc(dim)}</span>` : ''}
+          <span class="vsc-bp-pop-pin-num ${isEdit ? 'is-edit' : ''}">#${pinNumber}</span>
+          <span class="vsc-bp-pop-tag ${isRegion ? 'is-region' : ''}">${esc(badge)}</span>
+          ${dim && !isRegion ? `<span class="vsc-bp-pop-dim">${esc(dim)}</span>` : ''}
+          ${info.inShadowDom ? '<span class="vsc-bp-tag">Shadow</span>' : ''}
+          ${info.crossOriginFrame ? '<span class="vsc-bp-tag">Cross-Origin Frame</span>' : ''}
         </div>
-        <button type="button" class="vsc-bp-icon-xs" data-pop-close title="Đóng (Esc)">${ICONS.close}</button>
+        <div class="vsc-bp-pop-head-acts">
+          ${!isEdit && immediateParent ? `<button type="button" class="vsc-bp-pop-step-btn" data-pop-parent title="Chọn phần tử cha: <${esc(immediateParent.tag)}>">↑ Parent</button>` : ''}
+          <button type="button" class="vsc-bp-icon-xs" data-pop-close title="Đóng (Esc)">${ICONS.close}</button>
+        </div>
       </div>
+      ${!isEdit && ancestors.length > 1 ? `
+        <div class="vsc-bp-pop-crumbs">
+          ${ancestors.slice(0, 4).map((anc, i) => `
+            <button type="button" class="vsc-bp-crumb-btn" data-pop-anc-idx="${i}" title="${esc(anc.selector)}">&lt;${esc(anc.tag)}${anc.id ? `#${esc(anc.id)}` : (anc.cls ? `.${esc(anc.cls.slice(0, 14))}` : '')}&gt;</button>
+          `).join('<span class="vsc-bp-crumb-sep">›</span>')}
+        </div>
+      ` : ''}
       <div class="vsc-bp-pop-meta">
-        <div class="vsc-bp-pop-sel" title="${esc(info.selector)}">${esc(info.selector)}</div>
-        ${comp && (comp.name || comp.fileName) ? `
-          <button type="button" class="vsc-bp-pop-comp" data-pop-open-src title="Mở file component trong Editor">
-            ⚛ ${esc(comp.name || 'Component')}${comp.fileName ? ` · ${esc(comp.fileName.split('/').slice(-2).join('/'))}${comp.lineNumber ? `:${comp.lineNumber}` : ''}` : ''}
-          </button>
-        ` : ''}
-        ${info.text ? `<div class="vsc-bp-pop-text">"${esc(info.text.slice(0, 100))}"</div>` : ''}
-        ${stSum ? `<div class="vsc-bp-pop-styles">${esc(stSum)}</div>` : ''}
+        ${isRegion ? `
+          <div class="vsc-bp-pop-sel">Vùng (${info.rect?.x || 0}, ${info.rect?.y || 0}) · ${regionCount} phần tử giao cắt${info.elementsTruncated ? ` (hiển thị ${info.elements.length})` : ''}</div>
+          ${info.elements?.length ? `
+            <div class="vsc-bp-pop-region-els">
+              ${info.elements.slice(0, 4).map((it) => `<span class="vsc-bp-region-chip" title="${esc(it.selector)}">${esc(formatElementTagBadge(it))}${it.text ? ` “${esc(it.text.slice(0, 18))}”` : ''}</span>`).join('')}
+              ${regionCount > 4 ? `<span class="vsc-bp-region-more">+${regionCount - 4}</span>` : ''}
+            </div>
+          ` : ''}
+        ` : `
+          <div class="vsc-bp-pop-sel" title="${esc(info.selector)}">${esc(info.selector)}</div>
+          ${comp && (comp.name || comp.fileName) ? `
+            <button type="button" class="vsc-bp-pop-comp" data-pop-open-src title="Mở file component trong Editor">
+              ⚛ ${esc(comp.name || 'Component')}${comp.fileName ? ` · ${esc(comp.fileName.split('/').slice(-2).join('/'))}${comp.lineNumber ? `:${comp.lineNumber}` : ''}` : ''}
+            </button>
+          ` : ''}
+          ${info.text ? `<div class="vsc-bp-pop-text">"${esc(info.text.slice(0, 100))}"</div>` : ''}
+          ${stSum ? `<div class="vsc-bp-pop-styles">${esc(stSum)}</div>` : ''}
+        `}
       </div>
-      <textarea class="vsc-bp-pop-ta" data-pop-ta rows="3" placeholder="Nhận xét / yêu cầu sửa giao diện cho phần tử này... (Enter để gửi AI, ⇧Enter xuống dòng)">${esc(st.popover.draft)}</textarea>
+      <textarea class="vsc-bp-pop-ta" data-pop-ta rows="3" placeholder="${isEdit ? 'Chỉnh sửa nội dung nhận xét... (Enter để lưu, ⇧Enter xuống dòng)' : 'Mô tả thay đổi giao diện cho phần tử / vùng này... (Enter gửi AI · ⌘↵ ghim Pin)'}" ${pop.sending ? 'disabled' : ''}>${esc(pop.draft)}</textarea>
       <div class="vsc-bp-pop-shot" data-pop-shot-slot></div>
+      ${pop.sendError ? `<div class="vsc-bp-pop-err">⚠️ ${esc(pop.sendError)}</div>` : ''}
       <div class="vsc-bp-pop-foot">
-        <button type="button" class="vsc-bp-mini-btn" data-pop-pin title="Ghim comment #${nextPinNum} để gom nhiều chỗ rồi gửi 1 lần">${ICONS.pin} Pin #${nextPinNum}</button>
-        <div class="vsc-bp-pop-foot-right">
-          <button type="button" class="vsc-bp-mini-btn" data-pop-insert title="Chèn vào ô nhập AI Chat (chưa gửi)">Chèn Chat</button>
-          <button type="button" class="vsc-bp-mini-btn primary" data-pop-send title="Gửi trực tiếp cho AI xử lý ngay">${ICONS.send} Gửi AI</button>
-        </div>
+        ${isEdit ? `
+          <button type="button" class="vsc-bp-mini-btn danger" data-pop-delete ${pop.sending ? 'disabled' : ''} title="Xóa pin này">${ICONS.trash} Xóa</button>
+          <div class="vsc-bp-pop-foot-right">
+            <button type="button" class="vsc-bp-mini-btn" data-pop-send-one ${pop.sending ? 'disabled' : ''} title="Gửi riêng comment này cho AI">${ICONS.send} Gửi mục này</button>
+            <button type="button" class="vsc-bp-mini-btn primary" data-pop-save ${pop.sending ? 'disabled' : ''} title="Lưu thay đổi (Enter)">Lưu</button>
+          </div>
+        ` : `
+          <button type="button" class="vsc-bp-mini-btn" data-pop-pin ${pop.sending ? 'disabled' : ''} title="Ghim comment #${pinNumber} để gom nhiều chỗ rồi gửi 1 lần (⌘↵)">${ICONS.pin} Pin #${pinNumber}</button>
+          <div class="vsc-bp-pop-foot-right">
+            <button type="button" class="vsc-bp-mini-btn" data-pop-insert ${pop.sending ? 'disabled' : ''} title="Chèn vào ô nhập AI Chat (chưa gửi)">Chèn Chat</button>
+            <button type="button" class="vsc-bp-mini-btn primary" data-pop-send ${pop.sending ? 'disabled' : ''} title="Gửi trực tiếp cho AI xử lý ngay (Enter)">${ICONS.send} ${pop.sending ? 'Đang gửi...' : (pop.sendError ? 'Thử lại' : 'Gửi AI')}</button>
+          </div>
+        `}
       </div>
     `;
 
     el.popover.style.display = 'block';
     updatePopoverScreenshotSlot();
 
-    // Clamp popover cleanly inside the preview stage
-    const stageRect = el.stage.getBoundingClientRect();
-    const popW = 340;
-    const popH = el.popover.offsetHeight || 250;
-    let left = anchorX + 14;
-    if (left + popW > stageRect.width - 12) {
-      left = Math.max(12, anchorX - popW - 14);
+    // Clamp popover cleanly inside the visible stage box (stage padding coordinates)
+    const visLeft = el.stage.scrollLeft || 0;
+    const visTop = el.stage.scrollTop || 0;
+    const visW = el.stage.clientWidth || el.stage.getBoundingClientRect().width || 800;
+    const visH = el.stage.clientHeight || el.stage.getBoundingClientRect().height || 600;
+    const popW = Math.min(360, Math.max(260, visW - 24));
+    const popH = el.popover.offsetHeight || 260;
+    let left = pop.anchorX + 14;
+    if (left + popW > visLeft + visW - 12) {
+      left = Math.max(visLeft + 12, pop.anchorX - popW - 14);
     }
-    let top = anchorY + 14;
-    if (top + popH > stageRect.height - 12) {
-      top = Math.max(12, stageRect.height - popH - 12);
+    left = Math.max(visLeft + 12, Math.min(visLeft + visW - popW - 12, left));
+    let top = pop.anchorY + 14;
+    if (top + popH > visTop + visH - 12) {
+      top = Math.max(visTop + 12, visTop + visH - popH - 12);
     }
+    top = Math.max(visTop + 12, top);
     el.popover.style.left = `${Math.round(left)}px`;
     el.popover.style.top = `${Math.round(top)}px`;
 
     const ta = el.popover.querySelector('[data-pop-ta]');
-    ta?.focus();
+    const autoGrow = () => {
+      if (!ta) return;
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.max(64, Math.min(180, ta.scrollHeight))}px`;
+    };
+    autoGrow();
+    if (!pop.sending) ta?.focus();
     ta?.addEventListener('input', () => {
-      if (st.popover) st.popover.draft = ta.value;
+      if (st.popover) {
+        st.popover.draft = ta.value;
+        st.popover.sendError = '';
+      }
+      autoGrow();
     });
     ta?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         hidePopover();
-      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !(e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        submitPopover({ mode: 'send' });
+        submitPopover({ mode: isEdit ? 'save' : 'send' });
       } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
         e.preventDefault();
-        submitPopover({ mode: 'pin' });
+        submitPopover({ mode: isEdit ? 'save' : 'pin' });
       }
     });
 
     el.popover.querySelector('[data-pop-close]')?.addEventListener('click', () => hidePopover());
+    el.popover.querySelector('[data-pop-parent]')?.addEventListener('click', () => stepToAncestor(immediateParent));
+    el.popover.querySelectorAll('[data-pop-anc-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const anc = ancestors[Number(btn.dataset.popAncIdx)];
+        if (anc) stepToAncestor(anc);
+      });
+    });
     el.popover.querySelector('[data-pop-pin]')?.addEventListener('click', () => submitPopover({ mode: 'pin' }));
     el.popover.querySelector('[data-pop-insert]')?.addEventListener('click', () => submitPopover({ mode: 'insert' }));
     el.popover.querySelector('[data-pop-send]')?.addEventListener('click', () => submitPopover({ mode: 'send' }));
+    el.popover.querySelector('[data-pop-save]')?.addEventListener('click', () => submitPopover({ mode: 'save' }));
+    el.popover.querySelector('[data-pop-send-one]')?.addEventListener('click', () => submitPopover({ mode: 'send-one' }));
+    el.popover.querySelector('[data-pop-delete]')?.addEventListener('click', () => {
+      if (pop.commentId) deleteComment(pop.commentId);
+    });
     el.popover.querySelector('[data-pop-open-src]')?.addEventListener('click', () => {
       if (comp?.fileName && typeof onOpenFile === 'function') {
         onOpenFile(comp.fileName, comp.lineNumber || 1);
@@ -1916,92 +2712,270 @@ export function mountWorkspaceBrowser(hostEl, {
     });
   }
 
-  function submitPopover({ mode = 'pin' } = {}) {
-    if (!st.popover) return;
-    const text = (st.popover.draft || el.popover.querySelector('[data-pop-ta]')?.value || '').trim();
+  function deleteComment(commentId) {
+    if (st.batchSending) return;
+    st.comments = st.comments.filter((c) => c.id !== commentId);
+    if (st.activeCommentId === commentId) st.activeCommentId = '';
+    if (st.popover?.commentId === commentId) hidePopover();
+    renderCommentsDrawer();
+    syncToolbarUi();
+    if (st.engine === 'fast') syncIframePins();
+    else renderCdpPins();
+  }
+
+  function buildAttachmentsForComments(list) {
+    const withShots = list
+      .map((c) => ({ comment: c, safeUrl: safeScreenshotDataUrl(c.screenshotDataUrl) }))
+      .filter((x) => Boolean(x.safeUrl));
+    const truncated = Math.max(0, withShots.length - MAX_SEND_ATTACHMENTS);
+    const atts = withShots
+      .slice(0, MAX_SEND_ATTACHMENTS)
+      .map((x, idx) => {
+        const t = getCommentTarget(x.comment);
+        const slug = t?.type === 'region' ? 'region' : (t?.tag || 'ui');
+        return { filename: `comment_${idx + 1}_${slug}.png`, dataUrl: x.safeUrl };
+      });
+    return { atts, totalShots: withShots.length, truncated };
+  }
+
+  async function dispatchChatCallback(fn, md, atts) {
+    if (typeof fn !== 'function') {
+      return { ok: false, error: 'Khung AI Chat chưa được kết nối' };
+    }
+    try {
+      const res = await fn(md, atts);
+      if (res === false || (res && typeof res === 'object' && res.ok === false)) {
+        return { ok: false, error: (res && res.error) || 'Gửi AI Chat thất bại' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Lỗi gửi AI Chat' };
+    }
+  }
+
+  async function submitPopover({ mode = 'pin' } = {}) {
+    const pop = st.popover;
+    if (!pop || pop.sending) return;
+    if (pop.pageKey !== currentPageKey() || pop.docGen !== st.docGen) {
+      hidePopover();
+      window.toast?.('ℹ️ Trang preview đã chuyển route — vui lòng chọn lại phần tử trên trang hiện tại.', 'var(--yellow)');
+      return;
+    }
+    const text = (pop.draft || el.popover.querySelector('[data-pop-ta]')?.value || '').trim();
     if (!text) {
       window.toast?.('⚠️ Nhập nhận xét trước khi ghim hoặc gửi AI', 'var(--yellow)');
       el.popover.querySelector('[data-pop-ta]')?.focus();
       return;
     }
 
-    const commentObj = {
-      id: `cm_${st.nextCommentSeq++}`,
-      comment: text,
-      element: st.popover.element,
-      screenshotDataUrl: (st.popover.attachScreenshot && st.popover.screenshotDataUrl) ? st.popover.screenshotDataUrl : '',
-      createdAt: Date.now(),
-    };
+    if (mode === 'save' && pop.mode === 'edit' && pop.commentId) {
+      if (st.batchSending) return;
+      const existing = st.comments.find((c) => c.id === pop.commentId);
+      if (existing) {
+        existing.comment = text;
+        existing.revision = (existing.revision || 1) + 1;
+        existing.screenshotDataUrl = (pop.attachScreenshot ? safeScreenshotDataUrl(pop.screenshotDataUrl) : '');
+        existing.updatedAt = Date.now();
+      }
+      hidePopover();
+      renderCommentsDrawer();
+      syncToolbarUi();
+      if (st.engine === 'fast') syncIframePins();
+      else renderCdpPins();
+      window.toast?.('💾 Đã cập nhật comment');
+      return;
+    }
+
+    const nowTs = Date.now();
+    const previewKey = currentPreviewKey();
+    const pageKey = currentPageKey();
+    const safeShot = pop.attachScreenshot ? safeScreenshotDataUrl(pop.screenshotDataUrl) : '';
+    const commentObj = (pop.mode === 'edit' && pop.commentId)
+      ? (() => {
+          const ex = st.comments.find((c) => c.id === pop.commentId);
+          if (ex) {
+            ex.comment = text;
+            ex.revision = (ex.revision || 1) + 1;
+            ex.screenshotDataUrl = safeShot;
+            ex.updatedAt = nowTs;
+            return ex;
+          }
+          return {
+            id: pop.commentId,
+            revision: 1,
+            previewKey,
+            pageKey,
+            comment: text,
+            target: pop.target,
+            screenshotDataUrl: safeShot,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          };
+        })()
+      : {
+          id: `cm_${st.nextCommentSeq++}`,
+          revision: 1,
+          previewKey,
+          pageKey,
+          comment: text,
+          target: pop.target,
+          screenshotDataUrl: safeShot,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        };
 
     if (mode === 'pin') {
       st.comments.push(commentObj);
       st.activeCommentId = commentObj.id;
-      st.drawerOpen = true;
+      st.batchError = '';
       hidePopover();
       syncToolbarUi();
       renderCommentsDrawer();
       if (st.engine === 'fast') syncIframePins();
       else renderCdpPins();
-      window.toast?.(`📌 Đã ghim comment #${st.comments.length} — tiếp tục chọn hoặc bấm "Send All"`);
+      window.toast?.(`📌 Đã ghim comment #${getActiveComments().length} — tiếp tục chọn hoặc bấm "Gửi tất cả"`);
       return;
     }
 
     const vp = getActiveViewport();
     const md = formatCommentsMarkdown([commentObj], { url: st.url, viewport: `${vp.w}×${vp.h}` });
-    const atts = commentObj.screenshotDataUrl
-      ? [{ filename: `element_${commentObj.element.tag || 'ui'}.png`, dataUrl: commentObj.screenshotDataUrl }]
-      : [];
+    const { atts } = buildAttachmentsForComments([commentObj]);
+    const sendSnap = { id: commentObj.id, revision: commentObj.revision, previewKey };
 
-    hidePopover();
-    setSelectMode(false);
-    if (mode === 'insert') {
-      onInsertToChat?.(md, atts);
-    } else {
-      onSendToChat?.(md, atts);
+    pop.sending = true;
+    pop.sendError = '';
+    renderPopover();
+
+    const fn = mode === 'insert' ? onInsertToChat : onSendToChat;
+    const res = await dispatchChatCallback(fn, md, atts);
+    if (st.disposed) return;
+
+    if (!res.ok) {
+      if (st.popover === pop) {
+        pop.sending = false;
+        pop.sendError = res.error || 'Không gửi được sang AI Chat';
+        renderPopover();
+      }
+      window.toast?.(`❌ ${res.error || 'Không gửi được sang AI Chat'}`, 'var(--red)');
+      return;
     }
+
+    if (currentPreviewKey() !== sendSnap.previewKey) return;
+
+    // Success: remove ONLY if this exact (id, revision) was an existing pinned item sent via 'send-one'
+    if (mode === 'send-one') {
+      st.comments = st.comments.filter((c) => !(c.id === sendSnap.id && c.revision === sendSnap.revision));
+      if (st.activeCommentId === sendSnap.id) st.activeCommentId = '';
+      renderCommentsDrawer();
+      if (st.engine === 'fast') syncIframePins();
+      else renderCdpPins();
+    }
+    if (st.popover === pop) hidePopover();
+    if (mode !== 'send-one') setSelectMode(false);
+    syncToolbarUi();
   }
 
-  // ── Comments Review Drawer ───────────────────────────────────
+  // ── Comments Review Drawer & Transactional Batch Send ────────
 
-  function focusComment(commentId) {
+  function focusComment(commentId, { openInline = false } = {}) {
     st.activeCommentId = commentId;
-    st.drawerOpen = true;
     const cm = st.comments.find((c) => c.id === commentId);
     renderCommentsDrawer();
     syncToolbarUi();
     if (!cm) return;
+    const t = getCommentTarget(cm);
+    if (!t) return;
     if (st.engine === 'fast') {
       syncIframePins();
-      if (cm.element?.selector) {
-        sendToIframe('highlight-selector', { selector: cm.element.selector, scroll: true });
+      sendToIframe('highlight-target', {
+        type: t.type,
+        selector: t.selector || '',
+        shadowHostSelectors: t.shadowHostSelectors || [],
+        pageRect: t.pageRect || null,
+        scroll: true,
+      });
+      if (openInline) {
+        const pt = surfacePointToStage(
+          el.iframe,
+          st.iframeViewport.width || getActiveViewport().w,
+          st.iframeViewport.height || getActiveViewport().h,
+          (t.rect?.x || 100) + (t.rect?.width || 0),
+          t.rect?.y || 100
+        );
+        openEditCommentPopover(commentId, pt.x, pt.y);
       }
     } else {
       renderCdpPins();
-      showCdpHover(cm.element, '#f97316');
+      showCdpHover(t, true);
+      if (openInline) {
+        const pt = cdpToStageCoords((t.rect?.x || 100) + (t.rect?.width || 0), t.rect?.y || 100);
+        openEditCommentPopover(commentId, pt.x, pt.y);
+      }
     }
   }
 
-  function sendAllComments({ sendNow = true } = {}) {
-    if (!st.comments.length) return;
-    const vp = getActiveViewport();
-    const md = formatCommentsMarkdown(st.comments, { url: st.url, viewport: `${vp.w}×${vp.h}` });
-    const atts = st.comments
-      .filter((c) => c.screenshotDataUrl)
-      .slice(0, 4)
-      .map((c, idx) => ({ filename: `comment_${idx + 1}_${c.element?.tag || 'ui'}.png`, dataUrl: c.screenshotDataUrl }));
+  async function sendAllComments({ sendNow = true } = {}) {
+    const curComments = getActiveComments();
+    if (!curComments.length || st.batchSending) return;
+    const snapItems = curComments.map((c) => ({ ...c }));
+    const snapKeys = new Map(snapItems.map((c) => [c.id, c.revision || 1]));
+    const originKey = currentPreviewKey();
 
-    setSelectMode(false);
+    const vp = getActiveViewport();
+    const md = formatCommentsMarkdown(snapItems, { url: st.url, viewport: `${vp.w}×${vp.h}` });
+    const { atts, totalShots, truncated } = buildAttachmentsForComments(snapItems);
+    if (truncated > 0) {
+      window.toast?.(`ℹ️ Chỉ đính kèm ${MAX_SEND_ATTACHMENTS}/${totalShots} ảnh đầu tiên (toàn bộ text comment vẫn được gửi đầy đủ).`, 'var(--yellow)');
+    }
+
+    st.batchSending = true;
+    st.batchError = '';
+    renderBatchBar();
+    renderCommentsDrawer();
+
+    const fn = sendNow ? onSendToChat : onInsertToChat;
+    const res = await dispatchChatCallback(fn, md, atts);
+    if (st.disposed) return;
+
+    st.batchSending = false;
+    const samePreview = currentPreviewKey() === originKey;
+    if (!res.ok) {
+      if (samePreview) {
+        st.batchError = res.error || 'Gửi danh sách comment thất bại';
+        renderBatchBar();
+        renderCommentsDrawer();
+      }
+      window.toast?.(`❌ ${res.error || 'Gửi danh sách comment thất bại'}`, 'var(--red)');
+      return;
+    }
+
+    // If user navigated/switched preview while request was in flight, avoid mutating the new preview's UI state
+    if (!samePreview) {
+      if (sendNow) {
+        st.comments = st.comments.filter((c) => snapKeys.get(c.id) !== (c.revision || 1));
+      }
+      renderBatchBar();
+      renderCommentsDrawer();
+      return;
+    }
+
     if (sendNow) {
-      onSendToChat?.(md, atts);
-      st.comments = [];
-      st.activeCommentId = '';
-      st.drawerOpen = false;
+      // Transactional removal: clear ONLY comments whose (id, revision) still matches the sent snapshot
+      st.comments = st.comments.filter((c) => snapKeys.get(c.id) !== (c.revision || 1));
+      const remaining = getActiveComments();
+      if (!remaining.some((c) => c.id === st.activeCommentId)) st.activeCommentId = '';
+      if (st.popover?.mode === 'edit' && !remaining.some((c) => c.id === st.popover.commentId)) {
+        hidePopover();
+      }
+      if (!remaining.length) st.drawerOpen = false;
+      setSelectMode(false);
       renderCommentsDrawer();
       syncToolbarUi();
       if (st.engine === 'fast') syncIframePins();
       else renderCdpPins();
     } else {
-      onInsertToChat?.(md, atts);
+      renderBatchBar();
+      renderCommentsDrawer();
     }
   }
 
@@ -2010,58 +2984,78 @@ export function mountWorkspaceBrowser(hostEl, {
       el.drawer.style.display = 'none';
       return;
     }
+    const curComments = getActiveComments();
+    const shotCount = curComments.filter((c) => safeScreenshotDataUrl(c.screenshotDataUrl)).length;
     el.drawer.style.display = 'flex';
     el.drawer.innerHTML = `
       <div class="vsc-bp-drawer-head">
-        <span class="vsc-bp-drawer-title">${ICONS.comment} Pinned UI Comments (${st.comments.length})</span>
+        <span class="vsc-bp-drawer-title">
+          ${ICONS.comment} Pinned UI Comments (${curComments.length})
+          ${shotCount > MAX_SEND_ATTACHMENTS ? `<span class="vsc-bp-tag">📎 ${MAX_SEND_ATTACHMENTS}/${shotCount} ảnh</span>` : ''}
+        </span>
         <div class="vsc-bp-drawer-acts">
-          ${st.comments.length ? `
-            <button type="button" class="vsc-bp-mini-btn" data-drw-clear title="Xóa tất cả">${ICONS.trash} Clear</button>
-            <button type="button" class="vsc-bp-mini-btn" data-drw-insert title="Chèn toàn bộ vào khung chat">Chèn Chat</button>
-            <button type="button" class="vsc-bp-mini-btn primary" data-drw-send-all title="Gửi toàn bộ cho AI ngay">${ICONS.send} Gửi tất cả (${st.comments.length})</button>
+          ${curComments.length ? `
+            <button type="button" class="vsc-bp-mini-btn" data-drw-clear ${st.batchSending ? 'disabled' : ''} title="Xóa tất cả">${ICONS.trash} Clear</button>
+            <button type="button" class="vsc-bp-mini-btn" data-drw-insert ${st.batchSending ? 'disabled' : ''} title="Chèn toàn bộ vào khung chat">Chèn Chat</button>
+            <button type="button" class="vsc-bp-mini-btn primary" data-drw-send-all ${st.batchSending ? 'disabled' : ''} title="Gửi toàn bộ cho AI ngay">${ICONS.send} ${st.batchSending ? 'Đang gửi...' : `Gửi tất cả (${curComments.length})`}</button>
           ` : ''}
           <button type="button" class="vsc-bp-icon-xs" data-drw-close title="Thu gọn">${ICONS.close}</button>
         </div>
       </div>
+      ${st.batchError ? `<div class="vsc-bp-drawer-err">⚠️ ${esc(st.batchError)} — Các comment vẫn được giữ nguyên, hãy bấm Gửi tất cả để thử lại.</div>` : ''}
       <div class="vsc-bp-drawer-list">
-        ${st.comments.length ? st.comments.map((c, idx) => `
-          <div class="vsc-bp-cm-item ${c.id === st.activeCommentId ? 'active' : ''}" data-cm-focus="${esc(c.id)}">
-            <span class="vsc-bp-cm-num">${idx + 1}</span>
-            <div class="vsc-bp-cm-body">
-              <div class="vsc-bp-cm-top">
-                <span class="vsc-bp-pop-tag">${esc(formatElementTagBadge(c.element))}</span>
-                <span class="vsc-bp-cm-sel">${esc(c.element?.selector || '')}</span>
-                ${c.element?.component?.fileName ? `<button type="button" class="vsc-bp-cm-src" data-cm-src="${esc(c.element.component.fileName)}" data-cm-line="${esc(c.element.component.lineNumber || 1)}">⚛ ${esc(c.element.component.name || c.element.component.fileName.split('/').pop())}</button>` : ''}
+        ${curComments.length ? curComments.map((c, idx) => {
+          const t = getCommentTarget(c) || {};
+          const subLabel = t.type === 'region'
+            ? `Vùng (${t.rect?.x || 0},${t.rect?.y || 0}) · ${t.elementsTotal || t.elements?.length || 0} phần tử`
+            : (t.selector || '');
+          return `
+            <div class="vsc-bp-cm-item ${c.id === st.activeCommentId ? 'active' : ''}" data-cm-focus="${esc(c.id)}">
+              <span class="vsc-bp-cm-num">${idx + 1}</span>
+              <div class="vsc-bp-cm-body">
+                <div class="vsc-bp-cm-top">
+                  <span class="vsc-bp-pop-tag ${t.type === 'region' ? 'is-region' : ''}">${esc(formatElementTagBadge(t))}</span>
+                  <span class="vsc-bp-cm-sel">${esc(subLabel)}</span>
+                  ${t.component?.fileName ? `<button type="button" class="vsc-bp-cm-src" data-cm-src="${esc(t.component.fileName)}" data-cm-line="${esc(t.component.lineNumber || 1)}">⚛ ${esc(t.component.name || t.component.fileName.split('/').pop())}</button>` : ''}
+                </div>
+                <div class="vsc-bp-cm-msg">${esc(c.comment)}</div>
               </div>
-              <div class="vsc-bp-cm-msg">${esc(c.comment)}</div>
+              ${safeScreenshotDataUrl(c.screenshotDataUrl) ? `<img class="vsc-bp-cm-thumb" data-cm-thumb-id="${esc(c.id)}" alt="">` : ''}
+              <button type="button" class="vsc-bp-mini-btn" data-cm-edit="${esc(c.id)}" title="Sửa comment này">Sửa</button>
+              <button type="button" class="vsc-bp-icon-xs" data-cm-del="${esc(c.id)}" title="Xóa comment này">${ICONS.close}</button>
             </div>
-            ${c.screenshotDataUrl ? `<img class="vsc-bp-cm-thumb" src="${c.screenshotDataUrl}" alt="">` : ''}
-            <button type="button" class="vsc-bp-icon-xs" data-cm-del="${esc(c.id)}" title="Xóa comment này">${ICONS.close}</button>
-          </div>
-        `).join('') : '<div class="vsc-bp-drawer-empty">Chưa có comment nào. Bật <strong>Select &amp; Comment</strong> rồi bấm vào thành phần trên trang để ghi chú.</div>'}
+          `;
+        }).join('') : '<div class="vsc-bp-drawer-empty">Chưa có comment nào. Bật <strong>Select &amp; Comment</strong> rồi bấm phần tử hoặc kéo chọn vùng trên trang để ghi chú.</div>'}
       </div>
     `;
+
+    // Assign validated screenshot data URLs strictly via DOM property (never raw HTML interpolation)
+    el.drawer.querySelectorAll('[data-cm-thumb-id]').forEach((imgEl) => {
+      const cm = st.comments.find((c) => c.id === imgEl.dataset.cmThumbId);
+      const safeUrl = cm ? safeScreenshotDataUrl(cm.screenshotDataUrl) : '';
+      if (safeUrl) imgEl.src = safeUrl;
+      else imgEl.remove();
+    });
 
     el.drawer.querySelector('[data-drw-close]')?.addEventListener('click', () => {
       st.drawerOpen = false;
       renderCommentsDrawer();
       syncToolbarUi();
     });
-    el.drawer.querySelector('[data-drw-clear]')?.addEventListener('click', () => {
-      st.comments = [];
-      st.activeCommentId = '';
-      renderCommentsDrawer();
-      syncToolbarUi();
-      if (st.engine === 'fast') syncIframePins();
-      else renderCdpPins();
-    });
+    el.drawer.querySelector('[data-drw-clear]')?.addEventListener('click', () => clearAllComments());
     el.drawer.querySelector('[data-drw-insert]')?.addEventListener('click', () => sendAllComments({ sendNow: false }));
     el.drawer.querySelector('[data-drw-send-all]')?.addEventListener('click', () => sendAllComments({ sendNow: true }));
 
     el.drawer.querySelectorAll('[data-cm-focus]').forEach((row) => {
       row.addEventListener('click', (e) => {
-        if (e.target.closest('[data-cm-del]') || e.target.closest('[data-cm-src]')) return;
-        focusComment(row.dataset.cmFocus);
+        if (e.target.closest('[data-cm-del]') || e.target.closest('[data-cm-src]') || e.target.closest('[data-cm-edit]')) return;
+        focusComment(row.dataset.cmFocus, { openInline: false });
+      });
+    });
+    el.drawer.querySelectorAll('[data-cm-edit]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        focusComment(btn.dataset.cmEdit, { openInline: true });
       });
     });
     el.drawer.querySelectorAll('[data-cm-src]').forEach((btn) => {
@@ -2073,13 +3067,7 @@ export function mountWorkspaceBrowser(hostEl, {
     el.drawer.querySelectorAll('[data-cm-del]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const id = btn.dataset.cmDel;
-        st.comments = st.comments.filter((c) => c.id !== id);
-        if (st.activeCommentId === id) st.activeCommentId = '';
-        renderCommentsDrawer();
-        syncToolbarUi();
-        if (st.engine === 'fast') syncIframePins();
-        else renderCdpPins();
+        deleteComment(btn.dataset.cmDel);
       });
     });
   }
@@ -2137,14 +3125,21 @@ export function mountWorkspaceBrowser(hostEl, {
     });
   }
 
-  // ── Global Iframe Message Bridge ─────────────────────────────
+  // ── Global Iframe Message Bridge (Protocol v2 — Challenge-Bound) ──
 
   const _ALLOWED_INBOUND_MSG_TYPES = new Set([
+    'boot',
     'ready',
     'mode-changed',
     'element-picked',
+    'region-picked',
     'pin-clicked',
+    'selection-cleared',
+    'url-changed',
+    'canvas-wheel',
+    'canvas-space',
     'console-error',
+    'bridge-error',
   ]);
   const onWindowMessage = (e) => {
     if (st.disposed || !st.activePreviewOrigin || e.origin !== st.activePreviewOrigin) return;
@@ -2153,38 +3148,91 @@ export function mountWorkspaceBrowser(hostEl, {
     if (!_ALLOWED_INBOUND_MSG_TYPES.has(msg.type)) return;
     if (!el.iframe || e.source !== el.iframe.contentWindow) return;
 
+    // `boot` NEVER marks ready; it only prompts parent to issue a fresh challenged ping
+    if (msg.type === 'boot') {
+      if (st.engine === 'fast') startBridgeHandshake();
+      return;
+    }
+
+    // Strict per-navigation generation + challenge + protocol version check rejects stale prior-document messages
+    if (Number(msg.bridgeVer) !== 2) return;
+    if (!st.bridgeChallenge || Number(msg.gen) !== st.bridgeGen || String(msg.challenge || '') !== st.bridgeChallenge) {
+      return;
+    }
+
+    const p = msg.payload || {};
+    if (p.viewport && p.viewport.width > 0 && p.viewport.height > 0) {
+      st.iframeViewport = { width: Number(p.viewport.width), height: Number(p.viewport.height) };
+    }
+
     if (msg.type === 'ready') {
-      if (msg.payload?.url && document.activeElement !== el.urlInput) {
-        st.url = msg.payload.url;
-        el.urlInput.value = st.url;
+      clearBridgeTimers();
+      st.bridgeState = 'ready';
+      st.bridgeError = '';
+      st.bridgeReason = '';
+      if (p.url) {
+        handleDocumentRouteChange(p.url, { syncInput: true });
       }
-      if (msg.payload?.title) {
-        st.displayTitle = msg.payload.title;
-        onTitleChange?.(msg.payload.title);
+      if (p.title) {
+        st.displayTitle = p.title;
+        onTitleChange?.(p.title);
       }
       sendToIframe('set-mode', { selectMode: st.selectMode });
+      sendToIframe('lock-selection', { locked: Boolean(st.popover) });
       syncIframePins();
-    } else if (msg.type === 'mode-changed') {
-      st.selectMode = Boolean(msg.payload?.selectMode);
+      renderCommentsDrawer();
       syncToolbarUi();
-    } else if (msg.type === 'element-picked') {
-      const info = msg.payload?.element;
-      if (!info) return;
-      const iframeRect = el.iframe.getBoundingClientRect();
-      const stageRect = el.stage.getBoundingClientRect();
-      const sc = isCanvasActive() ? (canvas.scale || 1) : 1;
-      const ax = (iframeRect.left - stageRect.left) + Number(msg.payload.clientX || (info.rect?.x || 100)) * sc;
-      const ay = (iframeRect.top - stageRect.top) + Number(msg.payload.clientY || (info.rect?.y || 100)) * sc;
-      openCommentPopover(info, ax, ay);
+    } else if (msg.type === 'mode-changed') {
+      st.selectMode = Boolean(p.selectMode);
+      syncToolbarUi();
+    } else if (msg.type === 'selection-cleared') {
+      if (st.popover) hidePopover();
+    } else if (msg.type === 'url-changed') {
+      if (p.title) {
+        st.displayTitle = p.title;
+        onTitleChange?.(p.title);
+      }
+      if (p.url) {
+        handleDocumentRouteChange(p.url, { syncInput: true });
+      }
+    } else if (msg.type === 'element-picked' || msg.type === 'region-picked') {
+      const target = normalizeTarget(p.target || p.element);
+      if (!target) return;
+      const vpW = p.viewport?.width || st.iframeViewport.width || getActiveViewport().w;
+      const vpH = p.viewport?.height || st.iframeViewport.height || getActiveViewport().h;
+      const lx = Number.isFinite(Number(p.clientX)) ? Number(p.clientX) : ((target.rect?.x || 100) + (target.rect?.width || 0));
+      const ly = Number.isFinite(Number(p.clientY)) ? Number(p.clientY) : (target.rect?.y || 100);
+      const pt = surfacePointToStage(el.iframe, vpW, vpH, lx, ly);
+      const preserved = st._pendingStepDraft || '';
+      st._pendingStepDraft = '';
+      openCommentPopover(target, pt.x, pt.y, { preserveDraft: preserved });
     } else if (msg.type === 'pin-clicked') {
-      if (msg.payload?.id) focusComment(msg.payload.id);
+      if (!p.id) return;
+      const vpW = p.viewport?.width || st.iframeViewport.width || getActiveViewport().w;
+      const vpH = p.viewport?.height || st.iframeViewport.height || getActiveViewport().h;
+      const lx = Number.isFinite(Number(p.clientX)) ? Number(p.clientX) : 140;
+      const ly = Number.isFinite(Number(p.clientY)) ? Number(p.clientY) : 120;
+      const pt = surfacePointToStage(el.iframe, vpW, vpH, lx, ly);
+      openEditCommentPopover(p.id, pt.x, pt.y);
+    } else if (msg.type === 'canvas-wheel') {
+      if (!isCanvasActive()) return;
+      const vpW = p.viewport?.width || st.iframeViewport.width || getActiveViewport().w;
+      const vpH = p.viewport?.height || st.iframeViewport.height || getActiveViewport().h;
+      const pt = surfacePointToStage(el.iframe, vpW, vpH, Number(p.clientX || 0), Number(p.clientY || 0));
+      const clampedDelta = Math.max(-60, Math.min(60, Number(p.deltaY || 0)));
+      const factor = Math.exp(-clampedDelta * 0.01);
+      canvasZoomAt((canvas.scale || 1) * factor, pt.x, pt.y);
+    } else if (msg.type === 'canvas-space') {
+      setSpacePan(Boolean(p.active));
     } else if (msg.type === 'console-error') {
-      if (msg.payload?.message) {
-        st.consoleErrors.push(msg.payload);
+      if (p.message) {
+        st.consoleErrors.push(p);
         if (st.consoleErrors.length > 50) st.consoleErrors.shift();
         syncToolbarUi();
         if (st.consoleOpen) renderConsolePopout();
       }
+    } else if (msg.type === 'bridge-error') {
+      reportPreviewError(p.op || 'bridge', p.error || 'Lỗi inspector');
     }
   };
   window.addEventListener('message', onWindowMessage);
@@ -2245,27 +3293,56 @@ export function mountWorkspaceBrowser(hostEl, {
 
   hostEl.querySelector('[data-bp-back]')?.addEventListener('click', async () => {
     if (st.engine === 'fast') {
-      try { el.iframe.contentWindow?.history.back(); } catch (_) {}
+      if (st.bridgeState === 'ready') {
+        sendToIframe('nav-action', { action: 'back' });
+      } else {
+        try { el.iframe.contentWindow?.history.back(); } catch (err) {
+          reportPreviewError('nav-back', err, { toast: false });
+        }
+      }
     } else if (st.cdpRunning) {
-      await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'back' }) });
-      setTimeout(syncCdpMetadata, 450);
+      try {
+        await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'back' }) });
+        setTimeout(syncCdpMetadata, 450);
+      } catch (err) {
+        reportPreviewError('cdp-back', err);
+      }
     }
   });
   hostEl.querySelector('[data-bp-fwd]')?.addEventListener('click', async () => {
     if (st.engine === 'fast') {
-      try { el.iframe.contentWindow?.history.forward(); } catch (_) {}
+      if (st.bridgeState === 'ready') {
+        sendToIframe('nav-action', { action: 'forward' });
+      } else {
+        try { el.iframe.contentWindow?.history.forward(); } catch (err) {
+          reportPreviewError('nav-fwd', err, { toast: false });
+        }
+      }
     } else if (st.cdpRunning) {
-      await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'forward' }) });
-      setTimeout(syncCdpMetadata, 450);
+      try {
+        await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'forward' }) });
+        setTimeout(syncCdpMetadata, 450);
+      } catch (err) {
+        reportPreviewError('cdp-fwd', err);
+      }
     }
   });
   hostEl.querySelector('[data-bp-reload]')?.addEventListener('click', async () => {
     if (!st.url) { refreshDiscovery(); return; }
     if (st.engine === 'fast') {
-      try { el.iframe.contentWindow?.location.reload(); } catch (_) { openUrl(st.url); }
+      if (st.bridgeState === 'ready') {
+        resetBridgeSession({ state: 'connecting' });
+        sendToIframe('nav-action', { action: 'reload' });
+      } else {
+        openUrl(st.url);
+      }
     } else if (st.cdpRunning) {
-      await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reload' }) });
-      setTimeout(syncCdpMetadata, 600);
+      try {
+        await bpApi('/api/preview/cdp/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'reload' }) });
+        setTimeout(syncCdpMetadata, 600);
+      } catch (err) {
+        reportPreviewError('cdp-reload', err);
+      }
     } else {
       openUrl(st.url);
     }
@@ -2337,7 +3414,7 @@ export function mountWorkspaceBrowser(hostEl, {
 
   // Canvas Pan (click & drag outside frame, middle-mouse anywhere, or Space + drag anywhere)
   const isCanvasUiTarget = (t) => Boolean(
-    t.closest('.vsc-bp-canvas-tb, .vsc-bp-popover, .vsc-bp-console-pop, .vsc-bp-rh, .vsc-bp-launcher')
+    t.closest('.vsc-bp-canvas-tb, .vsc-bp-popover, .vsc-bp-console-pop, .vsc-bp-rh, .vsc-bp-launcher, .vsc-bp-select-hint, .vsc-bp-bridge-banner, .vsc-bp-batch-bar')
   );
   const isInsidePreviewTarget = (t) => Boolean(
     t.closest('.vsc-bp-frame-wrap, .vsc-bp-cdp-shell')
@@ -2420,38 +3497,11 @@ export function mountWorkspaceBrowser(hostEl, {
     handleCanvasWheelZoom(e);
   }, { passive: false });
 
-  // Same-origin iframe bridge: Mac trackpad pinch-zoom (Ctrl+Wheel) & Space-pan right over Fast iframe!
-  function bindIframeCanvasBridge() {
-    try {
-      const iw = el.iframe?.contentWindow;
-      if (!iw || iw.__sfCanvasBridgeBound) return;
-      iw.__sfCanvasBridgeBound = true;
-      iw.addEventListener('wheel', (ev) => {
-        if (!isCanvasActive() || !(ev.ctrlKey || ev.metaKey)) return;
-        ev.preventDefault();
-        const ir = el.iframe.getBoundingClientRect();
-        const sr = el.stage.getBoundingClientRect();
-        const sc = canvas.scale || 1;
-        const cx = (ir.left - sr.left) + ev.clientX * sc;
-        const cy = (ir.top - sr.top) + ev.clientY * sc;
-        const clampedDelta = Math.max(-60, Math.min(60, ev.deltaY));
-        const factor = Math.exp(-clampedDelta * 0.01);
-        canvasZoomAt(sc * factor, cx, cy);
-      }, { passive: false });
-      iw.addEventListener('keydown', (ev) => {
-        if (ev.code === 'Space' && !ev.repeat && isCanvasActive()) {
-          const tag = (ev.target?.tagName || '').toLowerCase();
-          if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return;
-          ev.preventDefault();
-          setSpacePan(true);
-        }
-      });
-      iw.addEventListener('keyup', (ev) => {
-        if (ev.code === 'Space') setSpacePan(false);
-      });
-    } catch (_) {}
-  }
-  el.iframe.addEventListener('load', bindIframeCanvasBridge);
+  // Trigger challenge-bound inspector handshake whenever the isolated iframe loads
+  el.iframe.addEventListener('load', () => {
+    if (st.disposed || st.engine !== 'fast' || !st.activePreviewOrigin) return;
+    startBridgeHandshake({ resetChallenge: true });
+  });
 
   // Interactive Edge & Corner Drag-Resize Handles (1:1 at any Zoom & Pan!)
   function startViewportDrag(e, dir, target) {
@@ -2713,7 +3763,7 @@ export function mountWorkspaceBrowser(hostEl, {
         kind: 'mousedown', x: pt.x, y: pt.y, button: extDownBtn,
         buttons: e.buttons || 1, clickCount: e.detail || 1, modifiers: getEventModifiers(e),
       }),
-    }).catch(() => {});
+    }).catch((err) => reportPreviewError('ext-input', err, { toast: false }));
 
     const onExtUp = (ev) => {
       window.removeEventListener('mouseup', onExtUp);
@@ -2727,7 +3777,7 @@ export function mountWorkspaceBrowser(hostEl, {
           kind: 'mouseup', x: upPt.x, y: upPt.y, button: extDownBtn,
           clickCount: ev.detail || 1, modifiers: getEventModifiers(ev),
         }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('ext-input', err, { toast: false }));
     };
     window.addEventListener('mouseup', onExtUp);
   });
@@ -2747,7 +3797,7 @@ export function mountWorkspaceBrowser(hostEl, {
         buttons: extMouseDown ? (e.buttons || 1) : 0,
         modifiers: getEventModifiers(e),
       }),
-    }).catch(() => {});
+    }).catch((err) => reportPreviewError('ext-input', err, { toast: false }));
   });
 
   el.extOverlay?.addEventListener('contextmenu', (e) => {
@@ -2769,7 +3819,7 @@ export function mountWorkspaceBrowser(hostEl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => {}).finally(() => {
+    }).catch((err) => reportPreviewError('ext-wheel', err, { toast: false })).finally(() => {
       extWheelInFlight = false;
       if (extWheelAccum.has && !st.disposed) flushExtWheelBatch();
     });
@@ -2798,13 +3848,13 @@ export function mountWorkspaceBrowser(hostEl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'text', text: e.key }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('ext-key', err, { toast: false }));
     } else {
       bpApi('/api/preview/cdp/extensions/view/input', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'key', key: e.key, code: e.code, keyCode: e.keyCode || 0, modifiers: mods }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('ext-key', err, { toast: false }));
     }
   });
 
@@ -2849,32 +3899,161 @@ export function mountWorkspaceBrowser(hostEl, {
   });
   el.sendAllTop.addEventListener('click', () => sendAllComments({ sendNow: true }));
 
-  // Chrome Stream Pointer, Coalesced Wheel, Light Hover & Keyboard Events
+  // Chrome Stream Pointer State Machine (Select Element + Drag Region + Live Input)
+  const cdpSelectPtr = { phase: 'idle', pointerId: null, startClientX: 0, startClientY: 0, startCdp: null, curCdp: null };
+
+  function cancelCdpDrag() {
+    if (cdpSelectPtr.pointerId !== null) {
+      try { el.cdpOverlay.releasePointerCapture?.(cdpSelectPtr.pointerId); } catch (_) {}
+    }
+    cdpSelectPtr.phase = 'idle';
+    cdpSelectPtr.pointerId = null;
+    cdpSelectPtr.startCdp = null;
+    cdpSelectPtr.curCdp = null;
+    hideCdpMarquee();
+  }
+
   function pumpHoverInspect() {
     if (hoverInFlight || !hoverPending || !st.selectMode || st.engine !== 'chrome' || !st.cdpRunning || st.disposed) return;
+    if (cdpSelectPtr.phase !== 'idle') return;
     const pt = hoverPending;
     hoverPending = null;
     hoverInFlight = true;
     bpApi('/api/preview/cdp/inspect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ x: pt.x, y: pt.y, light: true }),
+      body: JSON.stringify({ mode: 'point', x: pt.x, y: pt.y, light: true }),
     }).then(({ data }) => {
-      if (!st.disposed && st.selectMode && !st.popover && data?.ok && data.element) {
-        showCdpHover(data.element, '');
+      if (!st.disposed && st.selectMode && !st.popover && cdpSelectPtr.phase === 'idle' && data?.ok && (data.target || data.element)) {
+        showCdpHover(data.target || data.element, false);
+      } else if (data && data.ok === false) {
+        reportPreviewError('cdp-hover', data.error || 'Inspect failed', { toast: false });
       }
-    }).catch(() => {}).finally(() => {
+    }).catch((err) => {
+      reportPreviewError('cdp-hover', err, { toast: false });
+    }).finally(() => {
       hoverInFlight = false;
-      if (hoverPending && st.selectMode && !st.disposed) {
+      if (hoverPending && st.selectMode && cdpSelectPtr.phase === 'idle' && !st.disposed) {
         clearTimeout(hoverCooldownTimer);
         hoverCooldownTimer = setTimeout(pumpHoverInspect, 30);
       }
     });
   }
 
+  async function inspectCdpPoint(x, y, openPop = false, stageX = 0, stageY = 0) {
+    try {
+      const { data } = await bpApi('/api/preview/cdp/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'point', x, y, light: !openPop }),
+      });
+      if (st.disposed) return;
+      if (!data?.ok) {
+        reportPreviewError('cdp-inspect', data?.error || 'Không đọc được phần tử');
+        return;
+      }
+      const target = normalizeTarget(data.target || data.element);
+      if (!target) {
+        reportPreviewError('cdp-inspect', 'Không tìm thấy phần tử tại vị trí đã chọn');
+        return;
+      }
+      showCdpHover(target, openPop);
+      if (openPop) {
+        openCommentPopover(target, stageX, stageY);
+      }
+    } catch (err) {
+      reportPreviewError('cdp-inspect', err);
+    }
+  }
+
+  async function inspectCdpRegion(rect) {
+    try {
+      const { data } = await bpApi('/api/preview/cdp/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'region', rect }),
+      });
+      if (st.disposed) return;
+      if (!data?.ok || !data.target) {
+        reportPreviewError('cdp-region', data?.error || 'Không đọc được vùng đã chọn');
+        return;
+      }
+      const target = normalizeTarget(data.target);
+      showCdpHover(target, true);
+      const pt = cdpToStageCoords((target.rect?.x || 0) + (target.rect?.width || 0), target.rect?.y || 0);
+      openCommentPopover(target, pt.x, pt.y);
+    } catch (err) {
+      reportPreviewError('cdp-region', err);
+    }
+  }
+
   let mainMouseDown = false;
   let mainDownBtn = 'left';
   let mainMoveLastTs = 0;
+
+  el.cdpOverlay.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('[data-cdp-pin-id]')) return;
+    if (!st.cdpRunning || st.engine !== 'chrome' || !st.selectMode) return;
+    if (e.button !== 0 || spacePanActive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    hoverPending = null;
+    const pt = clientToCdpCoords(e.clientX, e.clientY);
+    cdpSelectPtr.phase = 'pressing';
+    cdpSelectPtr.pointerId = e.pointerId;
+    cdpSelectPtr.startClientX = e.clientX;
+    cdpSelectPtr.startClientY = e.clientY;
+    cdpSelectPtr.startCdp = pt;
+    cdpSelectPtr.curCdp = pt;
+    try { el.cdpOverlay.setPointerCapture?.(e.pointerId); } catch (_) {}
+  });
+
+  el.cdpOverlay.addEventListener('pointermove', (e) => {
+    if (!st.cdpRunning || st.engine !== 'chrome' || !st.selectMode) return;
+    if (cdpSelectPtr.phase === 'pressing' || cdpSelectPtr.phase === 'dragging') {
+      if (cdpSelectPtr.pointerId !== null && e.pointerId !== cdpSelectPtr.pointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const pt = clientToCdpCoords(e.clientX, e.clientY);
+      cdpSelectPtr.curCdp = pt;
+      const dist = Math.hypot(e.clientX - cdpSelectPtr.startClientX, e.clientY - cdpSelectPtr.startClientY);
+      if (cdpSelectPtr.phase === 'pressing' && dist >= DRAG_THRESHOLD_PX) {
+        cdpSelectPtr.phase = 'dragging';
+        hideCdpHover();
+      }
+      if (cdpSelectPtr.phase === 'dragging' && cdpSelectPtr.startCdp) {
+        updateCdpMarquee(cdpSelectPtr.startCdp.x, cdpSelectPtr.startCdp.y, pt.x, pt.y);
+      }
+    }
+  });
+
+  el.cdpOverlay.addEventListener('pointerup', async (e) => {
+    if (cdpSelectPtr.phase === 'idle') return;
+    if (cdpSelectPtr.pointerId !== null && e.pointerId !== cdpSelectPtr.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const phase = cdpSelectPtr.phase;
+    const startCdp = cdpSelectPtr.startCdp;
+    const endCdp = clientToCdpCoords(e.clientX, e.clientY);
+    cancelCdpDrag();
+    if (!st.cdpRunning || st.engine !== 'chrome' || !st.selectMode) return;
+
+    if (phase === 'dragging' && startCdp) {
+      const rect = {
+        x: Math.round(Math.min(startCdp.x, endCdp.x)),
+        y: Math.round(Math.min(startCdp.y, endCdp.y)),
+        width: Math.max(4, Math.round(Math.abs(endCdp.x - startCdp.x))),
+        height: Math.max(4, Math.round(Math.abs(endCdp.y - startCdp.y))),
+      };
+      await inspectCdpRegion(rect);
+      return;
+    }
+
+    const ptStage = clientToStageCoords(e.clientX, e.clientY);
+    await inspectCdpPoint(endCdp.x, endCdp.y, true, ptStage.x, ptStage.y);
+  });
+
+  el.cdpOverlay.addEventListener('pointercancel', () => cancelCdpDrag());
 
   el.cdpOverlay.addEventListener('mousedown', (e) => {
     if (e.target.closest('[data-cdp-pin-id]')) return;
@@ -2897,7 +4076,7 @@ export function mountWorkspaceBrowser(hostEl, {
         clickCount: e.detail || 1,
         modifiers: getEventModifiers(e),
       }),
-    }).catch(() => {});
+    }).catch((err) => reportPreviewError('cdp-input', err, { cooldownMs: 5000 }));
 
     const onMainUp = (ev) => {
       window.removeEventListener('mouseup', onMainUp);
@@ -2915,7 +4094,7 @@ export function mountWorkspaceBrowser(hostEl, {
           clickCount: ev.detail || 1,
           modifiers: getEventModifiers(ev),
         }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('cdp-input', err, { cooldownMs: 5000 }));
       setTimeout(syncCdpMetadata, 450);
       if (st.comments.length) {
         clearTimeout(pinSyncTimer);
@@ -2928,7 +4107,7 @@ export function mountWorkspaceBrowser(hostEl, {
   el.cdpOverlay.addEventListener('mousemove', (e) => {
     if (st.engine !== 'chrome' || !st.cdpRunning) return;
     if (st.selectMode) {
-      if (st.popover) return;
+      if (st.popover || cdpSelectPtr.phase !== 'idle') return;
       hoverPending = clientToCdpCoords(e.clientX, e.clientY);
       if (!hoverInFlight) pumpHoverInspect();
       return;
@@ -2948,44 +4127,18 @@ export function mountWorkspaceBrowser(hostEl, {
         buttons: mainMouseDown ? (e.buttons || (mainDownBtn === 'right' ? 2 : 1)) : 0,
         modifiers: getEventModifiers(e),
       }),
-    }).catch(() => {});
+    }).catch((err) => reportPreviewError('cdp-mousemove', err, { toast: false }));
   });
 
   el.cdpOverlay.addEventListener('contextmenu', (e) => {
-    if (!st.selectMode && st.cdpRunning && st.engine === 'chrome') {
+    if (st.cdpRunning && st.engine === 'chrome') {
       e.preventDefault();
     }
   });
 
   el.cdpOverlay.addEventListener('mouseleave', () => {
     hoverPending = null;
-    if (st.selectMode && !st.popover) hideCdpHover();
-  });
-
-  async function inspectCdpPoint(x, y, openPop = false, stageX = 0, stageY = 0) {
-    try {
-      const { data } = await bpApi('/api/preview/cdp/inspect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ x, y, light: !openPop }),
-      });
-      if (st.disposed || !data?.ok || !data.element) return;
-      showCdpHover(data.element, openPop ? '#f97316' : '');
-      if (openPop) {
-        openCommentPopover(data.element, stageX, stageY);
-      }
-    } catch (_) {}
-  }
-
-  el.cdpOverlay.addEventListener('click', async (e) => {
-    if (e.target.closest('[data-cdp-pin-id]')) return;
-    if (!st.cdpRunning || st.engine !== 'chrome' || !st.selectMode) return;
-    const pt = clientToCdpCoords(e.clientX, e.clientY);
-    e.preventDefault();
-    e.stopPropagation();
-    hoverPending = null;
-    const stageRect = el.stage.getBoundingClientRect();
-    await inspectCdpPoint(pt.x, pt.y, true, e.clientX - stageRect.left, e.clientY - stageRect.top);
+    if (st.selectMode && !st.popover && cdpSelectPtr.phase === 'idle') hideCdpHover();
   });
 
   function flushWheelBatch() {
@@ -3006,7 +4159,7 @@ export function mountWorkspaceBrowser(hostEl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).catch(() => {}).finally(() => {
+    }).catch((err) => reportPreviewError('cdp-wheel', err, { toast: false })).finally(() => {
       wheelInFlight = false;
       if (wheelAccum.has && !st.disposed) {
         flushWheelBatch();
@@ -3046,7 +4199,7 @@ export function mountWorkspaceBrowser(hostEl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind: 'text', text: e.key }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('cdp-key', err, { cooldownMs: 5000 }));
     } else {
       bpApi('/api/preview/cdp/input', {
         method: 'POST',
@@ -3054,7 +4207,7 @@ export function mountWorkspaceBrowser(hostEl, {
         body: JSON.stringify({
           kind: 'key', key: e.key, code: e.code, keyCode: e.keyCode || 0, modifiers: getEventModifiers(e),
         }),
-      }).catch(() => {});
+      }).catch((err) => reportPreviewError('cdp-key', err, { cooldownMs: 5000 }));
     }
   });
 
@@ -3074,6 +4227,8 @@ export function mountWorkspaceBrowser(hostEl, {
         e.preventDefault();
         setSelectMode(!st.selectMode);
       }
+    } else if (e.key === 'Escape' && cdpSelectPtr.phase !== 'idle') {
+      cancelCdpDrag();
     } else if (e.key === 'Escape' && st.popover) {
       hidePopover();
     } else if (e.key === 'Escape' && st.selectMode) {
@@ -3122,6 +4277,8 @@ export function mountWorkspaceBrowser(hostEl, {
       setSpacePan(false);
       detachCdpStream();
       detachExtViewStream();
+      clearBridgeTimers();
+      cancelCdpDrag();
       clearTimeout(hoverCooldownTimer);
       clearTimeout(wheelTimer);
       clearTimeout(extWheelTimer);

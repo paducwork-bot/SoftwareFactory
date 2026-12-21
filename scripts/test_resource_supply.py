@@ -30,23 +30,83 @@ class Supply(unittest.TestCase):
     def status(self):
         return self.ri.summary()["supply"]
 
-    def test_dashboard_storage_guard_uses_bounded_docker_probe(self):
+    def test_dashboard_storage_guard_uses_passive_docker_probe_only(self):
         import server
         from control_plane import docker_manager
-        data=dict(active_disk_verified=False,setting_verified=False,setting_on_wd_black=False,
-                  data_folder_setting="",docker_data_dir="/Volumes/WD_BLACK/DockerData",note="timed out")
-        with patch.object(docker_manager,"_default_probe_storage",return_value=data) as probe, \
-             patch.object(server.subprocess,"run",return_value=MagicMock(returncode=0,stdout="")):
+        data = dict(
+            active_disk_verified=False,
+            setting_verified=False,
+            setting_on_wd_black=False,
+            data_folder_setting="",
+            docker_data_dir="/Volumes/WD_BLACK/DockerData",
+            note="Docker Desktop stopped",
+        )
+        with (
+            patch.object(docker_manager, "_default_probe_storage", return_value=data) as probe,
+            patch.object(server.subprocess, "run", return_value=MagicMock(returncode=0, stdout="")),
+        ):
             def docker():
-                return next(x for x in server._check_storage_tools() if x["name"]=="Docker DataFolder")
-            self.assertEqual(docker()["status"],"unverified")
-            self.assertEqual(probe.call_count,2)
-            data.update(setting_verified=True,data_folder_setting="/Volumes/WD_BLACK/other")
-            self.assertEqual(docker()["status"],"leak")
+                return next(x for x in server._check_storage_tools() if x["name"] == "Docker DataFolder")
+
+            res_stopped = docker()
+            self.assertEqual(res_stopped["status"], "unverified")
+            self.assertFalse(res_stopped["ok"])
+            # Must call probe ONCE in passive running-VM mode only (never fall back to settings-store.json)
+            probe.assert_called_once_with(
+                server.WD_BLACK_ROOT, server.HOME_DIR, running=True, allow_settings_probe=False
+            )
+
             probe.reset_mock()
             data.update(active_disk_verified=True)
-            self.assertEqual(docker()["status"],"ok")
-            probe.assert_called_once_with(server.WD_BLACK_ROOT,server.HOME_DIR,running=True)
+            res_running = docker()
+            self.assertEqual(res_running["status"], "ok")
+            self.assertTrue(res_running["ok"])
+            probe.assert_called_once_with(
+                server.WD_BLACK_ROOT, server.HOME_DIR, running=True, allow_settings_probe=False
+            )
+
+    def test_scan_internal_heavy_uses_strict_allowlist_and_prewarm_skips_api_storage(self):
+        import plistlib
+        import server
+        from pathlib import Path
+
+        fake_home = self.tmp_root / "fake_home"
+        (fake_home / "Library/Application Support/UnknownTCCApp").mkdir(parents=True)
+        (fake_home / "Library/Application Support/Google").mkdir(parents=True)
+        (fake_home / "Library/Application Support/Claude/vm_bundles").mkdir(parents=True)
+        (fake_home / "Library/Caches/UnknownAppCache").mkdir(parents=True)
+        (fake_home / ".codex").mkdir(parents=True)
+
+        scanned: list[str] = []
+
+        def fake_du(path, timeout=15):
+            scanned.append(str(path))
+            return 250 * 1024  # 250 MB
+
+        with (
+            patch.object(server, "HOME_DIR", fake_home),
+            patch.object(server, "_du_kb", side_effect=fake_du),
+        ):
+            rows = server._scan_internal_heavy(min_mb=150)
+
+        names = {r["name"] for r in rows}
+        self.assertIn(".codex", names)
+        self.assertIn("vm_bundles", names)
+        for forbidden in ("UnknownTCCApp", "Google", "UnknownAppCache"):
+            self.assertFalse(any(forbidden in p for p in scanned), f"Unexpected TCC scan of {forbidden}: {scanned}")
+
+        # Verify _read_host_automount_status reads plist cleanly without subprocess
+        missing_p = self.tmp_root / "missing.plist"
+        self.assertFalse(server._read_host_automount_status(missing_p)["enabled"])
+        enabled_p = self.tmp_root / "enabled.plist"
+        enabled_p.write_bytes(plistlib.dumps({"AutomountDisksWithoutUserLogin": True}))
+        self.assertTrue(server._read_host_automount_status(enabled_p)["enabled"])
+
+        # Verify boot prewarm no longer invokes api_storage (which triggers _scan_internal_heavy)
+        srv_src = Path(server.__file__).read_text(encoding="utf-8")
+        prewarm_idx = srv_src.index("def _prewarm_boot_caches()")
+        prewarm_block = srv_src[prewarm_idx : prewarm_idx + 260]
+        self.assertNotIn("api_storage(", prewarm_block)
 
     def test_chat_worker_cannot_acknowledge_dashboard_reload(self):
         from control_plane.runtime import ControlPlaneRuntime

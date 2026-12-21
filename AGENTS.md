@@ -72,16 +72,17 @@ Before building new tooling, skills, workflows, or installing unfamiliar librari
 - For slow-network UI performance work, see [Interaction latency](knowledge-base/patterns/interaction-latency.md) (`sf pattern interaction-latency`) for reproducible typing, scrolling and before/after measurements.
 - Prefer matching Champions / proven Gems / Blueprints before reinventing; NEVER install anything in the Anti-List; keep all installs/caches strictly on `/Volumes/WD_BLACK`.
 
-## 7. Chrome Control Permission & Protocol — `chrome-devtools-shared` MCP Only
+## 7. Chrome Control Permission & Protocol — `sf-chrome-qa` (Zone 3) / `chrome-devtools` MCP Only
 
-When any AI agent needs to open, inspect, or interact with a live Chrome browser inside SoftwareFactory (provider setup, Meta/Google OAuth dashboards, authenticated QA, web verification):
+When any AI agent needs to open, inspect, or interact with a live Chrome browser inside SoftwareFactory (localhost app previews, web QA, provider setup, OAuth dashboards):
 
-- **Use `chrome-devtools-shared` MCP first**: Always call `chrome-devtools-shared` tools (`list_pages`, `new_page`, `select_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `close_page`, etc.), which connect directly to the managed **Zone 2 `shared` Chrome profile** (`/Volumes/WD_BLACK/Documents/SoftwareFactory/shared/chrome-profiles/shared`, loopback CDP `127.0.0.1:9222`, `--use-mock-keychain`).
+- **Use `sf-chrome-qa` MCP first (global Antigravity plugin across all `.git` repos)**: Call `sf-chrome-qa` tools (`list_pages`, `new_page`, `select_page`, `navigate_page`, `take_snapshot`, `take_screenshot`, `click`, `fill`, `close_page`, etc.), which connect via `scripts/sf_chrome_mcp_launcher.py` to the isolated **Zone 3 Throwaway QA** profile (`web-qa` on `WD_BLACK`, port dynamically resolved from `factory.yaml`, loopback `127.0.0.1`, `--use-mock-keychain`).
+- **Zone 2 `shared` (`:9222`)**: Reserve for Dashboard broker (`sf-tool-broker`) and tasks explicitly requiring pre-authenticated SoftwareFactory bot/OAuth sessions (always check `sf chrome cdp-state shared` first).
 - **Do NOT target macOS personal Chrome (Zone 1)**: Never rely on the generic `browser` subagent when it looks for `/Users/sever/Library/Application Support/Google/Chrome/DevToolsActivePort`, and NEVER ask the user to enable `chrome://inspect/#remote-debugging` on personal Chrome.
-- **Startup if closed**: If `chrome-devtools-shared` cannot reach port `9222`, launch via `sf chrome open shared` (never spawn Chrome without `--user-data-dir` on `WD_BLACK` and `--use-mock-keychain`).
-- **Tab hygiene & boundaries**:
+- **Startup if closed**: If `sf-chrome-qa` cannot reach `web-qa`, launch via `sf chrome open web-qa --wait-ready` (never spawn bare Chrome without `--user-data-dir` on `WD_BLACK` and `--use-mock-keychain`).
+- **Tab hygiene & boundaries** (routing guide, not a security boundary):
   - Call `list_pages` first; open your own tab (`new_page`) or reuse `about:blank`, NEVER overwrite or close unrelated user/project tabs, and close ONLY the tab(s) you opened (`close_page`) when pausing or finishing.
-  - NEVER read, print, or copy cookies, `Login Data`, OAuth tokens, passwords, or App Secrets; NEVER sign Zone 1 personal accounts (primary Gmail, GitHub admin, Cloudflare, banking) into `shared`.
+  - NEVER read, print, or copy cookies, `Login Data`, OAuth tokens, passwords, or App Secrets; NEVER sign Zone 1 personal accounts (primary Gmail, GitHub admin, Cloudflare, banking) into `web-qa` or `shared`.
   - ALWAYS pause and hand control back to the user for login, password re-entry, 2FA, SMS OTP, CAPTCHA, Business Verification, or legal/billing confirmations.
 - **Full standard**: See `standards/chrome-profile-standard.md`.
 

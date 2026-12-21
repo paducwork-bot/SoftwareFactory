@@ -539,9 +539,9 @@ class TestCodexPlanGoalAndChatUx(unittest.TestCase):
         ):
             self.assertIn(tok, js, f"Missing expected Codex mode token: {tok}")
 
-        self.assertIn("agent-chat.css?v=30", html)
-        self.assertIn("control-plane-pages.js?v=77", html)
-        self.assertIn("vscode-workspace.js?v=36", html)
+        self.assertIn("agent-chat.css?v=31", html)
+        self.assertIn("control-plane-pages.js?v=79", html)
+        self.assertIn("vscode-workspace.js?v=38", html)
         self.assertIn("build_single_plan_prompt_instruction", build_single_plan_prompt_instruction.__name__)
 
         node = shutil.which("node")

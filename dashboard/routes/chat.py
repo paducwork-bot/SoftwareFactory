@@ -323,6 +323,44 @@ def _bool_option(body: dict, key: str, default: bool) -> bool:
     return value
 
 
+def _verify_conversation_project(
+    cp: Any,
+    conversation_id: str,
+    expected_project_slug: Any,
+) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None]:
+    """Resolve canonical conversation detail and verify optional expected_project_slug assertion."""
+    det = cp.chat.get_conversation_detail(conversation_id)
+    if not det:
+        return None, 404, {"ok": False, "error": "Conversation not found"}
+    if expected_project_slug is not None:
+        if not isinstance(expected_project_slug, str):
+            return None, 400, {"ok": False, "error": "expected_project_slug phải là chuỗi."}
+        expected = expected_project_slug.strip()
+        if expected:
+            conv = det.get("conversation") or {}
+            actual = str(conv.get("project_slug") or "").strip()
+            if not actual and conv.get("project_id"):
+                proj = cp.db.get_project_by_id(conv["project_id"])
+                if proj:
+                    actual = str(proj.get("slug") or "").strip()
+            if actual != expected:
+                return (
+                    None,
+                    409,
+                    {
+                        "ok": False,
+                        "code": "project_mismatch",
+                        "actual_project_slug": actual,
+                        "expected_project_slug": expected,
+                        "error": (
+                            f"Cuộc hội thoại thuộc project '{actual or 'unknown'}', "
+                            f"không khớp ngữ cảnh '{expected}'."
+                        ),
+                    },
+                )
+    return det, 200, None
+
+
 def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
     """Handle POST /api/conversations/*."""
     if not path.startswith("/api/conversations/"):
@@ -335,6 +373,12 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         try:
             cp = handler._cp()
             cp.ensure_initialized()
+            _, verify_status, verify_err = _verify_conversation_project(
+                cp, parts[0], body.get("expected_project_slug")
+            )
+            if verify_err is not None:
+                handler._json_response(verify_err, status=verify_status)
+                return True
             use_real_cli = _bool_option(body, "live_cli", True)
             if not isinstance(body.get("content"), str) or not body["content"].strip():
                 raise ValueError("Tin nhắn không được để trống.")
@@ -487,9 +531,11 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         try:
             cp = handler._cp()
             cp.ensure_initialized()
-            det = cp.chat.get_conversation_detail(parts[0])
-            if not det:
-                handler._json_response({"ok": False, "error": "Conversation not found"}, status=404)
+            det, verify_status, verify_err = _verify_conversation_project(
+                cp, parts[0], body.get("expected_project_slug")
+            )
+            if verify_err is not None:
+                handler._json_response(verify_err, status=verify_status)
                 return True
             filename = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(body.get("filename") or "attachment.png")).lstrip(".")[:80]
             if not filename:
@@ -549,15 +595,87 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
                 return True
             cp.guard.assert_volume_identity(att_root, require_writable=True)
             att_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            dest = att_dir / f"{int(time.time() * 1000)}_{filename}"
+            dest = att_dir / f"{int(time.time() * 1000)}_{secrets.token_hex(4)}_{filename}"
             dest.write_bytes(raw_bytes)
             try:
                 os.chmod(dest, 0o600)
             except OSError:
                 pass
             handler._json_response(
-                {"ok": True, "path": str(dest), "filename": filename, "size_bytes": len(raw_bytes)},
+                {
+                    "ok": True,
+                    "path": str(dest),
+                    "filename": filename,
+                    "stored_name": dest.name,
+                    "size_bytes": len(raw_bytes),
+                },
                 status=201,
+            )
+        except StorageGuardError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=503)
+        except Exception as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        return True
+
+    if len(parts) == 3 and parts[1] == "attachments" and parts[2] == "cleanup":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            det, verify_status, verify_err = _verify_conversation_project(
+                cp, parts[0], body.get("expected_project_slug")
+            )
+            if verify_err is not None:
+                if verify_status == 404:
+                    handler._json_response({"ok": True, "deleted": [], "skipped_committed": []})
+                else:
+                    handler._json_response(verify_err, status=verify_status)
+                return True
+            raw_names = body.get("filenames")
+            if not isinstance(raw_names, list):
+                handler._json_response({"ok": False, "error": "filenames phải là mảng chuỗi."}, status=400)
+                return True
+            att_root = (cp.guard.config.review_snapshots_dir / "chat-attachments").resolve()
+            att_dir = (att_root / parts[0]).resolve()
+            try:
+                att_dir.relative_to(att_root)
+                is_safe_dir = att_dir != att_root
+            except ValueError:
+                is_safe_dir = False
+            if not is_safe_dir:
+                handler._json_response({"ok": False, "error": "Invalid conversation path"}, status=400)
+                return True
+            committed_contents = "\n".join(str(m.get("content") or "") for m in (det.get("messages") or []))
+            deleted_names: list[str] = []
+            skipped_committed: list[str] = []
+            for entry in raw_names[:20]:
+                if not isinstance(entry, str):
+                    continue
+                name = entry.strip()
+                if not name or "/" in name or "\\" in name or ".." in name or name in (".", ".."):
+                    continue
+                if f"/{name}]" in committed_contents or f"/{name}" in committed_contents:
+                    skipped_committed.append(name)
+                    continue
+                target = (att_dir / name).resolve()
+                try:
+                    target.relative_to(att_dir)
+                except ValueError:
+                    continue
+                if target.is_file():
+                    try:
+                        target.unlink(missing_ok=True)
+                        deleted_names.append(name)
+                    except OSError:
+                        pass
+            if att_dir.exists() and att_dir.is_dir():
+                try:
+                    if not any(att_dir.iterdir()):
+                        att_dir.rmdir()
+                except OSError:
+                    pass
+            handler._json_response(
+                {"ok": True, "deleted": deleted_names, "skipped_committed": skipped_committed},
+                status=200,
             )
         except StorageGuardError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=503)
@@ -738,6 +856,16 @@ def handle_chat_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         try:
             cp = handler._cp()
             cp.ensure_initialized()
+            if body.get("expected_project_slug") is not None:
+                _, verify_status, verify_err = _verify_conversation_project(
+                    cp, parts[0], body.get("expected_project_slug")
+                )
+                if verify_err is not None:
+                    if verify_status == 404:
+                        handler._json_response({"ok": True, "deleted": False})
+                    else:
+                        handler._json_response(verify_err, status=verify_status)
+                    return True
             if srv._get_active_chat_job_for_conv(parts[0]) is not None:
                 handler._json_response({"ok": True, "deleted": False})
                 return True

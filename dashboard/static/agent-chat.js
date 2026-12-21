@@ -1019,21 +1019,44 @@ function _loadSavedPrefs() {
   }
 }
 
-function _savePrefs(persist) {
+function _saveSharedPrefs(persist) {
   try {
+    const cur = _loadSavedPrefs();
     localStorage.setItem(_PREFS_KEY, JSON.stringify({
-      activeConvId: persist.activeConvId || null,
-      selectedProject: persist.selectedProject || '',
+      ...cur,
       selectedAdapter: persist.selectedAdapter || '',
       modelsByAdapter: persist.modelsByAdapter || {},
-      selectedMode: normalizeChatMode(persist.selectedMode),
+      selectedMode: normalizeChatMode(persist.selectedMode) === 'review' ? 'review' : 'auto',
       planEngine: normalizePlanEngine(persist.planEngine),
       goalMaxIterations: Number(persist.goalMaxIterations || 5),
       planningConfig: persist.planningConfig || null,
-      threadsCollapsed: Boolean(persist.threadsCollapsed),
       visualByProject: persist.visualByProject || {},
     }));
   } catch (_) {}
+}
+
+function _saveDashboardSurfaceState(surface) {
+  try {
+    const cur = _loadSavedPrefs();
+    localStorage.setItem(_PREFS_KEY, JSON.stringify({
+      ...cur,
+      activeConvId: surface.activeConvId || null,
+      selectedProject: surface.selectedProject || '',
+      threadsCollapsed: Boolean(surface.threadsCollapsed),
+    }));
+  } catch (_) {}
+}
+
+function _reloadSharedPrefsIntoPersist() {
+  const latest = _loadSavedPrefs();
+  _UI_PERSIST.selectedAdapter = latest.selectedAdapter || '';
+  _UI_PERSIST.modelsByAdapter = (latest.modelsByAdapter && typeof latest.modelsByAdapter === 'object') ? { ...latest.modelsByAdapter } : {};
+  _UI_PERSIST.selectedMode = normalizeChatMode(latest.selectedMode) === 'review' ? 'review' : 'auto';
+  _UI_PERSIST.planEngine = normalizePlanEngine(latest.planEngine);
+  _UI_PERSIST.goalMaxIterations = Math.max(1, Math.min(10, Number(latest.goalMaxIterations || 5) || 5));
+  _UI_PERSIST.planningConfig = latest.planningConfig || null;
+  _UI_PERSIST.visualByProject = (latest.visualByProject && typeof latest.visualByProject === 'object') ? { ...latest.visualByProject } : {};
+  return latest;
 }
 
 const _savedPrefs = _loadSavedPrefs();
@@ -1102,6 +1125,7 @@ export async function renderAntigravityChat(
   container,
   {
     fixedProjectSlug = null,
+    defaultProjectSlug = null,
     initialConvId = null,
     initialDraft = '',
     initialAdapterId = '',
@@ -1133,8 +1157,13 @@ export async function renderAntigravityChat(
   container._agCleanup = cleanup;
   const isStaleMount = () => mountDisposed || container._agMountGen !== mountGen || !container.isConnected;
 
+  // Refresh shared prefs from storage on every mount so Dashboard <-> Workspace share adapter/model/mode settings
+  const latestSavedPrefs = _reloadSharedPrefsIntoPersist();
+
   const isEmbedded = Boolean(fixedProjectSlug) && !workspaceDock;
-  const isUnifiedHome = Boolean(showDashboardOverview) && !fixedProjectSlug && !workspaceDock;
+  const lockToSingleProject = isEmbedded;
+  const workspaceProjectSlug = workspaceDock ? String(defaultProjectSlug || fixedProjectSlug || '').trim() : '';
+  const isUnifiedHome = Boolean(showDashboardOverview) && !lockToSingleProject && !workspaceDock;
 
   container.innerHTML = `<div class="ag-shell ${isEmbedded ? 'ag-embedded' : ''} ${workspaceDock ? 'ag-workspace-dock' : ''}" style="align-items:center;justify-content:center"><div class="loading"><span class="spinner"></span> ${isUnifiedHome ? 'Loading Dashboard &amp; Agent Chat...' : 'Loading Agent Chat...'}</div></div>`;
 
@@ -1190,7 +1219,7 @@ export async function renderAntigravityChat(
     apiJson('/api/projects'),
     apiJson('/api/adapters/capabilities'),
     apiJson('/api/ai-cli?include_runs=0').catch(() => ({ status: 0, data: null })),
-    fixedProjectSlug
+    lockToSingleProject
       ? apiJson(`/api/projects/${encodeURIComponent(fixedProjectSlug)}/conversations?limit=100`)
       : apiJson('/api/conversations?limit=250'),
     isUnifiedHome ? fetchDashboardSummary() : Promise.resolve(null),
@@ -1219,7 +1248,7 @@ export async function renderAntigravityChat(
         if (ra !== rb) return ra - rb;
         return String(a.name).localeCompare(String(b.name));
       });
-    if (fixedProjectSlug) {
+    if (lockToSingleProject) {
       syncProjectDisplayNames(rawList);
       return rawList;
     }
@@ -1279,7 +1308,7 @@ export async function renderAntigravityChat(
   const hostName = (convRes.data && convRes.data.host) || (aiCliRes.data && aiCliRes.data.summary?.host) || 'Mac mini M4';
 
   let initialConvs = (convRes.data && convRes.data.ok && convRes.data.conversations) || [];
-  if (!fixedProjectSlug && (!convRes.data || !convRes.data.ok) && projectList.length) {
+  if (!lockToSingleProject && (!convRes.data || !convRes.data.ok) && projectList.length) {
     const fallbackResults = await Promise.all(
       projectList.slice(0, 12).map((p) =>
         apiJson(`/api/projects/${encodeURIComponent(p.name)}/conversations?limit=20`)
@@ -1297,28 +1326,34 @@ export async function renderAntigravityChat(
     : (isEmbedded
       ? false
       : (isUnifiedHome
-        ? (_savedPrefs.threadsCollapsed !== undefined ? Boolean(_UI_PERSIST.threadsCollapsed) : true)
-        : Boolean(_UI_PERSIST.threadsCollapsed || window.innerWidth <= 900)));
+        ? (latestSavedPrefs.threadsCollapsed !== undefined ? Boolean(latestSavedPrefs.threadsCollapsed) : true)
+        : Boolean(latestSavedPrefs.threadsCollapsed || window.innerWidth <= 900)));
+
+  const initialSelectedProject = lockToSingleProject
+    ? fixedProjectSlug
+    : (workspaceProjectSlug && projectMap.has(workspaceProjectSlug)
+      ? workspaceProjectSlug
+      : (isUnifiedHome
+        ? FACTORY_PROJECT_SLUG
+        : (latestSavedPrefs.selectedProject && projectMap.has(latestSavedPrefs.selectedProject)
+          ? latestSavedPrefs.selectedProject
+          : (workspaceProjectSlug || FACTORY_PROJECT_SLUG))));
 
   const state = {
     conversations: initialConvs,
-    selectedProject:
-      fixedProjectSlug ||
-      (isUnifiedHome
-        ? FACTORY_PROJECT_SLUG
-        : (_UI_PERSIST.selectedProject && projectMap.has(_UI_PERSIST.selectedProject)
-          ? _UI_PERSIST.selectedProject
-          : FACTORY_PROJECT_SLUG)),
+    selectedProject: initialSelectedProject,
     activeConvId: workspaceDock
-      ? (initialConvId === '__new__' ? null : (requestedConvId && initialConvs.some((c) => c.id === requestedConvId) ? requestedConvId : null))
-      : (fixedProjectSlug
+      ? (initialConvId === '__new__' ? null : requestedConvId)
+      : (lockToSingleProject
         ? null
-        : (isUnifiedHome ? (requestedConvId || null) : (requestedConvId || _UI_PERSIST.activeConvId))),
+        : (isUnifiedHome ? (requestedConvId || null) : (requestedConvId || latestSavedPrefs.activeConvId || null))),
     activeDetail: null,
     viewGeneration: 0,
+    listSeq: 0,
+    activeAbortControllers: new Set(),
     draftsByThread: new Map(),
-    selectedAdapter: workspaceDock
-      ? (initialAdapterId && verifiedAdapterIds.has(initialAdapterId) ? initialAdapterId : (_UI_PERSIST.selectedAdapter || defaultCliAdapterId || ''))
+    selectedAdapter: initialAdapterId && verifiedAdapterIds.has(initialAdapterId)
+      ? initialAdapterId
       : (_UI_PERSIST.selectedAdapter || ''),
     selectedModel: '',
     selectedMode: normalizeChatMode(_UI_PERSIST.selectedMode),
@@ -1339,9 +1374,6 @@ export async function renderAntigravityChat(
     didAutoSyncModels: false,
     searchOpen: false,
     searchQuery: '',
-    dockViewAll: false,
-    dockSearch: '',
-    dockPopover: '',
     threadsCollapsed: defaultThreadsCollapsed,
     isSending: false,
     isCancelling: false,
@@ -1471,7 +1503,31 @@ export async function renderAntigravityChat(
     }
   }
 
+  function abortInFlightRequests() {
+    for (const ctrl of Array.from(state.activeAbortControllers)) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+    state.activeAbortControllers.clear();
+  }
+
+  function advanceViewGeneration() {
+    state.viewGeneration += 1;
+    abortInFlightRequests();
+    return state.viewGeneration;
+  }
+
+  function patchThreadsTriggerBadge() {
+    const btn = container.querySelector('#ag-open-threads');
+    if (!btn) return;
+    const hasRunning = state.runningJobsByConv.size > 0;
+    const hasUnread = state.unreadCompletedConvs.size > 0
+      || state.conversations.some((c) => c && isConvUnreadCompleted(c));
+    btn.classList.toggle('has-running', hasRunning);
+    btn.classList.toggle('has-unread', !hasRunning && hasUnread);
+  }
+
   function patchSidebarRunningDots() {
+    patchThreadsTriggerBadge();
     const groupsEl = container.querySelector('#ag-sb-groups');
     if (!groupsEl) return;
     groupsEl.querySelectorAll('.ag-thread-row').forEach((row) => {
@@ -1542,7 +1598,8 @@ export async function renderAntigravityChat(
             groupsEl.innerHTML = buildSidebarGroupsHtml();
             bindSidebarGroupsEvents(groupsEl);
           }
-          if (workspaceDock && (!state.activeConvId || state.dockViewAll)) {
+          patchThreadsTriggerBadge();
+          if (workspaceDock && !state.activeConvId) {
             render();
           }
         }
@@ -1625,6 +1682,7 @@ export async function renderAntigravityChat(
 
   innerCleanup = () => {
     state.disposed = true;
+    abortInFlightRequests();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('online', onBrowserOnline);
     stopJobPolling();
@@ -2606,13 +2664,8 @@ export async function renderAntigravityChat(
   }
   restoreModelForCurrentAdapter();
 
-  // Validate persisted conversation still exists
-  if (state.activeConvId && !state.conversations.some((c) => c.id === state.activeConvId)) {
-    state.activeConvId = null;
-  }
-
-  // If embedded in Project Workspace tab, normalize project_slug on conversations
-  if (fixedProjectSlug) {
+  // If embedded in Project tab (/project/<slug>), normalize project_slug on conversations
+  if (lockToSingleProject) {
     state.conversations = state.conversations.map((c) => ({ ...c, project_slug: c.project_slug || fixedProjectSlug }));
     if (!state.activeConvId && initialConvId !== '__new__' && state.conversations.length) {
       state.activeConvId = state.conversations[0].id;
@@ -2631,20 +2684,94 @@ export async function renderAntigravityChat(
     return projectMap.get(state.selectedProject) || null;
   }
 
+  function resolveLocalConvOwner(convId) {
+    if (!convId) return '';
+    if (state.activeDetail?.conversation?.id === convId && state.activeDetail.conversation.project_slug) {
+      return String(state.activeDetail.conversation.project_slug).trim();
+    }
+    const matched = state.conversations.find((c) => c && c.id === convId);
+    if (matched && matched.project_slug) {
+      return String(matched.project_slug).trim();
+    }
+    if (lockToSingleProject) return String(fixedProjectSlug || '').trim();
+    return '';
+  }
+
+  async function resolveConversationContext(convId, { signal } = {}) {
+    if (!convId) {
+      const slug = lockToSingleProject
+        ? fixedProjectSlug
+        : (state.selectedProject || workspaceProjectSlug || FACTORY_PROJECT_SLUG);
+      return { ok: true, convId: null, projectSlug: slug, status: 'new' };
+    }
+    const localSlug = resolveLocalConvOwner(convId);
+    if (localSlug) {
+      const localStatus = state.activeDetail?.conversation?.id === convId
+        ? String(state.activeDetail.conversation.status || 'active')
+        : String(state.conversations.find((c) => c && c.id === convId)?.status || 'active');
+      if (localStatus !== 'active') {
+        return { ok: false, error: 'Cuộc hội thoại đã được lưu trữ' };
+      }
+      return { ok: true, convId, projectSlug: localSlug, status: localStatus };
+    }
+    try {
+      const { status, data } = await apiJson(`/api/conversations/${encodeURIComponent(convId)}`, signal ? { signal } : {});
+      if (status !== 200 || !data?.ok || !data.conversation) {
+        return { ok: false, error: data?.error || 'Không tìm thấy cuộc hội thoại' };
+      }
+      const conv = data.conversation;
+      const slug = String(conv.project_slug || '').trim();
+      if (!slug) {
+        return { ok: false, error: 'Không xác định được project sở hữu cuộc hội thoại' };
+      }
+      if (conv.status && conv.status !== 'active') {
+        return { ok: false, error: 'Cuộc hội thoại đã được lưu trữ' };
+      }
+      return { ok: true, convId, projectSlug: slug, status: conv.status || 'active', detail: data };
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return { ok: false, aborted: true, error: 'Ngữ cảnh hội thoại đã thay đổi' };
+      }
+      return { ok: false, error: err?.message || 'Không xác minh được cuộc hội thoại' };
+    }
+  }
+
+  function persistSharedPrefs() {
+    _UI_PERSIST.selectedAdapter = state.selectedAdapter || '';
+    _UI_PERSIST.selectedMode = state.selectedMode === 'review' ? 'review' : 'auto';
+    _UI_PERSIST.planEngine = normalizePlanEngine(state.planEngine);
+    _UI_PERSIST.goalMaxIterations = Number(state.goalConfig?.maxIterations || 5);
+    _UI_PERSIST.planningConfig = state.planningConfig;
+    _saveSharedPrefs(_UI_PERSIST);
+  }
+
+  let _lastNotifiedConvKey = null;
+  let _lastSavedSurfaceKey = null;
+
   function syncPersist() {
-    if (typeof onConvChange === 'function') {
-      try { onConvChange(state.activeConvId); } catch (_) {}
+    const activeOwner = state.activeConvId
+      ? resolveLocalConvOwner(state.activeConvId)
+      : (state.selectedProject || workspaceProjectSlug || '');
+    const nextConvKey = `${state.activeConvId || ''}::${activeOwner || ''}`;
+    if (typeof onConvChange === 'function' && nextConvKey !== _lastNotifiedConvKey) {
+      _lastNotifiedConvKey = nextConvKey;
+      try {
+        onConvChange(state.activeConvId, { convId: state.activeConvId || null, projectSlug: activeOwner || '' });
+      } catch (_) {}
     }
     if (!isEmbedded && !workspaceDock) {
       _UI_PERSIST.activeConvId = state.activeConvId;
       _UI_PERSIST.selectedProject = state.selectedProject;
-      _UI_PERSIST.selectedAdapter = state.selectedAdapter;
-      _UI_PERSIST.selectedMode = state.selectedMode === 'review' ? 'review' : 'auto';
-      _UI_PERSIST.planEngine = normalizePlanEngine(state.planEngine);
-      _UI_PERSIST.goalMaxIterations = Number(state.goalConfig?.maxIterations || 5);
-      _UI_PERSIST.planningConfig = state.planningConfig;
       _UI_PERSIST.threadsCollapsed = state.threadsCollapsed;
-      _savePrefs(_UI_PERSIST);
+      const surfKey = `${state.activeConvId || ''}::${state.selectedProject || ''}::${state.threadsCollapsed ? 1 : 0}`;
+      if (surfKey !== _lastSavedSurfaceKey) {
+        _lastSavedSurfaceKey = surfKey;
+        _saveDashboardSurfaceState({
+          activeConvId: state.activeConvId,
+          selectedProject: state.selectedProject,
+          threadsCollapsed: state.threadsCollapsed,
+        });
+      }
       const homeUrl = isUnifiedHome ? '/' : '/agent-chat';
       const targetUrl = state.activeConvId
         ? `/agent-chat/${encodeURIComponent(state.activeConvId)}`
@@ -2701,22 +2828,37 @@ export async function renderAntigravityChat(
   }
 
   async function refreshConversationsList() {
-    const url = fixedProjectSlug
+    const seq = ++state.listSeq;
+    const url = lockToSingleProject
       ? `/api/projects/${encodeURIComponent(fixedProjectSlug)}/conversations?limit=100`
       : '/api/conversations?limit=250';
     const { data } = await apiJson(url);
+    if (seq !== state.listSeq || state.disposed || isStaleMount()) return;
     if (data && data.ok) {
-      state.conversations = (data.conversations || []).map((c) => ({
+      const nextList = (data.conversations || []).map((c) => ({
         ...c,
-        project_slug: c.project_slug || fixedProjectSlug || '',
+        project_slug: c.project_slug || (lockToSingleProject ? fixedProjectSlug : '') || '',
       }));
+      // Preserve an active conversation outside the top 250 window so sidebar/owner stays consistent
+      if (
+        state.activeConvId
+        && state.activeDetail?.conversation?.id === state.activeConvId
+        && state.activeDetail.conversation.status === 'active'
+        && !nextList.some((c) => c.id === state.activeConvId)
+      ) {
+        nextList.unshift({
+          ...state.activeDetail.conversation,
+          project_slug: state.activeDetail.conversation.project_slug || (lockToSingleProject ? fixedProjectSlug : '') || '',
+        });
+      }
+      state.conversations = nextList;
       if (data.active_jobs_by_conv && typeof data.active_jobs_by_conv === 'object') {
         state.runningJobsByConv = new Map(Object.entries(data.active_jobs_by_conv));
       }
     }
   }
 
-  async function loadDetail(convId, { keepPolling = false } = {}) {
+  async function loadDetail(convId, { keepPolling = false, initialHydrate = false } = {}) {
     const detailSeq = ++state.detailSeq;
     if (!keepPolling && state.autoDraftConvId && state.autoDraftConvId !== convId) {
       state.draftText = '';
@@ -2734,15 +2876,45 @@ export async function renderAntigravityChat(
     if (detailSeq !== state.detailSeq || state.disposed || isStaleMount() || state.activeConvId !== convId) {
       return;
     }
-    if (data && data.ok) {
+    if (data && data.ok && data.conversation) {
+      const convObj = data.conversation;
+      const canonicalSlug = String(
+        convObj.project_slug
+        || state.conversations.find((c) => c.id === convId)?.project_slug
+        || (lockToSingleProject ? fixedProjectSlug : '')
+        || ''
+      ).trim();
+      const isArchivedOnHydrate = initialHydrate && convObj.status && convObj.status !== 'active';
+      const isForeignOnWorkspaceHydrate = initialHydrate && workspaceDock && workspaceProjectSlug && canonicalSlug && canonicalSlug !== workspaceProjectSlug;
+      if (isArchivedOnHydrate || isForeignOnWorkspaceHydrate) {
+        stopJobPolling();
+        state.activeDetail = null;
+        state.activeConvId = null;
+        state.activeJob = null;
+        state.isSending = false;
+        state.isCancelling = false;
+        if (workspaceDock && workspaceProjectSlug) {
+          state.selectedProject = workspaceProjectSlug;
+        }
+        return;
+      }
       if (!keepPolling && state.activeDetail?.conversation?.id !== convId && state.draftsByThread.has(convId)) {
         state.draftText = state.draftsByThread.get(convId);
         state.draftsByThread.delete(convId);
       }
+      if (canonicalSlug && !convObj.project_slug) {
+        convObj.project_slug = canonicalSlug;
+      }
       state.activeDetail = data;
       const matched = state.conversations.find((c) => c.id === convId);
-      if (matched && matched.project_slug && !fixedProjectSlug) {
-        state.selectedProject = matched.project_slug;
+      if (!matched && convObj.status === 'active') {
+        state.conversations = [
+          { ...convObj, project_slug: canonicalSlug },
+          ...state.conversations,
+        ];
+      }
+      if (canonicalSlug && !lockToSingleProject) {
+        state.selectedProject = canonicalSlug;
       }
       if (!keepPolling) {
         state.planAutoExecute = false;
@@ -2879,13 +3051,23 @@ export async function renderAntigravityChat(
 
     const groups = new Map();
     for (const c of filtered) {
-      const slug = c.project_slug || fixedProjectSlug || 'unknown';
+      const slug = c.project_slug || (lockToSingleProject ? fixedProjectSlug : '') || 'unknown';
       if (!groups.has(slug)) groups.set(slug, []);
       groups.get(slug).push(c);
     }
 
+    // In workspace dock, ensure the current workspace project is always visible at the top
+    if (!lockToSingleProject && workspaceProjectSlug) {
+      const wsLabelLow = projectDisplayName(workspaceProjectSlug).toLowerCase();
+      if (!q || workspaceProjectSlug.toLowerCase().includes(q) || wsLabelLow.includes(q)) {
+        if (!groups.has(workspaceProjectSlug)) {
+          groups.set(workspaceProjectSlug, []);
+        }
+      }
+    }
+
     // Always pin SoftwareFactory + manifest-pinned factories at top in multi-project chat
-    if (!fixedProjectSlug) {
+    if (!lockToSingleProject) {
       const pinnedList = projectList.filter((p) => p && isPinnedProject(p.name));
       for (const p of pinnedList) {
         const labelLow = projectDisplayName(p.name).toLowerCase();
@@ -2902,9 +3084,13 @@ export async function renderAntigravityChat(
       groups.set(state.selectedProject, []);
     }
 
-    // Sort groups: pinned projects ALWAYS first in exact pin_order (1 -> 2 -> 3), then most recent updated_at
+    // Sort groups: current workspace project first (in workspaceDock), then pinned projects in pin_order, then most recent updated_at
     return Array.from(groups.entries()).sort((a, b) => {
-      if (!fixedProjectSlug) {
+      if (!lockToSingleProject && workspaceProjectSlug) {
+        if (a[0] === workspaceProjectSlug && b[0] !== workspaceProjectSlug) return -1;
+        if (b[0] === workspaceProjectSlug && a[0] !== workspaceProjectSlug) return 1;
+      }
+      if (!lockToSingleProject) {
         const aPin = isPinnedProject(a[0]);
         const bPin = isPinnedProject(b[0]);
         if (aPin && !bPin) return -1;
@@ -3075,15 +3261,28 @@ export async function renderAntigravityChat(
     `;
   }
 
+  function readCleanActiveFile() {
+    if (!workspaceDock || typeof getActiveFile !== 'function') return '';
+    const af = String(getActiveFile() || '').trim();
+    if (!af || af === 'browser:preview') return '';
+    return af;
+  }
+
   function buildComposerPopoverHtml() {
     const pop = state.composerPopover;
     if (!pop) return '';
     if (pop === 'plus') {
+      const activeFile = readCleanActiveFile();
       return `
         <div class="ag-composer-popover" id="ag-composer-popover" role="menu">
           <button type="button" class="ag-cpop-item" id="ag-cpop-attach">
             ${ICONS.paperclip}<span>Đính kèm file / ảnh...</span>
           </button>
+          ${activeFile ? `
+            <button type="button" class="ag-cpop-item" id="ag-cpop-mention-file" data-active-file="${esc(activeFile)}">
+              ${ICONS.folder}<span>Chèn @${esc(activeFile.split('/').pop())}</span>
+            </button>
+          ` : ''}
           ${state.activeConvId ? `
             <button type="button" class="ag-cpop-item" id="ag-cpop-compact">
               ${ICONS.layers}<span>Nén ngữ cảnh (/compact)</span>
@@ -3191,7 +3390,7 @@ export async function renderAntigravityChat(
     ].filter(Boolean).join(' · ');
 
     const isSelectedPinned = isPinnedProject(state.selectedProject);
-    const projectControl = fixedProjectSlug
+    const projectControl = lockToSingleProject
       ? `<span class="ag-ctx-item" title="${esc(projMetaTip)}">${ICONS.folder}<span>${esc(projectDisplayName(fixedProjectSlug))}</span></span>`
       : `
         <span class="ag-ctx-item ${isSelectedPinned ? 'is-pinned' : ''}" title="${esc(projMetaTip || 'Chọn project')}">
@@ -3201,6 +3400,24 @@ export async function renderAntigravityChat(
           </select>
         </span>
       `;
+
+    const activeFile = readCleanActiveFile();
+    const activeConvOwner = state.activeConvId ? resolveLocalConvOwner(state.activeConvId) : '';
+    const isForeignWorkspaceThread = Boolean(
+      workspaceDock
+      && state.activeConvId
+      && activeConvOwner
+      && workspaceProjectSlug
+      && activeConvOwner !== workspaceProjectSlug
+    );
+    const foreignCtxBarHtml = isForeignWorkspaceThread
+      ? `
+        <div class="ag-foreign-ctx-bar" id="ag-foreign-ctx-bar">
+          <span class="ag-foreign-ctx-text">Đang xem hội thoại của <strong>${esc(projectDisplayName(activeConvOwner))}</strong> · Workspace: <code>${esc(workspaceProjectSlug)}</code></span>
+          <button type="button" class="ag-foreign-ctx-btn" id="ag-switch-workspace-chat">Chat mới cho ${esc(projectDisplayName(workspaceProjectSlug))}</button>
+        </div>
+      `
+      : '';
 
     const planCfg = state.planningConfig || buildDefaultPlanningConfig(3);
     const planParticipants = planCfg.participants || [];
@@ -3221,10 +3438,15 @@ export async function renderAntigravityChat(
             ? 'Hỏi hoặc giao việc cho SoftwareFactory... (gõ / lệnh, @ file · Shift+Tab Plan/Goal)'
             : `Hỏi hoặc giao việc cho ${projectDisplayName(state.selectedProject) || 'project'}... (gõ / lệnh, @ file · Shift+Tab Plan/Goal)`;
 
-    const standaloneCtxBar = !fixedProjectSlug
+    const activeFileChipHtml = activeFile
+      ? `<button type="button" class="ag-active-file-chip" id="ag-active-file-chip" data-active-file="${esc(activeFile)}" title="Chèn @${esc(activeFile)} vào câu hỏi (Workspace: ${esc(workspaceProjectSlug)})"><span>@${esc(activeFile.split('/').pop())}</span></button>`
+      : '';
+
+    const standaloneCtxBar = !lockToSingleProject
       ? `
         <div class="ag-composer-ctx">
           <div class="ag-ctx-left">${projectControl}</div>
+          ${workspaceDock ? `<div class="ag-ctx-right" id="ag-ctx-right">${activeFileChipHtml}</div>` : ''}
         </div>
       `
       : '';
@@ -3253,6 +3475,7 @@ export async function renderAntigravityChat(
       <div class="ag-composer-wrap">
         <div class="ag-ac-popup hidden" id="ag-autocomplete" role="listbox"></div>
         ${buildComposerPopoverHtml()}
+        ${foreignCtxBarHtml}
         <div class="ag-composer ${composerStateCls}" id="ag-composer-card">
           ${standaloneCtxBar}
           ${buildGoalBarHtml()}
@@ -3356,7 +3579,7 @@ export async function renderAntigravityChat(
   function buildSidebarGroupsHtml() {
     const groups = groupConversationsByProject();
     let lastPinnedIdx = -1;
-    if (!fixedProjectSlug) {
+    if (!lockToSingleProject) {
       groups.forEach(([slug], idx) => {
         if (isPinnedProject(slug)) lastPinnedIdx = idx;
       });
@@ -3366,14 +3589,15 @@ export async function renderAntigravityChat(
           const expanded = _UI_PERSIST.expandedProjects.has(slug) || Boolean(state.searchQuery.trim());
           const visible = expanded ? items : items.slice(0, 5);
           const remaining = items.length - visible.length;
-          const isPinned = !fixedProjectSlug && isPinnedProject(slug);
+          const isWsCurrent = Boolean(workspaceProjectSlug && slug === workspaceProjectSlug);
+          const isPinned = !lockToSingleProject && !isWsCurrent && isPinnedProject(slug);
           const isPinnedLast = isPinned && idx === lastPinnedIdx && idx < groups.length - 1;
           return `
-            <div class="ag-proj-group ${isPinned ? 'is-pinned-group' : ''} ${isPinnedLast ? 'is-pinned-last' : ''}">
-              <div class="ag-proj-header ${slug === state.selectedProject ? 'selected' : ''} ${isPinned ? 'is-pinned' : ''}" data-proj-select="${esc(slug)}" role="button" tabindex="0">
+            <div class="ag-proj-group ${isWsCurrent ? 'is-ws-current-group' : ''} ${isPinned ? 'is-pinned-group' : ''} ${isPinnedLast ? 'is-pinned-last' : ''}">
+              <div class="ag-proj-header ${slug === state.selectedProject ? 'selected' : ''} ${isPinned ? 'is-pinned' : ''} ${isWsCurrent ? 'is-ws-current' : ''}" data-proj-select="${esc(slug)}" role="button" tabindex="0">
                 ${isPinned ? ICONS.pin : ICONS.folder}
                 <span class="ag-proj-name">${esc(projectDisplayName(slug))}</span>
-                ${isPinned ? '<span class="ag-pin-tag">PIN</span>' : ''}
+                ${isWsCurrent ? '<span class="ag-ws-tag">WS</span>' : (isPinned ? '<span class="ag-pin-tag">PIN</span>' : '')}
                 <span class="ag-proj-add" data-proj-new="${esc(slug)}" title="Hội thoại mới trong ${esc(projectDisplayName(slug))}">+</span>
               </div>
               <div class="ag-thread-list">
@@ -3432,7 +3656,7 @@ export async function renderAntigravityChat(
           <input id="ag-search-input" class="ag-search-input" type="search" placeholder="Tìm theo tên hoặc project..." value="${esc(state.searchQuery)}" aria-label="Filter conversations">
         </div>
         <div class="ag-sb-section-head">
-          <span>${fixedProjectSlug ? esc(fixedProjectSlug) : 'Projects'}</span>
+          <span>${lockToSingleProject ? esc(fixedProjectSlug) : 'Projects'}</span>
           <button type="button" class="ag-icon-btn" id="ag-refresh-threads" title="Làm mới" aria-label="Refresh threads" style="width:22px;height:22px">${ICONS.refresh}</button>
         </div>
         <div class="ag-sb-scroll" id="ag-sb-groups">${groupsHtml}</div>
@@ -4580,312 +4804,55 @@ export async function renderAntigravityChat(
     `;
   }
 
-  function dockEmblemForAdapter(adapterId) {
-    if (adapterId === 'codex_local') return ICONS.codexMark;
-    if (adapterId === 'claude_local') return ICONS.claudeMark;
-    if (adapterId === 'gemini_local') return ICONS.geminiMark;
-    return ICONS.codexMark;
-  }
-
   function notifyDockHost() {
     if (!workspaceDock || typeof onAdaptersReady !== 'function') return;
     const effAid = effectiveAdapterId();
-    const meta = adapterMeta(effAid);
-    const adapters = verifiedAdapters.map((a) => {
-      const m = adapterMeta(a.adapter_id);
-      return {
-        id: a.adapter_id,
-        label: m.tabLabel || m.label,
-        fullLabel: m.label,
-        short: m.short,
-      };
-    });
+    const isAutoModel = !state.selectedAdapter && !state.selectedModel;
+    const shortModelLbl = formatShortModelLabel(effAid, state.selectedModel);
+    const activeLabel = isAutoModel ? `Auto · ${shortModelLbl}` : shortModelLbl;
     try {
       onAdaptersReady({
-        adapters,
         activeAdapterId: effAid,
-        activeAdapterLabel: meta.tabLabel || meta.label,
+        activeAdapterLabel: activeLabel,
         activeModel: state.selectedModel || getAdapterModelsInfo(effAid).cliDefault || '',
         mode: composerPermission(),
       });
     } catch (_) {}
   }
 
-  function buildDockHeaderHtml(isEmptyCanvas, conv) {
-    const titleLabel = !isEmptyCanvas && conv ? (conv.title || conv.id) : 'Chats';
-    return `
-      <div class="ag-dock-head">
-        <div class="ag-dock-head-left">
-          ${!isEmptyCanvas ? `
-            <button type="button" class="ag-dock-back-btn" id="ag-dock-back" title="Quay lại danh sách Chats">
-              ${ICONS.arrowLeft}
-              <span>Chats</span>
-            </button>
-            <span class="ag-dock-head-sep" aria-hidden="true">/</span>
-            <span class="ag-dock-head-title" title="${esc(titleLabel)}">${esc(titleLabel)}</span>
-          ` : `<span class="ag-dock-head-label">Chats</span>`}
-        </div>
-        <div class="ag-dock-head-actions">
-          <button type="button" class="ag-dock-icon-btn ${state.dockViewAll ? 'active' : ''}" id="ag-dock-history" title="Lịch sử hội thoại (${state.conversations.length})" aria-label="Chat history">${ICONS.historyClock}</button>
-          <button type="button" class="ag-dock-icon-btn ${state.dockPopover === 'model' ? 'active' : ''}" id="ag-dock-settings" title="Model &amp; cài đặt CLI" aria-label="CLI settings">${ICONS.settingsGear}</button>
-          <button type="button" class="ag-dock-icon-btn" id="ag-dock-new" title="Hội thoại mới" aria-label="New chat">${ICONS.composeBox}</button>
-        </div>
-      </div>
-    `;
-  }
-
-  function buildDockRecentsHtml() {
+  function buildWorkspaceRecentsHtml() {
     const allConvs = state.conversations || [];
-    const q = state.dockSearch.trim().toLowerCase();
-    const filtered = q
-      ? allConvs.filter((c) => String(c.title || c.id || '').toLowerCase().includes(q))
+    if (!allConvs.length) return '';
+    const wsConvs = workspaceProjectSlug
+      ? allConvs.filter((c) => c && c.project_slug === workspaceProjectSlug)
+      : [];
+    const otherConvs = workspaceProjectSlug
+      ? allConvs.filter((c) => c && c.project_slug !== workspaceProjectSlug)
       : allConvs;
-    const visible = state.dockViewAll ? filtered.slice(0, 60) : filtered.slice(0, 3);
-    const total = allConvs.length;
-
+    const picked = [...wsConvs.slice(0, 3), ...otherConvs].slice(0, 4);
+    if (!picked.length) return '';
     return `
-      <div class="ag-dock-recents ${state.dockViewAll ? 'is-expanded' : ''}">
-        ${state.dockViewAll ? `
-          <div class="ag-dock-search-wrap">
-            <input type="text" class="ag-dock-search-input" id="ag-dock-search" value="${esc(state.dockSearch)}" placeholder="Tìm cuộc hội thoại..." aria-label="Search chats">
-          </div>
-        ` : ''}
-        <div class="ag-dock-chat-list">
-          ${visible.length ? visible.map((c) => {
-            const isActive = c.id === state.activeConvId;
-            const isRunning = state.runningJobsByConv.has(c.id) || (isActive && Boolean(state.activeJob));
-            const isUnreadDone = !isRunning && isConvUnreadCompleted(c);
-            return `
-              <div class="ag-dock-chat-row ${isActive ? 'active' : ''} ${isUnreadDone ? 'has-unread' : ''}">
-                <button type="button" class="ag-dock-chat-btn" data-dock-conv="${esc(c.id)}" title="${esc(c.title || c.id)}">
-                  ${isRunning ? '<span class="ag-thread-running-dot" aria-label="Running"></span>' : ''}
-                  <span class="ag-dock-chat-title">${esc(c.title || 'Cuộc hội thoại mới')}</span>
-                  ${isUnreadDone ? `<span class="ag-thread-unread-check" title="Đã hoàn thành — bấm để xem" aria-label="Completed unread">${ICONS.check}</span>` : ''}
-                  <span class="ag-dock-chat-time">${esc(formatRelativeTime(c.updated_at || c.created_at))}</span>
-                </button>
-                <div class="ag-dock-chat-actions">
-                  <button type="button" class="ag-mini-act" data-rename-conv="${esc(c.id)}" title="Đổi tên" aria-label="Rename">${ICONS.edit}</button>
-                  <button type="button" class="ag-mini-act" data-archive-conv="${esc(c.id)}" title="Lưu trữ" aria-label="Archive">${ICONS.archive}</button>
-                </div>
-              </div>
-            `;
-          }).join('') : `
-            <div class="ag-dock-empty-chats">${q ? 'Không tìm thấy hội thoại phù hợp.' : `Chưa có hội thoại nào trong ${esc(state.selectedProject || 'project')}.`}</div>
-          `}
+      <div class="ag-ws-recents" id="ag-ws-recents">
+        <div class="ag-ws-recents-head">
+          <span>Hội thoại gần đây</span>
+          <button type="button" class="ag-ws-recents-all" id="ag-ws-open-all-threads">Tất cả (${allConvs.length})</button>
         </div>
-        ${total > 3 ? `
-          <button type="button" class="ag-dock-view-all" id="ag-dock-view-all">
-            ${state.dockViewAll ? 'Show less' : `View all (${total})`}
-          </button>
-        ` : ''}
-      </div>
-    `;
-  }
-
-  function buildDockPopoverHtml() {
-    const pop = state.dockPopover;
-    if (!pop) return '';
-    const effAid = effectiveAdapterId();
-    const mInfo = getAdapterModelsInfo(effAid);
-    const activeFile = typeof getActiveFile === 'function' ? getActiveFile() : '';
-
-    if (pop === 'plus') {
-      return `
-        <div class="ag-dock-popover" id="ag-dock-popover" role="menu">
-          <button type="button" class="ag-dock-pop-item" id="ag-pop-attach">
-            ${ICONS.paperclip}<span>Đính kèm file / ảnh...</span>
-          </button>
-          ${activeFile ? `
-            <button type="button" class="ag-dock-pop-item" id="ag-pop-mention-file">
-              ${ICONS.folder}<span>Đính kèm @${esc(activeFile.split('/').pop())}</span>
-            </button>
-          ` : ''}
-          <button type="button" class="ag-dock-pop-item ${state.workflowMode === 'plan' ? 'is-selected' : ''}" id="ag-pop-planning">
-            ${ICONS.planDoc}<span>${state.workflowMode === 'plan' ? 'Tắt Plan Mode' : 'Bật Plan Mode (/plan)'}</span>
-          </button>
-          <button type="button" class="ag-dock-pop-item ${state.workflowMode === 'goal' ? 'is-selected' : ''}" id="ag-pop-goal">
-            ${ICONS.target}<span>${state.workflowMode === 'goal' ? 'Tắt Goal Mode' : 'Bật Goal Mode (/goal)'}</span>
-          </button>
-          ${state.activeConvId ? `
-            <button type="button" class="ag-dock-pop-item" id="ag-pop-compact">
-              ${ICONS.layers}<span>Nén ngữ cảnh (/compact)</span>
-            </button>
-          ` : ''}
-        </div>
-      `;
-    }
-
-    if (pop === 'mode') {
-      const curMode = composerPermission();
-      return `
-        <div class="ag-dock-popover" id="ag-dock-popover" role="menu">
-          <div class="ag-dock-pop-head">Chế độ thực thi</div>
-          ${CHAT_MODE_ORDER.map((mid) => {
-            const m = CHAT_MODES[mid];
+        <div class="ag-ws-recents-list">
+          ${picked.map((c) => {
+            const isRunning = state.runningJobsByConv.has(c.id);
+            const isUnread = !isRunning && isConvUnreadCompleted(c);
+            const slug = c.project_slug || '';
+            const isForeign = Boolean(workspaceProjectSlug && slug && slug !== workspaceProjectSlug);
             return `
-              <button type="button" class="ag-dock-pop-item ${curMode === m.id ? 'is-selected' : ''}" data-dock-mode="${m.id}">
-                <span class="ag-dock-pop-check">${curMode === m.id ? '✓' : ''}</span>
-                <span class="ag-dock-pop-icon ${esc(m.cssClass)}">${chatModeIcon(m.id)}</span>
-                <span class="ag-dock-pop-col">
-                  <strong>${esc(m.label)}</strong>
-                  <small>${esc(m.desc)}</small>
-                </span>
+              <button type="button" class="ag-ws-recent-item ${isRunning ? 'is-running' : ''} ${isUnread ? 'has-unread' : ''}" data-dash-open-conv="${esc(c.id)}" title="${esc(c.title || c.id)} (${esc(projectDisplayName(slug))})">
+                ${isRunning ? '<span class="ag-thread-running-dot" aria-label="Running"></span>' : ''}
+                <span class="ag-ws-recent-title">${esc(c.title || 'Cuộc hội thoại mới')}</span>
+                ${slug ? `<span class="ag-ws-recent-proj ${isForeign ? 'is-foreign' : ''}">${esc(projectDisplayName(slug))}</span>` : ''}
+                ${isUnread ? `<span class="ag-thread-unread-check" title="Đã hoàn thành — bấm để xem">${ICONS.check}</span>` : ''}
+                <span class="ag-ws-recent-time">${esc(formatRelativeTime(c.updated_at || c.created_at))}</span>
               </button>
             `;
           }).join('')}
-        </div>
-      `;
-    }
-
-    if (pop === 'model') {
-      const defaultLbl = mInfo.cliDefault ? `Default (${mInfo.cliDefault})` : 'CLI Default';
-      return `
-        <div class="ag-dock-popover ag-dock-popover-right" id="ag-dock-popover" role="menu">
-          <div class="ag-dock-pop-head">
-            <span>Model · ${esc(adapterMeta(effAid).tabLabel || adapterMeta(effAid).label)}</span>
-            <button type="button" class="ag-dock-icon-btn ${state.isSyncingModels ? 'ag-sync-spin' : ''}" id="ag-sync-models" ${state.isSyncingModels ? 'disabled' : ''} title="Đồng bộ model từ CLI" style="width:22px;height:22px">${ICONS.refresh}</button>
-          </div>
-          <div class="ag-dock-pop-scroll">
-            <button type="button" class="ag-dock-pop-item ${!state.selectedModel ? 'is-selected' : ''}" data-dock-model="">
-              <span class="ag-dock-pop-check">${!state.selectedModel ? '✓' : ''}</span>
-              <span class="ag-dock-pop-col"><strong>${esc(defaultLbl)}</strong></span>
-            </button>
-            ${mInfo.items.map((it) => {
-              const sel = state.selectedModel === it.id;
-              const text = it.label && it.label !== it.id ? it.label : it.id;
-              return `
-                <button type="button" class="ag-dock-pop-item ${sel ? 'is-selected' : ''}" data-dock-model="${esc(it.id)}">
-                  <span class="ag-dock-pop-check">${sel ? '✓' : ''}</span>
-                  <span class="ag-dock-pop-col"><strong>${esc(text)}</strong></span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-        </div>
-      `;
-    }
-    return '';
-  }
-
-  function buildDockComposerHtml() {
-    const curMode = normalizeChatMode(state.selectedMode);
-    const isPlanWorkflow = state.workflowMode === 'plan';
-    const isGoalWorkflow = state.workflowMode === 'goal';
-    const planEngine = normalizePlanEngine(state.planEngine);
-    const isMultiPlan = isPlanWorkflow && planEngine === 'multi';
-    const displayPermMode = composerPermission();
-    const modeInfo = chatModeMeta(displayPermMode);
-    const effAid = effectiveAdapterId();
-    const activeFile = typeof getActiveFile === 'function' ? getActiveFile() : '';
-    const mInfo = getAdapterModelsInfo(effAid);
-    const activeModelText = state.selectedModel || '';
-    const modeColorClass = modeInfo.cssClass;
-    const placeholderText = state.isSending && state.activeConvId
-      ? 'Đang chạy — gõ tiếp để xếp hàng follow-up...'
-      : isPlanWorkflow
-        ? (isMultiPlan ? 'Mô tả bài toán cần lập kế hoạch (Multi-model)...' : 'Mô tả bài toán cần lập kế hoạch (1 model)...')
-        : isGoalWorkflow
-          ? 'Đặt mục tiêu Goal cần tự thực thi & kiểm chứng...'
-          : curMode === 'review'
-            ? 'Ask for analysis, review, or proposed diff...'
-            : curMode === 'turbo'
-              ? 'Run full-auto task in Turbo mode...'
-              : 'Do anything';
-
-    const attStripHtml = state.pendingAttachments.length
-      ? `
-        <div class="ag-att-strip" id="ag-att-strip">
-          ${state.pendingAttachments.map((a, idx) => `
-            <span class="ag-att-chip" title="${esc(a.path || a.filename)}">
-              <span>📎 ${esc(a.filename)}</span>
-              ${a.uploading ? '<span style="opacity:.7">…</span>' : `<span style="opacity:.7">${Math.max(1, Math.round((a.size_bytes || 0) / 1024))}KB</span>`}
-              <button type="button" class="ag-att-rm" data-rm-att="${idx}" aria-label="Remove attachment">×</button>
-            </span>
-          `).join('')}
-        </div>
-      `
-      : '';
-
-    const hasDraft = Boolean((state.draftText || '').trim() || state.pendingAttachments.length);
-
-    return `
-      <div class="ag-dock-composer-area">
-        <div class="ag-dock-env-row">
-          <div class="ag-dock-env-left">
-            <button type="button" class="ag-dock-env-btn" id="ag-dock-env-btn" title="Local workspace: ${esc(state.selectedProject || '')}">
-              ${ICONS.laptop}
-            </button>
-            ${activeFile ? `
-              <button type="button" class="ag-dock-file-chip" id="ag-dock-active-file" title="Chèn @${esc(activeFile)} vào câu hỏi">
-                <span>${esc(activeFile.split('/').pop())}</span>
-              </button>
-            ` : ''}
-          </div>
-          <div class="ag-dock-env-right">
-            ${isPlanWorkflow ? `
-              <button type="button" class="ag-dock-meta-tag is-plan" id="ag-toggle-plan-panel" title="Chọn Multi-model hoặc 1 model, tùy chỉnh đội Planning">
-                Plan · ${isMultiPlan ? `${state.planningConfig?.team_mode === 'custom' ? 'Tùy chỉnh' : 'Multi'} (${(state.planningConfig?.participants || []).length || 3})` : '1 model'} ${state.planningPanelOpen ? '▴' : '▾'}
-              </button>
-            ` : isGoalWorkflow ? `
-              <span class="ag-dock-meta-tag is-goal">🎯 Goal (${state.goalConfig?.maxIterations || 5}v)</span>
-            ` : (activeModelText ? `<span class="ag-dock-meta-tag" title="Model: ${esc(activeModelText)}">${esc(formatShortModelLabel(effAid, activeModelText))}</span>` : '')}
-            ${isPlanWorkflow || isGoalWorkflow || displayPermMode !== 'auto' ? `<span class="ag-dock-meta-tag ${esc(modeColorClass)}">${displayPermMode === 'turbo' ? '⚡ ' : ''}${esc(modeInfo.label)}</span>` : ''}
-          </div>
-        </div>
-
-        <div class="ag-composer-wrap ag-dock-composer-wrap">
-          <div class="ag-ac-popup hidden" id="ag-autocomplete" role="listbox"></div>
-          ${buildDockPopoverHtml()}
-          <div class="ag-composer ag-dock-composer-box ${isPlanWorkflow ? 'is-planning' : (isGoalWorkflow ? 'is-goal' : '')}" id="ag-composer-card">
-            ${buildGoalBarHtml()}
-            ${isPlanWorkflow && state.planningPanelOpen ? buildPlanningPanelHtml() : ''}
-            ${attStripHtml}
-            <div class="ag-composer-body">
-              <textarea
-                id="ag-textarea"
-                class="ag-textarea ag-dock-textarea"
-                rows="1"
-                aria-label="Message input"
-                placeholder="${esc(placeholderText)}"
-              >${esc(state.draftText)}</textarea>
-              <small data-chat-size hidden></small>
-            </div>
-            <input type="file" id="ag-file-input" multiple style="display:none">
-            <div class="ag-dock-toolbar">
-              <div class="ag-dock-tb-left">
-                <button type="button" class="ag-dock-tb-btn ${state.dockPopover === 'plus' ? 'active' : ''}" id="ag-dock-plus" title="Thêm tệp, @file, Plan hoặc Goal" aria-label="Add context or attachment">
-                  ${ICONS.plus}
-                </button>
-                <button type="button" class="ag-dock-tb-btn ag-dock-shield-btn ${modeColorClass} ${state.dockPopover === 'mode' ? 'active' : ''}" id="ag-dock-mode" ${isPlanWorkflow ? 'disabled' : ''} title="Chế độ: ${esc(modeInfo.label)} — ${esc(modeInfo.desc)}" aria-label="Execution mode">
-                  ${chatModeIcon(displayPermMode)}
-                </button>
-                <button type="button" class="ag-dock-tb-btn ag-dock-wf-btn is-plan ${isPlanWorkflow ? 'active' : ''}" id="ag-toggle-plan-mode" title="Plan Mode (/plan · Shift+Tab)" aria-label="Toggle Plan mode">
-                  ${ICONS.planDoc}
-                </button>
-                <button type="button" class="ag-dock-tb-btn ag-dock-wf-btn is-goal ${isGoalWorkflow ? 'active' : ''}" id="ag-toggle-goal-mode" title="Goal Mode (/goal · Shift+Tab)" aria-label="Toggle Goal mode">
-                  ${ICONS.target}
-                </button>
-              </div>
-              <div class="ag-dock-tb-right">
-                <button type="button" class="ag-dock-tb-btn ${state.dockPopover === 'model' || state.selectedModel ? 'active-subtle' : ''}" id="ag-dock-model" title="Chọn Model (${esc(state.selectedModel || mInfo.cliDefault || 'CLI Default')})" aria-label="Select model">
-                  ${ICONS.brain}
-                </button>
-                <span class="ag-dock-tb-sep" aria-hidden="true"></span>
-                <button type="button" class="ag-dock-tb-btn ${state.auxDrawerOpen ? 'active' : ''}" id="ag-ctx-preview" title="Context, Pinned Files &amp; Runs" aria-label="Context and Runs">
-                  ${ICONS.sparkCursor}
-                </button>
-                <div class="ag-send-slot">
-                  ${state.isSending && state.activeJob
-                    ? `
-                      <button type="button" class="ag-dock-send-btn is-queue" id="ag-queue-btn" title="Xếp hàng tin nhắn tiếp theo (Enter)" aria-label="Queue follow-up">${ICONS.arrowUp}</button>
-                      <button type="button" class="ag-dock-send-btn is-stop" id="ag-stop-btn" ${state.isCancelling ? 'disabled' : ''} title="Dừng xử lý" aria-label="Stop">${ICONS.stopSquare}</button>
-                    `
-                    : `<button type="button" class="ag-dock-send-btn ${hasDraft ? 'is-ready' : ''}" id="ag-send-btn" ${state.isSending ? 'disabled' : ''} title="Gửi (Enter)" aria-label="Send message">${state.isSending ? '<span class="spinner" style="width:14px;height:14px;border-width:2px;border-color:rgba(255,255,255,.35);border-top-color:#fff"></span>' : ICONS.arrowUp}</button>`
-                  }
-                </div>
-              </div>
-            </div>
-          </div>
         </div>
       </div>
     `;
@@ -4900,50 +4867,19 @@ export async function renderAntigravityChat(
     const msgs = state.activeDetail?.messages || [];
     const sessions = (state.activeDetail?.adapter_sessions || []).filter((s) => s.native_session_id && !/^(sess_|plan_)/.test(s.native_session_id));
     const wis = state.activeDetail?.work_items || [];
-    const isEmptyCanvas = !state.activeConvId || (!msgs.length && !state.isSending);
+    const isLoadingDetail = Boolean(state.activeConvId && state.activeDetail?.conversation?.id !== state.activeConvId);
+    const isEmptyCanvas = !state.activeConvId || (!isLoadingDetail && !msgs.length && !state.isSending);
     const isPlanWorkflow = state.workflowMode === 'plan';
     const isGoalWorkflow = state.workflowMode === 'goal';
     const isFactorySelected = state.selectedProject === FACTORY_PROJECT_SLUG;
     const watcherRunning = Boolean(dashboardSummary?.watcher?.running);
 
-    const messagesStreamHtml = isEmptyCanvas ? '' : buildMessagesHtml();
+    const messagesStreamHtml = (isEmptyCanvas || isLoadingDetail) ? '' : buildMessagesHtml();
     const hasVizStream = !workspaceDock && hasWideVisualHtml(messagesStreamHtml);
-
-    if (workspaceDock) {
-      const effAid = effectiveAdapterId();
-      container.innerHTML = `
-        <div class="ag-shell ag-workspace-dock ${state.threadsCollapsed ? 'ag-threads-collapsed' : ''}">
-          <section class="ag-main ag-dock-main" aria-label="Workspace AI Chat">
-            ${buildDockHeaderHtml(isEmptyCanvas, conv)}
-            ${(isEmptyCanvas || state.dockViewAll) ? buildDockRecentsHtml() : ''}
-            ${isEmptyCanvas ? `
-              <div class="ag-dock-center-stage">
-                <div class="ag-dock-emblem" aria-hidden="true">${dockEmblemForAdapter(effAid)}</div>
-              </div>
-            ` : `
-              <div class="ag-messages-scroll" id="ag-messages-scroll">
-                <div class="ag-messages-inner">
-                  ${messagesStreamHtml}
-                </div>
-              </div>
-            `}
-            ${buildDockComposerHtml()}
-          </section>
-          ${buildAuxDrawerHtml()}
-        </div>
-      `;
-
-      bindEvents();
-      bindChatVisualEvents(container);
-
-      const scrollEl = container.querySelector('#ag-messages-scroll');
-      if (scrollEl) {
-        scrollEl.scrollTop = preserveScroll ? scrollTop : scrollEl.scrollHeight;
-      }
-      const ta = container.querySelector('#ag-textarea');
-      if (ta) autoResizeTextarea(ta);
-      return;
-    }
+    const hasAnyRunning = state.runningJobsByConv.size > 0;
+    const hasAnyUnread = state.unreadCompletedConvs.size > 0 || state.conversations.some((c) => c && isConvUnreadCompleted(c));
+    const activeConvOwner = state.activeConvId ? resolveLocalConvOwner(state.activeConvId) : '';
+    const isForeignActiveConv = Boolean(workspaceDock && activeConvOwner && workspaceProjectSlug && activeConvOwner !== workspaceProjectSlug);
 
     const starters = isPlanWorkflow
       ? [
@@ -4973,12 +4909,14 @@ export async function renderAntigravityChat(
       <div class="ag-shell ${isEmbedded ? 'ag-embedded' : ''} ${workspaceDock ? 'ag-workspace-dock' : ''} ${state.threadsCollapsed ? 'ag-threads-collapsed' : ''}">
         <div class="ag-drawer-backdrop" id="ag-drawer-backdrop"></div>
         ${buildSidebarHtml()}
-        <section class="ag-main" aria-label="${isUnifiedHome ? 'Dashboard and Agent Chat' : 'Chat workspace'}">
-          ${(workspaceDock && isEmptyCanvas) ? '' : `
+        <section class="ag-main" aria-label="${isUnifiedHome ? 'Dashboard and Agent Chat' : (workspaceDock ? 'Workspace AI Chat' : 'Chat workspace')}">
           <header class="ag-topbar ${isEmptyCanvas ? '' : 'has-thread'}">
             <div class="ag-topbar-left">
-              ${(!workspaceDock && state.threadsCollapsed) ? `<button type="button" class="ag-icon-btn" id="ag-open-threads" title="Mở danh sách hội thoại" aria-label="Open thread sidebar">${ICONS.panel}</button>` : ''}
-              ${(!workspaceDock && state.threadsCollapsed && !isEmptyCanvas) ? `<button type="button" class="ag-icon-btn" id="ag-top-new-conv" title="Cuộc hội thoại mới" aria-label="New conversation">${ICONS.plus}</button>` : ''}
+              ${state.threadsCollapsed ? `<button type="button" class="ag-icon-btn ag-threads-trigger ${hasAnyRunning ? 'has-running' : (hasAnyUnread ? 'has-unread' : '')}" id="ag-open-threads" title="Mở danh sách hội thoại (${state.conversations.length})" aria-label="Open thread sidebar">${ICONS.panel}</button>` : ''}
+              ${(state.threadsCollapsed && (!isEmptyCanvas || workspaceDock)) ? `<button type="button" class="ag-icon-btn" id="ag-top-new-conv" title="Cuộc hội thoại mới${workspaceProjectSlug ? ` (${projectDisplayName(workspaceProjectSlug)})` : ''}" aria-label="New conversation">${ICONS.plus}</button>` : ''}
+              ${workspaceDock && isEmptyCanvas ? `
+                <span class="ag-ws-topbar-title" title="Project mặc định: ${esc(projectDisplayName(state.selectedProject))}">${esc(projectDisplayName(state.selectedProject))}</span>
+              ` : ''}
               ${isUnifiedHome && isEmptyCanvas ? `
                 <div class="ag-home-ident">
                   <span class="ag-home-title">SoftwareFactory</span>
@@ -4988,11 +4926,11 @@ export async function renderAntigravityChat(
                   </span>
                 </div>
               ` : ''}
-              ${!isEmptyCanvas && conv ? `
+              ${!isEmptyCanvas && (conv || isLoadingDetail) ? `
                 ${isUnifiedHome ? `<button type="button" class="ag-ghost-btn ag-back-dash-btn" id="ag-back-dashboard" title="Quay lại Dashboard &amp; hội thoại mới">${ICONS.arrowLeft}<span>Dashboard</span></button>` : ''}
-                <span class="ag-thread-heading" title="${esc(conv.title || conv.id)}">${esc(conv.title || conv.id)}</span>
+                <span class="ag-thread-heading" title="${esc(conv?.title || state.activeConvId || '')}">${esc(conv?.title || (isLoadingDetail ? 'Đang tải hội thoại...' : state.activeConvId))}</span>
                 <div class="ag-topbar-meta">
-                  <span class="ag-meta-pill">${esc(projectDisplayName(state.selectedProject))}</span>
+                  <span class="ag-meta-pill ${isForeignActiveConv ? 'is-foreign' : ''}">${esc(projectDisplayName(activeConvOwner || state.selectedProject))}</span>
                   ${sessions.map((s) => `<span class="ag-meta-pill accent" title="Session ${esc(s.native_session_id)}">${esc(s.adapter_id)}</span>`).join('')}
                   ${wis.length ? `<span class="ag-meta-pill">${wis.length} WI</span>` : ''}
                 </div>
@@ -5007,12 +4945,19 @@ export async function renderAntigravityChat(
               ${!isEmptyCanvas ? `<button type="button" class="ag-icon-btn" id="ag-top-refresh" title="Làm mới hội thoại" aria-label="Refresh conversation">${ICONS.refresh}</button>` : ''}
             </div>
           </header>
-          `}
 
           ${isEmptyCanvas ? `
-            <div class="ag-empty-stage ${isUnifiedHome ? 'has-dashboard' : ''}">
+            <div class="ag-empty-stage ${isUnifiedHome ? 'has-dashboard' : ''} ${workspaceDock ? 'is-ws-dock' : ''}">
               ${isUnifiedHome ? `
                 ${buildDashboardOverviewHtml()}
+              ` : workspaceDock ? `
+                <div class="ag-ws-empty-top">
+                  ${buildWorkspaceRecentsHtml()}
+                  <div class="ag-hero ag-hero-compact">
+                    <div class="ag-emblem" aria-hidden="true">${ICONS.emblem}</div>
+                    <h2 class="ag-greeting">What should we build in ${esc(projectDisplayName(state.selectedProject))}?</h2>
+                  </div>
+                </div>
               ` : `
                 <div class="ag-hero">
                   <div class="ag-emblem" aria-hidden="true">${ICONS.emblem}</div>
@@ -5029,7 +4974,7 @@ export async function renderAntigravityChat(
           ` : `
             <div class="ag-messages-scroll" id="ag-messages-scroll">
               <div class="ag-messages-inner ${hasVizStream ? 'has-viz-stream' : ''}">
-                ${messagesStreamHtml}
+                ${isLoadingDetail ? '<div class="loading" style="padding:28px 0;justify-content:center"><span class="spinner"></span> Đang tải hội thoại...</div>' : messagesStreamHtml}
               </div>
             </div>
             <div class="ag-composer-dock">
@@ -5100,58 +5045,72 @@ export async function renderAntigravityChat(
         if (typeof window.toast === 'function') window.toast(`⚠️ ${file.name} vượt giới hạn 6MB`, 'var(--yellow)');
         continue;
       }
-      let item;
       try {
         const dataUrl = await readFileAsBase64(file);
-        if (state.viewGeneration !== generation) return;
-        item = {
+        if (state.viewGeneration !== generation || state.disposed || isStaleMount()) return;
+        state.pendingAttachments.push({
           filename: file.name || `paste_${Date.now()}.png`,
           size_bytes: file.size || 0,
           data_base64: dataUrl,
           path: '',
-          uploading: Boolean(state.activeConvId),
-        };
-        state.pendingAttachments.push(item);
+          uploading: false,
+        });
         render();
-        if (state.activeConvId) {
-          const { data } = await apiJson(`/api/conversations/${encodeURIComponent(state.activeConvId)}/attachments`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ filename: item.filename, data_base64: dataUrl }),
-          });
-          item.uploading = false;
-          if (data?.ok && data.path) {
-            item.path = data.path;
-            item.data_base64 = '';
-          } else {
-            state.pendingAttachments = state.pendingAttachments.filter((a) => a !== item);
-            if (typeof window.toast === 'function') window.toast(`❌ Upload ${item.filename}: ${data?.error || 'failed'}`, 'var(--red)');
-          }
-          render();
-        }
       } catch (err) {
-        if (item) {
-          state.pendingAttachments = state.pendingAttachments.filter((a) => a !== item);
-          render();
-        }
         if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
       }
     }
   }
 
-  async function flushPendingAttachments(convId, attachments) {
+  async function cleanupUncommittedAttachments(convId, storedNames, expectedProjectSlug = '') {
+    if (!convId || !Array.isArray(storedNames) || !storedNames.length) return;
+    try {
+      await apiJson(`/api/conversations/${encodeURIComponent(convId)}/attachments/cleanup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filenames: storedNames,
+          ...(expectedProjectSlug ? { expected_project_slug: expectedProjectSlug } : {}),
+        }),
+      });
+    } catch (_) {}
+  }
+
+  async function flushPendingAttachments(convId, attachments, sendCtx = null, uploadedTracker = null) {
     const paths = [];
     for (const item of attachments) {
+      if (sendCtx && !assertSendContext(sendCtx)) {
+        const err = new Error('Ngữ cảnh hội thoại đã thay đổi, đã hủy đính kèm để tránh nhầm project');
+        err.name = 'AbortError';
+        throw err;
+      }
       if (item.path) {
         paths.push(item.path);
         continue;
       }
       if (item.data_base64) {
-        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(convId)}/attachments`, {
+        const uploadPayload = { filename: item.filename, data_base64: item.data_base64 };
+        if (sendCtx?.projectSlug) {
+          uploadPayload.expected_project_slug = sendCtx.projectSlug;
+        }
+        const fetchOpts = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: item.filename, data_base64: item.data_base64 }),
-        });
+          body: JSON.stringify(uploadPayload),
+        };
+        if (sendCtx?.abortController) {
+          fetchOpts.signal = sendCtx.abortController.signal;
+        }
+        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(convId)}/attachments`, fetchOpts);
+        if (data?.ok && data.path && Array.isArray(uploadedTracker)) {
+          const storedName = String(data.stored_name || String(data.path).split('/').pop() || '').trim();
+          if (storedName) uploadedTracker.push(storedName);
+        }
+        if (sendCtx && !assertSendContext(sendCtx)) {
+          const err = new Error('Ngữ cảnh hội thoại đã thay đổi, đã hủy đính kèm để tránh nhầm project');
+          err.name = 'AbortError';
+          throw err;
+        }
         if (!data?.ok || !data.path) throw new Error(data?.error || 'Không thể tải tệp ' + item.filename);
         paths.push(data.path);
       }
@@ -5164,7 +5123,7 @@ export async function renderAntigravityChat(
       if (state.draftText && !state.autoDraftConvId) state.draftsByThread.set(state.activeConvId, state.draftText);
       else state.draftsByThread.delete(state.activeConvId);
     }
-    state.viewGeneration++;
+    advanceViewGeneration();
     if (state.selectedMode === 'turbo') state.selectedMode = 'auto';
     stopJobPolling();
     state.planAutoExecute = false;
@@ -5185,7 +5144,13 @@ export async function renderAntigravityChat(
   function startNewConv(projectSlug = null, { planning = false, goal = false } = {}) {
     const hadActiveConv = Boolean(state.activeConvId);
     leaveCurrentThread();
-    if (projectSlug && !fixedProjectSlug) state.selectedProject = projectSlug;
+    if (!lockToSingleProject) {
+      if (projectSlug) {
+        state.selectedProject = projectSlug;
+      } else if (workspaceDock && workspaceProjectSlug) {
+        state.selectedProject = workspaceProjectSlug;
+      }
+    }
     state.activeConvId = null;
     state.activeDetail = null;
     state.toolEventsExpanded = false;
@@ -5203,12 +5168,58 @@ export async function renderAntigravityChat(
     } else {
       state.workflowMode = '';
     }
-    if (window.innerWidth <= 900) state.threadsCollapsed = true;
+    if (workspaceDock || window.innerWidth <= 900) state.threadsCollapsed = true;
     render();
     container.querySelector('#ag-textarea')?.focus();
     if (isUnifiedHome && hadActiveConv) {
       refreshDashboardData({ silent: true });
     }
+  }
+
+  function ensureTargetProjectContext(targetProjectSlug) {
+    const target = String(targetProjectSlug || '').trim();
+    if (!target || lockToSingleProject) return false;
+    const activeOwner = state.activeConvId ? resolveLocalConvOwner(state.activeConvId) : '';
+    const isForeignOrUnresolved = Boolean(state.activeConvId && (!activeOwner || activeOwner !== target));
+    const isEmptyWrongProject = Boolean(!state.activeConvId && state.selectedProject !== target);
+    if (!isForeignOrUnresolved && !isEmptyWrongProject) return false;
+    startNewConv(target, { planning: false });
+    if (isForeignOrUnresolved && typeof window.toast === 'function') {
+      window.toast(`📌 Đã chuyển sang chat mới cho ${projectDisplayName(target)}`);
+    }
+    return true;
+  }
+
+  function captureSendContext({ targetProjectSlug = null } = {}) {
+    if (targetProjectSlug) {
+      ensureTargetProjectContext(targetProjectSlug);
+    }
+    const convId = state.activeConvId || null;
+    const projectSlug = convId
+      ? resolveLocalConvOwner(convId)
+      : (lockToSingleProject
+        ? fixedProjectSlug
+        : (targetProjectSlug || state.selectedProject || workspaceProjectSlug || ''));
+    const abortController = new AbortController();
+    state.activeAbortControllers.add(abortController);
+    return Object.freeze({
+      convId,
+      projectSlug: String(projectSlug || '').trim(),
+      viewGeneration: state.viewGeneration,
+      mountGen,
+      abortController,
+    });
+  }
+
+  function assertSendContext(sendCtx) {
+    if (!sendCtx) return false;
+    return (
+      !state.disposed
+      && !isStaleMount()
+      && sendCtx.mountGen === container._agMountGen
+      && sendCtx.viewGeneration === state.viewGeneration
+      && !sendCtx.abortController.signal.aborted
+    );
   }
 
   async function handleSlashCommand(rawText) {
@@ -5345,7 +5356,7 @@ export async function renderAntigravityChat(
       const projKey = state.selectedProject || FACTORY_PROJECT_SLUG;
       const nextOn = !isVisualEnabledForProject(projKey);
       _UI_PERSIST.visualByProject[projKey] = nextOn;
-      _savePrefs(_UI_PERSIST);
+      persistSharedPrefs();
       if (typeof window.toast === 'function') {
         window.toast(nextOn
           ? `📊 Đã BẬT chế độ Slide & Biểu đồ cho ${projectDisplayName(projKey)}`
@@ -5373,6 +5384,7 @@ export async function renderAntigravityChat(
       state.selectedMode = cmd;
       if (state.workflowMode === 'plan' || state.selectedMode === 'review') state.workflowMode = '';
       state.planningPanelOpen = false;
+      persistSharedPrefs();
       const mi = chatModeMeta(cmd);
       if (typeof window.toast === 'function') {
         window.toast(`${cmd === 'turbo' ? '⚡ ' : ''}Chế độ: ${mi.label}`);
@@ -5388,318 +5400,394 @@ export async function renderAntigravityChat(
     return { handled: false, text: rawText };
   }
 
-  async function handleSend(overrideText = null, { goalConfigOverride = null, actionMode = '', parseSlash = true } = {}) {
+  async function handleSend(
+    overrideText = null,
+    { goalConfigOverride = null, actionMode = '', parseSlash = true, targetProjectSlug = null, expectedContext = null } = {},
+  ) {
     // Card actions send a separate turn. Never attach or erase the user's pending draft.
     const cardAction = Boolean(goalConfigOverride || actionMode);
-    if (cardAction && state.isSending) return;
-    const ta = container.querySelector('#ag-textarea');
-    // Never send against a newly selected thread while its previous DOM is still visible.
-    if (state.activeConvId && state.activeDetail?.conversation?.id !== state.activeConvId) {
-      window.toast?.('Đang tải cuộc hội thoại. Vui lòng chờ trước khi gửi.');
-      return;
-    }
-    const generation = state.viewGeneration;
-    const stillHere = () => !state.disposed && !isStaleMount() && generation === state.viewGeneration;
-    const rawText = (overrideText !== null ? overrideText : (ta?.value || '')).trim();
-    if (!rawText && !state.pendingAttachments.length) return;
-    if (!cardAction && state.pendingAttachments.some((a) => a.uploading)) {
-      window.toast?.('Đang tải tệp. Hãy chờ tải xong rồi gửi.', 'var(--yellow)');
-      return;
-    }
-    if (!state.selectedProject) {
-      if (typeof window.toast === 'function') window.toast('⚠️ Hãy chọn một project trước', 'var(--yellow)');
-      return;
-    }
-    state.dockPopover = '';
-    state.dockViewAll = false;
-    state.composerPopover = '';
-    state.escalateDismissed = false;
-
-    // Intercept slash commands first
-    let text = rawText;
-    let forcedProfile = null;
-    let forcedVisualMode = null;
-    if (!cardAction && parseSlash && rawText.startsWith('/')) {
-      const slashRes = await handleSlashCommand(rawText);
-      if (slashRes.handled || !stillHere()) return;
-      text = slashRes.text;
-      forcedProfile = slashRes.executionProfile || null;
-      forcedVisualMode = slashRes.visualMode || null;
-    }
-    const effectiveVisualMode = forcedVisualMode || (isVisualEnabledForProject(state.selectedProject) ? 'auto' : 'off');
-
-    // Freeze the selected model, workflow (Normal / Plan multi / Plan single / Goal), and permissions before async upload.
-    const wf = cardAction ? (goalConfigOverride ? 'goal' : '') : normalizeWorkflowMode(state.workflowMode);
-    const planEngine = normalizePlanEngine(state.planEngine);
-    const isMultiPlanning = wf === 'plan' && planEngine === 'multi';
-    const isSinglePlan = wf === 'plan' && planEngine === 'single';
-    const isGoal = wf === 'goal';
-    const curPerm = normalizeChatMode(actionMode || state.selectedMode);
-    const goalPerm = curPerm === 'turbo' ? 'turbo' : 'auto';
-    const sendMode = isMultiPlanning
-      ? 'planning'
-      : isSinglePlan
-        ? 'plan_single'
-        : isGoal
-          ? 'goal'
-          : curPerm;
-    const goalPayload = isGoal
-      ? {
-          max_iterations: Math.max(1, Math.min(10, Number(goalConfigOverride?.max_iterations ?? state.goalConfig?.maxIterations ?? 5))),
-          success_criteria: String(goalConfigOverride?.success_criteria ?? state.goalConfig?.successCriteria ?? '').trim(),
-          permission_mode: String(goalConfigOverride?.permission_mode || goalPerm),
-          ...(goalConfigOverride?.from_plan_id ? { from_plan_id: String(goalConfigOverride.from_plan_id) } : {}),
-        }
-      : undefined;
-    const turn = {
-      adapter_id: isMultiPlanning ? '' : (state.selectedAdapter || (state.selectedModel ? effectiveAdapterId() : '')),
-      model: isMultiPlanning ? '' : (state.selectedModel || ''),
-      mode: sendMode,
-      execution_profile: forcedProfile,
-      visual_mode: effectiveVisualMode,
-      live_cli: true,
-      async: true,
+    if (cardAction && state.isSending) return { ok: false, error: 'Đang gửi lượt khác' };
+    const ownsSendCtx = !expectedContext;
+    const sendCtx = expectedContext || captureSendContext({ targetProjectSlug });
+    const releaseSendCtx = () => {
+      if (ownsSendCtx) state.activeAbortControllers.delete(sendCtx.abortController);
     };
-
-    const planPayloadForSend = () => {
-      const cfg = ensureValidPlanningConfig(state.planningConfig);
-      cfg.auto_execute = state.planAutoExecute;
-      const convCfg = state.activeDetail?.conversation?.planning_config;
-      const hasPriorTeam = Boolean(
-        state.activeConvId
-        && convCfg && Array.isArray(convCfg.participants) && convCfg.participants.length >= 2
-        && (state.activeDetail?.messages || []).some((m) => m?.metadata?.mode === 'planning' || m?.metadata?.phase)
-      );
-      if (cfg.team_mode === 'auto' && !hasPriorTeam) {
-        return {
-          team_mode: 'auto',
-          execution_mode: 'parallel_opening',
-          auto_execute: Boolean(cfg.auto_execute),
-          executor_permission_mode: 'auto',
-          max_review_cycles: Number(cfg.max_review_cycles || 3),
-        };
+    const stillHere = () => assertSendContext(sendCtx);
+    try {
+      if (!stillHere()) {
+        return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
       }
-      return cfg;
-    };
+      const ta = container.querySelector('#ag-textarea');
+      // Never send against a newly selected thread while its previous DOM is still visible.
+      if (sendCtx.convId && state.activeDetail?.conversation?.id !== sendCtx.convId) {
+        window.toast?.('Đang tải cuộc hội thoại. Vui lòng chờ trước khi gửi.');
+        return { ok: false, error: 'Đang tải cuộc hội thoại' };
+      }
+      const rawText = (overrideText !== null ? overrideText : (ta?.value || '')).trim();
+      if (!rawText && !state.pendingAttachments.length) return { ok: false, error: 'Nội dung trống' };
+      if (!cardAction && state.pendingAttachments.some((a) => a.uploading)) {
+        window.toast?.('Đang tải tệp. Hãy chờ tải xong rồi gửi.', 'var(--yellow)');
+        return { ok: false, error: 'Đang tải tệp đính kèm' };
+      }
 
-    const planningPayload = isMultiPlanning ? planPayloadForSend() : undefined;
-    state.planAutoExecute = false;
-
-    // Mid-turn follow-up queueing when a job is already running!
-    if (state.isSending && state.activeConvId && state.activeJob) {
-      const targetId = state.activeConvId;
-      const queuedAttachments = state.pendingAttachments.splice(0);
-      state.draftText = '';
-      if (ta) { ta.value = ''; autoResizeTextarea(ta); updateChatSize(ta); }
-      if (planningPayload?.auto_execute || queuedAttachments.length || rawText.startsWith('/')) render();
-      try {
-        const attPaths = await flushPendingAttachments(targetId, queuedAttachments);
-        const finalQueued = attPaths.length
-          ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
-          : text;
-        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(targetId)}/messages`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: chatBody({
-            content: finalQueued,
-            ...turn,
-            queue_if_busy: true,
-            planning_config: planningPayload,
-            goal_config: goalPayload,
-          }),
-        });
-        if (!stillHere() || state.activeConvId !== targetId) return;
-        if (data?.ok && data.queued) {
-          state.queuedCount = Number(data.job?.queued_count ?? (state.queuedCount + 1));
-          patchThinkingBanner();
-          if (typeof window.toast === 'function') window.toast(`⏳ Đã xếp hàng tin nhắn follow-up (#${state.queuedCount})`);
-        } else if (data?.ok && data.job) {
-          state.activeJob = data.job;
-          connectJobStream(state.activeConvId, data.job.job_id);
-        } else {
-          throw new Error(data?.error || 'Không thể xếp hàng tin nhắn');
+      let resolvedProjectSlug = sendCtx.projectSlug;
+      if (sendCtx.convId && !resolvedProjectSlug) {
+        const resolved = await resolveConversationContext(sendCtx.convId, { signal: sendCtx.abortController.signal });
+        if (!stillHere()) {
+          return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
         }
-      } catch (err) {
-        if (stillHere() && state.activeConvId === targetId) {
-          state.draftText = [rawText, state.draftText].filter(Boolean).join('\n');
-          state.pendingAttachments = [...new Set([...queuedAttachments, ...state.pendingAttachments])];
-          render();
+        if (!resolved.ok || !resolved.projectSlug) {
+          if (typeof window.toast === 'function') window.toast(`⚠️ ${resolved.error || 'Không xác định được project của hội thoại'}`, 'var(--yellow)');
+          return { ok: false, error: resolved.error || 'Không xác định được project của hội thoại' };
         }
-        if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
+        resolvedProjectSlug = resolved.projectSlug;
       }
-      return;
-    }
-
-    if (state.isSending) return;
-
-    if (isMultiPlanning) {
-      if (!verifiedAdapters.length) {
-        if (typeof window.toast === 'function') window.toast('⚠️ Chưa có CLI adapter nào được verify để chạy Planning', 'var(--yellow)');
-        return;
+      if (!resolvedProjectSlug) {
+        if (typeof window.toast === 'function') window.toast('⚠️ Hãy chọn một project trước', 'var(--yellow)');
+        return { ok: false, error: 'Chưa chọn project' };
       }
-      state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-      state.planningPanelOpen = false;
-    }
+      const frozenSendCtx = Object.freeze({
+        ...sendCtx,
+        projectSlug: resolvedProjectSlug,
+      });
 
-    state.isSending = true;
-    state.streamText = '';
-    state.streamThoughts = '';
-    state.toolEvents = [];
-    state.toolEventsExpanded = false;
-    state.liveDetailsOpen = false;
-    state.queuedCount = 0;
-    state.optimisticHumanText = text;
-    if (!cardAction) {
-      state.draftText = '';
-      state.autoDraftConvId = null;
-    }
+      state.composerPopover = '';
+      state.escalateDismissed = false;
 
-    const wasNewConversation = !state.activeConvId;
-    const savedAttachments = cardAction ? [] : state.pendingAttachments.splice(0);
-    let createdConv = null;
-    let targetConvId = state.activeConvId;
+      // Intercept slash commands first
+      let text = rawText;
+      let forcedProfile = null;
+      let forcedVisualMode = null;
+      if (!cardAction && parseSlash && rawText.startsWith('/')) {
+        const slashRes = await handleSlashCommand(rawText);
+        if (slashRes.handled || !stillHere()) return { ok: Boolean(slashRes.handled) };
+        text = slashRes.text;
+        forcedProfile = slashRes.executionProfile || null;
+        forcedVisualMode = slashRes.visualMode || null;
+      }
+      const effectiveVisualMode = forcedVisualMode || (isVisualEnabledForProject(resolvedProjectSlug) ? 'auto' : 'off');
 
-    const rollbackFailedSend = async (errMsg) => {
-      if (createdConv && createdConv.id) {
+      // Freeze the selected model, workflow (Normal / Plan multi / Plan single / Goal), and permissions before async upload.
+      const wf = cardAction ? (goalConfigOverride ? 'goal' : '') : normalizeWorkflowMode(state.workflowMode);
+      const planEngine = normalizePlanEngine(state.planEngine);
+      const isMultiPlanning = wf === 'plan' && planEngine === 'multi';
+      const isSinglePlan = wf === 'plan' && planEngine === 'single';
+      const isGoal = wf === 'goal';
+      const curPerm = normalizeChatMode(actionMode || state.selectedMode);
+      const goalPerm = curPerm === 'turbo' ? 'turbo' : 'auto';
+      const sendMode = isMultiPlanning
+        ? 'planning'
+        : isSinglePlan
+          ? 'plan_single'
+          : isGoal
+            ? 'goal'
+            : curPerm;
+      const goalPayload = isGoal
+        ? {
+            max_iterations: Math.max(1, Math.min(10, Number(goalConfigOverride?.max_iterations ?? state.goalConfig?.maxIterations ?? 5))),
+            success_criteria: String(goalConfigOverride?.success_criteria ?? state.goalConfig?.successCriteria ?? '').trim(),
+            permission_mode: String(goalConfigOverride?.permission_mode || goalPerm),
+            ...(goalConfigOverride?.from_plan_id ? { from_plan_id: String(goalConfigOverride.from_plan_id) } : {}),
+          }
+        : undefined;
+      const turn = {
+        adapter_id: isMultiPlanning ? '' : (state.selectedAdapter || (state.selectedModel ? effectiveAdapterId() : '')),
+        model: isMultiPlanning ? '' : (state.selectedModel || ''),
+        mode: sendMode,
+        execution_profile: forcedProfile,
+        visual_mode: effectiveVisualMode,
+        expected_project_slug: resolvedProjectSlug,
+        live_cli: true,
+        async: true,
+      };
+
+      const planPayloadForSend = () => {
+        const cfg = ensureValidPlanningConfig(state.planningConfig);
+        cfg.auto_execute = state.planAutoExecute;
+        const convCfg = state.activeDetail?.conversation?.planning_config;
+        const hasPriorTeam = Boolean(
+          frozenSendCtx.convId
+          && convCfg && Array.isArray(convCfg.participants) && convCfg.participants.length >= 2
+          && (state.activeDetail?.messages || []).some((m) => m?.metadata?.mode === 'planning' || m?.metadata?.phase)
+        );
+        if (cfg.team_mode === 'auto' && !hasPriorTeam) {
+          return {
+            team_mode: 'auto',
+            execution_mode: 'parallel_opening',
+            auto_execute: Boolean(cfg.auto_execute),
+            executor_permission_mode: 'auto',
+            max_review_cycles: Number(cfg.max_review_cycles || 3),
+          };
+        }
+        return cfg;
+      };
+
+      const planningPayload = isMultiPlanning ? planPayloadForSend() : undefined;
+      state.planAutoExecute = false;
+
+      // Mid-turn follow-up queueing when a job is already running!
+      if (state.isSending && frozenSendCtx.convId && state.activeJob) {
+        const targetId = frozenSendCtx.convId;
+        const queuedAttachments = state.pendingAttachments.splice(0);
+        const queuedUploadedNames = [];
+        state.draftText = '';
+        if (ta) { ta.value = ''; autoResizeTextarea(ta); updateChatSize(ta); }
+        if (planningPayload?.auto_execute || queuedAttachments.length || rawText.startsWith('/')) render();
         try {
-          await apiJson(`/api/conversations/${encodeURIComponent(createdConv.id)}/discard-empty`, {
+          const attPaths = await flushPendingAttachments(targetId, queuedAttachments, frozenSendCtx, queuedUploadedNames);
+          if (!stillHere() || state.activeConvId !== targetId) {
+            await cleanupUncommittedAttachments(targetId, queuedUploadedNames, resolvedProjectSlug);
+            return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy xếp hàng tin nhắn' };
+          }
+          const finalQueued = attPaths.length
+            ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
+            : text;
+          const { data } = await apiJson(`/api/conversations/${encodeURIComponent(targetId)}/messages`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: '{}',
+            signal: frozenSendCtx.abortController.signal,
+            body: chatBody({
+              content: finalQueued,
+              ...turn,
+              queue_if_busy: true,
+              planning_config: planningPayload,
+              goal_config: goalPayload,
+            }),
           });
-        } catch (_) {}
-        if (stillHere() && state.activeConvId === createdConv.id) {
-          state.activeConvId = null;
-          state.activeDetail = null;
+          if (!stillHere() || state.activeConvId !== targetId) {
+            if (!data?.ok) await cleanupUncommittedAttachments(targetId, queuedUploadedNames, resolvedProjectSlug);
+            return { ok: Boolean(data?.ok) };
+          }
+          if (data?.ok && data.queued) {
+            state.queuedCount = Number(data.job?.queued_count ?? (state.queuedCount + 1));
+            patchThinkingBanner();
+            if (typeof window.toast === 'function') window.toast(`⏳ Đã xếp hàng tin nhắn follow-up (#${state.queuedCount})`);
+            return { ok: true };
+          } else if (data?.ok && data.job) {
+            state.activeJob = data.job;
+            connectJobStream(state.activeConvId, data.job.job_id);
+            return { ok: true };
+          } else {
+            throw new Error(data?.error || 'Không thể xếp hàng tin nhắn');
+          }
+        } catch (err) {
+          await cleanupUncommittedAttachments(targetId, queuedUploadedNames, resolvedProjectSlug);
+          if (err?.name === 'AbortError' || !stillHere()) {
+            return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy xếp hàng tin nhắn' };
+          }
+          if (stillHere() && state.activeConvId === targetId) {
+            state.draftText = [rawText, state.draftText].filter(Boolean).join('\n');
+            state.pendingAttachments = [...new Set([...queuedAttachments, ...state.pendingAttachments])];
+            render();
+          }
+          if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
+          return { ok: false, error: err?.message || 'Không thể xếp hàng tin nhắn' };
         }
       }
-      if (!stillHere()) return;
-      state.isSending = false;
-      state.activeJob = null;
-      state.optimisticHumanText = '';
-      if (!cardAction) state.draftText = [rawText, state.draftText].filter(Boolean).join('\n');
-      state.pendingAttachments = [...savedAttachments, ...state.pendingAttachments];
-      if (errMsg && typeof window.toast === 'function') {
-        window.toast(`❌ ${errMsg}`, 'var(--red)');
-      }
-      if (state.activeConvId) {
-        await Promise.all([refreshConversationsList(), loadDetail(state.activeConvId, { keepPolling: true })]).catch(() => {});
-      } else {
-        await refreshConversationsList().catch(() => {});
-      }
-      render();
-      container.querySelector('#ag-textarea')?.focus();
-    };
 
-    try {
-      // Create conversation first if starting from empty state (always unified 'standard' chat — Plan/Goal mix per turn!)
-      if (wasNewConversation) {
-        const createPayload = {
-          title: (text || 'Attachment').replace(/\s+/g, ' ').slice(0, 68),
-          session_mode: 'standard',
-          require_admission: true,
-        };
-        if (isMultiPlanning) {
-          createPayload.planning_config = planningPayload;
+      if (state.isSending) return { ok: false, error: 'Đang gửi tin nhắn khác' };
+
+      if (isMultiPlanning) {
+        if (!verifiedAdapters.length) {
+          if (typeof window.toast === 'function') window.toast('⚠️ Chưa có CLI adapter nào được verify để chạy Planning', 'var(--yellow)');
+          return { ok: false, error: 'Chưa có CLI adapter nào được verify' };
         }
-        const created = await apiJson(`/api/projects/${encodeURIComponent(state.selectedProject)}/conversations`, {
+        state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
+        state.planningPanelOpen = false;
+      }
+
+      state.isSending = true;
+      state.streamText = '';
+      state.streamThoughts = '';
+      state.toolEvents = [];
+      state.toolEventsExpanded = false;
+      state.liveDetailsOpen = false;
+      state.queuedCount = 0;
+      state.optimisticHumanText = text;
+      if (!cardAction) {
+        state.draftText = '';
+        state.autoDraftConvId = null;
+      }
+
+      const wasNewConversation = !frozenSendCtx.convId;
+      const savedAttachments = cardAction ? [] : state.pendingAttachments.splice(0);
+      const uploadedStoredNames = [];
+      let createdConv = null;
+      let targetConvId = frozenSendCtx.convId;
+
+      const rollbackFailedSend = async (errMsg, { silentIfStale = false } = {}) => {
+        if (createdConv && createdConv.id) {
+          let deletedEmpty = false;
+          try {
+            const disRes = await apiJson(`/api/conversations/${encodeURIComponent(createdConv.id)}/discard-empty`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ expected_project_slug: resolvedProjectSlug }),
+            });
+            deletedEmpty = Boolean(disRes?.data?.deleted);
+          } catch (_) {}
+          if (!deletedEmpty && uploadedStoredNames.length) {
+            await cleanupUncommittedAttachments(createdConv.id, uploadedStoredNames, resolvedProjectSlug);
+          }
+          if (stillHere() && state.activeConvId === createdConv.id) {
+            state.activeConvId = null;
+            state.activeDetail = null;
+          }
+        } else if (targetConvId && uploadedStoredNames.length) {
+          await cleanupUncommittedAttachments(targetConvId, uploadedStoredNames, resolvedProjectSlug);
+        }
+        if (!stillHere()) return;
+        state.isSending = false;
+        state.activeJob = null;
+        state.optimisticHumanText = '';
+        if (!cardAction) state.draftText = [rawText, state.draftText].filter(Boolean).join('\n');
+        state.pendingAttachments = [...savedAttachments, ...state.pendingAttachments];
+        if (!silentIfStale && errMsg && typeof window.toast === 'function') {
+          window.toast(`❌ ${errMsg}`, 'var(--red)');
+        }
+        if (state.activeConvId) {
+          await Promise.all([refreshConversationsList(), loadDetail(state.activeConvId, { keepPolling: true })]).catch(() => {});
+        } else {
+          await refreshConversationsList().catch(() => {});
+        }
+        render();
+        container.querySelector('#ag-textarea')?.focus();
+      };
+
+      try {
+        // Create conversation first if starting from empty state (always unified 'standard' chat — Plan/Goal mix per turn!)
+        if (wasNewConversation) {
+          const createPayload = {
+            title: (text || 'Attachment').replace(/\s+/g, ' ').slice(0, 68),
+            session_mode: 'standard',
+            require_admission: true,
+          };
+          if (isMultiPlanning) {
+            createPayload.planning_config = planningPayload;
+          }
+          const created = await apiJson(`/api/projects/${encodeURIComponent(resolvedProjectSlug)}/conversations`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: frozenSendCtx.abortController.signal,
+            body: JSON.stringify(createPayload),
+          });
+          if (created.data?.ok && created.data.conversation) {
+            createdConv = created.data.conversation;
+            targetConvId = createdConv.id;
+            if (!stillHere()) {
+              await rollbackFailedSend('', { silentIfStale: true });
+              return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
+            }
+          } else {
+            const errMsg = created.data?.error || 'Không tạo được hội thoại';
+            await rollbackFailedSend(errMsg);
+            return { ok: false, error: errMsg };
+          }
+        }
+
+        const attPaths = await flushPendingAttachments(targetConvId, savedAttachments, frozenSendCtx, uploadedStoredNames);
+        if (!stillHere()) {
+          await rollbackFailedSend('', { silentIfStale: true });
+          return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
+        }
+        const fullContent = attPaths.length
+          ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
+          : text;
+        if (stillHere()) state.optimisticHumanText = fullContent;
+
+        // For existing conversations, render optimistic bubble immediately.
+        // For brand-new conversations, wait until /messages accepts before committing URL/activeConvId.
+        if (!wasNewConversation && stillHere()) {
+          render();
+        }
+
+        const msgPayload = { ...turn, content: fullContent };
+        if (isMultiPlanning) {
+          msgPayload.planning_config = planningPayload;
+        }
+        if (goalPayload) {
+          msgPayload.goal_config = goalPayload;
+        }
+        const { status, data } = await apiJson(`/api/conversations/${encodeURIComponent(targetConvId)}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(createPayload),
+          signal: frozenSendCtx.abortController.signal,
+          body: chatBody(msgPayload),
         });
-        if (created.data?.ok && created.data.conversation) {
-          createdConv = created.data.conversation;
-          targetConvId = createdConv.id;
-        } else {
-          await rollbackFailedSend(created.data?.error || 'Không tạo được hội thoại');
-          return;
+        if (!stillHere()) {
+          if (!data?.ok) {
+            await rollbackFailedSend(data?.error, { silentIfStale: true });
+            return { ok: false, error: data?.error || 'Gửi thất bại' };
+          }
+          if (!state.disposed && !isStaleMount()) await refreshConversationsList();
+          return { ok: true };
         }
-      }
-
-      const attPaths = await flushPendingAttachments(targetConvId, savedAttachments);
-      const fullContent = attPaths.length
-        ? `${text}\n\n${attPaths.map((p) => `[Attached file: ${p}]`).join('\n')}`.trim()
-        : text;
-      if (stillHere()) state.optimisticHumanText = fullContent;
-
-      // For existing conversations, render optimistic bubble immediately.
-      // For brand-new conversations, wait until /messages accepts before committing URL/activeConvId.
-      if (!wasNewConversation && stillHere()) {
-        render();
-      }
-
-      const msgPayload = { ...turn, content: fullContent };
-      if (isMultiPlanning) {
-        msgPayload.planning_config = planningPayload;
-      }
-      if (goalPayload) {
-        msgPayload.goal_config = goalPayload;
-      }
-      const { status, data } = await apiJson(`/api/conversations/${encodeURIComponent(targetConvId)}/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: chatBody(msgPayload),
-      });
-      if (!stillHere()) {
-        if (!data?.ok) await rollbackFailedSend(data?.error);
-        else if (!state.disposed && !isStaleMount()) await refreshConversationsList();
-        return;
-      }
-      if (data && data.ok && data.async && data.job) {
+        if (data && data.ok && data.async && data.job) {
+          if (createdConv) {
+            state.activeConvId = createdConv.id;
+            state.activeDetail = {
+              conversation: { ...createdConv, project_slug: createdConv.project_slug || resolvedProjectSlug },
+              messages: [],
+              adapter_sessions: [],
+              work_items: [],
+              runs: [],
+            };
+            const convEntry = {
+              ...createdConv,
+              project_slug: createdConv.project_slug || resolvedProjectSlug,
+            };
+            state.conversations = [convEntry, ...state.conversations.filter((c) => c.id !== convEntry.id)];
+          }
+          state.activeJob = data.job;
+          state.isCancelling = false;
+          state.runningJobsByConv.set(targetConvId, {
+            job_id: data.job.job_id,
+            status: data.job.status || 'running',
+            mode: data.job.mode || (isMultiPlanning ? 'planning' : (isGoal ? 'goal' : 'standard')),
+            stage: data.job.stage || '',
+          });
+          render();
+          connectJobStream(targetConvId, data.job.job_id);
+          return { ok: true };
+        }
+        if (!data || !data.ok) {
+          const errMsg = data?.error || `Gửi tin nhắn thất bại (HTTP ${status})`;
+          await rollbackFailedSend(errMsg);
+          return { ok: false, error: errMsg };
+        }
         if (createdConv) {
           state.activeConvId = createdConv.id;
           state.activeDetail = {
-            conversation: createdConv,
+            conversation: { ...createdConv, project_slug: createdConv.project_slug || resolvedProjectSlug },
             messages: [],
             adapter_sessions: [],
             work_items: [],
             runs: [],
           };
-          const convEntry = {
-            ...createdConv,
-            project_slug: createdConv.project_slug || state.selectedProject || fixedProjectSlug || '',
-          };
-          state.conversations = [convEntry, ...state.conversations.filter((c) => c.id !== convEntry.id)];
         }
-        state.activeJob = data.job;
-        state.isCancelling = false;
-        state.runningJobsByConv.set(targetConvId, {
-          job_id: data.job.job_id,
-          status: data.job.status || 'running',
-          mode: data.job.mode || (isMultiPlanning ? 'planning' : (isGoal ? 'goal' : 'standard')),
-          stage: data.job.stage || '',
-        });
+        await Promise.all([refreshConversationsList(), loadDetail(targetConvId)]);
+        if (!stillHere()) return { ok: true };
+        state.isSending = false;
+        state.optimisticHumanText = '';
         render();
-        connectJobStream(targetConvId, data.job.job_id);
-        return;
+        container.querySelector('#ag-textarea')?.focus();
+        return { ok: true };
+      } catch (err) {
+        if (err?.name === 'AbortError' || !stillHere()) {
+          await rollbackFailedSend('', { silentIfStale: true });
+          return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
+        }
+        const errMsg = err?.message || 'Network error';
+        await rollbackFailedSend(errMsg);
+        return { ok: false, error: errMsg };
       }
-      if (!data || !data.ok) {
-        await rollbackFailedSend(data?.error || `Gửi tin nhắn thất bại (HTTP ${status})`);
-        return;
-      }
-      if (createdConv) {
-        state.activeConvId = createdConv.id;
-        state.activeDetail = {
-          conversation: createdConv,
-          messages: [],
-          adapter_sessions: [],
-          work_items: [],
-          runs: [],
-        };
-      }
-      await Promise.all([refreshConversationsList(), loadDetail(targetConvId)]);
-      if (!stillHere()) return;
-      state.isSending = false;
-      state.optimisticHumanText = '';
-      render();
-      container.querySelector('#ag-textarea')?.focus();
-    } catch (err) {
-      await rollbackFailedSend(err?.message || 'Network error');
+    } finally {
+      releaseSendCtx();
     }
   }
 
   function selectProject(slug) {
-    if (!slug || fixedProjectSlug || state.selectedProject === slug) return;
+    if (!slug || lockToSingleProject || state.selectedProject === slug) return;
     leaveCurrentThread();
     state.activeConvId = null;
     state.activeDetail = null;
@@ -5721,8 +5809,9 @@ export async function renderAntigravityChat(
     groupsEl.querySelectorAll('[data-proj-select]').forEach((el) => {
       const selectProj = () => {
         const slug = el.dataset.projSelect;
-        if (!slug || fixedProjectSlug) return;
+        if (!slug || lockToSingleProject) return;
         selectProject(slug);
+        if (workspaceDock) state.threadsCollapsed = true;
         render();
       };
       el.addEventListener('click', selectProj);
@@ -5740,11 +5829,15 @@ export async function renderAntigravityChat(
         if (!id) return;
         markConvSeen(id);
         if (state.activeConvId === id && state.isSending && !state.activeJob) return;
-        if (state.activeConvId !== id) leaveCurrentThread();
+        leaveCurrentThread();
         state.activeConvId = id;
+        state.activeDetail = null;
         if (workspaceDock || window.innerWidth <= 900) state.threadsCollapsed = true;
-        await loadDetail(id);
         render();
+        await loadDetail(id);
+        if (!state.disposed && !isStaleMount() && state.activeConvId === id) {
+          render();
+        }
       });
     });
 
@@ -6006,7 +6099,7 @@ export async function renderAntigravityChat(
         leaveCurrentThread();
         state.activeConvId = convId;
         state.activeDetail = null;
-        syncPersist();
+        if (workspaceDock || window.innerWidth <= 900) state.threadsCollapsed = true;
         render();
         await loadDetail(convId);
         if (!state.disposed && !isStaleMount() && state.activeConvId === convId) {
@@ -6014,10 +6107,24 @@ export async function renderAntigravityChat(
         }
       });
     });
+    container.querySelector('#ag-ws-open-all-threads')?.addEventListener('click', () => {
+      state.threadsCollapsed = false;
+      render();
+    });
+    container.querySelector('#ag-switch-workspace-chat')?.addEventListener('click', () => {
+      startNewConv(workspaceProjectSlug || null, { planning: false });
+    });
+    container.querySelector('#ag-active-file-chip')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget;
+      const af = btn?.dataset?.activeFile || readCleanActiveFile();
+      if (af) {
+        container._agApi?.insertPrompt(`@${af}`, { focus: true, targetProjectSlug: workspaceProjectSlug || null });
+      }
+    });
     container.querySelectorAll('[data-dash-select-proj]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const slug = btn.dataset.dashSelectProj;
-        if (!slug || fixedProjectSlug) return;
+        if (!slug || lockToSingleProject) return;
         selectProject(slug);
         render();
         container.querySelector('#ag-textarea')?.focus();
@@ -6046,7 +6153,7 @@ export async function renderAntigravityChat(
         e.stopPropagation();
         const slug = btn.dataset.dashAskProject;
         const prompt = btn.dataset.dashAskPrompt;
-        if (slug && projectMap.has(slug) && !fixedProjectSlug) {
+        if (slug && projectMap.has(slug) && !lockToSingleProject) {
           selectProject(slug);
         }
         if (prompt) handleSend(prompt, { parseSlash: false });
@@ -6126,7 +6233,8 @@ export async function renderAntigravityChat(
     // Unified Composer Popovers (+ and Model)
     container.querySelector('#ag-composer-plus')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (!state.activeConvId) {
+      const hasMenuExtras = Boolean(state.activeConvId || readCleanActiveFile());
+      if (!hasMenuExtras) {
         container.querySelector('#ag-file-input')?.click();
         return;
       }
@@ -6147,6 +6255,14 @@ export async function renderAntigravityChat(
       render();
       container.querySelector('#ag-file-input')?.click();
     });
+    container.querySelector('#ag-cpop-mention-file')?.addEventListener('click', (e) => {
+      const af = e.currentTarget?.dataset?.activeFile || readCleanActiveFile();
+      state.composerPopover = '';
+      render();
+      if (af) {
+        container._agApi?.insertPrompt(`@${af}`, { focus: true, targetProjectSlug: workspaceProjectSlug || null });
+      }
+    });
     container.querySelector('#ag-cpop-compact')?.addEventListener('click', () => {
       state.composerPopover = '';
       compactActiveConversation();
@@ -6159,7 +6275,7 @@ export async function renderAntigravityChat(
         state.selectedModel = mid;
         if (aid) _UI_PERSIST.modelsByAdapter[aid] = mid;
         state.composerPopover = '';
-        syncPersist();
+        persistSharedPrefs();
         render();
       });
     });
@@ -6171,7 +6287,7 @@ export async function renderAntigravityChat(
       state.planningPanelOpen = false;
       state.composerPopover = '';
       state.escalateDismissed = false;
-      syncPersist();
+      persistSharedPrefs();
       render();
       const input = container.querySelector('#ag-textarea');
       if (input) {
@@ -6188,7 +6304,6 @@ export async function renderAntigravityChat(
     // Codex-style Plan & Goal toggle pills (mixable inside any normal chat)
     container.querySelector('#ag-toggle-plan-mode')?.addEventListener('click', () => {
       state.composerPopover = '';
-      state.dockPopover = '';
       if (state.workflowMode === 'plan') {
         state.workflowMode = '';
         state.planningPanelOpen = false;
@@ -6197,21 +6312,20 @@ export async function renderAntigravityChat(
         state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
         state.planningPanelOpen = false;
       }
-      syncPersist();
+      persistSharedPrefs();
       render();
       container.querySelector('#ag-textarea')?.focus();
     });
 
     container.querySelector('#ag-toggle-goal-mode')?.addEventListener('click', () => {
       state.composerPopover = '';
-      state.dockPopover = '';
       state.planningPanelOpen = false;
       if (state.workflowMode === 'goal') {
         state.workflowMode = '';
       } else {
         state.workflowMode = 'goal';
       }
-      syncPersist();
+      persistSharedPrefs();
       render();
       container.querySelector('#ag-textarea')?.focus();
     });
@@ -6224,7 +6338,7 @@ export async function renderAntigravityChat(
         if (nextEng === 'multi') {
           state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
         }
-        syncPersist();
+        persistSharedPrefs();
         render();
       });
     });
@@ -6236,12 +6350,12 @@ export async function renderAntigravityChat(
     container.querySelector('#ag-goal-max-iters')?.addEventListener('change', (e) => {
       const n = Number(e.target.value);
       state.goalConfig.maxIterations = Number.isFinite(n) ? Math.max(1, Math.min(10, Math.round(n))) : 5;
-      syncPersist();
+      persistSharedPrefs();
     });
     container.querySelector('#ag-goal-exit')?.addEventListener('click', () => {
       state.workflowMode = '';
       state.goalConfig.successCriteria = '';
-      syncPersist();
+      persistSharedPrefs();
       render();
       container.querySelector('#ag-textarea')?.focus();
     });
@@ -6251,7 +6365,7 @@ export async function renderAntigravityChat(
       state.selectedMode = normalizeChatMode(e.target.value);
       state.composerPopover = '';
       state.planningPanelOpen = false;
-      syncPersist();
+      persistSharedPrefs();
       render();
     });
 
@@ -6278,7 +6392,7 @@ export async function renderAntigravityChat(
         };
       }
       savePlanningConfigIfActive();
-      syncPersist();
+      persistSharedPrefs();
       render();
     });
 
@@ -6306,7 +6420,7 @@ export async function renderAntigravityChat(
       });
       syncPlanningExecutor(state.planningConfig);
       savePlanningConfigIfActive();
-      syncPersist();
+      persistSharedPrefs();
       render();
     });
 
@@ -6325,7 +6439,7 @@ export async function renderAntigravityChat(
         state.planningConfig.participants.forEach((x, i) => { x.is_lead = i === (archIdx >= 0 ? archIdx : 0); });
         syncPlanningExecutor(state.planningConfig);
         savePlanningConfigIfActive();
-        syncPersist();
+        persistSharedPrefs();
         render();
       });
     });
@@ -6341,7 +6455,7 @@ export async function renderAntigravityChat(
         state.planningConfig.team_mode = 'custom';
         syncPlanningExecutor(state.planningConfig);
         savePlanningConfigIfActive();
-        syncPersist();
+        persistSharedPrefs();
         render();
       });
     });
@@ -6350,7 +6464,7 @@ export async function renderAntigravityChat(
       state.planAutoExecute = Boolean(e.target.checked);
       syncPlanningExecutor(state.planningConfig);
       savePlanningConfigIfActive();
-      syncPersist();
+      persistSharedPrefs();
       render();
     });
 
@@ -6358,7 +6472,7 @@ export async function renderAntigravityChat(
       const n = Number(e.target.value);
       state.planningConfig.max_review_cycles = Number.isFinite(n) ? Math.max(1, Math.min(5, Math.round(n))) : 3;
       savePlanningConfigIfActive();
-      syncPersist();
+      persistSharedPrefs();
       render();
     });
 
@@ -6376,7 +6490,7 @@ export async function renderAntigravityChat(
         });
         syncPlanningExecutor(state.planningConfig);
         savePlanningConfigIfActive();
-        syncPersist();
+        persistSharedPrefs();
         render();
       });
     });
@@ -6461,202 +6575,6 @@ export async function renderAntigravityChat(
         loadAuxContext();
       });
     });
-
-    // Workspace Dock UI bindings (Codex / Claude Code panel mode)
-    if (workspaceDock) {
-      container.querySelector('#ag-dock-back')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        state.dockViewAll = false;
-        startNewConv(fixedProjectSlug || state.selectedProject, { planning: false });
-      });
-      container.querySelector('#ag-dock-new')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        state.dockViewAll = false;
-        startNewConv(fixedProjectSlug || state.selectedProject, { planning: false });
-      });
-      container.querySelector('#ag-dock-history')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        state.dockViewAll = !state.dockViewAll;
-        render();
-        if (state.dockViewAll) container.querySelector('#ag-dock-search')?.focus();
-      });
-      container.querySelector('#ag-dock-view-all')?.addEventListener('click', () => {
-        state.dockViewAll = !state.dockViewAll;
-        render();
-        if (state.dockViewAll) container.querySelector('#ag-dock-search')?.focus();
-      });
-      container.querySelector('#ag-dock-search')?.addEventListener('input', (e) => {
-        state.dockSearch = e.target.value;
-        const pos = e.target.selectionStart;
-        render();
-        const inp = container.querySelector('#ag-dock-search');
-        if (inp) {
-          inp.focus();
-          try { inp.setSelectionRange(pos, pos); } catch (_) {}
-        }
-      });
-      container.querySelector('#ag-dock-settings')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        state.dockPopover = state.dockPopover === 'model' ? '' : 'model';
-        render();
-      });
-      container.querySelector('#ag-dock-plus')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        state.dockPopover = state.dockPopover === 'plus' ? '' : 'plus';
-        render();
-      });
-      container.querySelector('#ag-dock-mode')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        state.dockPopover = state.dockPopover === 'mode' ? '' : 'mode';
-        render();
-      });
-      container.querySelector('#ag-dock-model')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        state.dockPopover = state.dockPopover === 'model' ? '' : 'model';
-        render();
-      });
-      container.querySelector('#ag-dock-active-file')?.addEventListener('click', () => {
-        const af = typeof getActiveFile === 'function' ? getActiveFile() : '';
-        if (af) container._agApi?.insertPrompt(`@${af}`);
-      });
-      container.querySelector('#ag-dock-env-btn')?.addEventListener('click', () => {
-        const af = typeof getActiveFile === 'function' ? getActiveFile() : '';
-        if (af) {
-          container._agApi?.insertPrompt(`@${af}`);
-        } else if (typeof window.toast === 'function') {
-          window.toast(`💻 Local workspace: ${state.selectedProject}`);
-        }
-      });
-
-      // Inline recent chat selection + rename/archive
-      container.querySelectorAll('[data-dock-conv]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
-          const cid = btn.dataset.dockConv;
-          if (!cid) return;
-          markConvSeen(cid);
-          state.dockPopover = '';
-          state.dockViewAll = false;
-          if (state.activeConvId !== cid) leaveCurrentThread();
-          state.activeConvId = cid;
-          await loadDetail(cid);
-          render();
-        });
-      });
-      container.querySelectorAll('.ag-dock-chat-actions [data-rename-conv]').forEach((btn) => {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const cid = btn.dataset.renameConv;
-          const cur = state.conversations.find((c) => c.id === cid);
-          const nextTitle = window.prompt('Đổi tên cuộc hội thoại:', cur?.title || '');
-          if (!nextTitle || !nextTitle.trim()) return;
-          const { data } = await apiJson(`/api/conversations/${encodeURIComponent(cid)}/rename`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: nextTitle.trim() }),
-          });
-          if (data?.ok) {
-            await refreshConversationsList();
-            if (state.activeConvId === cid) await loadDetail(cid);
-            render();
-          }
-        });
-      });
-      container.querySelectorAll('.ag-dock-chat-actions [data-archive-conv]').forEach((btn) => {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const cid = btn.dataset.archiveConv;
-          if (!window.confirm('Lưu trữ cuộc hội thoại này?')) return;
-          const { data } = await apiJson(`/api/conversations/${encodeURIComponent(cid)}/archive`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}',
-          });
-          if (data?.ok) {
-            state.unreadCompletedConvs.delete(cid);
-            if (_SEEN_STORE.seenByConv[cid]) {
-              delete _SEEN_STORE.seenByConv[cid];
-              _saveSeenStore(_SEEN_STORE);
-            }
-            if (state.activeConvId === cid) {
-              leaveCurrentThread();
-              state.activeConvId = null;
-              state.activeDetail = null;
-            }
-            await refreshConversationsList();
-            if (!state.disposed && !isStaleMount()) render();
-          }
-        });
-      });
-
-      // Popover action bindings
-      container.querySelector('#ag-pop-attach')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        render();
-        container.querySelector('#ag-file-input')?.click();
-      });
-      container.querySelector('#ag-pop-mention-file')?.addEventListener('click', () => {
-        const af = typeof getActiveFile === 'function' ? getActiveFile() : '';
-        state.dockPopover = '';
-        render();
-        if (af) container._agApi?.insertPrompt(`@${af}`);
-      });
-      container.querySelector('#ag-pop-planning')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        if (state.workflowMode === 'plan') {
-          state.workflowMode = '';
-          state.planningPanelOpen = false;
-        } else {
-          state.workflowMode = 'plan';
-          state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-          state.planningPanelOpen = false;
-        }
-        render();
-      });
-      container.querySelector('#ag-pop-goal')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        state.planningPanelOpen = false;
-        if (state.workflowMode === 'goal') {
-          state.workflowMode = '';
-        } else {
-          state.workflowMode = 'goal';
-        }
-        render();
-      });
-      container.querySelector('#ag-pop-compact')?.addEventListener('click', () => {
-        state.dockPopover = '';
-        compactActiveConversation();
-      });
-      container.querySelectorAll('[data-dock-mode]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          state.selectedMode = normalizeChatMode(btn.dataset.dockMode);
-          if (state.workflowMode === 'plan' || state.selectedMode === 'review') state.workflowMode = '';
-          state.planningPanelOpen = false;
-          state.dockPopover = '';
-          render();
-        });
-      });
-      container.querySelectorAll('[data-dock-model]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const val = btn.dataset.dockModel || '';
-          const effAid = effectiveAdapterId();
-          if (val && !state.selectedAdapter && effAid) {
-            state.selectedAdapter = effAid;
-          }
-          state.selectedModel = val;
-          if (effAid) _UI_PERSIST.modelsByAdapter[effAid] = val;
-          state.dockPopover = '';
-          render();
-        });
-      });
-
-      // Close dock popover when clicking outside inside dock
-      shell?.addEventListener('click', (e) => {
-        if (state.dockPopover && !e.target.closest('#ag-dock-popover') && !e.target.closest('#ag-dock-plus') && !e.target.closest('#ag-dock-mode') && !e.target.closest('#ag-dock-model') && !e.target.closest('#ag-dock-settings')) {
-          state.dockPopover = '';
-          render();
-        }
-      });
-    }
 
     // Attachments: file picker, remove, clipboard paste, drag & drop
     const fileInput = container.querySelector('#ag-file-input');
@@ -6745,7 +6663,7 @@ export async function renderAntigravityChat(
         state.planningPanelOpen = false;
         state.composerPopover = '';
         if (nextWf === 'plan') state.planningConfig = ensureValidPlanningConfig(state.planningConfig);
-        syncPersist();
+        persistSharedPrefs();
         render();
         const nextTa = container.querySelector('#ag-textarea');
         if (nextTa) {
@@ -7126,7 +7044,13 @@ export async function renderAntigravityChat(
     });
   }
 
-  async function addAttachmentDataUrl(filename, dataUrl) {
+  async function addAttachmentDataUrl(filename, dataUrl, { targetProjectSlug = null, expectedContext = null } = {}) {
+    if (targetProjectSlug && !expectedContext) {
+      ensureTargetProjectContext(targetProjectSlug);
+    }
+    if (expectedContext && !assertSendContext(expectedContext)) {
+      return false;
+    }
     const cleanUrl = String(dataUrl || '').trim();
     if (!cleanUrl) return false;
     const approxBytes = Math.round((cleanUrl.length * 3) / 4);
@@ -7139,50 +7063,34 @@ export async function renderAntigravityChat(
       size_bytes: approxBytes,
       data_base64: cleanUrl,
       path: '',
-      uploading: Boolean(state.activeConvId),
+      uploading: false,
     };
     state.pendingAttachments.push(item);
     render();
-    if (state.activeConvId) {
-      try {
-        const { data } = await apiJson(`/api/conversations/${encodeURIComponent(state.activeConvId)}/attachments`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: item.filename, data_base64: cleanUrl }),
-        });
-        item.uploading = false;
-        if (data?.ok && data.path) {
-          item.path = data.path;
-          item.data_base64 = '';
-        } else {
-          state.pendingAttachments = state.pendingAttachments.filter((a) => a !== item);
-          if (typeof window.toast === 'function') window.toast(`❌ Upload ${item.filename}: ${data?.error || 'failed'}`, 'var(--red)');
-          render();
-          return false;
-        }
-        render();
-      } catch (err) {
-        item.uploading = false;
-        state.pendingAttachments = state.pendingAttachments.filter((a) => a !== item);
-        render();
-        if (typeof window.toast === 'function') window.toast(`❌ ${err.message}`, 'var(--red)');
-        return false;
-      }
-    }
     return true;
   }
 
   container._agApi = {
-    insertPrompt(snippet, { focus = true, attachments = [] } = {}) {
+    async insertPrompt(snippet, { focus = true, attachments = [], targetProjectSlug = null } = {}) {
+      if (targetProjectSlug) {
+        ensureTargetProjectContext(targetProjectSlug);
+      }
+      const generation = state.viewGeneration;
       const add = String(snippet || '');
       if (Array.isArray(attachments) && attachments.length) {
         for (const att of attachments) {
           if (att && att.dataUrl) {
-            addAttachmentDataUrl(att.filename || 'preview.png', att.dataUrl);
+            const added = await addAttachmentDataUrl(att.filename || 'preview.png', att.dataUrl);
+            if (!added || generation !== state.viewGeneration || state.disposed || isStaleMount()) {
+              return { ok: false, error: 'Không thể đính kèm ảnh chụp vào khung chat' };
+            }
           }
         }
       }
-      if (!add) return;
+      if (!add && !(Array.isArray(attachments) && attachments.length)) {
+        return { ok: false, error: 'Nội dung trống' };
+      }
+      if (!add) return { ok: true };
       const cur = state.draftText || container.querySelector('#ag-textarea')?.value || '';
       const sep = cur && !cur.endsWith('\n') && !cur.endsWith(' ') ? '\n\n' : '';
       state.draftText = `${cur}${sep}${add}`;
@@ -7197,75 +7105,110 @@ export async function renderAntigravityChat(
       } else {
         render();
       }
+      return { ok: true };
     },
-    async addAttachmentDataUrl(filename, dataUrl) {
-      return addAttachmentDataUrl(filename, dataUrl);
+    async addAttachmentDataUrl(filename, dataUrl, opts = {}) {
+      return addAttachmentDataUrl(filename, dataUrl, opts);
     },
-    async sendPrompt(text, { attachments = [] } = {}) {
-      const generation = state.viewGeneration;
-      const clean = String(text || '').trim();
-      if (Array.isArray(attachments) && attachments.length) {
-        for (const att of attachments) {
-          if (att && att.dataUrl) {
-            if (!await addAttachmentDataUrl(att.filename || 'preview.png', att.dataUrl) || generation !== state.viewGeneration) return;
+    async sendPrompt(text, { attachments = [], targetProjectSlug = null } = {}) {
+      const sendCtx = captureSendContext({ targetProjectSlug });
+      try {
+        const clean = String(text || '').trim();
+        if (Array.isArray(attachments) && attachments.length) {
+          for (const att of attachments) {
+            if (att && att.dataUrl) {
+              const added = await addAttachmentDataUrl(att.filename || 'preview.png', att.dataUrl, { expectedContext: sendCtx });
+              if (!added || !assertSendContext(sendCtx)) {
+                return { ok: false, error: 'Không thể đính kèm ảnh chụp vào khung chat' };
+              }
+            }
           }
         }
+        if (!clean && !state.pendingAttachments.length) {
+          return { ok: false, error: 'Nội dung trống' };
+        }
+        if (!assertSendContext(sendCtx)) {
+          return { ok: false, error: 'Ngữ cảnh hội thoại đã thay đổi, đã hủy gửi để tránh nhầm project' };
+        }
+        const res = await handleSend(clean, { expectedContext: sendCtx });
+        return res && typeof res === 'object' ? res : { ok: false, error: 'Không nhận được xác nhận từ AI Chat' };
+      } finally {
+        state.activeAbortControllers.delete(sendCtx.abortController);
       }
-      if (!clean && !state.pendingAttachments.length) return;
-      await handleSend(clean);
     },
-    newChat({ planning = false } = {}) {
-      startNewConv(fixedProjectSlug || state.selectedProject, { planning });
+    newChat({ planning = false, projectSlug = null } = {}) {
+      startNewConv(projectSlug || (lockToSingleProject ? fixedProjectSlug : (workspaceProjectSlug || state.selectedProject)), { planning });
     },
     toggleThreads() {
-      if (workspaceDock) {
-        state.dockViewAll = !state.dockViewAll;
-        render();
-        return;
-      }
       state.threadsCollapsed = !state.threadsCollapsed;
       render();
     },
     setAdapter(adapterId) {
-      if (!adapterId || !verifiedAdapterIds.has(adapterId)) return;
-      state.selectedAdapter = adapterId;
-      _UI_PERSIST.selectedAdapter = adapterId;
+      const nextId = String(adapterId || '').trim();
+      if (nextId && !verifiedAdapterIds.has(nextId)) return;
+      state.selectedAdapter = nextId;
+      _UI_PERSIST.selectedAdapter = nextId;
       restoreModelForCurrentAdapter();
-      state.dockPopover = '';
+      state.composerPopover = '';
+      persistSharedPrefs();
       render();
     },
     refreshActiveFile() {
-      if (!workspaceDock || state.disposed) return;
-      const af = typeof getActiveFile === 'function' ? getActiveFile() : '';
-      const envLeft = container.querySelector('.ag-dock-env-left');
-      if (!envLeft) return;
-      const existing = envLeft.querySelector('#ag-dock-active-file');
+      if (!workspaceDock || state.disposed || isStaleMount()) return;
+      const af = readCleanActiveFile();
+      const ctxRight = container.querySelector('#ag-ctx-right');
+      if (!ctxRight) return;
+      const existing = ctxRight.querySelector('#ag-active-file-chip');
       if (!af) {
         existing?.remove();
         return;
       }
       if (existing) {
         existing.dataset.activeFile = af;
-        existing.title = `Chèn @${af} vào câu hỏi`;
+        existing.title = `Chèn @${af} vào câu hỏi (Workspace: ${workspaceProjectSlug})`;
         const sp = existing.querySelector('span');
-        if (sp) sp.textContent = af.split('/').pop();
+        if (sp) sp.textContent = `@${af.split('/').pop()}`;
       } else {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'ag-dock-file-chip';
-        btn.id = 'ag-dock-active-file';
+        btn.className = 'ag-active-file-chip';
+        btn.id = 'ag-active-file-chip';
         btn.dataset.activeFile = af;
-        btn.title = `Chèn @${af} vào câu hỏi`;
-        btn.innerHTML = `<span>${esc(af.split('/').pop())}</span>`;
+        btn.title = `Chèn @${af} vào câu hỏi (Workspace: ${workspaceProjectSlug})`;
+        btn.innerHTML = `<span>@${esc(af.split('/').pop())}</span>`;
         btn.addEventListener('click', () => {
-          const curAf = btn.dataset.activeFile || (typeof getActiveFile === 'function' ? getActiveFile() : '');
-          if (curAf) container._agApi?.insertPrompt(`@${curAf}`);
+          const curAf = btn.dataset.activeFile || readCleanActiveFile();
+          if (curAf) {
+            container._agApi?.insertPrompt(`@${curAf}`, { focus: true, targetProjectSlug: workspaceProjectSlug || null });
+          }
         });
-        envLeft.appendChild(btn);
+        ctxRight.appendChild(btn);
       }
+    },
+    async refreshSessions() {
+      if (state.disposed || isStaleMount()) return;
+      _reloadSharedPrefsIntoPersist();
+      if (!state.activeConvId) {
+        state.selectedAdapter = _UI_PERSIST.selectedAdapter && verifiedAdapterIds.has(_UI_PERSIST.selectedAdapter)
+          ? _UI_PERSIST.selectedAdapter
+          : '';
+        restoreModelForCurrentAdapter();
+        state.selectedMode = normalizeChatMode(_UI_PERSIST.selectedMode);
+        state.planEngine = normalizePlanEngine(_UI_PERSIST.planEngine);
+      }
+      await refreshConversationsList();
+      if (state.disposed || isStaleMount()) return;
+      if (state.activeConvId && !state.isSending) {
+        await loadDetail(state.activeConvId);
+        if (state.disposed || isStaleMount()) return;
+      }
+      render();
     },
     getActiveConvId() {
       return state.activeConvId;
+    },
+    getSelectedProject() {
+      return state.selectedProject;
     },
     isAlive() {
       return !state.disposed && container.isConnected;
@@ -7283,7 +7226,7 @@ export async function renderAntigravityChat(
   const normalizedInitialDraft = String(initialDraft || '').trim();
   let shouldFocusDraft = false;
   if (state.activeConvId) {
-    await loadDetail(state.activeConvId);
+    await loadDetail(state.activeConvId, { initialHydrate: true });
     if (isStaleMount()) return;
     const loadedMsgs = state.activeDetail?.messages || [];
     const loadedHasTurns = loadedMsgs.some((m) => m?.sender === 'human' || m?.sender === 'agent');

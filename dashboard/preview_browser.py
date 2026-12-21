@@ -63,10 +63,61 @@ except ImportError:  # pragma: no cover
 
 PREVIEW_COOKIE_NAME = "sf_preview_ticket"
 PREVIEW_TICKET_TTL_SECONDS = 3600
+INSPECTOR_ASSET_VERSION = "2"
+INSPECTOR_JS_PATH = "/__sf_preview_inspector.js"
+INSPECTOR_CSS_PATH = "/__sf_preview_inspector.css"
+MAX_REGION_ELEMENTS = 12
 _PREVIEW_SIGNING_KEY_LOCK = threading.Lock()
 _PREVIEW_EPHEMERAL_KEY = secrets.token_hex(32)
 _AUTHORIZED_PREVIEW_PORTS_LOCK = threading.Lock()
 _AUTHORIZED_PREVIEW_PORTS: dict[int, float] = {}
+_BRIDGE_STATUS_LOCK = threading.Lock()
+_BRIDGE_STATUS_BY_PORT: dict[int, dict[str, Any]] = {}
+BRIDGE_STATUS_TTL_SECONDS = 120.0
+
+
+def record_preview_bridge_status(
+    port: int,
+    *,
+    status: str,
+    reason: str = "",
+    content_type: str = "",
+    http_status: int = 200,
+    path: str = "",
+) -> None:
+    """Record the latest inspector-injection diagnostic for a proxied local port."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return
+    with _BRIDGE_STATUS_LOCK:
+        _BRIDGE_STATUS_BY_PORT[p] = {
+            "port": p,
+            "status": str(status or "unknown"),
+            "reason": str(reason or "")[:300],
+            "content_type": str(content_type or "")[:120],
+            "http_status": int(http_status or 0),
+            "path": str(path or "")[:200],
+            "updated_at": time.time(),
+        }
+        if len(_BRIDGE_STATUS_BY_PORT) > 64:
+            oldest = min(_BRIDGE_STATUS_BY_PORT.items(), key=lambda kv: kv[1].get("updated_at", 0.0))[0]
+            _BRIDGE_STATUS_BY_PORT.pop(oldest, None)
+
+
+def get_preview_bridge_status(port: int) -> dict[str, Any]:
+    """Return the latest inspector-injection diagnostic for a proxied local port."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return {"port": 0, "status": "unknown", "reason": "invalid_port"}
+    with _BRIDGE_STATUS_LOCK:
+        entry = _BRIDGE_STATUS_BY_PORT.get(p)
+        if entry:
+            if (time.time() - float(entry.get("updated_at") or 0.0)) <= BRIDGE_STATUS_TTL_SECONDS:
+                return dict(entry)
+            _BRIDGE_STATUS_BY_PORT.pop(p, None)
+    return {"port": p, "status": "unknown", "reason": ""}
 
 
 def _get_preview_signing_key(dashboard_secret: str = "") -> bytes:
@@ -84,7 +135,7 @@ def _normalize_origin(raw_origin: str) -> str:
         return ""
     try:
         u = urlparse(s)
-        if u.scheme in ("http", "https") and u.netloc:
+        if u.scheme in ("http", "https") and u.netloc and not u.username and not u.password:
             return f"{u.scheme.lower()}://{u.netloc.lower()}"
     except Exception:
         pass
@@ -310,9 +361,118 @@ EXTENSION_SKIP_DIRS = frozenset({
 
 BUILT_DIR_HINTS = ("build", "dist", "out", ".output", "chrome-mv3", "release")
 
-# ── Shared Element Extraction JS (used by both Same-Origin Bridge & CDP Mode) ──
+# ── Shared Element & Region Extraction JS (used by Isolated Bridge & CDP Mode) ─
 
 ELEMENT_EXTRACT_JS_FN = r"""
+function __sfCssEscape(str) {
+  if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(str);
+  return String(str).replace(/([^\w-])/g, '\\$1');
+}
+
+function __sfBuildUniqueSelector(node, rootDoc) {
+  if (!node || node.nodeType !== 1) return '';
+  var root = rootDoc || (node.getRootNode && node.getRootNode()) || document;
+  if (typeof root.querySelectorAll !== 'function') root = document;
+  var tag = (node.tagName || '').toLowerCase();
+  if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) {
+    var idSel = '#' + __sfCssEscape(node.id);
+    try { if (root.querySelectorAll(idSel).length === 1) return idSel; } catch (_) {}
+  }
+  var tid = node.getAttribute && (node.getAttribute('data-testid') || node.getAttribute('data-test-id') || node.getAttribute('data-cy'));
+  if (tid && tid.length <= 80) {
+    var tidSel = '[data-testid="' + tid.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"]';
+    try { if (root.querySelectorAll(tidSel).length === 1) return tidSel; } catch (_) {}
+  }
+  var parts = [];
+  var cur = node;
+  var depth = 0;
+  while (cur && cur.nodeType === 1 && depth < 6) {
+    var t = (cur.tagName || '').toLowerCase();
+    if (!t || t === 'html') break;
+    if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {
+      parts.unshift('#' + __sfCssEscape(cur.id));
+      break;
+    }
+    var part = t;
+    var clsList = (typeof cur.className === 'string' ? cur.className : '')
+      .split(/\s+/)
+      .filter(function(c) { return c && c.length <= 36 && c.indexOf('sf-') !== 0 && !/[:/\[\]]/.test(c); })
+      .slice(0, 2);
+    if (clsList.length) {
+      part += '.' + clsList.map(__sfCssEscape).join('.');
+    }
+    var parent = cur.parentElement;
+    if (parent) {
+      var siblings = Array.prototype.filter.call(parent.children, function(ch) {
+        return ch.tagName === cur.tagName;
+      });
+      if (siblings.length > 1) {
+        var idx = siblings.indexOf(cur) + 1;
+        part += ':nth-of-type(' + idx + ')';
+      }
+    }
+    parts.unshift(part);
+    var candidate = parts.join(' > ');
+    try {
+      if (root.querySelectorAll(candidate).length === 1) return candidate;
+    } catch (_) {}
+    cur = parent;
+    depth += 1;
+  }
+  return parts.join(' > ') || tag;
+}
+
+function __sfGetShadowHostChain(node) {
+  var hosts = [];
+  var cur = node;
+  var guard = 0;
+  while (cur && guard < 6) {
+    var root = cur.getRootNode && cur.getRootNode();
+    if (root && root !== document && root.host && root.host.nodeType === 1) {
+      var hostEl = root.host;
+      var hostRoot = (hostEl.getRootNode && hostEl.getRootNode()) || document;
+      hosts.unshift(__sfBuildUniqueSelector(hostEl, hostRoot));
+      cur = hostEl;
+      guard += 1;
+    } else {
+      break;
+    }
+  }
+  return hosts;
+}
+
+function __sfDeepElementFromPoint(px, py) {
+  var el = document.elementFromPoint(px, py);
+  var guard = 0;
+  while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && guard < 6) {
+    var inner = el.shadowRoot.elementFromPoint(px, py);
+    if (!inner || inner === el) break;
+    el = inner;
+    guard += 1;
+  }
+  return el;
+}
+
+function __sfResolveSelector(selector, shadowHostSelectors) {
+  if (!selector || typeof selector !== 'string') return null;
+  var root = document;
+  if (Array.isArray(shadowHostSelectors) && shadowHostSelectors.length) {
+    for (var i = 0; i < shadowHostSelectors.length && i < 6; i++) {
+      var hs = shadowHostSelectors[i];
+      if (!hs || typeof hs !== 'string') return null;
+      var host = null;
+      try { host = root.querySelector(hs); } catch (_) { return null; }
+      if (!host || !host.shadowRoot) return null;
+      root = host.shadowRoot;
+    }
+  }
+  try {
+    return root.querySelector(selector);
+  } catch (_) {
+    return null;
+  }
+}
+
 function __sfExtractElementInfo(el) {
   if (!el || el.nodeType !== 1) return null;
   if (el.closest && el.closest('[data-sf-ui="1"]')) return null;
@@ -323,61 +483,8 @@ function __sfExtractElementInfo(el) {
     ? el.className
     : (el.className && typeof el.className.baseVal === 'string' ? el.className.baseVal : '');
   var classes = rawCls.split(/\s+/).filter(Boolean).filter(function(c) { return c.length <= 64; }).slice(0, 8);
-
-  function cssEscape(str) {
-    if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(str);
-    return String(str).replace(/([^\w-])/g, '\\$1');
-  }
-
-  function buildUniqueSelector(node) {
-    if (!node || node.nodeType !== 1) return '';
-    if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) {
-      var idSel = '#' + cssEscape(node.id);
-      try { if (document.querySelectorAll(idSel).length === 1) return idSel; } catch (_) {}
-    }
-    var tid = node.getAttribute && (node.getAttribute('data-testid') || node.getAttribute('data-test-id') || node.getAttribute('data-cy'));
-    if (tid && tid.length <= 80) {
-      var tidSel = '[data-testid="' + tid.replace(/"/g, '\\"') + '"]';
-      try { if (document.querySelectorAll(tidSel).length === 1) return tidSel; } catch (_) {}
-    }
-    var parts = [];
-    var cur = node;
-    var depth = 0;
-    while (cur && cur.nodeType === 1 && depth < 6) {
-      var t = (cur.tagName || '').toLowerCase();
-      if (!t || t === 'html') break;
-      if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {
-        parts.unshift('#' + cssEscape(cur.id));
-        break;
-      }
-      var part = t;
-      var clsList = (typeof cur.className === 'string' ? cur.className : '')
-        .split(/\s+/)
-        .filter(function(c) { return c && c.length <= 36 && !c.startsWith('sf-') && !/[:/\[\]]/.test(c); })
-        .slice(0, 2);
-      if (clsList.length) {
-        part += '.' + clsList.map(cssEscape).join('.');
-      }
-      var parent = cur.parentElement;
-      if (parent) {
-        var siblings = Array.prototype.filter.call(parent.children, function(ch) {
-          return ch.tagName === cur.tagName;
-        });
-        if (siblings.length > 1) {
-          var idx = siblings.indexOf(cur) + 1;
-          part += ':nth-of-type(' + idx + ')';
-        }
-      }
-      parts.unshift(part);
-      var candidate = parts.join(' > ');
-      try {
-        if (document.querySelectorAll(candidate).length === 1) return candidate;
-      } catch (_) {}
-      cur = parent;
-      depth += 1;
-    }
-    return parts.join(' > ') || tag;
-  }
+  var root = (el.getRootNode && el.getRootNode()) || document;
+  var shadowHosts = __sfGetShadowHostChain(el);
 
   function buildDomPath(node) {
     var segs = [];
@@ -397,6 +504,44 @@ function __sfExtractElementInfo(el) {
       guard += 1;
     }
     return segs.join(' > ') || tag;
+  }
+
+  function buildAncestors(node) {
+    var list = [];
+    var cur = node;
+    var guard = 0;
+    while (cur && guard < 5) {
+      var next = cur.parentElement;
+      if (!next) {
+        var rn = cur.getRootNode && cur.getRootNode();
+        if (rn && rn !== document && rn.host && rn.host.nodeType === 1) {
+          next = rn.host;
+        }
+      }
+      if (!next || next.nodeType !== 1) break;
+      var nt = (next.tagName || '').toLowerCase();
+      if (!nt || nt === 'html') break;
+      var nr = next.getBoundingClientRect();
+      var nc0 = (typeof next.className === 'string' ? next.className : '').trim().split(/\s+/).filter(Boolean)[0] || '';
+      var nRoot = (next.getRootNode && next.getRootNode()) || document;
+      list.push({
+        tag: nt,
+        id: typeof next.id === 'string' ? next.id.trim() : '',
+        cls: nc0.length <= 32 ? nc0 : '',
+        selector: __sfBuildUniqueSelector(next, nRoot),
+        shadowHostSelectors: __sfGetShadowHostChain(next),
+        rect: {
+          x: Math.round(nr.left),
+          y: Math.round(nr.top),
+          width: Math.round(nr.width),
+          height: Math.round(nr.height)
+        }
+      });
+      if (nt === 'body') break;
+      cur = next;
+      guard += 1;
+    }
+    return list;
   }
 
   function detectFrameworkComponent(node) {
@@ -442,6 +587,11 @@ function __sfExtractElementInfo(el) {
     return null;
   }
 
+  var crossOriginFrame = false;
+  if (tag === 'iframe') {
+    try { void el.contentDocument; } catch (_) { crossOriginFrame = true; }
+  }
+
   var r = el.getBoundingClientRect();
   var cs = window.getComputedStyle(el);
   var rawText = (el.innerText || el.textContent || el.value || el.getAttribute('placeholder') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
@@ -452,11 +602,16 @@ function __sfExtractElementInfo(el) {
   } catch (_) {}
 
   return {
+    type: 'element',
     tag: tag,
     id: id,
     classes: classes,
-    selector: buildUniqueSelector(el),
+    selector: __sfBuildUniqueSelector(el, root),
+    shadowHostSelectors: shadowHosts,
+    inShadowDom: shadowHosts.length > 0,
+    crossOriginFrame: crossOriginFrame,
     domPath: buildDomPath(el),
+    ancestors: buildAncestors(el),
     text: rawText.slice(0, 180),
     ariaLabel: (el.getAttribute('aria-label') || '').slice(0, 120),
     role: (el.getAttribute('role') || '').slice(0, 48),
@@ -496,218 +651,698 @@ function __sfExtractElementInfo(el) {
     pageTitle: document.title || ''
   };
 }
+
+function __sfExtractRegionInfo(rx, ry, rw, rh, maxEls) {
+  var vw = window.innerWidth || 0;
+  var vh = window.innerHeight || 0;
+  var x1 = Math.max(0, Math.min(vw, Math.round(Number(rx) || 0)));
+  var y1 = Math.max(0, Math.min(vh, Math.round(Number(ry) || 0)));
+  var x2 = Math.max(x1, Math.min(vw, Math.round((Number(rx) || 0) + (Number(rw) || 0))));
+  var y2 = Math.max(y1, Math.min(vh, Math.round((Number(ry) || 0) + (Number(rh) || 0))));
+  var width = Math.max(1, x2 - x1);
+  var height = Math.max(1, y2 - y1);
+  var cap = Math.max(1, Math.min(20, Number(maxEls) || 12));
+
+  var semanticTags = {
+    a: 1, button: 1, input: 1, select: 1, textarea: 1, label: 1,
+    h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1,
+    img: 1, svg: 1, video: 1, canvas: 1,
+    p: 1, li: 1, td: 1, th: 1, code: 1, pre: 1, summary: 1
+  };
+  var all = [];
+  var maxScan = 2500;
+  var scanTruncated = false;
+  function collectElements(root, depth) {
+    if (!root || depth > 5 || scanTruncated) return;
+    var list = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (var k = 0; k < list.length; k++) {
+      if (all.length >= maxScan) {
+        scanTruncated = true;
+        return;
+      }
+      var el = list[k];
+      all.push(el);
+      if (el && el.shadowRoot) {
+        collectElements(el.shadowRoot, depth + 1);
+      }
+    }
+  }
+  if (document.body) collectElements(document.body, 0);
+  var scanned = all.length;
+  var matched = [];
+  var includedNodes = [];
+
+  for (var i = 0; i < scanned; i++) {
+    var node = all[i];
+    if (!node || node.nodeType !== 1) continue;
+    if (node.closest && node.closest('[data-sf-ui="1"]')) continue;
+    var tag = (node.tagName || '').toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'link' || tag === 'meta' || tag === 'noscript') continue;
+    var r = node.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    var ix1 = Math.max(x1, r.left);
+    var iy1 = Math.max(y1, r.top);
+    var ix2 = Math.min(x2, r.right);
+    var iy2 = Math.min(y2, r.bottom);
+    if (ix2 <= ix1 || iy2 <= iy1) continue;
+    var isGiantWrapper = (r.width > width * 1.8 && r.height > height * 1.8 && node.children && node.children.length > 0);
+    if (isGiantWrapper) continue;
+    var cs = window.getComputedStyle(node);
+    if (cs.visibility === 'hidden' || cs.display === 'none' || Number(cs.opacity) === 0) continue;
+    var hasRole = Boolean(node.getAttribute && node.getAttribute('role'));
+    var isLeaf = !node.children || node.children.length === 0;
+    if (!semanticTags[tag] && !hasRole && !isLeaf) continue;
+
+    var dupInsideInteractive = false;
+    for (var j = 0; j < includedNodes.length; j++) {
+      var prev = includedNodes[j];
+      var pt = (prev.tagName || '').toLowerCase();
+      if ((pt === 'button' || pt === 'a' || pt === 'label') && prev.contains(node)) {
+        dupInsideInteractive = true;
+        break;
+      }
+    }
+    if (dupInsideInteractive) continue;
+
+    includedNodes.push(node);
+    var rawCls = typeof node.className === 'string' ? node.className : '';
+    var classes = rawCls.split(/\s+/).filter(Boolean).filter(function(c) { return c.length <= 64; }).slice(0, 4);
+    var txt = (node.innerText || node.textContent || node.value || node.getAttribute('placeholder') || node.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+    var nodeRoot = (node.getRootNode && node.getRootNode()) || document;
+    var nodeShadowHosts = __sfGetShadowHostChain(node);
+    matched.push({
+      tag: tag,
+      id: typeof node.id === 'string' ? node.id.trim() : '',
+      classes: classes,
+      selector: __sfBuildUniqueSelector(node, nodeRoot),
+      shadowHostSelectors: nodeShadowHosts,
+      text: txt.slice(0, 100),
+      rect: {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height)
+      }
+    });
+  }
+
+  var total = matched.length;
+  var sx = Math.round(window.scrollX || 0);
+  var sy = Math.round(window.scrollY || 0);
+  return {
+    type: 'region',
+    rect: { x: x1, y: y1, width: width, height: height },
+    pageRect: { x: x1 + sx, y: y1 + sy, width: width, height: height },
+    scroll: { x: sx, y: sy },
+    viewport: { width: vw, height: vh },
+    elements: matched.slice(0, cap),
+    elementsTotal: total,
+    elementsTruncated: total > cap || scanTruncated,
+    scanned: scanned,
+    scanTruncated: scanTruncated,
+    url: window.location.href,
+    pageTitle: document.title || ''
+  };
+}
+"""
+
+INSPECTOR_BRIDGE_CSS = """/* SoftwareFactory Preview Visual Inspector (External CSP-Safe Stylesheet) */
+.sf-insp-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483646;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+.sf-insp-box {
+  position: fixed;
+  display: none;
+  border: 2px solid #2563eb;
+  background: rgba(37, 99, 235, 0.10);
+  border-radius: 4px;
+  box-sizing: border-box;
+  pointer-events: none;
+  transition: left 35ms ease-out, top 35ms ease-out, width 35ms ease-out, height 35ms ease-out;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72) inset, 0 2px 10px rgba(37, 99, 235, 0.16);
+}
+.sf-insp-box.is-locked {
+  border-color: #f97316;
+  background: rgba(249, 115, 22, 0.12);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.78) inset, 0 0 0 3px rgba(249, 115, 22, 0.22);
+}
+.sf-insp-badge {
+  position: fixed;
+  display: none;
+  background: #111827;
+  color: #f9fafb;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  line-height: 1.3;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.30);
+  pointer-events: none;
+}
+.sf-insp-badge.is-locked {
+  background: #ea580c;
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.sf-insp-marquee {
+  position: fixed;
+  display: none;
+  border: 2px dashed #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+  border-radius: 6px;
+  box-sizing: border-box;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55) inset;
+}
+.sf-insp-marquee-size {
+  position: fixed;
+  display: none;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  padding: 2px 7px;
+  border-radius: 999px;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.sf-insp-region-box {
+  position: fixed;
+  border: 2px dashed rgba(37, 99, 235, 0.78);
+  background: rgba(37, 99, 235, 0.08);
+  border-radius: 6px;
+  box-sizing: border-box;
+  pointer-events: none;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.sf-insp-region-box.active {
+  border-color: #f97316;
+  background: rgba(249, 115, 22, 0.12);
+}
+.sf-insp-pin {
+  position: fixed;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.34);
+  cursor: pointer;
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+  transition: transform 120ms ease, background 120ms ease, box-shadow 120ms ease;
+}
+.sf-insp-pin:hover,
+.sf-insp-pin.active {
+  transform: translate(-50%, -50%) scale(1.16);
+  background: #f97316;
+  box-shadow: 0 6px 16px rgba(249, 115, 22, 0.42);
+}
+.sf-insp-pin.is-stale {
+  opacity: 0.72;
+  border-style: dashed;
+}
+html.sf-select-active,
+html.sf-select-active * {
+  cursor: crosshair !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
 """
 
 
-def build_inspector_bridge_script(
-    proxy_port: int,
-    original_origin: str,
-    *,
-    dashboard_origin: str = "",
-) -> str:
-    """Return the <script> tag injected into proxied local HTML documents with strict two-way postMessage origin checks."""
-    clean_dash_origin = _normalize_origin(dashboard_origin)
-    cfg_json = json.dumps({
-        "port": proxy_port,
-        "prefix": f"/api/preview-proxy/{proxy_port}",
-        "origin": original_origin,
-        "dashboardOrigin": clean_dash_origin,
-    })
+def build_inspector_bridge_js() -> str:
+    """Return the standalone CSP-safe external JS for /__sf_preview_inspector.js (no runtime <style>, challenge-bound protocol v2)."""
     return (
-        '<script data-sf-inspector="1">\n'
         "(function(){\n"
         "  if (window.__SF_INSPECTOR_INSTALLED__) return;\n"
         "  window.__SF_INSPECTOR_INSTALLED__ = true;\n"
-        f"  var CFG = {cfg_json};\n"
+        "\n"
+        "  var scriptEl = document.currentScript || document.querySelector('script[data-sf-inspector=\"1\"]');\n"
+        "  var ds = (scriptEl && scriptEl.dataset) || {};\n"
+        "  var CFG = {\n"
+        "    port: Number(ds.sfPort || 0),\n"
+        "    origin: String(ds.sfOrigin || ''),\n"
+        "    dashboardOrigin: String(ds.sfDashboardOrigin || ''),\n"
+        "    bridgeVer: Number(ds.sfBridgeVer || 2)\n"
+        "  };\n"
         f"{ELEMENT_EXTRACT_JS_FN}\n"
         "  var selectMode = false;\n"
+        "  var selectionLocked = false;\n"
         "  var pins = [];\n"
-        "  var activeHighlightSel = '';\n"
+        "  var activePinId = '';\n"
         "  var lastHovered = null;\n"
+        "  var activeGen = 0;\n"
+        "  var activeChallenge = '';\n"
         "  var overlay = null;\n"
         "  var hoverBox = null;\n"
         "  var hoverBadge = null;\n"
+        "  var marqueeBox = null;\n"
+        "  var marqueeSize = null;\n"
         "  var pinLayer = null;\n"
-        "  var styleEl = null;\n"
         "\n"
-        "  function post(type, payload) {\n"
+        "  // Pointer selection state machine (idle -> pressing -> dragging -> idle)\n"
+        "  var ptrState = { phase: 'idle', pointerId: null, startX: 0, startY: 0, curX: 0, curY: 0 };\n"
+        "  var suppressClickUntil = 0;\n"
+        "  var DRAG_THRESHOLD_PX = 8;\n"
+        "\n"
+        "  function postRaw(type, payload) {\n"
         "    if (!CFG.dashboardOrigin || !window.parent || window.parent === window) return;\n"
         "    try {\n"
-        "      window.parent.postMessage({ source: 'sf-preview-inspector', type: type, payload: payload || {} }, CFG.dashboardOrigin);\n"
+        "      window.parent.postMessage({\n"
+        "        source: 'sf-preview-inspector',\n"
+        "        bridgeVer: CFG.bridgeVer,\n"
+        "        gen: activeGen,\n"
+        "        challenge: activeChallenge,\n"
+        "        type: type,\n"
+        "        payload: payload || {}\n"
+        "      }, CFG.dashboardOrigin);\n"
         "    } catch (_) {}\n"
+        "  }\n"
+        "\n"
+        "  function post(type, payload) {\n"
+        "    if (!activeChallenge || !activeGen) return;\n"
+        "    postRaw(type, payload);\n"
         "  }\n"
         "\n"
         "  function cleanUrlForDisplay(href) {\n"
         "    try {\n"
         "      var u = new URL(href, window.location.href);\n"
-        "      if (u.pathname.indexOf(CFG.prefix) === 0) {\n"
-        "        var rest = u.pathname.slice(CFG.prefix.length) || '/';\n"
+        "      var prefix = CFG.port ? ('/api/preview-proxy/' + CFG.port) : '';\n"
+        "      if (prefix && (u.pathname === prefix || u.pathname.indexOf(prefix + '/') === 0)) {\n"
+        "        var rest = u.pathname.slice(prefix.length) || '/';\n"
         "        return CFG.origin + rest + u.search + u.hash;\n"
         "      }\n"
-        "      return CFG.origin + u.pathname + u.search + u.hash;\n"
+        "      return (CFG.origin || u.origin) + u.pathname + u.search + u.hash;\n"
         "    } catch (_) {\n"
-        "      return CFG.origin + '/';\n"
+        "      return CFG.origin ? (CFG.origin + '/') : window.location.href;\n"
         "    }\n"
+        "  }\n"
+        "\n"
+        "  function currentViewport() {\n"
+        "    return { width: window.innerWidth || 0, height: window.innerHeight || 0 };\n"
         "  }\n"
         "\n"
         "  function ensureOverlay() {\n"
         "    if (overlay && overlay.isConnected) return;\n"
-        "    if (!styleEl || !styleEl.isConnected) {\n"
-        "      styleEl = document.createElement('style');\n"
-        "      styleEl.setAttribute('data-sf-ui', '1');\n"
-        "      styleEl.textContent = [\n"
-        "        '.sf-insp-root{position:fixed;inset:0;pointer-events:none;z-index:2147483646;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif}',\n"
-        "        '.sf-insp-box{position:fixed;display:none;border:2px solid #0969da;background:rgba(9,105,218,0.12);border-radius:3px;box-sizing:border-box;pointer-events:none;transition:all 45ms ease-out;box-shadow:0 0 0 1px rgba(255,255,255,0.65) inset}',\n"
-        "        '.sf-insp-badge{position:fixed;display:none;background:#0969da;color:#fff;font-size:11px;font-weight:600;line-height:1.25;padding:3px 7px;border-radius:4px;white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 4px 12px rgba(0,0,0,0.28);pointer-events:none}',\n"
-        "        '.sf-insp-pin{position:fixed;width:22px;height:22px;border-radius:999px;background:#0969da;color:#fff;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,0.32);cursor:pointer;pointer-events:auto;transform:translate(-50%,-50%);transition:transform .12s ease,background .12s ease}',\n"
-        "        '.sf-insp-pin:hover,.sf-insp-pin.active{transform:translate(-50%,-50%) scale(1.18);background:#f97316}',\n"
-        "        'html.sf-select-active,html.sf-select-active *{cursor:crosshair !important}'\n"
-        "      ].join('');\n"
-        "      (document.head || document.documentElement).appendChild(styleEl);\n"
-        "    }\n"
         "    overlay = document.createElement('div');\n"
         "    overlay.className = 'sf-insp-root';\n"
         "    overlay.setAttribute('data-sf-ui', '1');\n"
+        "\n"
         "    hoverBox = document.createElement('div');\n"
         "    hoverBox.className = 'sf-insp-box';\n"
         "    hoverBox.setAttribute('data-sf-ui', '1');\n"
+        "\n"
         "    hoverBadge = document.createElement('div');\n"
         "    hoverBadge.className = 'sf-insp-badge';\n"
         "    hoverBadge.setAttribute('data-sf-ui', '1');\n"
+        "\n"
+        "    marqueeBox = document.createElement('div');\n"
+        "    marqueeBox.className = 'sf-insp-marquee';\n"
+        "    marqueeBox.setAttribute('data-sf-ui', '1');\n"
+        "\n"
+        "    marqueeSize = document.createElement('div');\n"
+        "    marqueeSize.className = 'sf-insp-marquee-size';\n"
+        "    marqueeSize.setAttribute('data-sf-ui', '1');\n"
+        "\n"
         "    pinLayer = document.createElement('div');\n"
         "    pinLayer.setAttribute('data-sf-ui', '1');\n"
+        "\n"
+        "    overlay.appendChild(pinLayer);\n"
         "    overlay.appendChild(hoverBox);\n"
         "    overlay.appendChild(hoverBadge);\n"
-        "    overlay.appendChild(pinLayer);\n"
+        "    overlay.appendChild(marqueeBox);\n"
+        "    overlay.appendChild(marqueeSize);\n"
         "    (document.body || document.documentElement).appendChild(overlay);\n"
         "  }\n"
         "\n"
         "  function hideHover() {\n"
-        "    if (hoverBox) hoverBox.style.display = 'none';\n"
-        "    if (hoverBadge) hoverBadge.style.display = 'none';\n"
+        "    if (hoverBox) {\n"
+        "      hoverBox.style.display = 'none';\n"
+        "      hoverBox.classList.remove('is-locked');\n"
+        "    }\n"
+        "    if (hoverBadge) {\n"
+        "      hoverBadge.style.display = 'none';\n"
+        "      hoverBadge.classList.remove('is-locked');\n"
+        "    }\n"
         "  }\n"
         "\n"
-        "  function showBoxForEl(el, accentColor) {\n"
-        "    if (!el || el.nodeType !== 1) { hideHover(); return; }\n"
+        "  function hideMarquee() {\n"
+        "    if (marqueeBox) marqueeBox.style.display = 'none';\n"
+        "    if (marqueeSize) marqueeSize.style.display = 'none';\n"
+        "  }\n"
+        "\n"
+        "  function showBoxForRect(r, label, locked) {\n"
+        "    if (!r || (r.width <= 0 && r.height <= 0)) { hideHover(); return; }\n"
         "    ensureOverlay();\n"
-        "    var r = el.getBoundingClientRect();\n"
-        "    if (r.width <= 0 && r.height <= 0) { hideHover(); return; }\n"
         "    hoverBox.style.display = 'block';\n"
         "    hoverBox.style.left = r.left + 'px';\n"
         "    hoverBox.style.top = r.top + 'px';\n"
         "    hoverBox.style.width = r.width + 'px';\n"
         "    hoverBox.style.height = r.height + 'px';\n"
-        "    hoverBox.style.borderColor = accentColor || '#0969da';\n"
-        "    hoverBox.style.background = accentColor ? 'rgba(249,115,22,0.14)' : 'rgba(9,105,218,0.12)';\n"
+        "    hoverBox.classList.toggle('is-locked', Boolean(locked));\n"
         "\n"
+        "    hoverBadge.textContent = label;\n"
+        "    hoverBadge.style.display = 'block';\n"
+        "    hoverBadge.classList.toggle('is-locked', Boolean(locked));\n"
+        "    var topPos = r.top >= 28 ? (r.top - 26) : Math.min(Math.max(4, window.innerHeight - 26), r.top + r.height + 6);\n"
+        "    hoverBadge.style.left = Math.max(4, Math.min(Math.max(4, window.innerWidth - 240), r.left)) + 'px';\n"
+        "    hoverBadge.style.top = Math.max(4, topPos) + 'px';\n"
+        "  }\n"
+        "\n"
+        "  function showBoxForEl(el, locked) {\n"
+        "    if (!el || el.nodeType !== 1) { hideHover(); return; }\n"
+        "    var r = el.getBoundingClientRect();\n"
         "    var tag = (el.tagName || '').toLowerCase();\n"
         "    var lbl = '<' + tag + (el.id ? '#' + el.id : '') + '>';\n"
         "    var cls0 = (typeof el.className === 'string' ? el.className : '').trim().split(/\\s+/).filter(Boolean)[0];\n"
         "    if (!el.id && cls0 && cls0.length <= 28) lbl = '<' + tag + '.' + cls0 + '>';\n"
         "    lbl += '  ' + Math.round(r.width) + '×' + Math.round(r.height);\n"
-        "    hoverBadge.textContent = lbl;\n"
-        "    hoverBadge.style.display = 'block';\n"
-        "    hoverBadge.style.background = accentColor || '#0969da';\n"
-        "    var topPos = r.top >= 26 ? (r.top - 24) : Math.min(window.innerHeight - 24, r.bottom + 4);\n"
-        "    hoverBadge.style.left = Math.max(4, Math.min(window.innerWidth - 220, r.left)) + 'px';\n"
-        "    hoverBadge.style.top = Math.max(4, topPos) + 'px';\n"
+        "    showBoxForRect({ left: r.left, top: r.top, width: r.width, height: r.height }, lbl, locked);\n"
+        "  }\n"
+        "\n"
+        "  function updateMarqueeVisual(x1, y1, x2, y2) {\n"
+        "    ensureOverlay();\n"
+        "    var vw = window.innerWidth || 0;\n"
+        "    var vh = window.innerHeight || 0;\n"
+        "    var left = Math.max(0, Math.min(vw, Math.min(x1, x2)));\n"
+        "    var top = Math.max(0, Math.min(vh, Math.min(y1, y2)));\n"
+        "    var right = Math.max(0, Math.min(vw, Math.max(x1, x2)));\n"
+        "    var bottom = Math.max(0, Math.min(vh, Math.max(y1, y2)));\n"
+        "    var w = Math.max(1, right - left);\n"
+        "    var h = Math.max(1, bottom - top);\n"
+        "    marqueeBox.style.display = 'block';\n"
+        "    marqueeBox.style.left = left + 'px';\n"
+        "    marqueeBox.style.top = top + 'px';\n"
+        "    marqueeBox.style.width = w + 'px';\n"
+        "    marqueeBox.style.height = h + 'px';\n"
+        "    marqueeSize.textContent = Math.round(w) + ' × ' + Math.round(h);\n"
+        "    marqueeSize.style.display = 'block';\n"
+        "    marqueeSize.style.left = Math.max(6, Math.min(Math.max(6, vw - 90), right - 64)) + 'px';\n"
+        "    marqueeSize.style.top = Math.max(6, Math.min(Math.max(6, vh - 26), bottom + 6)) + 'px';\n"
         "  }\n"
         "\n"
         "  function renderPins() {\n"
         "    ensureOverlay();\n"
         "    pinLayer.innerHTML = '';\n"
+        "    var sx = window.scrollX || 0;\n"
+        "    var sy = window.scrollY || 0;\n"
+        "    var vw = window.innerWidth || 0;\n"
+        "    var vh = window.innerHeight || 0;\n"
         "    for (var i = 0; i < pins.length; i++) {\n"
         "      (function(pin) {\n"
-        "        var target = null;\n"
-        "        try { if (pin.selector) target = document.querySelector(pin.selector); } catch (_) {}\n"
-        "        var x = 0, y = 0;\n"
-        "        if (target) {\n"
-        "          var r = target.getBoundingClientRect();\n"
-        "          if (r.width === 0 && r.height === 0) return;\n"
-        "          x = r.right - 2;\n"
-        "          y = r.top + 2;\n"
-        "        } else if (pin.pageRect) {\n"
-        "          x = (pin.pageRect.x + pin.pageRect.width) - (window.scrollX || 0);\n"
-        "          y = pin.pageRect.y - (window.scrollY || 0);\n"
+        "        var isRegion = pin.type === 'region';\n"
+        "        var isStale = false;\n"
+        "        var bx = 0, by = 0, bw = 0, bh = 0;\n"
+        "        var pinX = 0, pinY = 0;\n"
+        "        if (isRegion) {\n"
+        "          var pr = pin.pageRect;\n"
+        "          if (!pr) return;\n"
+        "          bx = pr.x - sx;\n"
+        "          by = pr.y - sy;\n"
+        "          bw = pr.width;\n"
+        "          bh = pr.height;\n"
+        "          if (bx + bw < -24 || by + bh < -24 || bx > vw + 24 || by > vh + 24) return;\n"
+        "          var rbox = document.createElement('div');\n"
+        "          rbox.className = 'sf-insp-region-box' + (pin.id === activePinId ? ' active' : '');\n"
+        "          rbox.setAttribute('data-sf-ui', '1');\n"
+        "          rbox.style.left = bx + 'px';\n"
+        "          rbox.style.top = by + 'px';\n"
+        "          rbox.style.width = bw + 'px';\n"
+        "          rbox.style.height = bh + 'px';\n"
+        "          pinLayer.appendChild(rbox);\n"
+        "          pinX = bx + bw;\n"
+        "          pinY = by;\n"
         "        } else {\n"
-        "          return;\n"
+        "          var target = pin.selector ? __sfResolveSelector(pin.selector, pin.shadowHostSelectors) : null;\n"
+        "          if (target) {\n"
+        "            var r = target.getBoundingClientRect();\n"
+        "            if (r.width === 0 && r.height === 0) return;\n"
+        "            pinX = r.right - 2;\n"
+        "            pinY = r.top + 2;\n"
+        "          } else if (pin.pageRect) {\n"
+        "            isStale = true;\n"
+        "            pinX = (pin.pageRect.x + pin.pageRect.width) - sx;\n"
+        "            pinY = pin.pageRect.y - sy;\n"
+        "          } else {\n"
+        "            return;\n"
+        "          }\n"
         "        }\n"
-        "        if (x < -20 || y < -20 || x > window.innerWidth + 20 || y > window.innerHeight + 20) return;\n"
+        "        if (pinX < -24 || pinY < -24 || pinX > vw + 24 || pinY > vh + 24) return;\n"
+        "        var clampedX = Math.max(14, Math.min(Math.max(14, vw - 14), pinX));\n"
+        "        var clampedY = Math.max(14, Math.min(Math.max(14, vh - 14), pinY));\n"
         "        var dot = document.createElement('div');\n"
-        "        dot.className = 'sf-insp-pin' + (pin.id === activeHighlightSel ? ' active' : '');\n"
+        "        dot.className = 'sf-insp-pin' + (pin.id === activePinId ? ' active' : '') + (isStale ? ' is-stale' : '');\n"
         "        dot.setAttribute('data-sf-ui', '1');\n"
         "        dot.textContent = String(pin.index);\n"
-        "        dot.title = '#' + pin.index + ' ' + (pin.comment || pin.selector || '');\n"
-        "        dot.style.left = Math.max(12, Math.min(window.innerWidth - 12, x)) + 'px';\n"
-        "        dot.style.top = Math.max(12, Math.min(window.innerHeight - 12, y)) + 'px';\n"
+        "        dot.title = '#' + pin.index + ' ' + (pin.comment || pin.selector || 'Region');\n"
+        "        dot.style.left = clampedX + 'px';\n"
+        "        dot.style.top = clampedY + 'px';\n"
+        "        dot.addEventListener('pointerdown', function(ev) {\n"
+        "          ev.preventDefault();\n"
+        "          ev.stopPropagation();\n"
+        "        }, true);\n"
         "        dot.addEventListener('click', function(ev) {\n"
         "          ev.preventDefault();\n"
         "          ev.stopPropagation();\n"
-        "          post('pin-clicked', { id: pin.id });\n"
+        "          post('pin-clicked', { id: pin.id, clientX: clampedX, clientY: clampedY, viewport: currentViewport() });\n"
         "        }, true);\n"
         "        pinLayer.appendChild(dot);\n"
         "      })(pins[i]);\n"
         "    }\n"
         "  }\n"
         "\n"
+        "  function cancelActiveDrag() {\n"
+        "    if (ptrState.pointerId !== null) {\n"
+        "      try { document.documentElement.releasePointerCapture(ptrState.pointerId); } catch (_) {}\n"
+        "    }\n"
+        "    ptrState.phase = 'idle';\n"
+        "    ptrState.pointerId = null;\n"
+        "    hideMarquee();\n"
+        "  }\n"
+        "\n"
         "  var moveRaf = 0;\n"
-        "  var moveX = 0, moveY = 0;\n"
+        "  var hoverX = 0, hoverY = 0;\n"
         "  var scrollRaf = 0;\n"
+        "\n"
+        "  function onPointerDown(e) {\n"
+        "    if (!selectMode || e.button !== 0) return;\n"
+        "    if (e.target && e.target.closest && e.target.closest('[data-sf-ui=\"1\"]')) return;\n"
+        "    e.preventDefault();\n"
+        "    e.stopPropagation();\n"
+        "    suppressClickUntil = Date.now() + 500;\n"
+        "    selectionLocked = false;\n"
+        "    ptrState.phase = 'pressing';\n"
+        "    ptrState.pointerId = e.pointerId;\n"
+        "    ptrState.startX = e.clientX;\n"
+        "    ptrState.startY = e.clientY;\n"
+        "    ptrState.curX = e.clientX;\n"
+        "    ptrState.curY = e.clientY;\n"
+        "    try { document.documentElement.setPointerCapture(e.pointerId); } catch (_) {}\n"
+        "  }\n"
+        "\n"
         "  function onPointerMove(e) {\n"
         "    if (!selectMode) return;\n"
-        "    moveX = e.clientX; moveY = e.clientY;\n"
+        "    if (ptrState.phase === 'pressing' || ptrState.phase === 'dragging') {\n"
+        "      if (ptrState.pointerId !== null && e.pointerId !== ptrState.pointerId) return;\n"
+        "      e.preventDefault();\n"
+        "      e.stopPropagation();\n"
+        "      ptrState.curX = e.clientX;\n"
+        "      ptrState.curY = e.clientY;\n"
+        "      var dist = Math.hypot(e.clientX - ptrState.startX, e.clientY - ptrState.startY);\n"
+        "      if (ptrState.phase === 'pressing' && dist >= DRAG_THRESHOLD_PX) {\n"
+        "        ptrState.phase = 'dragging';\n"
+        "        hideHover();\n"
+        "      }\n"
+        "      if (ptrState.phase === 'dragging') {\n"
+        "        updateMarqueeVisual(ptrState.startX, ptrState.startY, ptrState.curX, ptrState.curY);\n"
+        "      }\n"
+        "      return;\n"
+        "    }\n"
+        "    if (selectionLocked) return;\n"
+        "    hoverX = e.clientX; hoverY = e.clientY;\n"
         "    if (moveRaf) return;\n"
         "    moveRaf = requestAnimationFrame(function() {\n"
         "      moveRaf = 0;\n"
-        "      if (!selectMode) return;\n"
-        "      var el = document.elementFromPoint(moveX, moveY);\n"
-        "      if (!el || (el.closest && el.closest('[data-sf-ui=\"1\"]'))) return;\n"
-        "      if (el !== lastHovered) {\n"
-        "        lastHovered = el;\n"
-        "        showBoxForEl(el, '');\n"
+        "      if (!selectMode || selectionLocked || ptrState.phase !== 'idle') return;\n"
+        "      var hit = __sfDeepElementFromPoint(hoverX, hoverY);\n"
+        "      if (!hit || (hit.closest && hit.closest('[data-sf-ui=\"1\"]'))) return;\n"
+        "      if (hit !== lastHovered) {\n"
+        "        lastHovered = hit;\n"
+        "        showBoxForEl(hit, false);\n"
         "      }\n"
         "    });\n"
         "  }\n"
         "\n"
-        "  function onClickCapture(e) {\n"
+        "  function onPointerUp(e) {\n"
+        "    if (ptrState.phase === 'idle') return;\n"
+        "    if (ptrState.pointerId !== null && e.pointerId !== ptrState.pointerId) return;\n"
+        "    e.preventDefault();\n"
+        "    e.stopPropagation();\n"
+        "    var phase = ptrState.phase;\n"
+        "    var sx = ptrState.startX, sy = ptrState.startY;\n"
+        "    var ex = e.clientX, ey = e.clientY;\n"
+        "    cancelActiveDrag();\n"
+        "    suppressClickUntil = Date.now() + 500;\n"
         "    if (!selectMode) return;\n"
+        "\n"
+        "    if (phase === 'dragging') {\n"
+        "      var left = Math.min(sx, ex);\n"
+        "      var top = Math.min(sy, ey);\n"
+        "      var w = Math.abs(ex - sx);\n"
+        "      var h = Math.abs(ey - sy);\n"
+        "      var regionInfo = __sfExtractRegionInfo(left, top, w, h, 12);\n"
+        "      regionInfo.url = cleanUrlForDisplay(window.location.href);\n"
+        "      selectionLocked = true;\n"
+        "      showBoxForRect(\n"
+        "        { left: regionInfo.rect.x, top: regionInfo.rect.y, width: regionInfo.rect.width, height: regionInfo.rect.height },\n"
+        "        'Region  ' + regionInfo.rect.width + '×' + regionInfo.rect.height,\n"
+        "        true\n"
+        "      );\n"
+        "      post('region-picked', {\n"
+        "        target: regionInfo,\n"
+        "        clientX: regionInfo.rect.x + regionInfo.rect.width,\n"
+        "        clientY: regionInfo.rect.y,\n"
+        "        viewport: currentViewport()\n"
+        "      });\n"
+        "      return;\n"
+        "    }\n"
+        "\n"
+        "    // Click (< 8px drag): select deepest element\n"
+        "    var hit = __sfDeepElementFromPoint(ex, ey) || e.target;\n"
+        "    var info = __sfExtractElementInfo(hit);\n"
+        "    if (!info) return;\n"
+        "    info.url = cleanUrlForDisplay(window.location.href);\n"
+        "    selectionLocked = true;\n"
+        "    showBoxForEl(hit, true);\n"
+        "    post('element-picked', {\n"
+        "      target: info,\n"
+        "      clientX: ex,\n"
+        "      clientY: ey,\n"
+        "      viewport: currentViewport()\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function onPointerCancel() {\n"
+        "    cancelActiveDrag();\n"
+        "  }\n"
+        "\n"
+        "  function onClickSuppress(e) {\n"
+        "    if (!selectMode && Date.now() >= suppressClickUntil) return;\n"
         "    if (e.target && e.target.closest && e.target.closest('[data-sf-ui=\"1\"]')) return;\n"
         "    e.preventDefault();\n"
         "    e.stopPropagation();\n"
         "    if (e.stopImmediatePropagation) e.stopImmediatePropagation();\n"
-        "    var el = document.elementFromPoint(e.clientX, e.clientY) || e.target;\n"
-        "    var info = __sfExtractElementInfo(el);\n"
-        "    if (!info) return;\n"
-        "    info.url = cleanUrlForDisplay(window.location.href);\n"
-        "    showBoxForEl(el, '#f97316');\n"
-        "    post('element-picked', { element: info, clientX: e.clientX, clientY: e.clientY });\n"
-        "  }\n"
-        "\n"
-        "  function onMouseDownCapture(e) {\n"
-        "    if (!selectMode) return;\n"
-        "    if (e.target && e.target.closest && e.target.closest('[data-sf-ui=\"1\"]')) return;\n"
-        "    e.preventDefault();\n"
-        "    e.stopPropagation();\n"
         "  }\n"
         "\n"
         "  function onKeyDown(e) {\n"
-        "    if (selectMode && e.key === 'Escape') {\n"
-        "      selectMode = false;\n"
-        "      document.documentElement.classList.remove('sf-select-active');\n"
-        "      hideHover();\n"
-        "      post('mode-changed', { selectMode: false });\n"
+        "    if (e.key === 'Escape') {\n"
+        "      if (ptrState.phase !== 'idle') {\n"
+        "        e.preventDefault();\n"
+        "        cancelActiveDrag();\n"
+        "        return;\n"
+        "      }\n"
+        "      if (selectionLocked) {\n"
+        "        selectionLocked = false;\n"
+        "        hideHover();\n"
+        "        post('selection-cleared', {});\n"
+        "        return;\n"
+        "      }\n"
+        "      if (selectMode) {\n"
+        "        selectMode = false;\n"
+        "        document.documentElement.classList.remove('sf-select-active');\n"
+        "        hideHover();\n"
+        "        post('mode-changed', { selectMode: false });\n"
+        "      }\n"
+        "      return;\n"
+        "    }\n"
+        "    if (e.code === 'Space' && !e.repeat) {\n"
+        "      var t = (e.target && e.target.tagName || '').toLowerCase();\n"
+        "      if (t !== 'input' && t !== 'textarea' && t !== 'select' && !(e.target && e.target.isContentEditable)) {\n"
+        "        post('canvas-space', { active: true });\n"
+        "      }\n"
         "    }\n"
         "  }\n"
         "\n"
-        "  window.addEventListener('mousemove', onPointerMove, true);\n"
-        "  window.addEventListener('mousedown', onMouseDownCapture, true);\n"
-        "  window.addEventListener('click', onClickCapture, true);\n"
+        "  function onKeyUp(e) {\n"
+        "    if (e.code === 'Space') {\n"
+        "      post('canvas-space', { active: false });\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  window.addEventListener('pointerdown', onPointerDown, true);\n"
+        "  window.addEventListener('pointermove', onPointerMove, true);\n"
+        "  window.addEventListener('pointerup', onPointerUp, true);\n"
+        "  window.addEventListener('pointercancel', onPointerCancel, true);\n"
+        "  window.addEventListener('click', onClickSuppress, true);\n"
         "  window.addEventListener('keydown', onKeyDown, true);\n"
+        "  window.addEventListener('keyup', onKeyUp, true);\n"
+        "  window.addEventListener('wheel', function(ev) {\n"
+        "    if (ev.ctrlKey || ev.metaKey) {\n"
+        "      ev.preventDefault();\n"
+        "      post('canvas-wheel', {\n"
+        "        clientX: ev.clientX,\n"
+        "        clientY: ev.clientY,\n"
+        "        deltaY: ev.deltaY,\n"
+        "        ctrlKey: Boolean(ev.ctrlKey),\n"
+        "        metaKey: Boolean(ev.metaKey),\n"
+        "        viewport: currentViewport()\n"
+        "      });\n"
+        "    }\n"
+        "  }, { passive: false, capture: true });\n"
         "  window.addEventListener('scroll', function() {\n"
         "    if (!pins.length || scrollRaf) return;\n"
         "    scrollRaf = requestAnimationFrame(function() { scrollRaf = 0; renderPins(); });\n"
         "  }, true);\n"
         "  window.addEventListener('resize', function() { if (pins.length) renderPins(); });\n"
+        "\n"
+        "  // SPA URL change sync (pushState / replaceState / popstate / hashchange)\n"
+        "  var lastEmittedUrl = cleanUrlForDisplay(window.location.href);\n"
+        "  function emitUrlChangeIfNeeded() {\n"
+        "    var cur = cleanUrlForDisplay(window.location.href);\n"
+        "    if (cur !== lastEmittedUrl) {\n"
+        "      lastEmittedUrl = cur;\n"
+        "      post('url-changed', { url: cur, title: document.title || '' });\n"
+        "      if (pins.length) setTimeout(renderPins, 120);\n"
+        "    }\n"
+        "  }\n"
+        "  try {\n"
+        "    var origPush = history.pushState;\n"
+        "    if (typeof origPush === 'function') {\n"
+        "      history.pushState = function() {\n"
+        "        var r = origPush.apply(this, arguments);\n"
+        "        emitUrlChangeIfNeeded();\n"
+        "        return r;\n"
+        "      };\n"
+        "    }\n"
+        "    var origReplace = history.replaceState;\n"
+        "    if (typeof origReplace === 'function') {\n"
+        "      history.replaceState = function() {\n"
+        "        var r = origReplace.apply(this, arguments);\n"
+        "        emitUrlChangeIfNeeded();\n"
+        "        return r;\n"
+        "      };\n"
+        "    }\n"
+        "  } catch (_) {}\n"
+        "  window.addEventListener('popstate', emitUrlChangeIfNeeded);\n"
+        "  window.addEventListener('hashchange', emitUrlChangeIfNeeded);\n"
         "\n"
         "  // Forward runtime console errors to Workspace Preview toolbar\n"
         "  var origErr = console.error;\n"
@@ -739,44 +1374,140 @@ def build_inspector_bridge_script(
         "    if (!CFG.dashboardOrigin || e.origin !== CFG.dashboardOrigin || e.source !== window.parent) return;\n"
         "    var msg = e.data;\n"
         "    if (!msg || typeof msg !== 'object' || msg.target !== 'sf-preview-inspector') return;\n"
+        "    var p = msg.payload || {};\n"
+        "    if (Number(msg.bridgeVer) !== CFG.bridgeVer) return;\n"
+        "    if (typeof msg.gen !== 'number' || typeof msg.challenge !== 'string') return;\n"
+        "    if (p.gen !== undefined && Number(p.gen) !== msg.gen) return;\n"
+        "    if (p.challenge !== undefined && String(p.challenge) !== msg.challenge) return;\n"
+        "    if (msg.type === 'ping') {\n"
+        "      if (!msg.gen || !msg.challenge) return;\n"
+        "      activeGen = msg.gen;\n"
+        "      activeChallenge = msg.challenge;\n"
+        "      ensureOverlay();\n"
+        "      post('ready', {\n"
+        "        url: cleanUrlForDisplay(window.location.href),\n"
+        "        title: document.title || '',\n"
+        "        viewport: currentViewport()\n"
+        "      });\n"
+        "      return;\n"
+        "    }\n"
+        "    if (!activeGen || !activeChallenge) return;\n"
+        "    if (msg.gen !== activeGen || msg.challenge !== activeChallenge) return;\n"
         "    if (msg.type === 'set-mode') {\n"
-        "      selectMode = Boolean(msg.payload && msg.payload.selectMode);\n"
+        "      selectMode = Boolean(p.selectMode);\n"
         "      document.documentElement.classList.toggle('sf-select-active', selectMode);\n"
-        "      if (!selectMode) { lastHovered = null; hideHover(); }\n"
-        "      else { ensureOverlay(); }\n"
+        "      if (!selectMode) {\n"
+        "        cancelActiveDrag();\n"
+        "        selectionLocked = false;\n"
+        "        lastHovered = null;\n"
+        "        hideHover();\n"
+        "      } else {\n"
+        "        ensureOverlay();\n"
+        "      }\n"
+        "    } else if (msg.type === 'lock-selection') {\n"
+        "      selectionLocked = Boolean(p.locked);\n"
+        "      if (!selectionLocked && !selectMode) hideHover();\n"
         "    } else if (msg.type === 'render-pins') {\n"
-        "      pins = Array.isArray(msg.payload && msg.payload.pins) ? msg.payload.pins : [];\n"
-        "      activeHighlightSel = (msg.payload && msg.payload.activeId) || '';\n"
+        "      pins = Array.isArray(p.pins) ? p.pins : [];\n"
+        "      activePinId = String(p.activeId || '');\n"
         "      renderPins();\n"
-        "    } else if (msg.type === 'highlight-selector') {\n"
-        "      var sel = msg.payload && msg.payload.selector;\n"
-        "      if (!sel) { hideHover(); return; }\n"
-        "      try {\n"
-        "        var node = document.querySelector(sel);\n"
-        "        if (node) {\n"
-        "          if (msg.payload.scroll) node.scrollIntoView({ behavior: 'smooth', block: 'center' });\n"
-        "          setTimeout(function() { showBoxForEl(node, '#f97316'); renderPins(); }, msg.payload.scroll ? 260 : 0);\n"
+        "    } else if (msg.type === 'highlight-target') {\n"
+        "      if (p.type === 'region' && p.pageRect) {\n"
+        "        if (p.scroll) {\n"
+        "          window.scrollTo({ left: Math.max(0, p.pageRect.x - 40), top: Math.max(0, p.pageRect.y - 80), behavior: 'smooth' });\n"
         "        }\n"
-        "      } catch (_) {}\n"
+        "        setTimeout(function() {\n"
+        "          var nsx = window.scrollX || 0, nsy = window.scrollY || 0;\n"
+        "          showBoxForRect(\n"
+        "            { left: p.pageRect.x - nsx, top: p.pageRect.y - nsy, width: p.pageRect.width, height: p.pageRect.height },\n"
+        "            'Region  ' + p.pageRect.width + '×' + p.pageRect.height,\n"
+        "            true\n"
+        "          );\n"
+        "          renderPins();\n"
+        "        }, p.scroll ? 260 : 0);\n"
+        "        return;\n"
+        "      }\n"
+        "      var sel = p.selector;\n"
+        "      if (!sel) { hideHover(); return; }\n"
+        "      var node = __sfResolveSelector(sel, p.shadowHostSelectors);\n"
+        "      if (node) {\n"
+        "        if (p.scroll) node.scrollIntoView({ behavior: 'smooth', block: 'center' });\n"
+        "        setTimeout(function() { showBoxForEl(node, true); renderPins(); }, p.scroll ? 260 : 0);\n"
+        "      }\n"
+        "    } else if (msg.type === 'select-ancestor') {\n"
+        "      var aNode = __sfResolveSelector(p.selector, p.shadowHostSelectors);\n"
+        "      if (!aNode) {\n"
+        "        post('bridge-error', { op: 'select-ancestor', error: 'Không tìm thấy phần tử cha trong DOM' });\n"
+        "        return;\n"
+        "      }\n"
+        "      var aInfo = __sfExtractElementInfo(aNode);\n"
+        "      if (!aInfo) return;\n"
+        "      aInfo.url = cleanUrlForDisplay(window.location.href);\n"
+        "      selectionLocked = true;\n"
+        "      showBoxForEl(aNode, true);\n"
+        "      post('element-picked', {\n"
+        "        target: aInfo,\n"
+        "        clientX: aInfo.rect.x + aInfo.rect.width,\n"
+        "        clientY: aInfo.rect.y,\n"
+        "        viewport: currentViewport()\n"
+        "      });\n"
         "    } else if (msg.type === 'clear-highlight') {\n"
-        "      if (!selectMode) hideHover();\n"
-        "    } else if (msg.type === 'ping') {\n"
-        "      post('ready', { url: cleanUrlForDisplay(window.location.href), title: document.title || '' });\n"
+        "      selectionLocked = false;\n"
+        "      hideHover();\n"
+        "    } else if (msg.type === 'nav-action') {\n"
+        "      if (p.action === 'back') history.back();\n"
+        "      else if (p.action === 'forward') history.forward();\n"
+        "      else if (p.action === 'reload') window.location.reload();\n"
         "    }\n"
         "  });\n"
         "\n"
-        "  function notifyReady() {\n"
+        "  function notifyBoot() {\n"
         "    ensureOverlay();\n"
-        "    post('ready', { url: cleanUrlForDisplay(window.location.href), title: document.title || '' });\n"
+        "    postRaw('boot', { bridgeVer: CFG.bridgeVer });\n"
         "  }\n"
         "  if (document.readyState === 'loading') {\n"
-        "    document.addEventListener('DOMContentLoaded', notifyReady, { once: true });\n"
+        "    document.addEventListener('DOMContentLoaded', notifyBoot, { once: true });\n"
         "  } else {\n"
-        "    notifyReady();\n"
+        "    notifyBoot();\n"
         "  }\n"
         "})();\n"
-        "</script>"
     )
+
+
+def build_inspector_asset_tags(
+    proxy_port: int,
+    original_origin: str,
+    *,
+    dashboard_origin: str = "",
+    isolated_origin: str = "",
+    script_nonce: str = "",
+    style_nonce: str = "",
+) -> tuple[str, str]:
+    """Return (css_link_tag, js_script_tag) using mandatory absolute isolated_origin URLs (immune to <base>)."""
+    clean_dash = _normalize_origin(dashboard_origin)
+    clean_iso = _normalize_origin(isolated_origin)
+    if not clean_iso:
+        raise ValueError("Valid isolated_origin is required to inject external inspector assets")
+    css_url = f"{clean_iso}{INSPECTOR_CSS_PATH}?v={INSPECTOR_ASSET_VERSION}"
+    js_url = f"{clean_iso}{INSPECTOR_JS_PATH}?v={INSPECTOR_ASSET_VERSION}"
+
+    style_nonce_attr = f' nonce="{html.escape(style_nonce, quote=True)}"' if style_nonce else ""
+    script_nonce_attr = f' nonce="{html.escape(script_nonce, quote=True)}"' if script_nonce else ""
+
+    css_tag = (
+        f'<link rel="stylesheet" href="{html.escape(css_url, quote=True)}" '
+        f'data-sf-ui="1"{style_nonce_attr}>'
+    )
+    js_tag = (
+        f'<script src="{html.escape(js_url, quote=True)}" '
+        f'data-sf-inspector="1" '
+        f'data-sf-port="{int(proxy_port)}" '
+        f'data-sf-origin="{html.escape(str(original_origin or ""), quote=True)}" '
+        f'data-sf-dashboard-origin="{html.escape(clean_dash, quote=True)}" '
+        f'data-sf-bridge-ver="{INSPECTOR_ASSET_VERSION}"'
+        f'{script_nonce_attr}></script>'
+    )
+    return css_tag, js_tag
 
 
 # ── Local Port & Project Extension Discovery ───────────────────────────────────
@@ -1205,9 +1936,182 @@ def resolve_safe_unpacked_extension_dir(
 # ── Safe Localhost HTTP Reverse Proxy (Fast Preview Mode) ──────────────────────
 
 def _strip_csp_frame_ancestors(csp_value: str) -> str:
-    directives = [d.strip() for d in csp_value.split(";") if d.strip()]
-    kept = [d for d in directives if not d.lower().startswith("frame-ancestors")]
-    return "; ".join(kept)
+    policies = [p.strip() for p in str(csp_value or "").split(",") if p.strip()]
+    cleaned_policies: list[str] = []
+    for policy in policies:
+        directives = [d.strip() for d in policy.split(";") if d.strip()]
+        kept = [d for d in directives if not d.lower().startswith("frame-ancestors")]
+        if kept:
+            cleaned_policies.append("; ".join(kept))
+    return ", ".join(cleaned_policies)
+
+
+def _prepare_single_csp_policy(
+    policy: str,
+    *,
+    isolated_origin: str = "",
+    nonce: str = "",
+) -> dict[str, Any]:
+    """
+    Adapt one CSP policy to allow ONLY SoftwareFactory's external inspector assets without
+    broadening upstream policy (never appends bare 'self', never adds 'unsafe-inline',
+    never adds nonces to non-strict-dynamic policies).
+    """
+    clean_iso = _normalize_origin(isolated_origin)
+    js_url = f"{clean_iso}{INSPECTOR_JS_PATH}" if clean_iso else ""
+    css_url = f"{clean_iso}{INSPECTOR_CSS_PATH}" if clean_iso else ""
+    js_url_l = js_url.lower()
+    css_url_l = css_url.lower()
+
+    parsed_dirs: list[tuple[str, list[str]]] = []
+    seen_names: set[str] = set()
+    for raw_dir in str(policy or "").split(";"):
+        seg = raw_dir.strip()
+        if not seg:
+            continue
+        parts = seg.split()
+        name = parts[0].lower()
+        if name == "frame-ancestors":
+            continue
+        # Per CSP3 §2.2.1, duplicate directives in the same policy are ignored (first wins)
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        parsed_dirs.append((name, parts[1:]))
+
+    dir_map: dict[str, list[str]] = {name: toks for name, toks in parsed_dirs}
+    used_script_nonce = False
+    used_style_nonce = False
+    blocked = False
+    block_reason = ""
+
+    def _ensure_asset_allowed(
+        *,
+        kind: str,
+        elem_dir: str,
+        src_dir: str,
+        exact_url: str,
+        exact_url_l: str,
+        allow_strict_dynamic: bool,
+    ) -> tuple[bool, bool, str]:
+        nonlocal parsed_dirs, dir_map
+        eff_name = (
+            elem_dir if elem_dir in dir_map else (
+                src_dir if src_dir in dir_map else (
+                    "default-src" if "default-src" in dir_map else ""
+                )
+            )
+        )
+        if not eff_name:
+            return False, False, ""
+
+        toks = list(dir_map[eff_name])
+        toks_l = [t.lower() for t in toks]
+
+        if allow_strict_dynamic and "'strict-dynamic'" in toks_l:
+            if not nonce:
+                return False, True, f"{eff_name} uses 'strict-dynamic' without nonce"
+            nonce_tok = f"'nonce-{nonce}'"
+            if eff_name == "default-src":
+                new_toks = [t for t in toks if t.lower() != "'none'"]
+                new_toks.append(nonce_tok)
+                parsed_dirs.append((src_dir, new_toks))
+                dir_map[src_dir] = new_toks
+            else:
+                if nonce_tok.lower() not in toks_l:
+                    new_toks = [t for t in toks if t.lower() != "'none'"]
+                    new_toks.append(nonce_tok)
+                    dir_map[eff_name] = new_toks
+                    parsed_dirs = [(n, new_toks if n == eff_name else ts) for n, ts in parsed_dirs]
+            return True, False, ""
+
+        # External same-origin asset is already authorized by 'self', '*', or exact URL
+        if "'self'" in toks_l or "*" in toks_l or (exact_url_l and exact_url_l in toks_l):
+            return False, False, ""
+
+        # Authorizing ONLY the exact virtual asset URL never broadens upstream app scripts/styles
+        if exact_url:
+            if eff_name == "default-src":
+                new_toks = [t for t in toks if t.lower() != "'none'"]
+                new_toks.append(exact_url)
+                parsed_dirs.append((src_dir, new_toks))
+                dir_map[src_dir] = new_toks
+            else:
+                new_toks = [t for t in toks if t.lower() != "'none'"]
+                new_toks.append(exact_url)
+                dir_map[eff_name] = new_toks
+                parsed_dirs = [(n, new_toks if n == eff_name else ts) for n, ts in parsed_dirs]
+            return False, False, ""
+
+        return False, True, f"{eff_name} blocks {kind} without isolated_origin"
+
+    s_nonce, s_blk, s_reason = _ensure_asset_allowed(
+        kind="script",
+        elem_dir="script-src-elem",
+        src_dir="script-src",
+        exact_url=js_url,
+        exact_url_l=js_url_l,
+        allow_strict_dynamic=True,
+    )
+    if s_nonce:
+        used_script_nonce = True
+    if s_blk:
+        blocked = True
+        block_reason = s_reason
+
+    st_nonce, st_blk, st_reason = _ensure_asset_allowed(
+        kind="style",
+        elem_dir="style-src-elem",
+        src_dir="style-src",
+        exact_url=css_url,
+        exact_url_l=css_url_l,
+        allow_strict_dynamic=False,
+    )
+    if st_nonce:
+        used_style_nonce = True
+    if st_blk and not blocked:
+        blocked = True
+        block_reason = st_reason
+
+    out = "; ".join(f"{name} {' '.join(toks)}".strip() for name, toks in parsed_dirs)
+    return {
+        "policy": out,
+        "used_script_nonce": used_script_nonce,
+        "used_style_nonce": used_style_nonce,
+        "blocked": blocked,
+        "reason": block_reason,
+    }
+
+
+def _prepare_csp_for_inspector(
+    csp_value: str,
+    *,
+    isolated_origin: str = "",
+    nonce: str = "",
+) -> dict[str, Any]:
+    """Process one Content-Security-Policy header (which may contain comma-separated policies)."""
+    raw_policies = [p.strip() for p in str(csp_value or "").split(",") if p.strip()]
+    out_policies: list[str] = []
+    used_script_nonce = False
+    used_style_nonce = False
+    blocked = False
+    reason = ""
+    for pol in raw_policies:
+        res = _prepare_single_csp_policy(pol, isolated_origin=isolated_origin, nonce=nonce)
+        if res["policy"]:
+            out_policies.append(res["policy"])
+        used_script_nonce = used_script_nonce or res["used_script_nonce"]
+        used_style_nonce = used_style_nonce or res["used_style_nonce"]
+        if res["blocked"] and not blocked:
+            blocked = True
+            reason = res["reason"]
+    return {
+        "header": ", ".join(out_policies),
+        "used_script_nonce": used_script_nonce,
+        "used_style_nonce": used_style_nonce,
+        "blocked": blocked,
+        "reason": reason,
+    }
 
 
 _REFERRER_POLICY_REWRITE = {
@@ -1315,20 +2219,111 @@ def _rewrite_html_referrer_policy(html_bytes: bytes) -> bytes:
     return "".join(parts).encode("utf-8", errors="surrogateescape")
 
 
-def _inject_inspector_into_html(html_bytes: bytes, proxy_port: int, *, dashboard_origin: str = "") -> bytes:
-    script_tag = build_inspector_bridge_script(
+_META_HTTP_EQUIV_CSP_RE = re.compile(
+    r"""(?<![A-Za-z0-9_-])http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy(?=\s|/|>))""",
+    re.IGNORECASE,
+)
+
+
+def _rewrite_html_meta_csp(
+    html_bytes: bytes,
+    *,
+    isolated_origin: str = "",
+    nonce: str = "",
+) -> tuple[bytes, bool, bool, bool, str]:
+    """Rewrite any <meta http-equiv="Content-Security-Policy"> outside <script>/<style> blocks."""
+    if b"content-security-policy" not in html_bytes.lower():
+        return html_bytes, False, False, False, ""
+    text = html_bytes.decode("utf-8", errors="surrogateescape")
+    used_script_nonce = False
+    used_style_nonce = False
+    blocked = False
+    reason = ""
+
+    def _rewrite_chunk(chunk: str) -> str:
+        def _rewrite_meta(m: re.Match[str]) -> str:
+            nonlocal used_script_nonce, used_style_nonce, blocked, reason
+            tag = m.group(0)
+            if not _META_HTTP_EQUIV_CSP_RE.search(tag):
+                return tag
+
+            def _repl_content(cm: re.Match[str]) -> str:
+                nonlocal used_script_nonce, used_style_nonce, blocked, reason
+                prefix = cm.group(1)
+                if cm.group(2) is not None:
+                    raw_val, quote = cm.group(2), '"'
+                elif cm.group(3) is not None:
+                    raw_val, quote = cm.group(3), "'"
+                else:
+                    raw_val, quote = cm.group(4) or "", '"'
+                decoded = html.unescape(raw_val)
+                res = _prepare_csp_for_inspector(decoded, isolated_origin=isolated_origin, nonce=nonce)
+                used_script_nonce = used_script_nonce or res["used_script_nonce"]
+                used_style_nonce = used_style_nonce or res["used_style_nonce"]
+                if res["blocked"] and not blocked:
+                    blocked = True
+                    reason = res["reason"]
+                rewritten = html.escape(res["header"], quote=True)
+                if quote == "'":
+                    rewritten = rewritten.replace("'", "&#39;")
+                return f"{prefix}{quote}{rewritten}{quote}"
+
+            return _META_CONTENT_RE.sub(_repl_content, tag, count=1)
+
+        return _META_TAG_RE.sub(_rewrite_meta, chunk)
+
+    parts: list[str] = []
+    pos = 0
+    for m in _SCRIPT_STYLE_BLOCK_RE.finditer(text):
+        if m.start() > pos:
+            parts.append(_rewrite_chunk(text[pos:m.start()]))
+        parts.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        parts.append(_rewrite_chunk(text[pos:]))
+    return "".join(parts).encode("utf-8", errors="surrogateescape"), used_script_nonce, used_style_nonce, blocked, reason
+
+
+def _inject_inspector_into_html(
+    html_bytes: bytes,
+    proxy_port: int,
+    *,
+    dashboard_origin: str = "",
+    isolated_origin: str = "",
+    script_nonce: str = "",
+    style_nonce: str = "",
+) -> bytes:
+    css_tag_s, js_tag_s = build_inspector_asset_tags(
         proxy_port,
         f"http://127.0.0.1:{proxy_port}",
         dashboard_origin=dashboard_origin,
-    ).encode("utf-8")
-    lower = html_bytes.lower()
-    idx = lower.rfind(b"</body>")
-    if idx != -1:
-        return html_bytes[:idx] + script_tag + html_bytes[idx:]
+        isolated_origin=isolated_origin,
+        script_nonce=script_nonce,
+        style_nonce=style_nonce,
+    )
+    css_tag = css_tag_s.encode("utf-8")
+    js_tag = js_tag_s.encode("utf-8")
+
+    out = html_bytes
+    lower = out.lower()
     idx_head = lower.rfind(b"</head>")
     if idx_head != -1:
-        return html_bytes[:idx_head] + script_tag + html_bytes[idx_head:]
-    return html_bytes + script_tag
+        out = out[:idx_head] + css_tag + out[idx_head:]
+    else:
+        idx_body_early = lower.rfind(b"</body>")
+        if idx_body_early != -1:
+            out = out[:idx_body_early] + css_tag + out[idx_body_early:]
+        else:
+            out = css_tag + out
+
+    lower2 = out.lower()
+    idx_body = lower2.rfind(b"</body>")
+    if idx_body != -1:
+        return out[:idx_body] + js_tag + out[idx_body:]
+    idx_html = lower2.rfind(b"</html>")
+    if idx_html != -1:
+        return out[:idx_html] + js_tag + out[idx_html:]
+    return out + js_tag
 
 
 def _rewrite_proxy_location(loc: str, port: int, *, isolated_origin: str = "") -> str:
@@ -1470,6 +2465,14 @@ def proxy_local_http(
             "<p>Hãy chắc chắn dev server đang chạy trên cổng này (ví dụ mở Terminal bên dưới chạy <code>npm run dev</code>), rồi bấm Reload.</p>"
             "</div></body></html>"
         ).encode("utf-8")
+        record_preview_bridge_status(
+            valid_port,
+            status="upstream_error",
+            reason=str(exc),
+            content_type="text/html",
+            http_status=502,
+            path=path,
+        )
         return 502, [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")], err_html
     finally:
         try:
@@ -1480,6 +2483,7 @@ def proxy_local_http(
     ctype = ""
     content_encoding = ""
     out_resp_headers: list[tuple[str, str]] = []
+    upstream_csp_headers: list[tuple[str, str]] = []
     for k, v in raw_headers:
         kl = k.lower()
         if kl == "content-encoding":
@@ -1488,9 +2492,7 @@ def proxy_local_http(
         if kl in HOP_BY_HOP_HEADERS or kl in STRIP_FRAME_HEADERS or kl == "content-length":
             continue
         if kl == "content-security-policy":
-            cleaned_csp = _strip_csp_frame_ancestors(v)
-            if cleaned_csp:
-                out_resp_headers.append((k, cleaned_csp))
+            upstream_csp_headers.append((k, v))
             continue
         if kl == "referrer-policy":
             out_resp_headers.append((k, _sanitize_proxy_referrer_policy(v)))
@@ -1509,6 +2511,28 @@ def proxy_local_http(
         out_resp_headers.append((k, v))
 
     clean_dash = _normalize_origin(dashboard_origin)
+    is_html_doc = (clean_method != "HEAD" and "text/html" in ctype)
+    per_resp_nonce = base64.b64encode(secrets.token_bytes(16)).decode("ascii") if (is_html_doc and inject_inspector) else ""
+    used_script_nonce = False
+    used_style_nonce = False
+    csp_blocked = False
+    csp_block_reason = ""
+
+    for k, v in upstream_csp_headers:
+        if is_html_doc and inject_inspector:
+            csp_res = _prepare_csp_for_inspector(v, isolated_origin=isolated_origin, nonce=per_resp_nonce)
+            if csp_res["header"]:
+                out_resp_headers.append((k, csp_res["header"]))
+            used_script_nonce = used_script_nonce or csp_res["used_script_nonce"]
+            used_style_nonce = used_style_nonce or csp_res["used_style_nonce"]
+            if csp_res["blocked"] and not csp_blocked:
+                csp_blocked = True
+                csp_block_reason = csp_res["reason"]
+        else:
+            cleaned_csp = _strip_csp_frame_ancestors(v)
+            if cleaned_csp:
+                out_resp_headers.append((k, cleaned_csp))
+
     if clean_dash:
         out_resp_headers.append(("Content-Security-Policy", f"frame-ancestors {clean_dash}"))
 
@@ -1528,11 +2552,72 @@ def proxy_local_http(
                     pass
 
     final_body = raw_body
-    if clean_method != "HEAD" and "text/html" in ctype:
+    if is_html_doc:
         final_body = _rewrite_html_referrer_policy(raw_body)
         if inject_inspector:
-            final_body = _inject_inspector_into_html(final_body, valid_port, dashboard_origin=clean_dash)
-            out_resp_headers.append(("Cache-Control", "no-store"))
+            final_body, meta_sn, meta_stn, meta_blk, meta_reason = _rewrite_html_meta_csp(
+                final_body,
+                isolated_origin=isolated_origin,
+                nonce=per_resp_nonce,
+            )
+            used_script_nonce = used_script_nonce or meta_sn
+            used_style_nonce = used_style_nonce or meta_stn
+            if meta_blk and not csp_blocked:
+                csp_blocked = True
+                csp_block_reason = meta_reason
+
+            if not _normalize_origin(isolated_origin):
+                record_preview_bridge_status(
+                    valid_port,
+                    status="csp_blocked",
+                    reason="Isolated preview origin required for safe external inspector injection",
+                    content_type=ctype,
+                    http_status=status,
+                    path=path,
+                )
+            elif csp_blocked:
+                record_preview_bridge_status(
+                    valid_port,
+                    status="csp_blocked",
+                    reason=csp_block_reason or "Upstream CSP blocks preview inspector",
+                    content_type=ctype,
+                    http_status=status,
+                    path=path,
+                )
+            else:
+                final_body = _inject_inspector_into_html(
+                    final_body,
+                    valid_port,
+                    dashboard_origin=clean_dash,
+                    isolated_origin=isolated_origin,
+                    script_nonce=per_resp_nonce if used_script_nonce else "",
+                    style_nonce=per_resp_nonce if used_style_nonce else "",
+                )
+                out_resp_headers.append(("Cache-Control", "no-store"))
+                record_preview_bridge_status(
+                    valid_port,
+                    status="injected",
+                    reason="",
+                    content_type=ctype,
+                    http_status=status,
+                    path=path,
+                )
+    elif clean_method == "GET" and inject_inspector and status < 300:
+        # Track non-HTML document navigations only when request Accept prefers HTML
+        req_accept = ""
+        for rk, rv in req_headers.items():
+            if rk.lower() == "accept":
+                req_accept = str(rv or "").lower()
+                break
+        if "text/html" in req_accept:
+            record_preview_bridge_status(
+                valid_port,
+                status="non_html",
+                reason=f"Document returned {ctype or 'unknown content-type'} instead of text/html",
+                content_type=ctype,
+                http_status=status,
+                path=path,
+            )
 
     return status, out_resp_headers, final_body
 
@@ -3077,11 +4162,18 @@ class CDPBrowserSession:
             try:
                 img = Image.open(io.BytesIO(png_bytes))
                 iw, ih = img.size
-                pad = 16
-                x1 = max(0, int(rect.get("x", 0)) - pad)
-                y1 = max(0, int(rect.get("y", 0)) - pad)
-                x2 = min(iw, int(rect.get("x", 0)) + max(16, int(rect.get("width", 100))) + pad)
-                y2 = min(ih, int(rect.get("y", 0)) + max(16, int(rect.get("height", 40))) + pad)
+                sx = iw / max(1.0, float(self.width or iw))
+                sy = ih / max(1.0, float(self.height or ih))
+                pad_x = max(8, int(round(16 * sx)))
+                pad_y = max(8, int(round(16 * sy)))
+                rx = float(rect.get("x", 0) or 0) * sx
+                ry = float(rect.get("y", 0) or 0) * sy
+                rw = max(16.0, float(rect.get("width", 100) or 100)) * sx
+                rh = max(16.0, float(rect.get("height", 40) or 40)) * sy
+                x1 = max(0, min(iw - 1, int(round(rx)) - pad_x))
+                y1 = max(0, min(ih - 1, int(round(ry)) - pad_y))
+                x2 = max(x1 + 1, min(iw, int(round(rx + rw)) + pad_x))
+                y2 = max(y1 + 1, min(ih, int(round(ry + rh)) + pad_y))
                 if x2 > x1 + 4 and y2 > y1 + 4:
                     cropped = img.crop((x1, y1, x2, y2))
                     buf = io.BytesIO()
@@ -3096,62 +4188,167 @@ class CDPBrowserSession:
         cdp = self._page_cdp
         if not cdp or not cdp._alive:
             raise RuntimeError("Session closed")
+        cx = max(0.0, min(float(self.width or 1920), float(x)))
+        cy = max(0.0, min(float(self.height or 1440), float(y)))
+        args_json = json.dumps({"x": cx, "y": cy})
         if light:
-            # Ultra-fast <0.5ms hover hit-test (skips computedStyle, cloneNode, querySelectorAll, fiber walk)
             expr = (
-                "(function(px, py){\n"
-                "  var el = document.elementFromPoint(px, py);\n"
+                "(function(args){\n"
+                "  var el = document.elementFromPoint(args.x, args.y);\n"
+                "  var g = 0;\n"
+                "  while (el && el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function' && g < 6) {\n"
+                "    var inner = el.shadowRoot.elementFromPoint(args.x, args.y);\n"
+                "    if (!inner || inner === el) break;\n"
+                "    el = inner; g += 1;\n"
+                "  }\n"
                 "  if (!el || el.nodeType !== 1) return null;\n"
                 "  var r = el.getBoundingClientRect();\n"
                 "  var rawCls = typeof el.className === 'string' ? el.className : '';\n"
                 "  var c0 = rawCls.trim().split(/\\s+/).filter(Boolean)[0] || '';\n"
                 "  return {\n"
+                "    type: 'element',\n"
                 "    tag: (el.tagName || '').toLowerCase(),\n"
                 "    id: typeof el.id === 'string' ? el.id.trim() : '',\n"
                 "    classes: c0 ? [c0] : [],\n"
                 "    rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }\n"
                 "  };\n"
-                f"}})({float(x)}, {float(y)})"
+                f"}})({args_json})"
             )
             res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=2.0)
         else:
             expr = (
-                "(function(px, py){\n"
+                "(function(args){\n"
                 f"{ELEMENT_EXTRACT_JS_FN}\n"
-                "  var el = document.elementFromPoint(px, py);\n"
+                "  var el = __sfDeepElementFromPoint(args.x, args.y);\n"
                 "  return __sfExtractElementInfo(el);\n"
-                f"}})({float(x)}, {float(y)})"
+                f"}})({args_json})"
             )
-            res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=4.0)
+            res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.5)
         val = (res.get("result") or {}).get("value")
         return val if isinstance(val, dict) else None
+
+    def inspect_region(self, rect: dict[str, Any]) -> dict[str, Any] | None:
+        """Inspect a dragged rectangle region safely with validated bounds and deterministic cap."""
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        if not isinstance(rect, dict):
+            raise ValueError("rect object is required")
+        vw = float(self.width or 1280)
+        vh = float(self.height or 800)
+        rx = max(0.0, min(vw, float(rect.get("x") or 0.0)))
+        ry = max(0.0, min(vh, float(rect.get("y") or 0.0)))
+        rw = max(4.0, min(vw - rx, float(rect.get("width") or 0.0)))
+        rh = max(4.0, min(vh - ry, float(rect.get("height") or 0.0)))
+        args_json = json.dumps({"x": rx, "y": ry, "width": rw, "height": rh, "maxEls": MAX_REGION_ELEMENTS})
+        expr = (
+            "(function(args){\n"
+            f"{ELEMENT_EXTRACT_JS_FN}\n"
+            "  return __sfExtractRegionInfo(args.x, args.y, args.width, args.height, args.maxEls);\n"
+            f"}})({args_json})"
+        )
+        res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.0)
+        val = (res.get("result") or {}).get("value")
+        return val if isinstance(val, dict) else None
+
+    def inspect_selector(
+        self,
+        selector: str,
+        shadow_host_selectors: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Inspect a specific DOM selector (e.g. parent stepping) with strict validation and JSON arg passing."""
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            raise RuntimeError("Session closed")
+        sel = str(selector or "").strip()
+        if not sel or len(sel) > 512 or any(ord(ch) < 32 for ch in sel):
+            raise ValueError("Invalid CSS selector")
+        hosts: list[str] = []
+        if isinstance(shadow_host_selectors, list):
+            for raw_h in shadow_host_selectors[:4]:
+                hs = str(raw_h or "").strip()
+                if not hs or len(hs) > 256 or any(ord(ch) < 32 for ch in hs):
+                    raise ValueError("Invalid shadow host selector")
+                hosts.append(hs)
+        args_json = json.dumps({"selector": sel, "shadowHostSelectors": hosts})
+        expr = (
+            "(function(args){\n"
+            f"{ELEMENT_EXTRACT_JS_FN}\n"
+            "  var el = __sfResolveSelector(args.selector, args.shadowHostSelectors);\n"
+            "  return __sfExtractElementInfo(el);\n"
+            f"}})({args_json})"
+        )
+        res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.0)
+        val = (res.get("result") or {}).get("value")
+        return val if isinstance(val, dict) else None
+
+    def query_pin_state(self, items: list[Any]) -> dict[str, Any]:
+        """Resolve live rects for pinned selectors (shadow-aware) + current page scroll offset."""
+        self._touch()
+        cdp = self._page_cdp
+        if not cdp or not cdp._alive:
+            return {"rects": {}, "scroll": {"x": 0, "y": 0}}
+        normalized: list[dict[str, Any]] = []
+        for item in (items or [])[:30]:
+            if isinstance(item, str):
+                s = item.strip()
+                if s and len(s) <= 512:
+                    normalized.append({"key": s, "selector": s, "shadowHostSelectors": []})
+            elif isinstance(item, dict):
+                s = str(item.get("selector") or "").strip()
+                k = str(item.get("key") or s).strip()
+                hs = [
+                    str(h).strip()
+                    for h in (item.get("shadowHostSelectors") or [])[:4]
+                    if isinstance(h, str) and 0 < len(h.strip()) <= 256
+                ]
+                if s and len(s) <= 512 and k:
+                    normalized.append({"key": k, "selector": s, "shadowHostSelectors": hs})
+        args_json = json.dumps({"items": normalized})
+        expr = (
+            "(function(args){\n"
+            "  function resolveSel(selector, hosts) {\n"
+            "    var root = document;\n"
+            "    if (Array.isArray(hosts) && hosts.length) {\n"
+            "      for (var i = 0; i < hosts.length && i < 6; i++) {\n"
+            "        var h = null;\n"
+            "        try { h = root.querySelector(hosts[i]); } catch (_) { return null; }\n"
+            "        if (!h || !h.shadowRoot) return null;\n"
+            "        root = h.shadowRoot;\n"
+            "      }\n"
+            "    }\n"
+            "    try { return root.querySelector(selector); } catch (_) { return null; }\n"
+            "  }\n"
+            "  var out = {};\n"
+            "  var items = args.items || [];\n"
+            "  for (var i = 0; i < items.length; i++) {\n"
+            "    var it = items[i];\n"
+            "    var el = resolveSel(it.selector, it.shadowHostSelectors);\n"
+            "    if (el) {\n"
+            "      var r = el.getBoundingClientRect();\n"
+            "      out[it.key] = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };\n"
+            "    } else {\n"
+            "      out[it.key] = null;\n"
+            "    }\n"
+            "  }\n"
+            "  return { rects: out, scroll: { x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0) } };\n"
+            f"}})({args_json})"
+        )
+        res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.0)
+        val = (res.get("result") or {}).get("value")
+        if isinstance(val, dict):
+            return {
+                "rects": val.get("rects") if isinstance(val.get("rects"), dict) else {},
+                "scroll": val.get("scroll") if isinstance(val.get("scroll"), dict) else {"x": 0, "y": 0},
+            }
+        return {"rects": {}, "scroll": {"x": 0, "y": 0}}
 
     def query_pin_rects(self, selectors: list[str]) -> dict[str, dict[str, int] | None]:
         if not selectors:
             return {}
-        self._touch()
-        cdp = self._page_cdp
-        if not cdp or not cdp._alive:
-            return {}
-        expr = (
-            "(function(sels){\n"
-            "  var out = {};\n"
-            "  for (var i = 0; i < sels.length; i++) {\n"
-            "    var s = sels[i];\n"
-            "    try {\n"
-            "      var el = document.querySelector(s);\n"
-            "      if (el) {\n"
-            "        var r = el.getBoundingClientRect();\n"
-            "        out[s] = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };\n"
-            "      } else { out[s] = null; }\n"
-            "    } catch (_) { out[s] = null; }\n"
-            "  }\n"
-            "  return out;\n"
-            f"}})({json.dumps(selectors[:30])})"
-        )
-        res = cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, timeout=3.0)
-        val = (res.get("result") or {}).get("value")
-        return val if isinstance(val, dict) else {}
+        return self.query_pin_state(selectors).get("rects") or {}
 
     def close(self) -> None:
         with self._frame_cond:

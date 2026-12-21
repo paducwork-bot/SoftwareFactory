@@ -682,6 +682,177 @@ def _find_active_cdp(
     return None
 
 
+def resolve_chrome_devtools_mcp_binary(
+    *,
+    volume_root: Path | None = None,
+    override_path: str | Path | None = None,
+) -> Path:
+    """Resolve the canonical `chrome-devtools-mcp` binary strictly inside `<vol>/System/Environments`.
+
+    Verifies every parent boundary (`<vol>`, `System`, `Environments`) is a real non-symlink directory
+    under the canonical volume root and rejects any binary (or symlink target) escaping `Environments`.
+    Never falls back to `PATH` or internal SSD paths.
+    """
+    vol = Path(volume_root) if volume_root is not None else Path("/Volumes/WD_BLACK")
+    if volume_root is None and str(vol) != "/Volumes/WD_BLACK":
+        raise RuntimeError(f"Non-canonical WD_BLACK volume rejected: {vol}")
+    if not vol.is_dir():
+        raise RuntimeError(f"WD_BLACK storage volume is not mounted ({vol}).")
+    vol_real = vol.resolve(strict=True)
+
+    sys_dir = vol / "System"
+    if sys_dir.is_symlink() or not sys_dir.is_dir():
+        raise RuntimeError(f"WD_BLACK System directory is missing or symlinked ({sys_dir}).")
+    sys_real = sys_dir.resolve(strict=True)
+    try:
+        sys_real.relative_to(vol_real)
+    except ValueError as exc:
+        raise RuntimeError(f"WD_BLACK System escapes volume root: {sys_real}") from exc
+
+    env_dir = sys_dir / "Environments"
+    if env_dir.is_symlink() or not env_dir.is_dir():
+        raise RuntimeError(f"WD_BLACK Environments directory is missing or symlinked ({env_dir}).")
+    env_real = env_dir.resolve(strict=True)
+    try:
+        env_real.relative_to(sys_real)
+    except ValueError as exc:
+        raise RuntimeError(f"WD_BLACK Environments escapes System root: {env_real}") from exc
+
+    if override_path is not None and str(override_path).strip():
+        cand = Path(str(override_path).strip())
+        if cand.name != "chrome-devtools-mcp" or not cand.is_file() or not os.access(cand, os.X_OK):
+            raise RuntimeError(f"Invalid chrome-devtools-mcp override binary: {cand}")
+        real_cand = cand.resolve(strict=True)
+        try:
+            real_cand.relative_to(env_real)
+        except ValueError as exc:
+            raise RuntimeError(f"chrome-devtools-mcp override escapes WD_BLACK/System/Environments: {real_cand}") from exc
+        return cand
+
+    npm_global = env_dir / "npm-global"
+    if npm_global.is_symlink():
+        raise RuntimeError(f"WD_BLACK npm-global must not be a symlink: {npm_global}")
+    bin_path = npm_global / "bin" / "chrome-devtools-mcp"
+    if not bin_path.is_file():
+        raise RuntimeError(f"`chrome-devtools-mcp` binary not found on WD_BLACK: {bin_path}")
+    real_bin = bin_path.resolve(strict=True)
+    try:
+        real_bin.relative_to(env_real)
+    except ValueError as exc:
+        raise RuntimeError(f"`chrome-devtools-mcp` escapes WD_BLACK/System/Environments: {real_bin}") from exc
+    if not os.access(bin_path, os.X_OK):
+        raise RuntimeError(f"`chrome-devtools-mcp` binary is not executable: {bin_path}")
+    return bin_path
+
+
+def _classify_security_zone(name: str, meta: dict[str, Any] | None) -> str:
+    low_name = (name or "").lower()
+    raw = str((meta or {}).get("security_zone") or "").strip().lower()
+    if raw in ("automation", "throwaway_qa"):
+        return raw
+    if "qa" in low_name or "throwaway" in low_name or "ephemeral" in low_name:
+        return "throwaway_qa"
+    return "automation"
+
+
+def _classify_cdp_owner(
+    *,
+    procs: list[dict[str, Any]],
+    configured_port: int | None,
+    live_port: int | None,
+    foreign_listener: bool,
+    launch_issues: list[str],
+) -> str:
+    if len(procs) > 1:
+        return "multiple_processes"
+    if not procs:
+        return "foreign_listener" if foreign_listener else "stopped"
+    if launch_issues:
+        return "unverified_launch"
+    if live_port and configured_port and live_port == configured_port:
+        return "managed_matching"
+    if live_port and configured_port and live_port != configured_port:
+        return "managed_port_mismatch"
+    if live_port and not configured_port:
+        return "managed_port_mismatch"
+    if foreign_listener:
+        return "foreign_listener"
+    return "cdp_not_ready"
+
+
+def get_profile_cdp_state(
+    sf_root: Path,
+    name: str | None = None,
+    *,
+    manifest: dict[str, Any] | None = None,
+    ps_snapshot: list[tuple[int, str]] | None = None,
+    timeout: float = 0.6,
+) -> dict[str, Any]:
+    """Single read-only source of truth for a managed Chrome profile's canonical path, port, owner, and CDP readiness."""
+    manifest = manifest if manifest is not None else parse_chrome_profiles_manifest(sf_root)
+    target_name = (name or manifest["default_profile"]).strip()
+    meta = manifest["profiles"].get(target_name) or {}
+    pdir = resolve_profile_dir(sf_root, target_name)
+    exists = pdir.is_dir()
+    configured_port = meta.get("debug_port") if isinstance(meta.get("debug_port"), int) else None
+    procs = find_profile_processes(pdir, include_helpers=False, ps_snapshot=ps_snapshot) if exists else []
+
+    cdp = check_cdp_port(configured_port, timeout=timeout) if (exists and configured_port) else None
+    foreign_listener = bool(cdp) and (len(procs) != 1 or not _owns_listener(procs[0]["pid"], configured_port))
+    if foreign_listener:
+        cdp = None
+    if procs and not cdp:
+        cdp = _find_active_cdp(pdir, procs, configured_port, timeout=timeout)
+
+    live_port = int(cdp["port"]) if (isinstance(cdp, dict) and isinstance(cdp.get("port"), int)) else None
+    launch_issues: list[str] = []
+    for proc in procs:
+        launch_issues.extend(_launch_issues(proc))
+
+    leases = active_profile_leases(target_name)
+    lease_owners = sorted({
+        str(item.get("owner") or item.get("project") or f"pid:{item.get('pid')}")
+        for item in leases
+        if isinstance(item, dict)
+    })
+    owner_classification = _classify_cdp_owner(
+        procs=procs,
+        configured_port=configured_port,
+        live_port=live_port,
+        foreign_listener=foreign_listener,
+        launch_issues=launch_issues,
+    )
+    cdp_ready_on_configured_port = bool(
+        meta
+        and exists
+        and owner_classification == "managed_matching"
+        and configured_port is not None
+        and live_port == configured_port
+    )
+    return {
+        "profile": target_name,
+        "registered": bool(meta),
+        "path": str(pdir),
+        "exists": exists,
+        "security_zone": _classify_security_zone(target_name, meta),
+        "keychain_mode": meta.get("keychain_mode") or DEFAULT_KEYCHAIN_MODE,
+        "profile_directory": meta.get("profile_directory") or DEFAULT_PROFILE_DIRECTORY,
+        "configured_debug_port": configured_port,
+        "live_debug_port": live_port,
+        "cdp_active": bool(cdp),
+        "cdp_ready_on_configured_port": cdp_ready_on_configured_port,
+        "running": bool(procs),
+        "pids": [p["pid"] for p in procs],
+        "listener_pid": procs[0]["pid"] if (cdp and len(procs) == 1) else None,
+        "foreign_listener": foreign_listener,
+        "launch_issues": launch_issues,
+        "active_leases": len(leases),
+        "lease_owners": lease_owners,
+        "owner_classification": owner_classification,
+        "ws_url": str((cdp or {}).get("ws_url") or ""),
+    }
+
+
 def live_profile_port(sf_root: Path, name: str) -> int | None:
     """Resolve an existing debugger without opening Chrome or trusting a saved port."""
     meta = parse_chrome_profiles_manifest(sf_root)["profiles"].get(name)
@@ -2008,14 +2179,30 @@ def inspect_profile(
 
     if foreign_cdp:
         warnings.append(f"cdp_port_owner_mismatch:{debug_port}")
+    live_debug_port = int(cdp["port"]) if (isinstance(cdp, dict) and isinstance(cdp.get("port"), int)) else None
+    if running and live_debug_port and debug_port and live_debug_port != debug_port:
+        warnings.append(f"cdp_port_mismatch:configured={debug_port},live={live_debug_port}")
     if running and not cdp:
         warnings.append("cdp_not_ready")
+    launch_issues: list[str] = []
     for proc in procs:
-        warnings.extend(_launch_issues(proc))
-    low_name = name.lower()
-    security_zone = str(meta.get("security_zone") or "").strip().lower()
-    if security_zone not in ("automation", "throwaway_qa"):
-        security_zone = "throwaway_qa" if ("qa" in low_name or "throwaway" in low_name or "ephemeral" in low_name) else "automation"
+        launch_issues.extend(_launch_issues(proc))
+    warnings.extend(launch_issues)
+    security_zone = _classify_security_zone(name, meta)
+    owner_classification = _classify_cdp_owner(
+        procs=procs,
+        configured_port=debug_port if isinstance(debug_port, int) else None,
+        live_port=live_debug_port,
+        foreign_listener=foreign_cdp,
+        launch_issues=launch_issues,
+    )
+    cdp_ready_on_configured_port = bool(
+        meta
+        and exists
+        and owner_classification == "managed_matching"
+        and isinstance(debug_port, int)
+        and live_debug_port == debug_port
+    )
 
     # Check frozen-cookie syndrome (Local State updated > 24h after Cookies)
     cookies_drift_hours: float | None = None
@@ -2049,6 +2236,12 @@ def inspect_profile(
         "project": meta.get("project", ""),
         "description": meta.get("description", ""),
         "debug_port": debug_port,
+        "configured_debug_port": debug_port,
+        "live_debug_port": live_debug_port,
+        "cdp_ready_on_configured_port": cdp_ready_on_configured_port,
+        "listener_pid": procs[0]["pid"] if (cdp and len(procs) == 1) else None,
+        "foreign_listener": foreign_cdp,
+        "owner_classification": owner_classification,
         "profile_directory": profile_directory,
         "keychain_mode": keychain_mode,
         "start_url": meta.get("start_url") or "about:blank",
@@ -2309,6 +2502,7 @@ def open_profile(
     wait_ready: bool = False,
     ready_timeout: float = 20.0,
     new_window_if_running: bool | str = False,
+    require_configured_port: bool = False,
     _managed: bool = False,
 ) -> dict[str, Any]:
     manifest = parse_chrome_profiles_manifest(sf_root)
@@ -2324,6 +2518,7 @@ def open_profile(
         result = _open_locked(
             resolve_profile_dir(sf_root, target_name), target_name, meta, manifest["lifecycle_policy"],
             url, chrome_bin, wait_ready, ready_timeout, new_window_if_running, bool(active),
+            require_configured_port=require_configured_port,
         )
         if not _managed and active:
             _keep_manual_window(target_name)
@@ -2333,9 +2528,10 @@ def open_profile(
 def _open_locked(
     pdir: Path, name: str, meta: dict[str, Any], policy: dict[str, Any],
     url: str | None, chrome_bin: str | None, wait_ready: bool, ready_timeout: float,
-    mode: bool | str, busy: bool,
+    mode: bool | str, busy: bool, *, require_configured_port: bool = False,
 ) -> dict[str, Any]:
-    port = int(meta.get("debug_port") or 0)
+    configured_port = int(meta.get("debug_port") or 0)
+    port = configured_port
     if not 1 <= port <= 65535:
         raise ValueError(f"Invalid Chrome debug port for '{name}'")
     if meta.get("keychain_mode") != "mock" or meta.get("profile_directory") != DEFAULT_PROFILE_DIRECTORY:
@@ -2348,6 +2544,7 @@ def _open_locked(
         raise RuntimeError(f"Multiple Chrome processes for '{name}'. Refusing to attach.")
     result = {
         "ok": True, "profile": name, "path": str(pdir), "url": target_url, "debug_port": port,
+        "configured_debug_port": configured_port, "port_mismatch": False,
         "already_running": bool(existing), "ws_url": "", "target_id": "", "window_id": None,
         "opened_new_window": False, "reused_existing_window": False,
     }
@@ -2363,6 +2560,15 @@ def _open_locked(
             info = wait_for_cdp_ready(port, timeout=ready_timeout, pid=pid)
         if not info and (wait_ready or mode):
             raise RuntimeError(f"Chrome '{name}' CDP :{port} chưa sẵn sàng hoặc sai tiến trình.")
+        live_p = int(info["port"]) if info else port
+        if live_p != configured_port:
+            result["port_mismatch"] = True
+            if require_configured_port:
+                raise RuntimeError(
+                    f"Chrome '{name}' đang chạy lệch cổng CDP :{live_p} "
+                    f"(chuẩn factory.yaml là :{configured_port}, PID {pid}). "
+                    f"Không tự gắn nhầm cổng và không dừng tiến trình đang chạy."
+                )
         if info:
             result.update(debug_port=info["port"], ws_url=info["ws_url"])
         if mode:
@@ -2839,6 +3045,100 @@ def _cmd_list(sf_root: Path, as_json: bool) -> int:
     return 0
 
 
+def inspect_agent_mcp_readiness(
+    sf_root: Path,
+    *,
+    home_dir: Path | None = None,
+    volume_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only diagnostic of WD_BLACK Chrome MCP binary and Antigravity/Codex/Claude global wiring."""
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    binary_path = ""
+    try:
+        binary_path = str(resolve_chrome_devtools_mcp_binary(volume_root=volume_root))
+    except RuntimeError as exc:
+        errors.append(str(exc))
+
+    # Antigravity global plugin check (prefers sf-chrome-qa, also recognizes sf-chrome-shared)
+    ag_cfg_dir = home / ".gemini" / "config"
+    ag_plugins_dir = ag_cfg_dir / "plugins"
+    ag_cfg_json = ag_cfg_dir / "config.json"
+    ag_enabled_map: dict[str, Any] = {}
+    if ag_cfg_json.is_file():
+        try:
+            parsed = json.loads(ag_cfg_json.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("plugins"), dict):
+                ag_enabled_map = parsed["plugins"]
+        except (OSError, json.JSONDecodeError) as exc:
+            warnings.append(f"antigravity_config_unreadable:{exc}")
+
+    ag_plugin_name = ""
+    ag_plugin_ok = False
+    for cand in ("sf-chrome-qa", "sf-chrome-shared"):
+        pdir = ag_plugins_dir / cand
+        if (pdir / "plugin.json").is_file() and (pdir / "mcp_config.json").is_file():
+            ag_plugin_name = cand
+            entry = ag_enabled_map.get(cand)
+            is_enabled = True if entry is None else bool(isinstance(entry, dict) and entry.get("enabled", True))
+            has_rule = (pdir / "rules" / "AGENTS.md").is_file()
+            if not is_enabled:
+                warnings.append(f"antigravity_plugin_disabled:{cand}")
+            if not has_rule:
+                warnings.append(f"antigravity_plugin_missing_rule:{cand}")
+            ag_plugin_ok = is_enabled and has_rule
+            break
+    if not ag_plugin_name:
+        warnings.append("antigravity_chrome_plugin_missing")
+
+    ag_global_mcp = ag_cfg_dir / "mcp_config.json"
+    mcp_is_symlink = False
+    try:
+        mcp_is_symlink = ag_global_mcp.is_symlink()
+        if mcp_is_symlink:
+            warnings.append("antigravity_mcp_config_symlink_boot_risk")
+        if ag_global_mcp.exists():
+            raw_mcp = json.loads(ag_global_mcp.read_text(encoding="utf-8"))
+            servers = raw_mcp.get("mcpServers") if isinstance(raw_mcp, dict) else None
+            if isinstance(servers, dict) and "chrome-devtools-shared" in servers and ag_plugin_name:
+                warnings.append("antigravity_duplicate_global_chrome_mcp")
+    except (OSError, json.JSONDecodeError):
+        warnings.append("antigravity_mcp_config_unreadable")
+
+    # Codex & Claude read-only readiness signals
+    codex_rules = home / ".codex" / "AGENTS.md"
+    try:
+        codex_has_rules = codex_rules.is_file() and codex_rules.stat().st_size > 0
+    except OSError:
+        codex_has_rules = False
+        warnings.append("codex_global_agents_md_unreadable")
+    if not codex_has_rules:
+        warnings.append("codex_global_agents_md_empty")
+
+    claude_rules = home / ".claude" / "CLAUDE.md"
+    try:
+        claude_has_rules = claude_rules.is_file() and claude_rules.stat().st_size > 0
+    except OSError:
+        claude_has_rules = False
+        warnings.append("claude_global_rules_unreadable")
+
+    return {
+        "ok": len(errors) == 0,
+        "binary_path": binary_path,
+        "antigravity": {
+            "plugin": ag_plugin_name or None,
+            "ready": ag_plugin_ok,
+            "mcp_config_is_symlink": mcp_is_symlink,
+        },
+        "codex": {"global_rules_present": codex_has_rules},
+        "claude": {"global_rules_present": claude_has_rules},
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def _cmd_status(sf_root: Path, name: str | None, as_json: bool) -> int:
     if name:
         manifest = parse_chrome_profiles_manifest(sf_root)
@@ -2849,10 +3149,18 @@ def _cmd_status(sf_root: Path, name: str | None, as_json: bool) -> int:
         print(json.dumps(items[0] if name else items, indent=2, ensure_ascii=False))
         return 0
     for p in items:
-        print(f"[{p['name']}] ({p['scope']})")
+        print(f"[{p['name']}] ({p['scope']}, zone={p['security_zone']})")
         print(f"  path:       {p['path']}")
         print(f"  project:    {p['project'] or '-'}")
-        print(f"  port:       {p['debug_port'] or '-'}")
+        cfg_p = p.get("configured_debug_port") or p.get("debug_port")
+        live_p = p.get("live_debug_port")
+        if live_p and cfg_p and live_p != cfg_p:
+            port_line = f"{cfg_p} (LIVE MISMATCH: {live_p}, owner={p.get('owner_classification')})"
+        elif live_p:
+            port_line = f"{cfg_p} (live={live_p}, owner={p.get('owner_classification')})"
+        else:
+            port_line = f"{cfg_p or '-'} (owner={p.get('owner_classification')})"
+        print(f"  port:       {port_line}")
         print(f"  keychain:   {p['keychain_mode']} (profile-dir={p['profile_directory']})")
         print(f"  size/files: {p['size']} ({p['files']} files)")
         print(f"  state:      {'initialized' if p['initialized'] else 'ready (not launched yet)'}")
@@ -2861,7 +3169,7 @@ def _cmd_status(sf_root: Path, name: str | None, as_json: bool) -> int:
         print(f"  crash_tmp:  {p['orphaned_temp_files']}")
         if p.get("last_exit_type"):
             print(f"  last_exit:  {p['last_exit_type']}")
-        print(f"  running:    {p['running']} (pids={p['pids']}, cdp={p['cdp_active']}, leases={p['active_leases']})")
+        print(f"  running:    {p['running']} (pids={p['pids']}, cdp={p['cdp_active']}, ready_on_port={p.get('cdp_ready_on_configured_port')}, leases={p['active_leases']})")
         if p["issues"]:
             print(f"  issues:     {', '.join(p['issues'])}")
         if p["warnings"]:
@@ -2869,8 +3177,16 @@ def _cmd_status(sf_root: Path, name: str | None, as_json: bool) -> int:
     return 0
 
 
-def _cmd_verify(sf_root: Path, as_json: bool) -> int:
+def _cmd_verify(sf_root: Path, as_json: bool, *, include_mcp: bool = False) -> int:
     report = verify_profiles(sf_root)
+    if include_mcp:
+        mcp_report = inspect_agent_mcp_readiness(sf_root)
+        report["agent_mcp"] = mcp_report
+        for err in mcp_report["errors"]:
+            report["errors"].append(f"agent_mcp: {err}")
+        for warn in mcp_report["warnings"]:
+            report["warnings"].append(f"agent_mcp: {warn}")
+        report["ok"] = len(report["errors"]) == 0
     if as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0 if report["ok"] else 1
@@ -2964,9 +3280,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rset.add_argument("profile", help="Target Chrome profile name")
     p_rset.add_argument("--json", action="store_true")
 
+    p_cdp = sub.add_parser("cdp-state")
+    p_cdp.add_argument("profile", nargs="?")
+    p_cdp.add_argument("--json", action="store_true")
+
     for alias in ("verify", "doctor"):
         p_ver = sub.add_parser(alias)
         p_ver.add_argument("--json", action="store_true")
+        p_ver.add_argument("--mcp", action="store_true", help="Also inspect global agent MCP & rule readiness (read-only)")
 
     args = parser.parse_args(argv)
     sf_root = get_sf_root(args.sf_root)
@@ -3105,8 +3426,25 @@ def main(argv: list[str] | None = None) -> int:
             for sf in res["synced_files"]:
                 print(f"   synced: {sf}")
         return 0
+    if args.cmd == "cdp-state":
+        try:
+            state = get_profile_cdp_state(sf_root, args.profile)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return _command_error(exc, args.json)
+        if args.json:
+            print(json.dumps(state, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"{state['profile']} ({state['security_zone']}): "
+                f"owner={state['owner_classification']} "
+                f"configured_port={state['configured_debug_port']} "
+                f"live_port={state['live_debug_port']} "
+                f"ready={state['cdp_ready_on_configured_port']} "
+                f"pids={state['pids']}"
+            )
+        return 0
     if args.cmd in ("verify", "doctor"):
-        return _cmd_verify(sf_root, args.json)
+        return _cmd_verify(sf_root, args.json, include_mcp=bool(getattr(args, "mcp", False)))
     return 1
 
 

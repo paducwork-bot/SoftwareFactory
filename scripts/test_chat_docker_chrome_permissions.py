@@ -526,6 +526,41 @@ class TestChatDockerChromePermissions(unittest.TestCase):
             mgr.effective_project_policy.return_value = {"access": "verify_only"}
             self.assertNotIn("sf_docker_start", {t["name"] for t in broker.list_tools_for_caller(caller)})
 
+    def test_chrome_bridge_fails_closed_on_port_mismatch_and_no_path_fallback(self):
+        broker = mcp_broker.LocalMcpBroker()
+        bridge = broker._chrome_bridge
+
+        # Override binary outside /Volumes/WD_BLACK/System must be rejected (no shutil.which fallback)
+        fake_override = self.root / "chrome-devtools-mcp"
+        fake_override.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_override, 0o755)
+        cfg = {"connectors": {"chrome_devtools_mcp": {"mcp_override": {"command": str(fake_override)}}}}
+        with (
+            mock.patch.object(chrome_profiles, "resolve_chrome_devtools_mcp_binary", side_effect=RuntimeError("missing")),
+            mock.patch.object(mcp_broker.shutil, "which", return_value=str(fake_override)) as which_mock,
+        ):
+            argv, port = mcp_broker._resolve_chrome_devtools_mcp_cmd(cfg)
+            self.assertEqual(argv, [])
+            self.assertEqual(port, 9222)
+            which_mock.assert_not_called()
+
+        # Port mismatch on shared (e.g. 9227 != 9222) must raise clear PermissionError without launching Chrome
+        mismatch_state = {
+            "owner_classification": "managed_port_mismatch",
+            "configured_debug_port": 9222,
+            "live_debug_port": 9227,
+            "listener_pid": 38282,
+            "launch_issues": [],
+        }
+        with (
+            mock.patch.object(chrome_profiles, "get_profile_cdp_state", return_value=mismatch_state),
+            mock.patch.object(chrome_profiles, "open_profile") as open_mock,
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                bridge._ensure_cdp_running(9222)
+            self.assertIn("9227", str(ctx.exception))
+            self.assertIn("38282", str(ctx.exception))
+            open_mock.assert_not_called()
 
 
 if __name__ == "__main__":

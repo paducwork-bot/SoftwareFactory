@@ -2,7 +2,7 @@
 
 > **Dành cho mọi AI Agent (Dashboard Chat, Planning, Director, Mission, Antigravity, Claude Code, Codex CLI).**
 > Tự động chọn tài nguyên / pattern phù hợp với yêu cầu trước khi tự viết lại từ đầu. Mọi cài đặt/cache bắt buộc nằm trên `/Volumes/WD_BLACK`.
-> Cập nhật tự động: `2026-12-20T13:36:44.567053Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
+> Cập nhật tự động: `2026-12-21T12:20:45.597506Z` · Nguồn gốc: `shared/resource-registry/registry.json`.
 
 Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục checkpoint"`. Xem cả phần nên tránh bằng `sf resources review OWNER/REPO`. Chỉ tham khảo, cần thử riêng trước khi áp dụng.
 
@@ -131,6 +131,28 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 - `titanwings/distilly` (safety_failed)
 - `eclipse-theia/theia` (license_review)
 - `kubesphere/kubesphere` (license_review)
+- `vostride/agent-qa` (license_review)
+- `tiliondev/fortress` (license_review)
+- `ctoldigital/axuse` (license_review)
+- `figranium/browsers` (license_review)
+- `anbeime/skill` (license_review)
+- `hacker-valley-media/interceptor` (license_review)
+- `omdsh-dev/dsh-ego-browser` (license_review)
+- `sleepinginsummer/agent-browser-cli` (license_review)
+- `trailofbits/skills` (license_review)
+- `yaoapp/yao` (license_review)
+- `xixu-me/xget` (license_review)
+- `gee-fox/geefox` (license_review)
+- `akwin1234/damru` (license_review)
+- `refly-ai/refly` (license_review)
+- `devin-axis/ipollowork` (license_review)
+- `popostai/popost` (license_review)
+- `internet-court/internet-court-skill` (license_review)
+- `larashero3-dotcom/lieflat-charts` (license_review)
+- `tech-engine/goscrapy` (license_review)
+- `justrach/kuri` (license_review)
+- `y13sint/freeqwenapi` (license_review)
+- `d3-vin/turnstile-solver-new` (license_review)
 - `browser-use/browser-use` (safety_failed)
 - `Skyvern-AI/rustwright` (safety_failed)
 - `clearcotelabs/clearcote-browser` (safety_failed)
@@ -158,6 +180,11 @@ Tra cứu cơ chế theo tác vụ bằng `sf resources find "khôi phục check
 - `virgiliojr94/book-to-skill` (safety_failed)
 - `NVIDIA/SkillSpector` (safety_failed)
 - `omdsh-dev/dsh-browser` (safety_failed)
+- `LvcidPsyche/auto-browser` (safety_failed)
+- `only-cli/oc` (safety_failed)
+- `oss-invisible/playwright_mcp` (safety_failed)
+- `gosom/google-maps-scraper` (safety_failed)
+- `tigerless-labs/autoharness` (safety_failed)
 - `dietrichgebert/ponytail` (needs_benchmark)
 
 ## 5. Idea Watchlist (Off-Track Future Ideas)
