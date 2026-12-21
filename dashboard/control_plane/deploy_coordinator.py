@@ -39,6 +39,15 @@ DEFAULT_PARTIES: tuple[str, ...] = (
     "chat_jobs",
 )
 DEFAULT_STORAGE_VOLUME = "/Volumes/WD_BLACK"
+AUTHORIZED_COORDINATOR_OWNERS: frozenset[str] = frozenset(
+    {
+        "deploy_coordinator",
+        "kaizen_director",
+        "auto_kaizen_sync",
+        "operator_sync_main",
+        "operator_sync_kaizen",
+    }
+)
 
 
 def _hash_owner_token(raw_token: str) -> str:
@@ -219,6 +228,7 @@ def acquire_cli_deploy_barrier(
         cur = _read_barrier_raw_locked(bp, strict=True)
         status = str(cur.get("status") or "idle").strip().lower()
         adopted = False
+        adopted_owner = ""
         inherited_tx_id = ""
         preserved_fields: dict[str, Any] = {}
 
@@ -235,8 +245,9 @@ def acquire_cli_deploy_barrier(
             age_s = (now_dt.timestamp() - ts_epoch) if ts_epoch is not None else None
             is_fresh = age_s is not None and -60.0 <= age_s <= float(max_age_seconds)
             if is_fresh:
-                if owner == "deploy_coordinator" and cur_sha == sha:
+                if owner in AUTHORIZED_COORDINATOR_OWNERS and cur_sha == sha and cur.get("release_mode") != "verifier_gated":
                     adopted = True
+                    adopted_owner = owner
                     inherited_tx_id = str(cur.get("tx_id") or "").strip()
                     for k in ("sync_target", "approved_by", "cycle_ids", "titles", "batch_merge", "git_push", "last_deployed"):
                         if k in cur:
@@ -274,7 +285,7 @@ def acquire_cli_deploy_barrier(
             "release_mode": "verifier_gated",
             "target_sha": sha,
             "sync_target": preserved_fields.get("sync_target") or "local",
-            "requested_by": "deploy_coordinator" if adopted else "safe_reload_cli",
+            "requested_by": adopted_owner if adopted else "safe_reload_cli",
             "reason": "Coordinated graceful deploy via safe-reload-dashboard.sh",
             "parties_notified": list(DEFAULT_PARTIES),
             "requested_at": str(cur.get("requested_at") or now_iso) if adopted else now_iso,

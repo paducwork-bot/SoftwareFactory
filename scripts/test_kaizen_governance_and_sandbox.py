@@ -2513,6 +2513,26 @@ sys.exit(0)
         self.assertEqual(boot_ok.get("status"), "idle")
         self.assertTrue((boot_ok.get("last_deployed") or {}).get("boot_cleared"))
 
+        # 5e) Fresh authorized internal coordinator handoffs (`auto_kaizen_sync`, `operator_sync_main`) matching SHA
+        #     are adopted cleanly into verifier_gated mode, while already-verifier_gated or foreign owners are rejected!
+        for auth_owner in ("auto_kaizen_sync", "operator_sync_main"):
+            req_h = dc.request_deploy(target_sha="7" * 40, requested_by=auth_owner, sync_target="main")
+            ad = acquire_cli_deploy_barrier(bar_p, target_sha="7" * 40)
+            self.assertTrue(ad["ok"] and ad["adopted"] and ad["owner"] == auth_owner)
+            self.assertEqual(ad["tx_id"], req_h["tx_id"])
+            # Once upgraded to verifier_gated, a second CLI call CANNOT re-adopt it!
+            with self.assertRaises(RuntimeError):
+                acquire_cli_deploy_barrier(bar_p, target_sha="7" * 40)
+            release_cli_deploy_barrier(
+                bar_p,
+                tx_id=ad["tx_id"],
+                owner_token=ad["owner_token"],
+                deployed_sha="7" * 40,
+                live_pid=33333,
+                live_start_sig="123.456|Python|pgid=33333",
+                replacement_validator=_ok_val,
+            )
+
         # 6) Concurrent coordinator/CLI cross-process locking produces zero corrupt JSON / lost updates!
         errors: list[str] = []
 
