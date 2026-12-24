@@ -3088,6 +3088,7 @@ class _ExtViewPanel:
         height: int = 720,
         created_by_us: bool = False,
         on_console_error: Any = None,
+        browser_cdp: _CDPConnection | None = None,
     ):
         self.view_id = f"ev_{uuid.uuid4().hex[:10]}"
         self.target_id = target_id
@@ -3105,10 +3106,13 @@ class _ExtViewPanel:
         self._frame_seq = 0
         self._latest_frame: bytes = b""
         self._closed = False
+        self._cdp: _CDPConnection | None = None
+        self._browser_cdp: _CDPConnection | None = browser_cdp
+        self._target_closed = False
 
         ws_url = f"ws://127.0.0.1:{debug_port}/devtools/page/{target_id}"
-        self._cdp = _CDPConnection(ws_url, on_event=self._handle_cdp_event)
         try:
+            self._cdp = _CDPConnection(ws_url, on_event=self._handle_cdp_event)
             self._cdp.call("Page.enable", timeout=5.0)
             self._cdp.call("Runtime.enable", timeout=5.0)
             self._cdp.call("Log.enable", timeout=5.0)
@@ -3118,7 +3122,7 @@ class _ExtViewPanel:
             self._apply_viewport_locked()
             self._start_screencast_locked()
         except Exception:
-            self.close()
+            self.close(browser_cdp)
             raise
 
     def _handle_cdp_event(self, method: str, params: dict[str, Any]) -> None:
@@ -3253,17 +3257,22 @@ class _ExtViewPanel:
             return self._frame_seq, self._latest_frame
 
     def close(self, browser_cdp: _CDPConnection | None = None) -> None:
-        self._closed = True
+        close_cdp = browser_cdp or self._browser_cdp
+        should_close_target = False
         with self._frame_cond:
+            self._closed = True
             self._frame_cond.notify_all()
+            if self.created_by_us and not self._target_closed and close_cdp and close_cdp._alive:
+                self._target_closed = True
+                should_close_target = True
         try:
             if self._cdp:
                 self._cdp.close()
         except Exception:
             pass
-        if self.created_by_us and browser_cdp and browser_cdp._alive:
+        if should_close_target:
             try:
-                browser_cdp.call("Target.closeTarget", {"targetId": self.target_id}, timeout=2.5)
+                close_cdp.call("Target.closeTarget", {"targetId": self.target_id}, timeout=2.5)
             except Exception:
                 pass
 
@@ -3361,7 +3370,7 @@ class CDPBrowserSession:
         # Keep the same keychain on old persistent previews. New ones use the automation keychain.
         marker = self.profile_dir / ".sf-mock-keychain"
         if self.is_persistent_profile:
-            with chrome_profiles.lifecycle_lock(self.profile_dir.name):
+            with chrome_profiles.lifecycle_lock(self.profile_dir.name, wait_timeout=60.0):
                 if chrome_profiles.find_profile_processes(self.profile_dir, include_helpers=True):
                     raise RuntimeError("Chrome preview profile is already in use")
                 if not (self.profile_dir / "Local State").exists():
@@ -3399,8 +3408,12 @@ class CDPBrowserSession:
 
             if self.current_url and self.current_url != "about:blank":
                 self._page_cdp.call("Page.navigate", {"url": self.current_url})
-        except Exception:
-            self.close()
+        except Exception as exc:
+            try:
+                self.close()
+            except Exception as close_exc:
+                if hasattr(exc, "add_note"):
+                    exc.add_note(f"Cleanup close() also failed: {close_exc}")
             raise
 
     def _launch(self, args: list[str], env: dict[str, str], *, mock_keychain: bool) -> None:
@@ -3695,6 +3708,7 @@ class CDPBrowserSession:
                     height=height,
                     created_by_us=True,
                     on_console_error=self._append_console_error,
+                    browser_cdp=self._browser_cdp,
                 )
                 result_flags = {"triggered": True, "view_opened": True}
             else:
@@ -3769,6 +3783,7 @@ class CDPBrowserSession:
                         height=height,
                         created_by_us=False,
                         on_console_error=self._append_console_error,
+                        browser_cdp=self._browser_cdp,
                     )
                     # Opening a native Side Panel resizes Chrome's main WebContents; re-apply metrics
                     # and restart screencast so both main webpage and extension view stay exact-sized.
@@ -3812,6 +3827,7 @@ class CDPBrowserSession:
                                 height=height,
                                 created_by_us=True,
                                 on_console_error=self._append_console_error,
+                                browser_cdp=self._browser_cdp,
                             )
                             result_flags = {"triggered": triggered, "view_opened": True}
                         else:
@@ -4350,12 +4366,7 @@ class CDPBrowserSession:
             return {}
         return self.query_pin_state(selectors).get("rects") or {}
 
-    def close(self) -> None:
-        with self._frame_cond:
-            if self._closed:
-                return
-            self._closed = True
-            self._frame_cond.notify_all()
+    def _shutdown_browser_process(self, *, wait_helpers: bool = True) -> bool:
         ev = None
         acquired = self._lock.acquire(timeout=1.5)
         try:
@@ -4375,43 +4386,79 @@ class CDPBrowserSession:
         except Exception:
             pass
         proc = self._proc
-        if proc.poll() is None and self._browser_cdp:
-            if self.is_persistent_profile:
-                time.sleep(chrome_profiles.DEFAULT_COOKIE_FLUSH_SETTLE)
-            # Browser.close may drop the socket before acknowledging. Wait for the child either way.
+        try:
+            if proc.poll() is None and self._browser_cdp:
+                if self.is_persistent_profile:
+                    time.sleep(chrome_profiles.DEFAULT_COOKIE_FLUSH_SETTLE)
+                # Browser.close may drop the socket before acknowledging. Wait for the child either way.
+                try:
+                    self._browser_cdp.call("Browser.close", timeout=3.0)
+                except (OSError, RuntimeError):
+                    pass
+                try:
+                    proc.wait(timeout=chrome_profiles.DEFAULT_GRACEFUL_CLOSE_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
             try:
-                self._browser_cdp.call("Browser.close", timeout=3.0)
-            except (OSError, RuntimeError):
-                pass
+                if self._browser_cdp:
+                    try:
+                        self._browser_cdp.close()
+                    except Exception:
+                        pass
+                self._page_cdp = None
+                self._browser_cdp = None
+                try:
+                    if proc.poll() is None and self.is_persistent_profile and chrome_profiles._terminate_macos_app(proc.pid):
+                        try:
+                            proc.wait(timeout=10.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                except Exception:
+                    pass
+                # Popen owns only the main process. Signalling the group interrupts Network Service writes.
+                for stop, timeout in ((proc.terminate, 10.0), (proc.kill, 2.0)):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        stop()
+                        proc.wait(timeout=timeout)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
+            finally:
+                if self._stderr_fh is not None:
+                    try:
+                        self._stderr_fh.close()
+                    except Exception:
+                        pass
+                    self._stderr_fh = None
+        if not wait_helpers:
+            return proc.poll() is not None
+        return proc.poll() is not None and chrome_profiles._wait_for_helpers_exit(self.profile_dir)
+
+    def close(self) -> None:
+        with self._frame_cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._frame_cond.notify_all()
+        if self.is_persistent_profile:
+            shutdown_ok = False
+            lock_acquired = False
             try:
-                proc.wait(timeout=chrome_profiles.DEFAULT_GRACEFUL_CLOSE_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                pass
-        if self._browser_cdp:
-            self._browser_cdp.close()
-        self._page_cdp = None
-        self._browser_cdp = None
-        if proc.poll() is None and self.is_persistent_profile and chrome_profiles._terminate_macos_app(proc.pid):
-            try:
-                proc.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                pass
-        # Popen owns only the main process. Signalling the group interrupts Network Service writes.
-        for stop, timeout in ((proc.terminate, 10.0), (proc.kill, 2.0)):
-            if proc.poll() is not None:
-                break
-            try:
-                stop()
-                proc.wait(timeout=timeout)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-        if self._stderr_fh is not None:
-            try:
-                self._stderr_fh.close()
-            except Exception:
-                pass
-            self._stderr_fh = None
-        if proc.poll() is None or not chrome_profiles._wait_for_helpers_exit(self.profile_dir):
+                with chrome_profiles.lifecycle_lock(self.profile_dir.name, wait_timeout=45.0):
+                    lock_acquired = True
+                    shutdown_ok = self._shutdown_browser_process(wait_helpers=True)
+            except (chrome_profiles.ProfileLockError, OSError):
+                if not lock_acquired:
+                    try:
+                        self._shutdown_browser_process(wait_helpers=False)
+                    except Exception:
+                        pass
+                raise
+        else:
+            shutdown_ok = self._shutdown_browser_process(wait_helpers=True)
+        if not shutdown_ok:
             raise RuntimeError("Chrome preview shutdown is incomplete. Profile kept intact.")
         if (not self.is_persistent_profile and self.profile_dir.parent == WD_BLACK_PROFILES
                 and self.profile_dir.name.startswith("sf-preview-chrome-")):
@@ -4439,19 +4486,27 @@ class CDPBrowserManager:
     def _reaper_loop(self) -> None:
         while True:
             time.sleep(30.0)
-            to_close: CDPBrowserSession | None = None
             with self._lock:
                 sess = self._session
-                if sess is not None and (
+                should_reap = sess is not None and (
                     not sess.is_alive() or (time.monotonic() - sess.last_activity) > self.IDLE_TIMEOUT_SECONDS
-                ):
-                    self._session = None
-                    to_close = sess
-            if to_close is not None:
-                try:
-                    to_close.close()
-                except Exception:
-                    pass
+                )
+            if not should_reap:
+                continue
+            with self._lifecycle_lock:
+                to_close: CDPBrowserSession | None = None
+                with self._lock:
+                    sess = self._session
+                    if sess is not None and (
+                        not sess.is_alive() or (time.monotonic() - sess.last_activity) > self.IDLE_TIMEOUT_SECONDS
+                    ):
+                        self._session = None
+                        to_close = sess
+                if to_close is not None:
+                    try:
+                        to_close.close()
+                    except Exception:
+                        pass
 
     def start_session(
         self,
@@ -4507,18 +4562,24 @@ class CDPBrowserManager:
             return sess.status_dict()
 
     def get_session(self) -> CDPBrowserSession | None:
-        dead: CDPBrowserSession | None = None
         with self._lock:
-            if self._session is not None and not self._session.is_alive():
-                dead = self._session
-                self._session = None
             sess = self._session
-        if dead is not None:
-            try:
-                dead.close()
-            except Exception:
-                pass
-        return sess
+            if sess is None or sess.is_alive():
+                return sess
+        with self._lifecycle_lock:
+            dead: CDPBrowserSession | None = None
+            with self._lock:
+                sess = self._session
+                if sess is not None and not sess.is_alive():
+                    dead = sess
+                    self._session = None
+                    sess = None
+            if dead is not None:
+                try:
+                    dead.close()
+                except Exception:
+                    pass
+            return sess
 
     def status(self) -> dict[str, Any]:
         global _CHROME_BIN_CACHED
