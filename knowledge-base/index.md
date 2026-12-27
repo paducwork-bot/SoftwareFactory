@@ -32,6 +32,7 @@ sf pattern <name>
 - `2026-11_project-os-pattern.md` — project-os documentation system
 
 ### Patterns
+- [Facebook Video & Reel Download](patterns/facebook-video-download.md) — luồng chuẩn tải video/Reel Facebook (DASH 1080p + ffmpeg copy + progressive fallback, WD_BLACK only) gắn với skill `.agents/skills/facebook-video-download/`.
 - [Antigravity Session Patterns & Two-Tier Kaizen Governance](patterns/antigravity-session-patterns.md) — tổng hợp 10 pattern kỹ thuật lặp lại từ 519 phiên Antigravity & ma trận Auto vs Đề xuất duyệt.
 - [Đo tốc độ tương tác khi mạng chậm](patterns/interaction-latency.md) — `sf pattern interaction-latency` cho nhập, dịch, tra cứu, cuộn feed và video. Có mẫu Playwright và cách so sánh trước/sau.
 - `patterns/github-blueprints/` — các kiến trúc mẫu tinh gọn từ hệ sinh thái mở (`google-research-harness2.md`, `paperclipai-paperclip.md`, `garrytan-gstack.md`, `dietrichgebert-ponytail.md`, `deadinternetstudios-100x-engineer-skill.md`).
