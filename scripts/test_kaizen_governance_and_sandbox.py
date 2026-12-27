@@ -154,7 +154,7 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
         # Run Migration 037 + 038 via ControlPlaneDB
         migrated = ControlPlaneDB(self.guard, db_path=pre_db)
         migrated.initialize()
-        self.assertEqual(migrated.get_schema_version(), CURRENT_SCHEMA_EPOCH)
+        self.assertGreaterEqual(migrated.get_schema_version(), CURRENT_SCHEMA_EPOCH)
 
         with migrated.connection() as c:
             rows = {r["id"]: dict(r) for r in c.execute("SELECT * FROM kaizen_opportunities").fetchall()}
@@ -891,7 +891,7 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
         # Run ControlPlaneDB.initialize() -> applies Migration 038 and replaces old triggers!
         upgraded = ControlPlaneDB(self.guard, db_path=old37_db)
         upgraded.initialize()
-        self.assertEqual(upgraded.get_schema_version(), 38)
+        self.assertGreaterEqual(upgraded.get_schema_version(), 38)
 
         with upgraded.connection() as c:
             ep_row = c.execute("SELECT epoch FROM kaizen_schema_epoch WHERE id = 'global'").fetchone()
@@ -1335,8 +1335,8 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
             "build_sha": good_sha,
             "boot_id": good_boot,
             "db_path": good_db,
-            "schema_version": 38,
-            "schema_epoch": 38,
+            "schema_version": rg.EXPECTED_SCHEMA_VERSION,
+            "schema_epoch": rg.EXPECTED_SCHEMA_EPOCH,
         }
         good_body = json.dumps(base_payload)
 
@@ -1367,7 +1367,7 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
             ({**base_payload, "boot_id": ""}, "boot_id"),
             ({**base_payload, "boot_id": "wrong_boot"}, "boot_id mismatch"),
             ({**base_payload, "db_path": str(self.root / "other.db")}, "db_path mismatch"),
-            ({**base_payload, "schema_version": 39, "schema_epoch": 39}, "schema mismatch"),
+            ({**base_payload, "schema_version": rg.EXPECTED_SCHEMA_VERSION + 1, "schema_epoch": rg.EXPECTED_SCHEMA_EPOCH + 1}, "schema mismatch"),
         ]
         for variant, expected_err in bad_variants:
             r_bad = rg.verify_post_reload_health(
@@ -1386,8 +1386,8 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
             200, good_body, expected_sha=good_sha, live_pid=55555, db_path=self.db.db_path, expected_boot_id=good_boot,
         )
         self.assertTrue(r_ok["ok"], r_ok)
-        self.assertEqual(r_ok["schema_version"], 38)
-        self.assertEqual(r_ok["schema_epoch"], 38)
+        self.assertEqual(r_ok["schema_version"], rg.EXPECTED_SCHEMA_VERSION)
+        self.assertEqual(r_ok["schema_epoch"], rg.EXPECTED_SCHEMA_EPOCH)
         self.assertEqual(r_ok["boot_id"], good_boot)
         self.assertEqual(r_ok["db_path"], good_db)
         self.assertEqual(r_ok["integrity"], "ok")
@@ -1418,8 +1418,8 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
         self.assertEqual(captured["status"], 200)
         self.assertTrue(captured["data"]["ok"])
         self.assertIn("build_sha", captured["data"])
-        self.assertEqual(captured["data"]["schema_version"], 38)
-        self.assertEqual(captured["data"]["schema_epoch"], 38)
+        self.assertEqual(captured["data"]["schema_version"], rg.EXPECTED_SCHEMA_VERSION)
+        self.assertEqual(captured["data"]["schema_epoch"], rg.EXPECTED_SCHEMA_EPOCH)
         self.assertEqual(captured["data"]["db_path"], good_db)
         self.assertTrue(captured["data"]["boot_id"])
 
@@ -1471,8 +1471,8 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
                  return_value={"env_files": {"count": 0}, "projects": []},
              ):
             h_rep = dash_server.api_health()
-        self.assertEqual(h_rep["schema_version"], 38)
-        self.assertEqual(h_rep["schema_epoch"], 38)
+        self.assertEqual(h_rep["schema_version"], rg.EXPECTED_SCHEMA_VERSION)
+        self.assertEqual(h_rep["schema_epoch"], rg.EXPECTED_SCHEMA_EPOCH)
         self.assertEqual(h_rep["pid"], os.getpid())
         self.assertIn("build_sha", h_rep)
 
@@ -1932,7 +1932,7 @@ class TestKaizenGovernanceAndSandbox(unittest.TestCase):
                 + (iso_log.read_text(encoding="utf-8", errors="replace")[-1500:] if iso_log.is_file() else ""),
             )
             self.assertIn("Dashboard deployed & verified", p_rel.stdout)
-            self.assertIn("schema=38 epoch=38 integrity=ok", p_rel.stdout)
+            self.assertIn(f"schema={rg.EXPECTED_SCHEMA_VERSION} epoch={rg.EXPECTED_SCHEMA_EPOCH} integrity=ok", p_rel.stdout)
 
             proc1.wait(timeout=5.0)
             live_pids = rg.find_dashboard_server_pids(sf_root=iso_repo, has_launchd=False)
@@ -2079,7 +2079,7 @@ sys.exit(0)
                 f"Real LaunchAgent plist-driven reload failed:\nSTDOUT:\n{p_ld_rel.stdout}\nSTDERR:\n{p_ld_rel.stderr}",
             )
             self.assertIn("Dashboard deployed & verified", p_ld_rel.stdout)
-            self.assertIn("schema=38 epoch=38 integrity=ok", p_ld_rel.stdout)
+            self.assertIn(f"schema={rg.EXPECTED_SCHEMA_VERSION} epoch={rg.EXPECTED_SCHEMA_EPOCH} integrity=ok", p_ld_rel.stdout)
 
             live_pids_3 = rg.find_dashboard_server_pids(sf_root=iso_repo, has_launchd=False)
             self.assertEqual(len(live_pids_3), 1)
@@ -2938,7 +2938,7 @@ sys.exit(0)
             )
             self.assertIn("Dashboard deployed & verified", p_real.stdout)
             self.assertIn("HTTP 200", p_real.stdout)
-            self.assertIn("schema=38 epoch=38 integrity=ok", p_real.stdout)
+            self.assertIn(f"schema={rg.EXPECTED_SCHEMA_VERSION} epoch={rg.EXPECTED_SCHEMA_EPOCH} integrity=ok", p_real.stdout)
 
             # 4) Verify REAL launchd is now running a brand-new PID (`pid2 != pid1`) with fresh 0600 token & released barrier!
             st2 = rg.detect_launchd_service_state(label=lbl, plist_path=tmp_plist, uid=uid)

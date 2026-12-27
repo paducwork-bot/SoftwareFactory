@@ -291,6 +291,57 @@ def handle_projects_get(handler: Any, path: str, params: dict, srv: Any) -> bool
             status = 503 if type(exc).__name__ == "StorageGuardError" else 500
             handler._json_response({"ok": False, "error": str(exc)}, status=status)
         return True
+    if path == "/api/resources/labs":
+        try:
+            from control_plane.project_labs import list_project_labs
+            cp = handler._cp()
+            cp.ensure_initialized()
+            project = str(params.get("project", [""])[0] or "").strip()
+            status_f = str(params.get("status", [""])[0] or "").strip()
+            inc_removed = str(params.get("include_removed", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            limit = srv._parse_int_param(params.get("limit", ["50"])[0], 50, min_val=1, max_val=200, name="limit")
+            offset = srv._parse_int_param(params.get("offset", ["0"])[0], 0, min_val=0, max_val=10000, name="offset")
+            res = list_project_labs(
+                cp.db,
+                project_slug=project,
+                status=status_f,
+                include_removed=inc_removed,
+                limit=limit,
+                offset=offset,
+            )
+            handler._json_response({"ok": True, **res})
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/reviews":
+        try:
+            cp = handler._cp()
+            cp.ensure_initialized()
+            q = str(params.get("q", [""])[0] or "").strip()[:200]
+            policy_state = str(params.get("policy_state", [""])[0] or "").strip()[:64]
+            domain = str(params.get("domain", [""])[0] or "").strip()[:64]
+            decision = str(params.get("decision", [""])[0] or "").strip()[:64]
+            limit = srv._parse_int_param(params.get("limit", ["50"])[0], 50, min_val=1, max_val=200, name="limit")
+            offset = srv._parse_int_param(params.get("offset", ["0"])[0], 0, min_val=0, max_val=10000, name="offset")
+            handler._json_response(
+                cp.resources.list_reviews_filtered(
+                    q=q,
+                    policy_state=policy_state,
+                    domain=domain,
+                    decision=decision,
+                    limit=limit,
+                    offset=offset,
+                )
+            )
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
     if path == "/api/resources/radar":
         try:
             cp = handler._cp()
@@ -504,17 +555,24 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         return True
     if path == "/api/resources/scout/goal":
         try:
+            from control_plane.resource_policy import resolve_project_scope
             cp = handler._cp()
             cp.ensure_initialized()
             goal = str(body.get("goal") or "").strip()
+            pslug = str(body.get("project_slug") or body.get("project") or "").strip()
+            if pslug and pslug != "factory":
+                pslug = resolve_project_scope(cp.db, pslug).project_slug
             max_res = srv._parse_int_param(body.get("max_results"), 8, min_val=1, max_val=15, name="max_results")
             handler._json_response(
                 cp.scout.discover_by_goal(
                     goal,
                     max_results=max_res,
+                    project_slug=pslug,
                     run_pre_audit=bool(body.get("run_pre_audit", False)),
                 )
             )
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
         except ValueError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:
@@ -617,11 +675,74 @@ def handle_projects_post(handler: Any, path: str, body: dict, srv: Any) -> bool:
         return True
     if path == "/api/resources/ingest":
         try:
+            from control_plane.resource_policy import resolve_project_scope
             cp = handler._cp()
             cp.ensure_initialized()
             repo_url = str(body.get("repo_url") or body.get("repo") or body.get("url") or "").strip()
             note = str(body.get("note") or body.get("custom_takeaway") or "").strip()
-            handler._json_response(cp.resources.ingest(repo_url, note=note))
+            pslug = str(body.get("project_slug") or body.get("project") or "").strip()
+            if pslug:
+                pslug = resolve_project_scope(cp.db, pslug).project_slug
+            handler._json_response(cp.resources.ingest(repo_url, note=note, project_slug=pslug))
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/ingest-batch":
+        try:
+            from control_plane.resource_intelligence import IdempotencyConflictError, IdempotencyInProgressError
+            cp = handler._cp()
+            cp.ensure_initialized()
+            raw_repos = body.get("repos")
+            if raw_repos is None:
+                raw_repos = body.get("repo_urls") or body.get("text") or ""
+            note = str(body.get("note") or "").strip()
+            pslug = str(body.get("project_slug") or body.get("project") or "").strip()
+            idem_key = str(
+                body.get("idempotency_key")
+                or handler.headers.get("Idempotency-Key")
+                or ""
+            ).strip()
+            res = cp.resources.ingest_batch(
+                raw_repos,
+                note=note,
+                project_slug=pslug,
+                idempotency_key=idem_key,
+            )
+            handler._json_response(res)
+        except IdempotencyInProgressError as exc:
+            handler._json_response({"ok": False, "in_progress": True, "error": str(exc)}, status=409)
+        except IdempotencyConflictError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=409)
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
+        except ValueError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            status = 503 if type(exc).__name__ == "StorageGuardError" else 500
+            handler._json_response({"ok": False, "error": str(exc)}, status=status)
+        return True
+    if path == "/api/resources/labs/sync":
+        try:
+            from control_plane.project_labs import sync_project_labs
+            from control_plane.resource_policy import resolve_project_scope
+            cp = handler._cp()
+            cp.ensure_initialized()
+            pslug = str(body.get("project_slug") or body.get("project") or "").strip()
+            if pslug:
+                pslug = resolve_project_scope(cp.db, pslug).project_slug
+            res = sync_project_labs(cp.db, cp.guard, sf_root=cp.sf_root, project_slug=pslug)
+            try:
+                cp.scout.sync_ai_tooling_index_markdown()
+            except Exception:
+                pass
+            handler._json_response(res)
+        except PermissionError as exc:
+            handler._json_response({"ok": False, "error": str(exc)}, status=403)
         except ValueError as exc:
             handler._json_response({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:

@@ -424,9 +424,10 @@ class TestPhase10CGitHubScoutArena(unittest.TestCase):
         # Track B off-track SaaS repo MUST NEVER be cloned!
         self.assertEqual(cloned_urls, ["https://github.com/acme/ultra-visual-diff"])
 
-        # Clean Watchlist Markdown generated & contains Track B idea with future_trigger
-        wl_md = self.tmp_root / "knowledge-base" / "tech-radar" / "github-watchlist.md"
+        # Clean Watchlist Markdown generated in runtime-docs/ (outside Git) & contains Track B idea with future_trigger
+        wl_md = self.scout.watchlist_md_path
         self.assertTrue(wl_md.is_file())
+        self.assertFalse((self.tmp_root / "knowledge-base" / "tech-radar" / "github-watchlist.md").exists())
         wl_text = wl_md.read_text(encoding="utf-8")
         self.assertIn("cool/autonomous-podcast-saas", wl_text)
         self.assertNotIn("acme/ultra-visual-diff", wl_text)

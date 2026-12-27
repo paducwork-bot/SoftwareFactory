@@ -4,6 +4,13 @@ const state = {
   radarSubTab: 'radar',  // radar | watchlist | arena | autoselect
   radarSource: 'all',
   intel: null,
+  labs: null,
+  labsProject: '',
+  labsStatus: '',
+  reviewsFilter: { q: '', policy_state: '', domain: '' },
+  filteredReviews: null,
+  batchResult: null,
+  goalResult: null,
   driftCtx: null,
   driftExpanded: false,
   driftSubmitting: false,
@@ -106,6 +113,108 @@ function axisBadge(axis) {
   return kzPill(lbl, tone);
 }
 
+function policyStatePill(ps) {
+  const p = String(ps || '').toLowerCase();
+  if (!p) return '';
+  if (p === 'eligible') return kzPill('eligible', 'is-ok');
+  if (p === 'revalidation_required') return kzPill('cần xác minh lại', 'is-warn');
+  if (p === 'operational_retry') return kzPill('thử lại mạng', 'is-warn');
+  if (p === 'study_only') return kzPill('study-only', 'is-cyan');
+  if (p === 'hard_exclusion') return kzPill('bị chặn', 'is-err');
+  return kzPill(p);
+}
+
+function licenseTriagePill(lt) {
+  if (!lt || typeof lt !== 'object') return '';
+  const spdx = String(lt.spdx_id || '').trim();
+  if (!spdx) return '';
+  const needs = lt.requires_human_review === true;
+  const sigs = Array.isArray(lt.signals) ? lt.signals.join(', ') : '';
+  const label = needs ? `${spdx} · duyệt tay` : spdx;
+  const tone = lt.non_commercial_signal ? 'is-err' : (needs ? 'is-warn' : 'is-ok');
+  return kzPill(label, tone, sigs || lt.tier || '');
+}
+
+function hostFitPill(hf) {
+  if (!hf || typeof hf !== 'object') return '';
+  const fit = String(hf.apple_silicon_fit || '');
+  const mode = String(hf.automation_mode || '');
+  if (!fit && !mode) return '';
+  const fitLabel = fit === 'explicit_arm64_signal'
+    ? 'M4 arm64'
+    : fit === 'cuda_or_windows_only'
+      ? 'CUDA/Win only'
+      : 'M4 unknown';
+  const tone = fit === 'explicit_arm64_signal' ? 'is-ok' : (fit === 'cuda_or_windows_only' ? 'is-err' : '');
+  const detail = mode && mode !== 'unknown' ? `${fitLabel} · ${mode}` : fitLabel;
+  const sigs = Array.isArray(hf.runtime_signals) ? hf.runtime_signals.join(', ') : '';
+  return kzPill(detail, tone, sigs ? `Heuristic: ${sigs}` : 'Heuristic only (0-disk)');
+}
+
+function pinDriftPill(status) {
+  const s = String(status || '');
+  if (s === 'aligned') return kzPill('pin khớp HEAD', 'is-ok');
+  if (s === 'behind_head') return kzPill('pin cũ hơn HEAD', 'is-warn');
+  if (s === 'local_archive') return kzPill('local archive');
+  return kzPill('unpinned / pkg pin', 'is-cyan');
+}
+
+export function renderHealthBanner() {
+  const host = document.getElementById('ri-health-banner');
+  if (!host) return;
+  const d = state.intel || {};
+  const barrier = d.intelligence?.deploy_barrier || null;
+  const art = d.artifact_integrity || d.intelligence?.artifact_integrity || null;
+  const alerts = [];
+  if (barrier && (barrier.cycles_paused || barrier.recovery_required || barrier.status === 'failed')) {
+    const err = barrier.last_error ? ` · ${barrier.last_error}` : '';
+    const retries = barrier.retry_count ? ` (retry ${barrier.retry_count})` : '';
+    alerts.push(
+      `Deploy barrier đang ở trạng thái <code>${esc(barrier.status || 'unknown')}</code>${esc(retries)}${esc(err)} — các chu kỳ sàng lọc/tự động đang tạm dừng để bảo vệ an toàn DB.`
+    );
+  }
+  if (art && art.ok === false) {
+    const bad = Object.entries(art.artifacts || {})
+      .filter(([, v]) => v && v.ok === false)
+      .map(([k, v]) => `${k}:${v.status || 'invalid'}`)
+      .join(', ');
+    alerts.push(
+      `Runtime-docs integrity fail-closed (${esc(bad || 'mismatch')}). Chạy <code>sf resources --bootstrap</code> để tái tạo từ SQLite.`
+    );
+  }
+  if (!alerts.length) {
+    host.style.display = 'none';
+    host.innerHTML = '';
+    return;
+  }
+  host.style.display = 'block';
+  host.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:4px">
+      <strong style="color:var(--red);font-size:12.5px">Cảnh báo vận hành Resource Intelligence</strong>
+      ${alerts.map((msg) => `<div style="font-size:12px">${msg}</div>`).join('')}
+    </div>
+  `;
+}
+
+function syncProjectSelector() {
+  const sel = document.getElementById('ri-intake-project');
+  if (!sel) return;
+  const prev = sel.value || '';
+  const slugs = new Set();
+  const winProjs = Array.isArray(window.projects) ? window.projects : [];
+  for (const p of winProjs) {
+    if (p && p.status === 'active' && p.name && p.name !== 'factory') slugs.add(String(p.name));
+  }
+  const labItems = (state.labs?.items || state.intel?.project_labs?.items || []);
+  for (const it of labItems) {
+    if (it && it.project_slug && it.project_slug !== 'factory') slugs.add(String(it.project_slug));
+  }
+  const sorted = Array.from(slugs).sort();
+  sel.innerHTML = `<option value="">Factory (Global)</option>` +
+    sorted.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+  if (prev && sorted.includes(prev)) sel.value = prev;
+}
+
 const RADAR_SOURCE_META = {
   github: { label: 'GitHub', tone: 'is-cyan' },
   hackernews: { label: 'Hacker News', tone: 'is-warn' },
@@ -158,8 +267,9 @@ function renderTabsBar() {
   const regMeta = (window.resData && window.resData.meta) || {};
   const regHighLev = regMeta.high_leverage_count != null ? regMeta.high_leverage_count : (regMeta.total || 0);
 
-  const tools = ['registry','slots','blueprints','radar'];
+  const tools = ['registry','slots','labs','blueprints','radar'];
   const mainTab = tools.includes(state.activeTab) ? 'registry' : state.activeTab;
+  const labsTotal = state.labs?.total ?? d.project_labs?.total ?? 0;
   const tabs = [
     { id: 'overview', label: 'Tổng quan' },
     { id: 'registry', label: 'Tài nguyên', count: regHighLev },
@@ -169,6 +279,7 @@ function renderTabsBar() {
   const subtabs = [
     { id: 'registry', label: 'Tài nguyên', count: regHighLev },
     { id: 'slots', label: 'Capability Slots', count: slots.length },
+    { id: 'labs', label: 'Project Labs', count: labsTotal },
     { id: 'blueprints', label: 'Blueprints', count: bps.length },
     { id: 'radar', label: 'Radar & Watchlist', count: krTotal + wl.length || null },
   ];
@@ -472,7 +583,7 @@ function renderRadarTab() {
   const recentAuto = Array.isArray(autoSel.recent) ? autoSel.recent : [];
   const brief = String(d.tooling_brief_preview || '');
   const briefTok = Number(d.tooling_brief_tokens_est || 0);
-  const aiIndexPath = String(d.ai_index_md_path || 'shared/resource-registry/AI_TOOLING_INDEX.md');
+  const aiIndexPath = String(d.ai_index_md_path || '/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/AI_TOOLING_INDEX.md');
 
   const subTabs = [
     { id: 'radar', label: 'Tech Radar', count: krTotal },
@@ -546,7 +657,7 @@ function renderRadarTab() {
             <h3 style="margin:0">Track B · Idea Watchlist &amp; GitHub Stars</h3>
             <div class="ri-card-sub">Zero-clone · Tự động tổng hợp từ GitHub Scout 24h, Stars của bạn (6h) và link bạn gửi.</div>
           </div>
-          <span class="mono kz-subbar-hint">${wl.length}/50 · ${esc(d.watchlist_md_path || 'knowledge-base/tech-radar/github-watchlist.md')}</span>
+          <span class="mono kz-subbar-hint">${wl.length}/50 · ${esc(d.watchlist_md_path || '/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/github-watchlist.md')}</span>
         </div>
         <div class="kz-list ri-feed-scroll">
           ${wl.map((w) => `
@@ -799,19 +910,46 @@ function renderIntelligence() {
   const active = (d.slot_matrix || []).filter(s=>s.active_champion || s.preferred).length;
   const labels = {screened:'Đã sàng lọc',blocked:'Đã chặn',license_review:'Chờ xác minh giấy phép',archived:'Đã lưu trữ',incomplete:'Đang chờ dữ liệu'};
   const expanded = new Set(Array.from(host.querySelectorAll('details[open]'), el=>el.dataset.repo));
-  const records = v.reviews.slice(0,tab==='overview'?5:200).map(r=>{
+  const useServerFilter = tab === 'learning' && state.filteredReviews && (state.reviewsFilter.q || state.reviewsFilter.policy_state);
+  const reviewRows = useServerFilter ? (state.filteredReviews.items || []) : v.reviews.slice(0, tab === 'overview' ? 5 : 200);
+  const reviewTotalCount = useServerFilter ? Number(state.filteredReviews.total || 0) : Number(c.total || 0);
+  const records = reviewRows.map(r=>{
     const ai = r.ai || {};
     const e = r.evidence || {};
+    const lt = r.license_triage || e.license_triage || null;
+    const hf = r.host_fit || e.host_fit || null;
     const fields = [['Mục đích',ai.purpose],['Kiến trúc',ai.architecture],['Rủi ro',ai.risk],['Phép thử đề xuất',ai.proposed_test],
       ['Nguồn phân tích',ai.at ? [ai.adapter === 'agy_local' ? 'agy CLI' : ai.adapter, ai.model, ai.fallback_from ? 'dự phòng' : ''].filter(Boolean).join(' · ') : ''],
       ['Mẫu đã đọc',ai.at && !ai.reviewed_lines ? (ai.samples || []).length+' tệp · '+(ai.issues_read||0)+' issue' : ''],
       ['Cảnh báo',e.truncated ? 'GitHub trả thiếu cây tệp. Tạm loại khỏi lựa chọn tự động.' : (e.flags||[]).join(', ')],['Thử lại',r.retry_at && date(r.retry_at)]];
+    const pills = [
+      r.policy_state ? policyStatePill(r.policy_state) : '',
+      lt ? licenseTriagePill(lt) : '',
+      hf ? hostFitPill(hf) : '',
+    ].filter(Boolean).join(' ');
     return `<details data-repo="${esc(r.repo)}" ${expanded.has(r.repo)?'open':''}>
-      <summary><b>${esc(r.repo)}</b> · ${esc(labels[r.decision] || r.decision)} · ${esc(e.license || 'Chưa rõ giấy phép')}${ai.at?' · Có phân tích AI':''}</summary>
+      <summary><b>${esc(r.repo)}</b> · ${esc(labels[r.decision] || r.decision)} · ${esc(e.license || 'Chưa rõ giấy phép')}${ai.at?' · Có phân tích AI':''}${pills ? ` ${pills}` : ''}</summary>
       <div class="ri-card-sub">${esc(date(r.checked_at))} · ${esc(r.slot_key || r.track || 'Registry')} ·
       <a href="https://github.com/${esc(r.repo)}${r.sha?'/tree/'+esc(r.sha):''}" target="_blank" rel="noopener noreferrer">${esc(r.sha.slice(0,10) || 'GitHub')}</a></div>
       ${fields.filter(([,x])=>x).map(([k,x])=>`<p><b>${k}</b> · ${esc(x)}</p>`).join('')}${componentReview(r)}</details>`;
   }).join('');
+  const reviewFilterBar = tab === 'learning' ? `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 8px">
+      <input type="search" id="ri-reviews-q" class="input-dark" style="min-width:220px;flex:1" placeholder="Lọc repo, license, domain, project lab..." value="${esc(state.reviewsFilter.q)}" />
+      <div class="kz-filter-group" role="group" aria-label="Lọc trạng thái chính sách">
+        ${[
+          ['', 'Tất cả'],
+          ['eligible', 'Eligible'],
+          ['revalidation_required', 'Quá hạn 7d'],
+          ['operational_retry', 'Thử lại mạng'],
+          ['study_only', 'Study-only'],
+          ['hard_exclusion', 'Bị chặn'],
+        ].map(([val, lbl]) => `
+          <button type="button" class="kz-filter-chip ${state.reviewsFilter.policy_state === val ? 'is-active' : ''}" data-ri-rev-ps="${esc(val)}">${esc(lbl)}</button>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
   const rp = d.registry_provenance || null;
   const rpLine = rp && rp.high_leverage && rp.all
     ? `<p class="ri-card-sub"><strong>Danh mục High-Leverage</strong> · ${esc(rp.high_leverage.total)}/${esc(rp.all.total)} tài nguyên (ẩn ${esc(rp.baseline_count ?? 0)} stack căn bản) · Quét ${esc(rp.scan_target_count ?? 0)} projects · Scanner ${esc(rp.high_leverage.observed)} · Ghi nhận ${esc(rp.high_leverage.recorded_evidence)} · Chưa dùng ${esc(rp.high_leverage.no_usage_evidence)} · Benchmark xác minh ${esc(rp.high_leverage.benchmarked)}${rp.high_leverage.unverified_trials ? ` (${esc(rp.high_leverage.unverified_trials)} trial thiếu duration_ms)` : ''}.</p>`
@@ -844,8 +982,318 @@ function renderIntelligence() {
     table('Nhu cầu trong 7 ngày', ['Nhóm năng lực','Lượt yêu cầu','Thiếu công cụ phù hợp'],
       (v.demand||[]).map(r=>[r.slot_key,r.requests,r.gaps])) +
     `<p class="ri-card-sub">${v.automated}/${v.tasks} nhiệm vụ dùng đúng gợi ý trong cùng lượt chạy, kiểm thử đạt, không can thiệp và không hoàn tác. Cột chủ động chọn loại lệnh kiểm thử bắt buộc. Nhóm unclassified chỉ đếm yêu cầu chưa phân loại.</p>
-    <section class="card"><b>${tab==='overview'?'Repo mới và link đã gửi':'Đánh giá theo phiên bản'} · ${v.reviews.slice(0,tab==='overview'?5:200).length}/${c.total}</b>
+    <section class="card"><b>${tab==='overview'?'Repo mới và link đã gửi':'Đánh giá theo phiên bản'} · ${reviewRows.length}/${reviewTotalCount}</b>
+    ${reviewFilterBar}
     ${records || '<p>Chưa có repo.</p>'}</section>`;
+  if (tab === 'learning') {
+    const qInput = host.querySelector('#ri-reviews-q');
+    qInput?.addEventListener('change', () => {
+      state.reviewsFilter.q = qInput.value.trim();
+      loadFilteredReviews();
+    });
+    qInput?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        state.reviewsFilter.q = qInput.value.trim();
+        loadFilteredReviews();
+      }
+    });
+    host.querySelectorAll('[data-ri-rev-ps]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.reviewsFilter.policy_state = btn.dataset.riRevPs || '';
+        loadFilteredReviews();
+      });
+    });
+  }
+}
+
+export async function loadFilteredReviews() {
+  const { q, policy_state, domain } = state.reviewsFilter;
+  if (!q && !policy_state && !domain) {
+    state.filteredReviews = null;
+    renderIntelligence();
+    return;
+  }
+  const qs = new URLSearchParams();
+  if (q) qs.set('q', q);
+  if (policy_state) qs.set('policy_state', policy_state);
+  if (domain) qs.set('domain', domain);
+  qs.set('limit', '50');
+  try {
+    const { ok, data } = await riApi('/api/resources/reviews?' + qs.toString(), { timeoutMs: 20000 });
+    if (ok) {
+      state.filteredReviews = data;
+      renderIntelligence();
+    }
+  } catch (_) {}
+}
+
+export async function loadLabs() {
+  const qs = new URLSearchParams();
+  if (state.labsProject) qs.set('project', state.labsProject);
+  if (state.labsStatus) qs.set('status', state.labsStatus);
+  qs.set('limit', '100');
+  try {
+    const { ok, data } = await riApi('/api/resources/labs?' + qs.toString(), { timeoutMs: 20000 });
+    if (ok && Array.isArray(data.items)) {
+      state.labs = data;
+      syncProjectSelector();
+      if (state.activeTab === 'labs') renderLabsTab();
+      renderTabsBar();
+    }
+  } catch (_) {}
+}
+
+export async function syncProjectLabs(projectSlug = '') {
+  return runBusy('ri-labs-sync-btn', 'Đang đồng bộ...', async () => {
+    const { ok, data } = await riApi('/api/resources/labs/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(projectSlug ? { project_slug: projectSlug } : {}),
+    });
+    if (ok) {
+      showToast(`Đã đồng bộ ${data.total_entries || 0} lab entries (${(data.synced_projects || []).length} projects)`);
+      await loadLabs();
+    } else {
+      showToast('Đồng bộ Project Labs lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+    }
+  });
+}
+
+function renderLabsTab() {
+  const host = document.getElementById('res-tab-labs');
+  if (!host) return;
+  const payload = state.labs || state.intel?.project_labs || { total: 0, items: [] };
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const projects = Array.from(new Set(items.map((x) => x.project_slug).filter(Boolean))).sort();
+  host.innerHTML = `
+    <div class="card ri-table-card">
+      <div class="ri-card-head">
+        <div>
+          <h3 style="margin:0">Project Labs (configs/lab-registry.json · Read-only Metadata Bridge)</h3>
+          <div class="ri-card-sub">Theo dõi các repo thử nghiệm ở dự án vệ tinh (VD: content-factory / VideoContent). Mọi lab repo mang chính sách <code>metadata_only</code>, không tự clone vào Factory Core.</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <select id="ri-labs-proj-filter" class="input-dark" style="height:28px;font-size:12px" aria-label="Lọc theo dự án">
+            <option value="">Tất cả dự án</option>
+            ${projects.map((p) => `<option value="${esc(p)}" ${state.labsProject === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+          </select>
+          <button type="button" class="btn btn-sm" id="ri-labs-sync-btn">Đồng bộ Labs</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="ri-table">
+          <thead>
+            <tr>
+              <th>Project / Lab</th>
+              <th>GitHub Repo &amp; Pin Drift</th>
+              <th style="width:130px">Trạng thái Lab</th>
+              <th>License &amp; M4 Fit</th>
+              <th style="width:140px">HEAD Review</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map((it) => {
+              const repoLink = it.canonical_repo
+                ? `<a href="${esc(safeUrl('https://github.com/' + it.canonical_repo))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(it.canonical_repo)}</a>`
+                : `<span class="mono" style="color:var(--muted)">${esc(it.repo_url || 'local-archive')}</span>`;
+              const pinSha = it.pinned_sha ? `<span class="mono kz-subbar-hint">pin:${esc(it.pinned_sha.slice(0, 8))}</span>` : '';
+              return `
+                <tr>
+                  <td>
+                    <div>${kzPill(it.project_slug, 'is-cyan')} <strong>${esc(it.lab_slug)}</strong></div>
+                    <div class="ri-res-desc">${esc(it.category || '')}${it.notes_sanitized ? ` · ${esc(it.notes_sanitized.slice(0, 100))}` : ''}</div>
+                  </td>
+                  <td>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${repoLink} ${pinSha}</div>
+                    <div style="margin-top:4px">${pinDriftPill(it.pin_drift_status)}</div>
+                  </td>
+                  <td>${statusPill(it.lab_status)}</td>
+                  <td>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap">
+                      ${licenseTriagePill(it.license_triage) || kzPill(it.license_declared || 'chưa rõ')}
+                      ${hostFitPill(it.host_fit)}
+                    </div>
+                  </td>
+                  <td>
+                    <div class="mono" style="font-size:11.5px">${esc(it.head_decision || 'chưa sàng lọc')}</div>
+                    ${it.head_sha ? `<div class="mono kz-subbar-hint">${esc(it.head_sha.slice(0, 8))}</div>` : ''}
+                  </td>
+                </tr>
+              `;
+            }).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px">Chưa có project lab nào được đồng bộ. Bấm "Đồng bộ Labs" để quét configs/lab-registry.json.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  host.querySelector('#ri-labs-sync-btn')?.addEventListener('click', () => syncProjectLabs(state.labsProject));
+  host.querySelector('#ri-labs-proj-filter')?.addEventListener('change', (ev) => {
+    state.labsProject = ev.target.value || '';
+    loadLabs();
+  });
+}
+
+function renderBatchResults() {
+  const host = document.getElementById('ri-batch-results');
+  if (!host) return;
+  const r = state.batchResult;
+  if (!r) {
+    host.innerHTML = '';
+    return;
+  }
+  const items = Array.isArray(r.items) ? r.items : [];
+  host.innerHTML = `
+    <div class="ri-card-sub" style="margin-bottom:6px">
+      Kết quả: <strong>${Number(r.succeeded || 0)}</strong> đạt · <strong>${Number(r.failed || 0)}</strong> lỗi/tạm hoãn
+      ${r.quota_deferred ? ` · Quota deferred: ${Number(r.quota_deferred)}` : ''}
+      ${r.replayed ? ' · (replayed idempotently)' : ''}
+    </div>
+    <div class="kz-list" style="border:1px solid var(--border);border-radius:6px;max-height:240px;overflow-y:auto">
+      ${items.map((it) => `
+        <div class="kz-row">
+          <div class="kz-row-main">
+            <div class="kz-row-top">
+              <strong>${esc(it.repo || it.input || '—')}</strong>
+              ${it.ok ? policyStatePill(it.policy_state || it.status) : kzPill(it.status || 'error', 'is-err')}
+              ${licenseTriagePill(it.license_triage)}
+              ${hostFitPill(it.host_fit)}
+            </div>
+            <div class="kz-row-sub">${esc(it.summary_vi || it.error || '')}</div>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+export async function ingestBatchRepos(rawText, { projectSlug = '', note = '', idempotencyKey = '' } = {}) {
+  const text = String(rawText || '').trim();
+  if (!text) {
+    showToast('Dán ít nhất 1 link GitHub trước nhé', 'var(--yellow)');
+    return;
+  }
+  const pslug = projectSlug || document.getElementById('ri-intake-project')?.value || '';
+  const idem = idempotencyKey || ('ui-batch-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+  return runBusy('ri-batch-submit-btn', 'Đang sàng lọc...', async () => {
+    const { ok, data } = await riApi('/api/resources/ingest-batch', {
+      method: 'POST',
+      timeoutMs: 35000,
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idem },
+      body: JSON.stringify({
+        text,
+        note: String(note || '').trim(),
+        project_slug: pslug,
+        idempotency_key: idem,
+      }),
+    });
+    if (!ok) {
+      showToast('Batch Screen lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      return;
+    }
+    state.batchResult = data;
+    renderBatchResults();
+    showToast(`Batch Screen xong: ${data.succeeded || 0}/${data.total || 0} repo`);
+  });
+}
+
+function renderGoalResults() {
+  const host = document.getElementById('ri-goal-results');
+  if (!host) return;
+  const r = state.goalResult;
+  if (!r) {
+    host.innerHTML = '';
+    return;
+  }
+  const labs = Array.isArray(r.project_lab_matches) ? r.project_lab_matches : [];
+  const locals = Array.isArray(r.local_recommendations) ? r.local_recommendations : [];
+  const gh = Array.isArray(r.github_candidates) ? r.github_candidates : [];
+  host.innerHTML = `
+    <div class="ri-card-sub" style="margin-bottom:6px">
+      Query: <code class="mono">${esc(r.normalized_query || '')}</code>
+      ${r.error ? ` · <span style="color:var(--yellow)">${esc(r.error)}</span>` : ''}
+    </div>
+    ${labs.length ? `
+      <div style="margin-bottom:8px">
+        <div style="font-weight:600;font-size:12px;margin-bottom:4px">Project Labs khớp (${labs.length})</div>
+        ${labs.map((it) => `
+          <div class="kz-row">
+            <div class="kz-row-main">
+              <div class="kz-row-top">
+                ${kzPill(it.project_slug, 'is-cyan')} <strong>${esc(it.lab_slug)}</strong> ${statusPill(it.lab_status)} ${pinDriftPill(it.pin_drift_status)}
+              </div>
+              <div class="kz-row-sub">${esc(it.canonical_repo || it.repo_url || '')}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : ''}
+    ${locals.length ? `
+      <div style="margin-bottom:8px">
+        <div style="font-weight:600;font-size:12px;margin-bottom:4px">Champions &amp; Registry khớp (${locals.length})</div>
+        ${locals.map((it) => `
+          <div class="kz-row">
+            <div class="kz-row-main">
+              <div class="kz-row-top">${kzPill(it.source || 'local', 'is-ok')} <strong>${esc(it.name || it.id)}</strong></div>
+              <div class="kz-row-sub">${esc(it.reason || '')}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : ''}
+    <div>
+      <div style="font-weight:600;font-size:12px;margin-bottom:4px">GitHub Candidates (${gh.length})</div>
+      ${gh.map((c) => {
+        const pre = c.pre_audit || {};
+        return `
+          <div class="kz-row">
+            <div class="kz-row-main">
+              <div class="kz-row-top">
+                <a href="${esc(safeUrl(c.repo_url))}" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--text)">${esc(c.repo_full_name)}</a>
+                <span class="mono kz-subbar-hint">★ ${fmtNum(c.stars)}</span>
+                ${licenseTriagePill(pre.license_triage)}
+                ${hostFitPill(pre.host_fit)}
+              </div>
+              <div class="kz-row-sub">${esc((c.description || '').slice(0, 140))}</div>
+            </div>
+            <div class="kz-row-end">
+              <button type="button" class="btn btn-xs" data-ri-goal-screen="${esc(c.repo_full_name)}">Screen</button>
+            </div>
+          </div>
+        `;
+      }).join('') || '<div class="kz-empty">Không có ứng viên GitHub mới nào khớp.</div>'}
+    </div>
+  `;
+  host.querySelectorAll('[data-ri-goal-screen]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const repo = btn.dataset.riGoalScreen || '';
+      const pslug = document.getElementById('ri-intake-project')?.value || '';
+      ingestRepo(repo, '', pslug);
+    });
+  });
+}
+
+export async function searchByGoal(goalText, { projectSlug = '' } = {}) {
+  const q = String(goalText || '').trim();
+  if (!q) {
+    showToast('Nhập mô tả mục tiêu cần tìm trước nhé', 'var(--yellow)');
+    return;
+  }
+  const pslug = projectSlug || document.getElementById('ri-intake-project')?.value || '';
+  return runBusy('ri-goal-submit-btn', 'Đang tìm...', async () => {
+    const { ok, data } = await riApi('/api/resources/scout/goal', {
+      method: 'POST',
+      timeoutMs: 30000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal: q, project_slug: pslug, run_pre_audit: true }),
+    });
+    if (!ok) {
+      showToast('Tìm mục tiêu lỗi: ' + (data.error || 'Unknown'), 'var(--red)');
+      return;
+    }
+    state.goalResult = data;
+    renderGoalResults();
+  });
 }
 
 function syncTabVisibility() {
@@ -870,6 +1318,7 @@ function syncTabVisibility() {
     show('res-compare', false);
   }
   show('res-tab-slots', state.activeTab === 'slots');
+  show('res-tab-labs', state.activeTab === 'labs');
   show('res-tab-blueprints', state.activeTab === 'blueprints');
   show('res-tab-radar', state.activeTab === 'radar');
 }
@@ -879,7 +1328,7 @@ function normalizeTab(tabId, opts = {}) {
   if (t === 'discovery') return { tab: 'radar', subTab: opts.subTab || 'radar' };
   if (t === 'watchlist') return { tab: 'radar', subTab: opts.subTab || 'watchlist' };
   if (t === 'backends') return { tab: 'slots', subTab: null };
-  if (['overview','learning','history','registry','slots','blueprints','radar'].includes(t)) {
+  if (['overview','learning','history','registry','slots','labs','blueprints','radar'].includes(t)) {
     return { tab: t, subTab: opts.subTab || null };
   }
   return { tab: 'registry', subTab: null };
@@ -892,6 +1341,10 @@ export function switchTab(tabId, opts = {}) {
   renderTabsBar();
   syncTabVisibility();
   if (state.activeTab === 'slots') renderSlotsTab();
+  else if (state.activeTab === 'labs') {
+    renderLabsTab();
+    if (!state.labs) loadLabs();
+  }
   else if (state.activeTab === 'blueprints') renderBlueprintsTab();
   else if (state.activeTab === 'radar') renderRadarTab();
 }
@@ -902,10 +1355,13 @@ export async function refresh() {
     if (ok) {
       state.intel = data;
       updateComponentDetail();
+      syncProjectSelector();
+      renderHealthBanner();
       renderTabsBar();
       renderDriftBanner();
       syncTabVisibility();
       if (state.activeTab === 'slots') renderSlotsTab();
+      else if (state.activeTab === 'labs') renderLabsTab();
       else if (state.activeTab === 'blueprints') renderBlueprintsTab();
       else if (state.activeTab === 'radar') renderRadarTab();
     }
@@ -941,12 +1397,13 @@ async function runBusy(btnId, busyText, fn) {
   }
 }
 
-export async function ingestRepo(repoUrl, note = '') {
+export async function ingestRepo(repoUrl, note = '', projectSlug = '') {
   const cleaned = String(repoUrl || '').trim();
   if (!cleaned) {
     showToast('Dán link GitHub hoặc owner/repo trước nhé', 'var(--yellow)');
     return;
   }
+  const pslug = String(projectSlug || document.getElementById('ri-intake-project')?.value || '').trim();
   const input = document.getElementById('ri-intake-input');
   state.intakeBanner = {
     tone: 'is-pending',
@@ -957,10 +1414,12 @@ export async function ingestRepo(repoUrl, note = '') {
   if (input) input.disabled = true;
   try {
     return await runBusy('ri-intake-submit-btn', 'Đang xử lý...', async () => {
+      const payload = { repo_url: cleaned, note };
+      if (pslug) payload.project_slug = pslug;
       const { ok, data } = await riApi('/api/resources/ingest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ repo_url: cleaned, note }),
+        body: JSON.stringify(payload),
       });
       if (!ok) {
         state.intakeBanner = {
@@ -1390,6 +1849,12 @@ window.sfResourceIntel = {
   refresh,
   switchTab,
   ingestRepo,
+  ingestBatchRepos,
+  searchByGoal,
+  syncProjectLabs,
+  loadLabs,
+  loadFilteredReviews,
+  renderHealthBanner,
   syncStarred,
   runDailyScout,
   refreshKnowledgeRadar,
@@ -1411,7 +1876,41 @@ document.addEventListener('DOMContentLoaded', () => {
   intakeForm?.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const val = document.getElementById('ri-intake-input')?.value || '';
-    ingestRepo(val);
+    const proj = document.getElementById('ri-intake-project')?.value || '';
+    ingestRepo(val, '', proj);
+  });
+
+  const batchDrawer = document.getElementById('ri-batch-drawer');
+  const goalDrawer = document.getElementById('ri-goal-drawer');
+  document.getElementById('ri-batch-toggle-btn')?.addEventListener('click', () => {
+    if (!batchDrawer) return;
+    const showBatch = batchDrawer.style.display === 'none';
+    batchDrawer.style.display = showBatch ? 'block' : 'none';
+    if (showBatch && goalDrawer) goalDrawer.style.display = 'none';
+  });
+  document.getElementById('ri-batch-close-btn')?.addEventListener('click', () => {
+    if (batchDrawer) batchDrawer.style.display = 'none';
+  });
+  document.getElementById('ri-batch-submit-btn')?.addEventListener('click', () => {
+    const raw = document.getElementById('ri-batch-input')?.value || '';
+    const note = document.getElementById('ri-batch-note')?.value || '';
+    const proj = document.getElementById('ri-intake-project')?.value || '';
+    ingestBatchRepos(raw, { projectSlug: proj, note });
+  });
+  document.getElementById('ri-goal-toggle-btn')?.addEventListener('click', () => {
+    if (!goalDrawer) return;
+    const showGoal = goalDrawer.style.display === 'none';
+    goalDrawer.style.display = showGoal ? 'block' : 'none';
+    if (showGoal && batchDrawer) batchDrawer.style.display = 'none';
+  });
+  document.getElementById('ri-goal-close-btn')?.addEventListener('click', () => {
+    if (goalDrawer) goalDrawer.style.display = 'none';
+  });
+  document.getElementById('ri-goal-form')?.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const q = document.getElementById('ri-goal-input')?.value || '';
+    const proj = document.getElementById('ri-intake-project')?.value || '';
+    searchByGoal(q, { projectSlug: proj });
   });
 
   document.getElementById('sync-stars-btn')?.addEventListener('click', () => syncStarred());

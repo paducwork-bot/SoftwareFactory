@@ -24,7 +24,7 @@ from control_plane.run_shim import get_host_boot_id, get_process_start_sig
 
 _LSOF_BIN = "/usr/sbin/lsof"
 _PS_BIN = "/bin/ps"
-EXPECTED_SCHEMA_VERSION = 38
+EXPECTED_SCHEMA_VERSION = 39
 EXPECTED_SCHEMA_EPOCH = 38
 
 DEFAULT_SF_ROOT = "/Volumes/WD_BLACK/Documents/SoftwareFactory"

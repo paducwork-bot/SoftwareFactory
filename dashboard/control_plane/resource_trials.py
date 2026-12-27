@@ -14,6 +14,7 @@ import zipfile
 
 from . import github_scout as gs
 from .contracts import new_id, utc_now_iso
+from .resource_policy import AUTO_ADOPT_LICENSES, internal_factory_core_authority, is_valid_sha40
 from .resource_supply import lease, later
 from .storage_guard import wd_temp_root
 
@@ -158,10 +159,13 @@ def probe(root):
 def _raw_trial_rows(ri):
     with ri.db.connection() as conn:
         rows = conn.execute("""SELECT c.repo_full_name repo,c.slot_key,r.sha,
-            json_extract(r.evidence_json,'$.license') license, r.evidence_json
+            json_extract(r.evidence_json,'$.license') license, r.evidence_json,
+            c.execution_policy, r.retry_at, r.last_transport_error
             FROM github_candidates c JOIN resource_reviews r ON r.repo=c.repo_full_name
             LEFT JOIN resource_docker_trials t ON t.repo=r.repo AND t.sha=r.sha
-            WHERE c.track='direct_code' AND c.status='discovered' AND c.archived=0 AND r.decision='screened'
+            WHERE c.track='direct_code' AND c.execution_policy='track_a_sandbox'
+            AND c.status='discovered' AND c.archived=0 AND r.decision='screened'
+            AND COALESCE(r.retry_at,'')='' AND COALESCE(r.last_transport_error,'')=''
             AND julianday(r.checked_at)>=julianday('now','-7 days')
             AND (c.cooldown_until IS NULL OR c.cooldown_until<=?)
             AND (t.repo IS NULL OR t.retry_at<=?)
@@ -174,9 +178,19 @@ def _raw_trial_rows(ri):
                 c.language IN ('Python','JavaScript') DESC,c.star_velocity DESC,c.stars DESC""",
                 (utc_now_iso(),utc_now_iso())).fetchall()
     denied = ri.scout.adoption_blocks()
-    return [dict(r) for r in rows if r["slot_key"] in gs._SLOT_KEYWORDS and gs._repo_key(r["repo"])
-            and r["repo"].lower() not in denied and re.fullmatch("[a-f0-9]{40}",r["sha"])
-            and str(r["license"]).lower() in gs._PERMISSIVE_LICENSES]
+    out = []
+    for r in rows:
+        d = dict(r)
+        if (d["slot_key"] not in gs._SLOT_KEYWORDS or not gs._repo_key(d["repo"])
+                or d["repo"].lower() in denied or not is_valid_sha40(d["sha"])
+                or str(d["license"]).lower() not in AUTO_ADOPT_LICENSES):
+            continue
+        ev = gs._safe_json(d.get("evidence_json"), {})
+        lt = ev.get("license_triage") if isinstance(ev, dict) else None
+        if isinstance(lt, dict) and lt.get("requires_human_review") is True:
+            continue
+        out.append(d)
+    return out
 
 
 def candidates(ri):
@@ -210,6 +224,17 @@ def trial_next(ri, allow, *, docker):
             return {"pending":0}
         item = queue[0]
         repo,sha = item["repo"],item["sha"]
+        # Central fail-closed execution policy + immutable SHA gate before touching Docker or network.
+        try:
+            ri.scout.assert_execution_allowed(
+                repo,
+                operation="docker_trial",
+                effective_sha=sha,
+                scope=internal_factory_core_authority("resource_trials.trial_next"),
+                slot_key=item["slot_key"],
+            )
+        except (PermissionError, ValueError) as exc:
+            return {"paused": True, "reason": f"policy_denied:{str(exc)[:120]}"}
         ident = new_id("trial")
         def allowed():
             return beat.is_valid() and allow() and enabled(ri.scout)

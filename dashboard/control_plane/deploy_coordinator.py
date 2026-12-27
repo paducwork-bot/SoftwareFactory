@@ -32,6 +32,8 @@ from typing import Any, Callable, Iterator
 from .contracts import utc_now_iso
 
 DEFAULT_BARRIER_TTL_SECONDS = 45 * 60.0  # Safety ceiling: transitions stalled barrier to `failed` (NEVER `idle`!)
+DEFAULT_BARRIER_MAX_AGE_SECONDS = 60 * 60.0  # Absolute lifetime cap for non-verifier-gated draining barriers
+DEFAULT_MAX_REVERT_RETRIES = 3  # Consecutive reload failures before transitioning barrier to `failed` recovery state
 DEFAULT_PARTIES: tuple[str, ...] = (
     "kaizen_director",
     "mission_engine",
@@ -550,6 +552,8 @@ class DeployCoordinator:
         *,
         barrier_path: Path | None = None,
         ttl_seconds: float = DEFAULT_BARRIER_TTL_SECONDS,
+        max_age_seconds: float = DEFAULT_BARRIER_MAX_AGE_SECONDS,
+        max_revert_retries: int = DEFAULT_MAX_REVERT_RETRIES,
     ) -> None:
         self.barrier_path = (
             _normalize_barrier_path(barrier_path)
@@ -557,6 +561,8 @@ class DeployCoordinator:
             else resolve_deploy_barrier_path()
         )
         self.ttl_seconds = max(60.0, float(ttl_seconds))
+        self.max_age_seconds = max(self.ttl_seconds, float(max_age_seconds))
+        self.max_revert_retries = max(1, int(max_revert_retries))
         self._lock = threading.Lock()
         self._on_party_idle_callbacks: list[Callable[[str], None]] = []
         self._last_deployed: dict[str, Any] | None = None
@@ -573,15 +579,31 @@ class DeployCoordinator:
             return {}
         st = str(data.get("status") or "idle")
         if st in ("draining", "deploying"):
+            now_epoch = time.time()
             ts = _parse_iso_epoch(data.get("updated_at") or data.get("requested_at"))
-            if ts is not None and (time.time() - ts) > self.ttl_seconds:
+            req_ts = _parse_iso_epoch(data.get("requested_at"))
+            is_vg = data.get("release_mode") == "verifier_gated"
+            timestamp_malformed = (not is_vg) and (ts is None or req_ts is None)
+            heartbeat_expired = ts is not None and (now_epoch - ts) > self.ttl_seconds
+            abs_age_expired = (
+                not is_vg
+                and req_ts is not None
+                and (now_epoch - req_ts) > self.max_age_seconds
+            )
+            if heartbeat_expired or abs_age_expired or timestamp_malformed:
                 now_iso = utc_now_iso()
+                if heartbeat_expired:
+                    reason_code = "barrier_ttl_expired_recovery_required"
+                elif abs_age_expired:
+                    reason_code = "barrier_max_age_expired_recovery_required"
+                else:
+                    reason_code = "barrier_timestamp_malformed_recovery_required"
                 failed = {
                     **data,
                     "status": "failed",
                     "recovery_required": True,
                     "expired_stale_at": now_iso,
-                    "last_error": "barrier_ttl_expired_recovery_required",
+                    "last_error": reason_code,
                     "updated_at": now_iso,
                 }
                 write_barrier_atomic_locked(self.barrier_path, failed)
@@ -710,17 +732,25 @@ class DeployCoordinator:
             write_barrier_atomic_locked(self.barrier_path, cur)
             return dict(cur)
 
-    def revert_to_draining(self, *, error: str = "") -> dict[str, Any]:
-        """Revert `deploying` -> `draining` cleanly if a deploy wait timed out so next tick retries."""
+    def revert_to_draining(self, *, error: str = "", max_retries: int | None = None) -> dict[str, Any]:
+        """Revert `deploying` -> `draining` cleanly up to `max_retries`; transition to `failed` on repeated reload failure."""
         now = utc_now_iso()
+        cap = self.max_revert_retries if max_retries is None else max(1, int(max_retries))
         with self._lock, barrier_file_lock(self.barrier_path):
             cur = self._read_disk_locked(strict=True)
             if cur.get("release_mode") == "verifier_gated":
                 return dict(cur)
             if str(cur.get("status") or "idle") in ("draining", "deploying"):
-                cur["status"] = "draining"
-                cur["last_error"] = str(error or "")[:240]
+                retries = int(cur.get("retry_count") or 0) + 1
+                cur["retry_count"] = retries
                 cur["updated_at"] = now
+                if retries >= cap:
+                    cur["status"] = "failed"
+                    cur["recovery_required"] = True
+                    cur["last_error"] = f"max_reload_retries_exceeded({retries}): {str(error or '')[:180]}"
+                else:
+                    cur["status"] = "draining"
+                    cur["last_error"] = str(error or "")[:240]
                 write_barrier_atomic_locked(self.barrier_path, cur)
             return dict(cur)
 
@@ -892,6 +922,8 @@ class DeployCoordinator:
             "git_push": cur.get("git_push") if active else None,
             "parties_notified": list(cur.get("parties_notified") or DEFAULT_PARTIES) if active else [],
             "requested_at": str(cur.get("requested_at") or "") if active else "",
+            "updated_at": str(cur.get("updated_at") or "") if active else "",
+            "retry_count": int(cur.get("retry_count") or 0) if active else 0,
             "waiting_on": waiting_on if active else [],
             "active_counts": counts,
             "ready_to_deploy": bool(active and st == "draining" and not waiting_on),

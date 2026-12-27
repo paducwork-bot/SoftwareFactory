@@ -65,6 +65,8 @@ shared/resource-registry/evaluations/*
 # ── Dashboard Auto-Generated Runtime Data ────────────────────
 dashboard/data/*
 !dashboard/data/.gitkeep
+data/
+.wrangler/
 
 # ── Secrets & Environment Files ──────────────────────────────
 .env

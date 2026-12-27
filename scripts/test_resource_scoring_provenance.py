@@ -515,7 +515,7 @@ class ResourceScoringProvenance(unittest.TestCase):
                 )
                 with db.transaction() as conn:
                     conn.execute(
-                        "UPDATE github_candidates SET status='discovered', track='direct_code', slot_key='code-pruning-analysis' WHERE repo_full_name=?",
+                        "UPDATE github_candidates SET status='discovered', track='direct_code', execution_policy='track_a_sandbox', slot_key='code-pruning-analysis' WHERE repo_full_name=?",
                         ("acme/no-tests-repo",),
                     )
                     conn.execute(

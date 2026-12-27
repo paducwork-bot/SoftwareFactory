@@ -343,7 +343,7 @@
     const fullEnr = m.last_full_enriched || m.last_enriched || '—';
     const syncedOpen = Number(w.synced_findings_open || 0);
     const autoSelTotal = Number((m.auto_selections && m.auto_selections.total_count) || 0);
-    const aiIndexPath = m.ai_index_md_path || 'shared/resource-registry/AI_TOOLING_INDEX.md';
+    const aiIndexPath = m.ai_index_md_path || '/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/AI_TOOLING_INDEX.md';
     const provView = (m.provenance && m.provenance.view) || {};
     const observedInView = Number(provView.observed ?? m.observed_usage_in_pool ?? 0);
     const recordedInView = Number(provView.recorded_evidence ?? m.evidence_in_pool ?? 0);

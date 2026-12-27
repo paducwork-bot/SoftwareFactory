@@ -14474,7 +14474,7 @@ class FactoryMetaDirector:
             return None
         counts = self._collect_active_deploy_parties()
         st = self.deploy_coord.get_status(active_counts=counts)
-        if st.get("status") == "deploying":
+        if st.get("status") in ("deploying", "failed"):
             return None
         if st.get("waiting_on"):
             reason = (
@@ -14908,6 +14908,11 @@ class FactoryMetaDirector:
                 if not syn_chk["ok"]:
                     summary["reload_deferred"] = "dirty_syntax_error"
                     summary["error"] = str(syn_chk.get("error") or "")
+                elif live_dirty and self._deploy_fn is None:
+                    # safe-reload-dashboard.sh refuses ANY dirty git worktree (rc=1);
+                    # never enter `draining` when the live repo is dirty or all background workers freeze.
+                    summary["reload_deferred"] = "dirty_worktree_blocked"
+                    summary["dirty_paths"] = live_dirty[:20]
                 else:
                     head_sha = str(git_sync.get("head_sha") or "")
                     self._queue_factory_auto_deploy(

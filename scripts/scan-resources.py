@@ -51,7 +51,14 @@ SF_ROOT = Path(os.environ.get("SF_ROOT") or Path(__file__).resolve().parent.pare
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+_DASHBOARD_DIR = str(SF_ROOT / "dashboard")
+if _DASHBOARD_DIR not in sys.path:
+    sys.path.insert(0, _DASHBOARD_DIR)
 import factory_health as _factory_health  # noqa: E402
+try:
+    from control_plane.project_labs import read_lab_registry_fd_safe as _read_lab_registry_fd_safe
+except Exception:
+    _read_lab_registry_fd_safe = None
 REGISTRY = SF_ROOT / "shared/resource-registry/registry.json"
 
 # User's own GitHub org/username(s) — comma-separated via SF_OWN_GITHUB_OWNERS env var
@@ -1229,7 +1236,7 @@ def scan_all(quick: bool = False) -> tuple[dict, list[dict]]:
         "repo_meta": None,
     })
 
-    def _scan_one_project(proj: dict) -> tuple[dict, dict, bool, dict]:
+    def _scan_one_project(proj: dict) -> tuple[dict, dict, bool, dict, list[dict]]:
         ppath = proj["path"]
         scanned = scan_project_non_library(ppath, quick=quick)
         detected = scanned["detected"]
@@ -1237,16 +1244,36 @@ def scan_all(quick: bool = False) -> tuple[dict, list[dict]]:
         git_info = {"repo_age_days": 0, "dep_ages": {}, "fix_commits": Counter(), "removed_deps": set()}
         if not quick and detected:
             git_info = analyze_project_git(ppath, set(detected.keys()))
-        return proj, scanned, healthy, git_info
+        lab_entries: list[dict] = []
+        if _read_lab_registry_fd_safe is not None:
+            try:
+                parsed_labs, _, lab_status = _read_lab_registry_fd_safe(ppath)
+                if lab_status == "ok" and isinstance(parsed_labs, dict):
+                    for entry in parsed_labs.get("candidates") or []:
+                        if entry.get("canonical_repo") and str(entry.get("lab_status") or "").lower() in ("adopted", "testing"):
+                            lab_entries.append({
+                                "project": proj["name"],
+                                "lab_slug": entry["lab_slug"],
+                                "canonical_repo": entry["canonical_repo"],
+                                "lab_status": entry["lab_status"],
+                                "pinned_sha": entry.get("pinned_sha") or "",
+                                "category": entry.get("category") or "",
+                            })
+            except Exception:
+                lab_entries = []
+        return proj, scanned, healthy, git_info, lab_entries
 
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(projects)))) as pool:
         scan_results = list(pool.map(_scan_one_project, projects))
 
-    for proj, scanned, healthy, git_info in scan_results:
+    lab_tracked_by_repo: dict[str, list[dict]] = defaultdict(list)
+    for proj, scanned, healthy, git_info, lab_entries in scan_results:
         pname = proj["name"]
         ppath = proj["path"]
         detected = scanned["detected"]
         imports = scanned["imports"]
+        for le in lab_entries:
+            lab_tracked_by_repo[str(le["canonical_repo"]).lower()].append(le)
 
         for cid, info in detected.items():
             d = all_res[cid]
@@ -1325,11 +1352,11 @@ def scan_all(quick: bool = False) -> tuple[dict, list[dict]]:
         if tinfo.get("repo_meta") and not d["repo_meta"]:
             d["repo_meta"] = tinfo["repo_meta"]
 
-    print(f"\n📊 Discovered {len(all_res)} active non-library resources across {len(projects)} projects + plugins + WD_BLACK tools")
-    return dict(all_res), projects
+    print(f"\n📊 Discovered {len(all_res)} active non-library resources across {len(projects)} projects + plugins + WD_BLACK tools (project_lab links: {len(lab_tracked_by_repo)})")
+    return dict(all_res), projects, dict(lab_tracked_by_repo)
 
 
-def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
+def update_registry(all_res: dict, projects: list[dict], quick: bool = False, lab_tracked_by_repo: dict[str, list[dict]] | None = None):
     if not REGISTRY.exists():
         print("❌ Registry not found")
         return
@@ -1555,6 +1582,15 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
             existing_by_id[cid] = new_r
             added += 1
 
+    lab_map = lab_tracked_by_repo or {}
+    for r in kept:
+        owner_repo = parse_github_remote(str(r.get("url") or ""))
+        rkey = f"{owner_repo[0].lower()}/{owner_repo[1].lower()}" if (owner_repo[0] and owner_repo[1]) else ""
+        if rkey and rkey in lab_map:
+            r["lab_tracked"] = lab_map[rkey]
+        else:
+            r.pop("lab_tracked", None)
+
     data["resources"] = kept
     data["last_scan"] = {
         "date": now_str,
@@ -1564,6 +1600,7 @@ def update_registry(all_res: dict, projects: list[dict], quick: bool = False):
         "updated": updated,
         "added": added,
         "pruned_libraries": removed_libraries,
+        "lab_tracked_repos": len(lab_map),
         "mode": "quick" if quick else "full",
     }
     data["last_updated"] = today_str
@@ -1592,8 +1629,8 @@ def main():
     print(f"   Mode    : {'Quick' if quick else 'Full (manifests + imports + git + cloned repos + plugins)'}")
     print(f"   Registry: {REGISTRY}\n")
 
-    all_res, projects = scan_all(quick=quick)
-    update_registry(all_res, projects, quick=quick)
+    all_res, projects, lab_tracked_by_repo = scan_all(quick=quick)
+    update_registry(all_res, projects, quick=quick, lab_tracked_by_repo=lab_tracked_by_repo)
 
 
 if __name__ == "__main__":

@@ -5943,7 +5943,11 @@ def api_resources(params: dict = None, cp: Any = None):
                 "unique_resources": auto_stats.get("unique_resources", 0),
                 "recent": (auto_stats.get("recent") or [])[:15],
             },
-            "ai_index_md_path": "shared/resource-registry/AI_TOOLING_INDEX.md",
+            "ai_index_md_path": (
+                str(_CONTROL_PLANE.scout.ai_index_md_path)
+                if (_CONTROL_PLANE is not None and hasattr(_CONTROL_PLANE, "scout"))
+                else "/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/AI_TOOLING_INDEX.md"
+            ),
             "last_scan": data.get("last_scan"),
             "watcher": dict(WATCHER_STATE),
         },
@@ -6221,7 +6225,17 @@ def api_resource_apply(cp: Any, body: dict) -> dict:
     if not resource or (key and key != _repo_key(resource.get("url"))):
         return {"ok": False, "error": "Không tìm thấy tài nguyên khớp trong registry."}
     rid = resource["id"]
-    error = cp.scout.adoption_error(resource, mode=apply_mode)
+    req_sha = str(body.get("sha") or "").strip()
+    apply_scope = None
+    if target_project not in ("__future__", "factory"):
+        from control_plane.resource_policy import resolve_project_scope
+        scope_db = getattr(cp, "db", None) or getattr(cp.scout, "db", None)
+        if scope_db is not None:
+            try:
+                apply_scope = resolve_project_scope(scope_db, target_project)
+            except PermissionError:
+                apply_scope = None
+    error = cp.scout.adoption_error(resource, mode=apply_mode, sha=req_sha, scope=apply_scope)
     if error:
         return {"ok": False, "error": error}
 
@@ -7232,7 +7246,7 @@ def api_resources_auto_select(cp: Any, body: dict) -> dict:
         "selection": selection,
         "tooling_brief": brief,
         "tooling_brief_tokens_est": max(1, (len(brief.encode("utf-8")) + 3) // 4) if brief else 0,
-        "ai_index_md_path": cp.scout.ai_index_md_path.relative_to(cp.scout.sf_root).as_posix(),
+        "ai_index_md_path": str(cp.scout.ai_index_md_path),
     }
 
 
@@ -10305,15 +10319,19 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._json_response({"ok": False, "error": "Invalid Content-Length"}, status=400)
             return
         max_bytes = (
-            2 * 1024 * 1024
-            if parsed.path.startswith("/api/workspace/") and parsed.path.endswith("/file/save")
+            32 * 1024
+            if parsed.path == "/api/resources/ingest-batch"
             else (
-                9 * 1024 * 1024
-                if parsed.path.endswith("/attachments")
+                2 * 1024 * 1024
+                if parsed.path.startswith("/api/workspace/") and parsed.path.endswith("/file/save")
                 else (
-                    1024 * 1024
-                    if parsed.path.startswith("/api/conversations/") and (parsed.path.endswith("/messages") or parsed.path.endswith("/messages/stream") or parsed.path.endswith("/send"))
-                    else MAX_POST_BYTES
+                    9 * 1024 * 1024
+                    if parsed.path.endswith("/attachments")
+                    else (
+                        1024 * 1024
+                        if parsed.path.startswith("/api/conversations/") and (parsed.path.endswith("/messages") or parsed.path.endswith("/messages/stream") or parsed.path.endswith("/send"))
+                        else MAX_POST_BYTES
+                    )
                 )
             )
         )

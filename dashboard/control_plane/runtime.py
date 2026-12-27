@@ -334,6 +334,15 @@ class ControlPlaneRuntime:
             self.db.sync_projects_from_manifest(self.sf_root)
             self.harness.seed_unverified_catalog()
             self.scout.ensure_default_slots()
+            try:
+                from .project_labs import sync_project_labs
+                sync_project_labs(self.db, self.guard, self.sf_root)
+            except Exception:
+                logging.debug("Initial project lab sync skipped", exc_info=True)
+            try:
+                self.scout.bootstrap_runtime_artifacts()
+            except Exception:
+                logging.debug("Initial runtime artifact bootstrap skipped", exc_info=True)
             self.sandbox_gate.load_boot_attestation()
             boot_sha = ""
             try:

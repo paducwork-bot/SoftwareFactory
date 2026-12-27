@@ -643,8 +643,13 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
           <div class="ri-page-sub">Tự động thu thập &amp; đánh giá GitHub, Stars, Blueprints và Tech Radar — chỉ cần dán link repo hay nếu muốn nạp thêm.</div>
         </div>
         <form class="ri-intake-bar" id="ri-intake-form" autocomplete="off">
+          <select id="ri-intake-project" class="input-dark" aria-label="Chọn dự án ngữ cảnh" style="max-width:155px;height:30px;font-size:12px">
+            <option value="">Factory (Global)</option>
+          </select>
           <input type="text" id="ri-intake-input" class="input-dark ri-intake-input" aria-label="Dán link GitHub repo hay" placeholder="Dán link GitHub hay (owner/repo hoặc URL)..." />
           <button type="submit" class="btn btn-sm btn-primary" id="ri-intake-submit-btn">Gửi repo</button>
+          <button type="button" class="btn btn-sm" id="ri-batch-toggle-btn" title="Dán nhiều link GitHub cùng lúc (tối đa 10 repo)">Batch ≤10</button>
+          <button type="button" class="btn btn-sm" id="ri-goal-toggle-btn" title="Tìm kiếm Champions, Project Labs, Watchlist và GitHub theo mục tiêu VI/EN">Tìm mục tiêu</button>
           <details class="ri-overflow-menu" id="ri-overflow-menu">
             <summary class="btn btn-sm ri-overflow-trigger" aria-label="Thao tác bổ sung" title="Thao tác thủ công (hiếm khi cần — hệ thống đã tự chạy 24/7)">⋯</summary>
             <div class="ri-overflow-panel" role="menu">
@@ -661,6 +666,30 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
         </form>
       </div>
 
+      <div id="ri-health-banner" class="status-banner" style="display:none;border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.10);margin-bottom:8px" role="alert"></div>
+      <div id="ri-batch-drawer" class="card" style="display:none;margin-bottom:10px;padding:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <strong>Batch Screen GitHub (tối đa 10 repo · 0-disk pre-audit + License/M4 triage)</strong>
+          <button type="button" class="btn btn-xs" id="ri-batch-close-btn" aria-label="Đóng Batch Screen">✕</button>
+        </div>
+        <textarea id="ri-batch-input" class="input-dark" rows="4" style="width:100%;font-family:var(--font-mono);font-size:12px;margin-bottom:8px" placeholder="Dán mỗi dòng 1 URL GitHub hoặc owner/repo (tối đa 10 repo duy nhất)..."></textarea>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <input type="text" id="ri-batch-note" class="input-dark" style="flex:1;min-width:200px" placeholder="Ghi chú ngắn (tuỳ chọn)..." />
+          <button type="button" class="btn btn-sm btn-primary" id="ri-batch-submit-btn">Screen hàng loạt</button>
+        </div>
+        <div id="ri-batch-results" style="margin-top:10px"></div>
+      </div>
+      <div id="ri-goal-drawer" class="card" style="display:none;margin-bottom:10px;padding:12px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <strong>Goal Finder (VI/EN · Champions + Project Labs + Watchlist + Live GitHub)</strong>
+          <button type="button" class="btn btn-xs" id="ri-goal-close-btn" aria-label="Đóng Goal Finder">✕</button>
+        </div>
+        <form id="ri-goal-form" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap" autocomplete="off">
+          <input type="text" id="ri-goal-input" class="input-dark" style="flex:1;min-width:240px" placeholder="VD: local TTS tiếng Việt Apple Silicon M4, programmatic video render, whisper subtitles..." />
+          <button type="submit" class="btn btn-sm btn-primary" id="ri-goal-submit-btn">Tìm theo mục tiêu</button>
+        </form>
+        <div id="ri-goal-results" style="margin-top:10px"></div>
+      </div>
       <div id="ri-intake-status" class="ri-intake-status" style="display:none" role="status" aria-live="polite"></div>
       <div class="ri-autopilot-strip" id="res-watcher-bar">Đang tải trạng thái tự động...</div>
       <div class="status-banner" id="res-drift-bar" style="display:none;border-color:rgba(210,153,34,.55);background:rgba(210,153,34,.08);margin-top:-4px"></div>
@@ -684,6 +713,7 @@ body.wb-flow-fs-open .wb-flow-backdrop{display:block}
       <div id="res-detail" style="display:none"></div>
       <div id="res-compare" style="display:none"></div>
       <div id="res-tab-slots" style="display:none"></div>
+      <div id="res-tab-labs" style="display:none"></div>
       <div id="res-tab-blueprints" style="display:none"></div>
       <div id="res-tab-radar" style="display:none"></div>
     </div>
@@ -6853,7 +6883,7 @@ document.addEventListener('keydown',e=>{
 <script type="module" src="/static/control-plane-pages.js?v=79"></script>
 <script type="module" src="/static/vscode-workspace.js?v=38"></script>
 <script type="module" src="/static/tools-hub.js?v=11"></script>
-<script type="module" src="/static/resource-intelligence.js?v=18"></script>
+<script type="module" src="/static/resource-intelligence.js?v=19"></script>
 <script type="module" src="/static/host-cleanup.js?v=4"></script>
 </body>
 </html>

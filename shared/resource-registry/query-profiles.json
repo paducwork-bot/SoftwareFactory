@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "policy": {
     "track_a_direct_code": "Only repos directly upgrading a SoftwareFactory Capability Slot may be cloned into WD_BLACK sandbox, statically safety-audited, and executed head-to-head against the current slot champion. Winners replace losers; losers are deleted immediately.",
-    "track_b_idea_watchlist": "High-signal off-track repos (future product ideas, adjacent AI/SaaS/media experiments) are NEVER cloned or installed — only recorded concisely in knowledge-base/tech-radar/github-watchlist.md with a future_trigger.",
+    "track_b_idea_watchlist": "High-signal off-track repos (future product ideas, adjacent AI/SaaS/media experiments) are NEVER cloned or installed — only recorded concisely in /Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/github-watchlist.md with a future_trigger.",
     "docker_trials": true,
     "include_user_starred": true,
     "user_starred_limit": 30,
@@ -119,6 +119,54 @@
       ],
       "min_stars": 500,
       "max_candidates": 15
+    },
+    {
+      "id": "media-programmatic-video-v1",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "execution_policy": "metadata_only",
+      "queries": [
+        "\"programmatic video\" OR \"video rendering\" (remotion OR ffmpeg OR canvas) stars:>150 pushed:>{pushed_after:180} archived:false",
+        "topic:video-editing (headless OR cli OR typescript OR python) stars:>200 pushed:>{pushed_after:180} archived:false"
+      ],
+      "min_stars": 150,
+      "max_candidates": 10
+    },
+    {
+      "id": "media-local-tts-voice-v1",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "execution_policy": "metadata_only",
+      "queries": [
+        "topic:text-to-speech (mlx OR onnx OR apple-silicon OR local) stars:>150 pushed:>{pushed_after:180} archived:false",
+        "\"text to speech\" (vietnamese OR multilingual) (onnx OR mlx OR cli) stars:>100 pushed:>{pushed_after:180} archived:false"
+      ],
+      "min_stars": 100,
+      "max_candidates": 10
+    },
+    {
+      "id": "media-asr-subtitles-v1",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "execution_policy": "metadata_only",
+      "queries": [
+        "(whisper OR \"forced alignment\" OR \"speech recognition\") (subtitles OR srt OR ass OR timestamps) stars:>150 pushed:>{pushed_after:180} archived:false",
+        "topic:subtitles (whisper OR asr OR cli OR ffmpeg) stars:>150 pushed:>{pushed_after:180} archived:false"
+      ],
+      "min_stars": 150,
+      "max_candidates": 10
+    },
+    {
+      "id": "media-map-3d-animation-v1",
+      "track": "idea_watchlist",
+      "slot_key": "",
+      "execution_policy": "metadata_only",
+      "queries": [
+        "(maplibre OR manim OR \"motion graphics\") (animation OR video OR headless) stars:>150 pushed:>{pushed_after:180} archived:false",
+        "topic:motion-graphics OR topic:geovisualization (typescript OR python) stars:>150 pushed:>{pushed_after:180} archived:false"
+      ],
+      "min_stars": 150,
+      "max_candidates": 10
     }
   ]
 }

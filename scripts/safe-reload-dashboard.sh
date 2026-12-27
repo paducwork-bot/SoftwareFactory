@@ -179,6 +179,8 @@ if [[ "$SKIP_SYNTAX" != "1" ]]; then
     "$SF_ROOT/dashboard/control_plane/antigravity_miner.py" \
     "$SF_ROOT/scripts/sf_db_maintenance.py" \
     "$SF_ROOT/scripts/sf_kaizen_cli.py" \
+    "$SF_ROOT/dashboard/control_plane/resource_policy.py" \
+    "$SF_ROOT/dashboard/control_plane/project_labs.py" \
     "$SF_ROOT/dashboard/control_plane/github_scout.py" \
     "$SF_ROOT/dashboard/control_plane/resource_intelligence.py" \
     "$SF_ROOT/dashboard/control_plane/resource_components.py" \

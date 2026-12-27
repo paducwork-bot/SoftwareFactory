@@ -460,3 +460,99 @@ test('resource-catalog renders unified provenance filters, score breakdown, deta
   assert.match(nodes['res-compare'].innerHTML, /Benchmark xác minh/);
   assert.match(nodes['res-compare'].innerHTML, /Thiếu duration_ms xác minh/);
 });
+
+test('v2 health banner, project labs, batch screen and goal finder escape untrusted data', async () => {
+  const nodes = {};
+  for (const id of [
+    'res-intelligence-panel', 'res-intel-tabs', 'res-list', 'res-controls',
+    'ri-intake-status', 'ri-health-banner', 'res-tab-labs', 'ri-batch-results',
+    'ri-goal-results', 'ri-intake-project', 'res-tab-slots', 'res-tab-blueprints', 'res-tab-radar',
+  ]) {
+    nodes[id] = { style: {}, innerHTML: '', value: '', querySelector: () => null, querySelectorAll: () => [] };
+  }
+  const document = { addEventListener() {}, getElementById: (id) => nodes[id] || null, querySelectorAll: () => [] };
+  const source = readFileSync(new URL('../dashboard/static/resource-intelligence.js', import.meta.url), 'utf8');
+  const intelPayload = {
+    intelligence: {
+      ...intelligence,
+      deploy_barrier: { status: 'failed<img onerror=1>', cycles_paused: true, recovery_required: true, retry_count: 3, last_error: 'dirty<script>' },
+      artifact_integrity: { ok: false, artifacts: { ai_tooling_index: { ok: false, status: 'digest_mismatch' } } },
+    },
+    project_labs: {
+      total: 1,
+      items: [{
+        project_slug: 'content-factory',
+        lab_slug: 'vieneu-tts',
+        category: 'tts',
+        lab_status: 'adopted',
+        canonical_repo: 'pnnbao97/VieNeu-TTS',
+        pinned_sha: 'a'.repeat(40),
+        pin_drift_status: 'behind_head',
+        head_decision: 'license_review',
+        head_sha: 'b'.repeat(40),
+        license_triage: { spdx_id: 'MIT', requires_human_review: true, non_commercial_signal: true },
+        host_fit: { apple_silicon_fit: 'explicit_arm64_signal', automation_mode: 'headless_cli_signal' },
+        notes_sanitized: '<b>note</b>',
+      }],
+    },
+  };
+  const fetch = async (url) => {
+    if (url.startsWith('/api/resources/labs')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, ...intelPayload.project_labs }) };
+    }
+    if (url.endsWith('/api/resources/ingest-batch')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true, total: 2, succeeded: 1, failed: 1, quota_deferred: 1,
+          items: [
+            { repo: 'Blaizzy/mlx-audio', ok: true, policy_state: 'study_only', license_triage: { spdx_id: 'MIT', requires_human_review: false }, host_fit: { apple_silicon_fit: 'explicit_arm64_signal' }, summary_vi: 'OK <svg>' },
+            { repo: 'acme/deferred', ok: false, status: 'quota_deferred', error: 'Quota floor' },
+          ],
+        }),
+      };
+    }
+    if (url.endsWith('/api/resources/scout/goal')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ok: true,
+          normalized_query: 'tts mlx stars:>50',
+          project_lab_matches: intelPayload.project_labs.items,
+          local_recommendations: [],
+          github_candidates: [{ repo_full_name: 'Blaizzy/mlx-audio', repo_url: 'https://github.com/Blaizzy/mlx-audio', stars: 4200, description: 'MLX audio <script>', pre_audit: { license_triage: { spdx_id: 'MIT', requires_human_review: false }, host_fit: { apple_silicon_fit: 'explicit_arm64_signal' } } }],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => intelPayload };
+  };
+  const api = runInNewContext(source.replaceAll('export ', '') + '\nwindow.sfResourceIntel', {
+    window: { projects: [{ name: 'content-factory', status: 'active' }] },
+    document,
+    fetch,
+    URLSearchParams,
+  });
+
+  await api.refresh();
+  assert.equal(nodes['ri-health-banner'].style.display, 'block');
+  assert.match(nodes['ri-health-banner'].innerHTML, /failed&lt;img onerror=1&gt;/);
+  assert.match(nodes['ri-health-banner'].innerHTML, /dirty&lt;script&gt;/);
+  assert.match(nodes['ri-health-banner'].innerHTML, /digest_mismatch/);
+  assert.doesNotMatch(nodes['ri-health-banner'].innerHTML, /<script>|<img/);
+
+  api.switchTab('labs');
+  assert.match(nodes['res-tab-labs'].innerHTML, /pnnbao97\/VieNeu-TTS/);
+  assert.match(nodes['res-tab-labs'].innerHTML, /pin cũ hơn HEAD/);
+  assert.match(nodes['res-tab-labs'].innerHTML, /M4 arm64/);
+  assert.match(nodes['res-tab-labs'].innerHTML, /&lt;b&gt;note&lt;\/b&gt;/);
+
+  await api.ingestBatchRepos('Blaizzy/mlx-audio\nacme/deferred', { projectSlug: 'content-factory', idempotencyKey: 'k1' });
+  assert.match(nodes['ri-batch-results'].innerHTML, /Blaizzy\/mlx-audio/);
+  assert.match(nodes['ri-batch-results'].innerHTML, /Quota deferred: 1/);
+  assert.doesNotMatch(nodes['ri-batch-results'].innerHTML, /<svg>/);
+
+  await api.searchByGoal('local TTS apple silicon', { projectSlug: 'content-factory' });
+  assert.match(nodes['ri-goal-results'].innerHTML, /vieneu-tts/);
+  assert.match(nodes['ri-goal-results'].innerHTML, /Blaizzy\/mlx-audio/);
+  assert.doesNotMatch(nodes['ri-goal-results'].innerHTML, /<script>/);
+});

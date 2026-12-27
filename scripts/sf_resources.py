@@ -26,6 +26,24 @@ from resource_scoring import (
 )
 import tool_connectors
 from control_plane import docker_manager, github_scout, mission_backend, project_ai
+from control_plane.project_labs import list_project_labs, sync_project_labs
+from control_plane.resource_policy import (
+    read_verified_runtime_artifact,
+    resolve_project_scope,
+    resolve_runtime_docs_dir,
+)
+from control_plane.storage_guard import StorageGuard
+
+
+class _RoConnAdapter:
+    """Read-only adapter matching ControlPlaneDB.connection() for zero-write artifact verification."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    @contextlib.contextmanager
+    def connection(self):
+        yield self._conn
 
 
 def classify(item, blocked, watched):
@@ -185,21 +203,54 @@ def project_scope(project, connector, cfg, profiles, adapters):
     return state
 
 
-def inventory(probe=False):
+def inventory(probe=False, bootstrap=False):
     directory = ROOT / "shared/resource-registry"
-    index = (directory / "AI_TOOLING_INDEX.md").read_text().split("## 4. Anti-List", 1)[1].split("## 5.", 1)[0]
-    blocked = {name.lower() for name in re.findall(r"^- `([^`]+)`", index, re.M)}
-    if not blocked:
-        raise ValueError("missing Anti-List")
+    guard = StorageGuard()
+    guard.assert_volume_identity(require_writable=bool(bootstrap))
+    runtime_docs_dir = resolve_runtime_docs_dir(guard)
+    idx_path = runtime_docs_dir / "AI_TOOLING_INDEX.md"
+    if bootstrap:
+        from control_plane.db import ControlPlaneDB
+        db_rw = ControlPlaneDB(guard)
+        try:
+            scout = github_scout.GitHubScoutEngine(db_rw, guard, sf_root=ROOT)
+            scout.bootstrap_runtime_artifacts(force=True)
+        finally:
+            db_rw.close_all_connections()
+
+    blocked: set[str] = set()
+    artifact_integrity: dict = {"ok": False, "status": "unverified", "path": str(idx_path)}
     mgr = docker_manager.DockerEngineManager(sf_root=ROOT)
     current = mgr.status(force=True)
     with contextlib.closing(sqlite3.connect(project_ai.DB.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         def rows(query):
             return [dict(r) for r in db.execute(query)]
-        reviews = rows("SELECT repo,decision,sha FROM resource_reviews ORDER BY repo")
+
+        # Read-once O_NOFOLLOW verification of runtime AI_TOOLING_INDEX.md against SQLite digest
+        try:
+            ok_art, art_text, art_reason = read_verified_runtime_artifact(_RoConnAdapter(db), idx_path)
+            artifact_integrity = {"ok": ok_art, "status": art_reason, "path": str(idx_path)}
+            if ok_art and art_text and "## 4. Anti-List" in art_text:
+                anti_section = art_text.split("## 4. Anti-List", 1)[1].split("## 5.", 1)[0]
+                blocked.update(name.lower() for name in re.findall(r"^- `([^`]+)`", anti_section, re.M))
+        except sqlite3.Error as exc:
+            artifact_integrity = {"ok": False, "status": f"db_error:{type(exc).__name__}", "path": str(idx_path)}
+
+        reviews = rows("SELECT repo,decision,sha,evidence_json FROM resource_reviews ORDER BY repo")
         candidates = rows("SELECT repo_full_name AS repo,track,status,archived FROM github_candidates ORDER BY repo")
-        blocked.update(r["repo"].lower() for r in reviews if r["decision"] != "screened")
+        for r in reviews:
+            ev_raw = r.pop("evidence_json", "{}")
+            if r["decision"] != "screened":
+                blocked.add(r["repo"].lower())
+            else:
+                try:
+                    ev = json.loads(ev_raw or "{}")
+                except (ValueError, TypeError):
+                    ev = {}
+                lt = ev.get("license_triage") if isinstance(ev, dict) else None
+                if isinstance(lt, dict) and lt.get("requires_human_review") is True:
+                    blocked.add(r["repo"].lower())
         blocked.update(r["repo"].lower() for r in candidates if r["archived"] or r["status"] in ("safety_failed", "rejected"))
         watched = {r["repo"].lower() for r in candidates if r["track"] == "idea_watchlist"}
         slots = rows("SELECT slot_key,role,resource_id,runnable_verified,install_path FROM capability_slot_entries ORDER BY slot_key")
@@ -228,6 +279,13 @@ def inventory(probe=False):
             if p["ai_session_eligible"]:
                 p["direct_dependencies"] = direct_dependencies(path)
     reg_data = json.loads((directory / "registry.json").read_text())
+    for item in reg_data.get("resources") or []:
+        if isinstance(item, dict) and str(item.get("verdict") or "").lower() in ("replaced", "ineffective", "safety_failed"):
+            if item.get("name"):
+                blocked.add(str(item["name"]).strip().lower())
+            rkey = github_scout._repo_key(item.get("url"))
+            if rkey:
+                blocked.add(rkey)
     trial_by_id = index_trials_by_resource(reg_data.get("trials"))
     raw_resources = reg_data.get("resources") or []
     reg_enriched = []
@@ -291,7 +349,8 @@ def inventory(probe=False):
                "connector_config": private_path(tool_connectors.CONFIG_PATH),
                "ai_config": private_path(ROOT / "dashboard/data/ai-cli-config.json")}
     return dict(time=datetime.datetime.now().astimezone().isoformat(), registry=registry,
-                registry_provenance=registry_provenance, connectors=connectors,
+                registry_provenance=registry_provenance, artifact_integrity=artifact_integrity,
+                connectors=connectors,
                 identity_checks_requested=probe, storage_checks=private,
                 projects=projects, adapters=adapters, slots=slots, reviews=reviews, candidates=candidates,
                 ai_configured=ai_configured, docker={k:current[k] for k in ("state","daemon_ready","desktop_socket_present")},
@@ -318,6 +377,7 @@ def summary(report):
             f"no_usage={hl.get('no_usage_evidence', 0)}",
             f"benchmarked={hl.get('benchmarked', 0)}",
         )
+    print("Runtime index integrity", report.get("artifact_integrity"))
     print("Docker", report["docker"], "AI configured", report["ai_configured"])
     print("Eligible for local AI sessions", ", ".join(p["slug"] for p in report["projects"] if p["ai_session_eligible"]))
     print("Enabled connectors requiring attention", ", ".join(c["id"] for c in report["connectors"]
@@ -329,7 +389,185 @@ def summary(report):
     print("No redistribution approvals or credentials issued.")
 
 
+def _cli_screen(argv):
+    from control_plane.db import ControlPlaneDB
+    from control_plane.resource_governor import ResourceGovernor
+    from control_plane.resource_intelligence import ResourceIntelligence
+
+    parser = argparse.ArgumentParser(prog="sf resources screen")
+    parser.add_argument("action", choices=["screen"])
+    parser.add_argument("repos", nargs="+", help="1..10 GitHub URLs or owner/repo slugs")
+    parser.add_argument("--project", default="", help="Active project slug (e.g. content-factory)")
+    parser.add_argument("--note", default="", help="Optional triage note")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in args.repos:
+        full, _ = github_scout.parse_github_repo_full_name(raw)
+        key = full.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(full)
+    if len(deduped) > 10:
+        parser.error("Maximum 10 deduplicated repositories per screen call")
+
+    guard = StorageGuard()
+    guard.assert_volume_identity(require_writable=True)
+    db = ControlPlaneDB(guard)
+    try:
+        pslug = str(args.project or "").strip()
+        if pslug:
+            scope = resolve_project_scope(db, pslug)
+            pslug = scope.project_slug
+        scout = github_scout.GitHubScoutEngine(db, guard, sf_root=ROOT)
+        ri = ResourceIntelligence(scout, ResourceGovernor(db, guard))
+        results = []
+        for repo in deduped:
+            try:
+                res = ri.ingest(repo, note=args.note, project_slug=pslug)
+                labs = list_project_labs(db, project_slug=pslug or None, limit=200).get("items") or []
+                lab_match = next(
+                    (it for it in labs if str(it.get("canonical_repo") or "").lower() == repo.lower()),
+                    None,
+                )
+                results.append({**res, "project_lab": lab_match})
+            except Exception as exc:
+                results.append({"ok": False, "repo": repo, "error": str(exc)})
+        payload = {"ok": all(r.get("ok") for r in results), "project_slug": pslug, "items": results}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            for item in results:
+                if not item.get("ok"):
+                    print(f"❌ {item.get('repo')}: {item.get('error')}")
+                    continue
+                lt = item.get("license_triage") or {}
+                hf = item.get("host_fit") or {}
+                lab = item.get("project_lab") or {}
+                lab_tag = f" · lab={lab.get('project_slug')}:{lab.get('lab_status')}" if lab else ""
+                print(
+                    f"• {item.get('repo')} [{item.get('decision')} / {item.get('policy_state')}] "
+                    f"license={lt.get('spdx_id', '?')} (review={lt.get('requires_human_review')}) "
+                    f"m4={hf.get('apple_silicon_fit', 'unknown')} mode={hf.get('automation_mode', 'unknown')}{lab_tag}"
+                )
+        return 0 if payload["ok"] else 1
+    except (ValueError, PermissionError, OSError) as exc:
+        parser.error(str(exc))
+    finally:
+        db.close_all_connections()
+
+
+def _cli_goal(argv):
+    from control_plane.db import ControlPlaneDB
+
+    parser = argparse.ArgumentParser(prog="sf resources goal")
+    parser.add_argument("action", choices=["goal"])
+    parser.add_argument("query", nargs="+", help="Natural-language goal (VI/EN)")
+    parser.add_argument("--project", default="", help="Optional active project slug")
+    parser.add_argument("--limit", type=int, default=8)
+    parser.add_argument("--pre-audit", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    guard = StorageGuard()
+    guard.assert_volume_identity(require_writable=True)
+    db = ControlPlaneDB(guard)
+    try:
+        pslug = str(args.project or "").strip()
+        if pslug and pslug != "factory":
+            scope = resolve_project_scope(db, pslug)
+            pslug = scope.project_slug
+        scout = github_scout.GitHubScoutEngine(db, guard, sf_root=ROOT)
+        res = scout.discover_by_goal(
+            " ".join(args.query),
+            max_results=max(1, min(15, args.limit)),
+            project_slug=pslug,
+            run_pre_audit=bool(args.pre_audit),
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"Goal: {res.get('goal')}  (query: {res.get('normalized_query')})")
+            if res.get("project_lab_matches"):
+                print("\nProject Labs:")
+                for item in res["project_lab_matches"]:
+                    print(f"  - [{item['project_slug']}] {item['lab_slug']} ({item['lab_status']}) · {item['canonical_repo']} · pin={item['pin_drift_status']}")
+            if res.get("local_recommendations"):
+                print("\nLocal Champions / Registry:")
+                for item in res["local_recommendations"]:
+                    print(f"  - [{item.get('source')}] {item.get('name') or item.get('id')} — {item.get('reason', '')}")
+            if res.get("github_candidates"):
+                print("\nLive GitHub Candidates:")
+                for item in res["github_candidates"]:
+                    print(f"  - {item.get('repo_full_name')} ★{item.get('stars', 0)} [{item.get('track')}] — {str(item.get('description') or '')[:100]}")
+            if res.get("error"):
+                print(f"\n⚠️ GitHub note: {res['error']}")
+        return 0 if res.get("ok") else 1
+    except (ValueError, PermissionError, OSError) as exc:
+        parser.error(str(exc))
+    finally:
+        db.close_all_connections()
+
+
+def _cli_labs(argv):
+    from control_plane.db import ControlPlaneDB
+
+    parser = argparse.ArgumentParser(prog="sf resources labs")
+    parser.add_argument("action", choices=["labs"])
+    parser.add_argument("--project", default="", help="Optional active project slug")
+    parser.add_argument("--status", default="", help="Filter by lab_status")
+    parser.add_argument("--sync", action="store_true", help="Re-sync configs/lab-registry.json before listing")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    guard = StorageGuard()
+    guard.assert_volume_identity(require_writable=bool(args.sync))
+    db = ControlPlaneDB(guard)
+    try:
+        pslug = str(args.project or "").strip()
+        if pslug:
+            scope = resolve_project_scope(db, pslug)
+            pslug = scope.project_slug
+        sync_res = None
+        if args.sync:
+            sync_res = sync_project_labs(db, guard, sf_root=ROOT, project_slug=pslug or None)
+        listing = list_project_labs(
+            db,
+            project_slug=pslug or None,
+            status=str(args.status or "").strip() or None,
+            limit=200,
+        )
+        payload = {"ok": True, **listing}
+        if sync_res is not None:
+            payload["sync"] = sync_res
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Tracked Project Labs: {payload['total']} (showing {len(payload['items'])})")
+            for it in payload["items"]:
+                lt = it.get("license_triage") or {}
+                hf = it.get("host_fit") or {}
+                print(
+                    f"  - [{it['project_slug']}] {it['lab_slug']} ({it['lab_status']}) "
+                    f"repo={it['canonical_repo'] or 'local'} pin={it['pin_drift_status']} "
+                    f"head={it['head_decision'] or 'unscreened'} lic={lt.get('spdx_id', '?')} m4={hf.get('apple_silicon_fit', 'unknown')}"
+                )
+        return 0
+    except (ValueError, PermissionError, OSError) as exc:
+        parser.error(str(exc))
+    finally:
+        db.close_all_connections()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["screen"]:
+        sys.exit(_cli_screen(sys.argv[1:]))
+    if sys.argv[1:2] == ["goal"]:
+        sys.exit(_cli_goal(sys.argv[1:]))
+    if sys.argv[1:2] == ["labs"]:
+        sys.exit(_cli_labs(sys.argv[1:]))
     if sys.argv[1:2] in (["run"],["supply"],["bench"]):
         from control_plane import resource_supply as supply
         parser = argparse.ArgumentParser(prog="sf resources")
@@ -363,8 +601,9 @@ if __name__ == "__main__":
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--project", help="Show the effective inventory for one active app")
     parser.add_argument("--probe", action="store_true", help="Check enabled CLI and local profile identities without sending messages")
+    parser.add_argument("--bootstrap", action="store_true", help="Deterministically regenerate runtime-docs/ artifacts from SQLite")
     args = parser.parse_args()
-    data = inventory(probe=args.probe)
+    data = inventory(probe=args.probe, bootstrap=args.bootstrap)
     if args.project:
         match = next((p for p in data["projects"] if p["slug"] == args.project and p["ai_session_eligible"]), None)
         if match is None:

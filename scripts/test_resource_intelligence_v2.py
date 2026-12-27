@@ -1435,10 +1435,11 @@ class TestResourceIntelligenceV2(unittest.TestCase):
             self.assertIn("ref-kiss-translator", stats["by_resource"])
             self.assertIn("yt-dlp", stats["by_resource"])
 
-            # 6) Compact AI_TOOLING_INDEX.md generated for external IDE/CLI agents
-            idx_rel = rt.scout.sync_ai_tooling_index_markdown()
-            self.assertEqual(idx_rel, "shared/resource-registry/AI_TOOLING_INDEX.md")
-            idx_txt = (self.tmp_root / idx_rel).read_text(encoding="utf-8")
+            # 6) Compact AI_TOOLING_INDEX.md generated in runtime-docs/ for external IDE/CLI agents (never dirties Git repo)
+            idx_path = rt.scout.sync_ai_tooling_index_markdown()
+            self.assertEqual(idx_path, str(rt.scout.ai_index_md_path))
+            self.assertFalse((self.tmp_root / "shared" / "resource-registry" / "AI_TOOLING_INDEX.md").exists())
+            idx_txt = Path(idx_path).read_text(encoding="utf-8")
             self.assertIn("SoftwareFactory AI Auto-Tooling Index", idx_txt)
             self.assertIn("yt-dlp", idx_txt)
             self.assertIn("old-replaced-tool", idx_txt)

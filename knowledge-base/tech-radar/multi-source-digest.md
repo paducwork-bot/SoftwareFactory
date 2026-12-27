@@ -1,47 +1,8 @@
-# Multi-Source 24/7 Tech & AI Knowledge Radar Digest
+# Multi-Source Tech & AI Knowledge Radar Digest (Static Compatibility Pointer)
 
-> Tự động thu thập & chắt lọc 24/7 từ **GitHub**, **Hacker News**, **HuggingFace Daily Papers**, và **arXiv (cs.SE / cs.AI)** để nạp vào ngữ cảnh AI Agent của SoftwareFactory.
-> Cập nhật lần cuối: `2026-12-21T15:10:04.777465Z` · Tổng tín hiệu đang lưu: `40`
-
-| Nguồn | Tiêu đề | Điểm / Tín hiệu | Tóm tắt ngắn |
-|---|---|---:|---|
-| `github` | [debpalash/VoiceStudio (★132228)](https://github.com/debpalash/VoiceStudio) | 16562 | VoiceStudio is the open-source, fully-local ElevenLabs alternative — voice cloning, voice design, video dubbing, dictation, transcription & audiobook  |
-| `github` | [deepseek-ai/deepseek-harness (★298148)](https://github.com/deepseek-ai/deepseek-harness) | 6691 | DeepSeek Harness: Everything is a Plugin. |
-| `github` | [heygen-com/hyperframes (★111288)](https://github.com/heygen-com/hyperframes) | 6333 | Challenger for slot 'agent-skills-orchestration': Open-source AI video editor: edit your own footage, or create and remake any video with Claude Code, |
-| `github` | [NousResearch/hermes-agent (★275039)](https://github.com/NousResearch/hermes-agent) | 6190 | Challenger for slot 'agent-skills-orchestration': The agent that grows with you |
-| `github` | [firecrawl/firecrawl (★222503)](https://github.com/firecrawl/firecrawl) | 5995 | Firecrawl is the knowledge infrastructure to make your agents smarter. It connects your agents to the web, and to Alexandria, our library of everythin |
-| `github` | [CopilotKit/OpenBot (★16411)](https://github.com/CopilotKit/OpenBot) | 5414 | Challenger for slot 'browser-automation': The open, self-hostable alternative to closed AI bots. Production-ready, fully customizable, and plugs into  |
-| `github` | [blader/humanizer (★83059)](https://github.com/blader/humanizer) | 4861 | Challenger for slot 'agent-skills-orchestration': Agent skill that removes signs of AI-generated writing from text |
-| `github` | [tt-a1i/archify (★112859)](https://github.com/tt-a1i/archify) | 4339 | Challenger for slot 'agent-skills-orchestration': Turn any idea, plan, or codebase into an interactive diagram or one-page answer: 10 diagram types, A |
-| `hackernews` | [To Anthropic: "Not a great way for paying back what you learned from others"](https://twitter.com/arthurmensch/status/2134902728568774739) | 839 | HN 839 pts · 350 comments |
-| `hackernews` | [Working on Servo and improving the web platform for everyone](https://blogs.igalia.com/mrego/working-on-servo-and-improving-the-web-platform-for-everyone/) | 260 | HN 260 pts · 87 comments |
-| `hackernews` | [OpenAI Voyager announced](https://openai.com/index/voyager/) | 177 | HN 177 pts · 129 comments |
-| `hackernews` | [Meta Spies on Muse Conversations](https://www.schneier.com/blog/archives/2026/12/meta-spies-on-muse-conversations.html) | 173 | HN 173 pts · 75 comments |
-| `hackernews` | [7,500 GitHub repos adopted MITNC in 48 hours](https://mitncpulse.dev/) | 136 | HN 136 pts · 82 comments |
-| `hackernews` | [We Investigated Modern Slavery for 4 Years. It's Worse [video]](https://www.youtube.com/watch?v=A2WoI4e50XU) | 128 | HN 128 pts · 66 comments |
-| `hackernews` | [Brain adapts to robotic 'Third Thumb' almost instantly, study finds](https://www.cam.ac.uk/research/news/brain-adapts-to-robotic-third-thumb-almost-instantly-study-finds) | 114 | HN 114 pts · 39 comments |
-| `hackernews` | [ActionMeshV2: Self-Supervised 3D Shape Factorization for Long 4D Generation](https://actionmeshv2.rsabathier.com/) | 77 | HN 77 pts · 15 comments |
-| `arxiv` | [AuroRUA: Training VLMs into Open-Source Robot-Use Agents with Reflective Fine-Tuning](http://arxiv.org/abs/2612.31345v1) | 10 | While proprietary vision-language models (VLMs) have demonstrated remarkable performance in robot manipulation, the recipe for training a correspondin |
-| `arxiv` | [SOLO: Self-Supervised On-Policy RL from Offline Agent Interactions](http://arxiv.org/abs/2612.31328v1) | 10 | Online reinforcement learning (RL) has driven progress in large language model (LLM) agents, but building and running RL environments that faithfully  |
-| `arxiv` | [DispatchEvolve: Autonomous Policy Evolution for Industrial Ride-Hailing Dispatch Engines with Multi-Objective ](http://arxiv.org/abs/2612.31313v1) | 10 | Ride-hailing dispatch engines must continually adapt to changing demand, supply, and driver behavior while protecting multiple coupled business object |
-| `arxiv` | [Can Misalignment Spiral out of Control in AI Agent Teams?](http://arxiv.org/abs/2612.31309v1) | 10 | Modern systems routinely use teams of AI agents to solve complex tasks. However, recent work including the Hugging Face incident [GCW26] highlights ho |
-| `arxiv` | [QuotaAccept: Exact and Optimal Sequential Verification for Multi-Candidate Speculative Decoding](http://arxiv.org/abs/2612.31275v1) | 10 | Autoregressive decoding generates one token at a time, limiting the speed of language model inference. In speculative decoding, a smaller model drafts |
-| `arxiv` | [Decentralized Agent Swarms: How Do Agents Communicate and Coordinate?](http://arxiv.org/abs/2612.31265v1) | 10 | Agent swarms promise to scale inference-time compute through parallel exploration, mutual verification, and cumulative collaboration. Yet it remains u |
-| `arxiv` | [PrimePCB: Can Autonomous Agents Achieve Physical Design Closure for Circuit Boards?](http://arxiv.org/abs/2612.31262v1) | 10 | While autonomous agents increasingly master software code and symbolic reasoning, synthesizing physical hardware remains an uncrossed chasm. Real-worl |
-| `arxiv` | [WebSfM: photogrammetry in a browser tab](http://arxiv.org/abs/2612.31255v1) | 10 | Structure-from-Motion and multi-view stereo software asks its users to install a desktop application or to upload their images to a server. We present |
-| `huggingface` | [CoTWatch: Activation Oracles as Chain-of-Thought Monitors](https://huggingface.co/papers/2612.30946) | 7 | Activation oracles (AOs) are models trained to answer natural-language questions about a model's activations. Here, we investigate to what extent acti |
-| `huggingface` | [Can Weight-Space Programming Replace GRPO for LLM Post-Training?](https://huggingface.co/papers/2612.25872) | 6 | Weight-space programming (WSP) has recently gained rapid traction for enabling frontier LLM agents to directly edit models' weights without gradients, |
-| `huggingface` | [Weight Averaging Silently Drops Exclusive Knowledge: Retention and Allocation in Language Model Merging](https://huggingface.co/papers/2612.30467) | 5 | Does weight averaging of fine-tuned language models genuinely combine each parent's specialized knowledge, or does it preserve shared capabilities whi |
-| `huggingface` | [Cloning Atari Worlds: Learning Games in the Weights](https://huggingface.co/papers/2612.13841) | 4 | Can a world model clone Atari games inside its weights faithfully enough to replace the original simulator? Such a clone would turn interaction data i |
-| `huggingface` | [Accounting for Seed Noise in Language Model Pretraining: From Checkpoint Spread to Proxy Recipe Rankings](https://huggingface.co/papers/2612.30317) | 3 | Small-scale language model pretraining routinely guides billion-parameter recipe and architecture choices, yet cost-saving shortcuts often obscure ran |
-| `huggingface` | [Spinning Straw into Gold: Small Amounts of Synthetic Derivations Improve Reasoning in Instruction-Tuned Models](https://huggingface.co/papers/2612.04365) | 1 | Synthetic instruction-tuning data is usually written by another language model. We study the opposite extreme, multi-hop deduction problems and soluti |
-| `huggingface` | [SOLO: Self-Supervised On-Policy RL from Offline Agent Interactions](https://huggingface.co/papers/2612.31328) | 1 | Online reinforcement learning (RL) has driven progress in large language model (LLM) agents, but building and running RL environments that faithfully  |
-| `huggingface` | [Learning Spatial-Pyramid Visual Representations for Autoregressive Image Generation](https://huggingface.co/papers/2612.30465) | 0 | Autoregressive image generation relies on two coupled components: visual token representation and token distribution modeling. Many existing tokenizer |
-| `hackernews` | [Anthropic's Endgame: AI Guardrails Enforced by Law, Verified by Cryptography](https://danclark.org/blog/anthropic-verified-ai-guardrails) | 555 | HN 555 pts · 204 comments |
-| `hackernews` | [Anthropic to block Claude from being used to pretrain new AI models](https://www.cnbc.com/2026/12/20/anthropic-ai-claude.html) | 521 | HN 521 pts · 105 comments |
-| `hackernews` | [Anthropic's developer backlash has officially broken a GitHub record](https://twitter.com/hanoverr56/status/2134663585133412667) | 487 | HN 487 pts · 210 comments |
-| `hackernews` | [Anthropic designed Rattle to prevent ML research](https://twitter.com/macintogdev/status/2134722652149358923) | 262 | HN 262 pts · 89 comments |
-| `hackernews` | [EY study finds AI value is lost where work hasn’t been redesigned](https://www.ey.com/en_gl/newsroom/2026/12/ey-study-finds-ai-is-everywhere-but-value-is-lost-where-work-hasnt-been-redesigned) | 253 | HN 253 pts · 126 comments |
-| `hackernews` | [OpenAI halts AI experiment after agents begin pursuing own goals](https://www.reuters.com/business/openai-halts-ai-experiment-after-agents-begin-pursuing-own-goals-2026-12-21/) | 179 | HN 179 pts · 112 comments |
-| `hackernews` | [Multiple Bangladeshi banks suspend digital services to address cyberattack risks](https://www.tbsnews.net/economy/banking/multiple-banks-suspend-digital-services-address-cyberattack-risks-1638661) | 90 | HN 90 pts · 71 comments |
-| `huggingface` | [Delta3R: Delta Memory for Streaming 3D Reconstruction](https://huggingface.co/papers/2612.31363) | 35 | Streaming 3D reconstruction recovers camera poses and scene geometry online from video streams. Its central challenge is to preserve long- and short-r |
+> **Runtime projection moved outside Git to prevent worktree drift during dashboard reloads.**
+>
+> - **Authoritative live digest**: `/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/multi-source-digest.md`
+> - **Regenerate deterministically from SQLite**: `sf resources --bootstrap`
+>
+> Do NOT edit this stub at runtime.

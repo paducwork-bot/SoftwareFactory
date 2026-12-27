@@ -67,8 +67,13 @@ Per `/Volumes/WD_BLACK/Memorry/prefect.md`, ONLY the lightweight **Prefect `laun
 ## 6. Auto-Select SoftwareFactory Resources & Blueprints
 
 Before building new tooling, skills, workflows, or installing unfamiliar libraries, **automatically check** the compact verified index:
-- **AI Tooling Index**: `shared/resource-registry/AI_TOOLING_INDEX.md` (Active Capability Slot Champions, High-Leverage Gems, Architectural Blueprints, and Anti-List of replaced/blocked packages).
-- **Idea Watchlist (future projects)**: `knowledge-base/tech-radar/github-watchlist.md`.
+- **AI Tooling Index (live runtime projection)**: `/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/AI_TOOLING_INDEX.md` (Active Capability Slot Champions, High-Leverage Gems, Active Project Labs, Architectural Blueprints, and strict Anti-List; `shared/resource-registry/AI_TOOLING_INDEX.md` is a static pointer stub).
+- **Idea Watchlist (future projects)**: `/Volumes/WD_BLACK/System/SoftwareFactory/runtime-docs/github-watchlist.md`.
+- **GitHub Resource CLI (for Video Factory & cross-project sessions)**:
+  - `sf resources screen <repo...> [--project content-factory]` — remote 0-disk pre-audit with `license_triage` + Apple Silicon M4 `host_fit`
+  - `sf resources goal "<query>" [--project content-factory]` — VI/EN goal search across Champions, Project Labs, Watchlist, and GitHub
+  - `sf resources labs --project content-factory [--sync]` — inspect `configs/lab-registry.json` candidates and pinned-SHA drift
+  - `sf resources --bootstrap` — regenerate runtime docs deterministically from SQLite if missing
 - For slow-network UI performance work, see [Interaction latency](knowledge-base/patterns/interaction-latency.md) (`sf pattern interaction-latency`) for reproducible typing, scrolling and before/after measurements.
 - Prefer matching Champions / proven Gems / Blueprints before reinventing; NEVER install anything in the Anti-List; keep all installs/caches strictly on `/Volumes/WD_BLACK`.
 
