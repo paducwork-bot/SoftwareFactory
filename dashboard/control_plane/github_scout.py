@@ -1820,7 +1820,7 @@ class GitHubScoutEngine:
         self.ai_index_md_path = self.runtime_docs_dir / "AI_TOOLING_INDEX.md"
         self.watchlist_md_path = self.runtime_docs_dir / "github-watchlist.md"
         self.knowledge_digest_path = self.runtime_docs_dir / "multi-source-digest.md"
-        self.blueprints_kb_dir = self.sf_root / "knowledge-base" / "patterns" / "github-blueprints"
+        self.blueprints_kb_dir = self.runtime_docs_dir / "github-blueprints"
         self._slots_ready = False
         self._registry_cache_mtime: float = -1.0
         self._registry_cache_data: dict[str, Any] = {}
@@ -2861,7 +2861,7 @@ class GitHubScoutEngine:
             else str(lic_raw or "")
         )
         now = utc_now_iso()
-        safe_slug = re.sub(r"[^a-z0-9-]+", "-", full_name.lower().replace("/", "-")).strip("-")[:56]
+        safe_slug = re.sub(r"[^a-z0-9-]+", "-", full_name.lower().replace("/", "-")).strip("-")[:56] or "blueprint"
 
         kb_rel = ""
         kb_file: Path | None = None
@@ -2897,7 +2897,13 @@ class GitHubScoutEngine:
                 "",
             ]
             md_text = "\n".join(md_lines)
-            kb_rel = kb_file.relative_to(self.sf_root).as_posix()
+            if kb_file.is_relative_to(self.runtime_docs_dir):
+                kb_rel = str(kb_file)
+            else:
+                try:
+                    kb_rel = kb_file.relative_to(self.sf_root).as_posix()
+                except ValueError:
+                    kb_rel = str(kb_file)
 
         # Persist in SQLite `github_blueprints` FIRST inside atomic idempotency fence before any filesystem write
         with self.db.transaction() as conn:
@@ -2956,8 +2962,8 @@ class GitHubScoutEngine:
             )
 
         if save_to_kb and kb_file is not None:
-            self.blueprints_kb_dir.mkdir(parents=True, exist_ok=True)
-            kb_file.write_text(md_text, encoding="utf-8")
+            anchor = self.runtime_docs_dir.parent if kb_file.is_relative_to(self.runtime_docs_dir) else None
+            write_runtime_artifact(self.db, kb_file, md_text, anchor_dir=anchor)
 
         blueprint_payload = {
             "id": bid,

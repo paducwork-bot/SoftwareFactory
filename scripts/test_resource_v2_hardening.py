@@ -1160,6 +1160,37 @@ class ResourceV2HardeningTests(unittest.TestCase):
         self.assertEqual(r_id["decision"], "screened")
         self.assertEqual(int(r_id["writer_gen"]), 2)
 
+        # (k) Runtime blueprint distillation MUST write strictly under runtime-docs/github-blueprints/
+        #     and NEVER create files inside the git worktree (sf_root/knowledge-base/patterns/github-blueprints/).
+        def _clean_bp_fetch(url: str):
+            if url.endswith("/repos/acme/clean-runtime-bp"):
+                return {
+                    "id": 7701,
+                    "full_name": "acme/clean-runtime-bp",
+                    "html_url": "https://github.com/acme/clean-runtime-bp",
+                    "description": "Apple Silicon MLX audio tool",
+                    "stargazers_count": 320,
+                    "language": "Python",
+                    "default_branch": "main",
+                    "pushed_at": "2026-12-20T00:00:00Z",
+                    "license": {"spdx_id": "MIT"},
+                }
+            if "/commits?per_page=1" in url:
+                return [{"sha": SHA_A}]
+            if "/git/trees/" in url:
+                return {"truncated": False, "tree": [{"path": "README.md", "type": "blob"}]}
+            if "/contents/README.md" in url:
+                import base64
+                return {"encoding": "base64", "content": base64.b64encode(b"# Clean Runtime BP\n").decode()}
+            raise OSError(f"unexpected {url}")
+
+        bp_out = self.scout.distill_repo_blueprint("acme/clean-runtime-bp", fetcher_fn=_clean_bp_fetch)
+        self.assertTrue(bp_out["ok"])
+        kb_doc_path = Path(bp_out["blueprint"]["kb_doc_path"])
+        self.assertTrue(kb_doc_path.is_file())
+        self.assertTrue(kb_doc_path.is_relative_to(self.scout.runtime_docs_dir / "github-blueprints"))
+        self.assertFalse((self.tmp_root / "knowledge-base" / "patterns" / "github-blueprints" / "acme-clean-runtime-bp.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
